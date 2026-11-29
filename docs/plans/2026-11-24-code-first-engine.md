@@ -1,6 +1,6 @@
 # Design: a code-first review engine
 
-**Status:** v2 draft (2026-11-24) for Cyrus's approval. Approving it is the design review, per `ENGINEERING.md`.
+**Status:** v2 (2026-11-24), approved by Cyrus when #122 merged on 2026-11-25. Approving it was the design review, per `ENGINEERING.md`.
 - v1 went through an independent design review, with the verdict "adopt with changes". This version takes those changes and Cyrus's answers to the review's questions.
 - It builds on the restructure plan (`docs/plans/2026-11-23-restructure.md`) and replaces the shape of roadmap releases 2.1–2.4. §15 has the new order.
 
@@ -122,7 +122,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 
 | Source | Examples | Reported as |
 |---|---|---|
-| **Code findings** (exact proofs) | **Known-bad dependencies** (OSV against lockfiles). **Results of linters and SARIF tools,** run with the base ref's config (§10). **Rule-pack violations** (§8.1): the repo wrote the rule, so a match is the finding (rubric basis a) | Findings, `source: code` |
+| **Code findings** (exact proofs) | **Known-bad dependencies** (OSV against lockfiles). **Results of linters and SARIF tools,** run with the base ref's config (§10). **Rule-pack violations** (§8.1): the repo wrote the rule, so a match is the finding (`basis: "written rule"`) | Findings, `source: code` |
 | **Candidates** (code can say where, not whether it's wrong) | **Departure from a followed pattern:** two or more sites follow a pattern and a new one doesn't, such as every route carrying auth middleware except the new one. Health checks and login routes depart on purpose, so the model judges. **The change's effect on the system,** from comparing facts before and after: a route added with no auth, a new process launch, a sensitive value read in a test role, an edge the map doesn't have. Plus: a launch whose argv may carry outside input (`shell=True` needs user input in the command to be a finding); a `raise` inside an `except` whose frame holds a sensitive name; a test double that may ignore its arguments; every path to a sink, so the guards can be compared | A list the model must rule on, item by item |
 | **Model findings** (judgment) | absence, intent, severity by need, a guard that can't fail, a class's rule and fix site, the open-ended pass over the change's risk list | Findings, `source: model` |
 
@@ -214,7 +214,7 @@ The guidance YAML gains these fields, each added when a check's query lands, not
 
 ### 8.1 Repo rule packs
 
-**A repo's written rules, run as code in seconds.** Today they live in slow test suites built on hand-written lexers (§2). They're declarative rules in the guidance schema, loaded only from the trusted base (§10). Their findings cite the rule, which is rubric basis (a): the repo wrote it down. First rule shapes:
+**A repo's written rules, run as code in seconds.** Today they live in slow test suites built on hand-written lexers (§2). They're declarative rules in the guidance schema, loaded only from the trusted base (§10). Their findings cite the rule, with `basis: "written rule"`: the repo wrote it down. First rule shapes:
 - **Call boundaries:** only these functions or modules may call X ("only the repository layer opens database transactions").
 - **Placement:** a literal or symbol appears only in file F; code matching P stays inside `#if DEBUG` or a named guard.
 - **Banned API, required helper:** "use `canonicalPath()` for path checks, never string comparison"; "never read the wall clock in domain code; take a `Clock`".
@@ -226,7 +226,7 @@ Rules resolve names through the fact store, so a type alias or re-export can't h
 
 ### 8.2 Checks every loop rebuilt
 
-Three private loops each wrote their own version of these, so they're vld8's first generic fast-tier checks. They ship as a rule pack a repo enables, so a match is a code finding under rubric basis (a). In a repo that hasn't enabled a check, its matches are candidates instead:
+Three private loops each wrote their own version of these, so they're vld8's first generic fast-tier checks. They ship as a rule pack a repo enables, so a match is a code finding with `basis: "written rule"`. In a repo that hasn't enabled a check, its matches are candidates instead:
 - **A private-denylist leak check.** It matches a diff, and optionally text recovered from committed images, against a denylist kept outside the repo, and reports counts and locations, never the matched text.
 - **Pinned third-party Actions and other dependencies.**
 - **Diff hygiene:** loop artifacts, compiled files, home-directory paths and unfilled placeholders committed by accident.
@@ -405,4 +405,4 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 | D14 | Model stages: vld8's prompt run by any runner; vld8 renders JSON plus an exit code, and the consumer formats its own protocol | Recommended |
 | D15 | **Python floor: 3.14** (released 2025-10-07). CI tests 3.14 and 3.15 (released 2026-10-09, the newest stable). Config can be TOML through `tomllib`.<br>**Rule (Cyrus, 2026-11-24):** "We should never be partial to old tech for the sake of continuity. We can always adopt newer tech provided it meets our supply chain requirements." Any release over a week old is acceptable.<br>**Dependencies:** PyYAML and tree-sitter publish wheels for both versions, and the grammars ship abi3 wheels.<br>**CI:** the required checks change with this, which is Cyrus's setting | **Decided** |
 | D16 | **Dependency policy.** Adopt a newer dependency or runtime whenever it meets the supply-chain bar: at least a week old; pinned with hashes in the constraints file; published with provenance (Trusted Publishing or attestations) where the ecosystem supports it; actively maintained; licence-compatible; covered by Dependabot. tree-sitter and its grammars are checked against this bar before they move from an extra into the default install | Recommended |
-| D1 | (existing) One engine, two lenses | Decided when this design is approved: this is that engine |
+| D1 | (existing) One engine, two lenses | Decided 2026-11-25 (#90), with this design's approval: this is that engine |

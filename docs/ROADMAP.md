@@ -18,8 +18,8 @@
 
   It waits on three things:
   - Cyrus's go-ahead;
-  - decisions D12 and D16, whose records are #174;
-  - Cyrus's call on whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #172) block it.
+  - deciding and recording D12 (a self-contained map) and D16 (the dependency policy), #174;
+  - Cyrus's call on whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #170, #172) block it. #170 is the one a 2.0.2 user can reach: to check quotes, `prompt.md` has the runner check out the reviewed tree, which for a fork's PR writes untrusted files to disk.
 - **Built, not yet in use:** 2.1's verbs are on `staging`:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
@@ -113,7 +113,7 @@ Every item below traces to one of these:
 | Archive `scrutineer` on PyPI | Cyrus | Rename |
 | Update the GitHub repo description, which still describes Scrutineer | Cyrus | Rename |
 | Point vld8.ai at cyrus.is/building/vld8 | Cyrus | Plan D8 |
-| **Release 2.0.2:** schema 1.2, the Python floor and 2.1's CLI helpers (no skill calls them yet) are on `staging`. Before it ships: record decisions D12 and D16 (#174), and decide whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #172) block it. The notes must name 2.0.1 as the last release for Python 3.10–3.13 | Cyrus | Release train |
+| **Release 2.0.2:** schema 1.2, the Python floor and 2.1's CLI helpers (no skill calls them yet) are on `staging`. Before it ships: decide and record D12 and D16 (#174), and decide whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #170, #172) block it. The notes must name 2.0.1 as the last release for Python 3.10–3.13 | Cyrus | Release train |
 | **The replay** (#125), on consumer loops' recorded history (private):<br>• the candidate lister is frozen before the test changes are chosen, and no change that informed the design is eligible;<br>• three arms: the old prompt, today's thorough prompt, and that prompt plus vld8's code findings and candidates;<br>• win, partial, tie and loss outcomes are fixed before any run.<br>The result decides how much of 2.2's candidate machinery gets built | vld8 | Design §15 |
 | Add a diff-coverage gate at 80% to CI (#47) | vld8 | STD |
 | Write `decisions/` records (#49) for: the MCP auditor built instead of the triage layer (April, written up after the fact); the rename (D7); dev-tooling positioning (D3). Also the design's decisions D9–D16, design §17 (#174) | vld8 | STD, CR-8 |
@@ -136,7 +136,7 @@ Every item below traces to one of these:
 
 **TypeScript wasn't the cause.** The missed TypeScript detection was a coverage hole, fixed in 2.0.0. The seeded defect it hid, `crypto.randomUUID` used where the codebase injects an ID source, is still missed until the nondeterminism check or the rules-file step lands.
 
-**What ships:** the three verbs, with 2.1's precision items placed where they belong (design §9). They sit behind the 2.1 preview flag (see *Release train*), and today's generated skills stay the default until the gate passes.
+**What ships:** the three verbs, with 2.1's precision items placed where they belong (design §9). The skills switch to them behind the 2.1 preview flag (see *Release train*), and today's generated skills stay the default until the gate passes. The commands themselves ship earlier, as CLI helpers no skill calls.
 
 **Built (2026-11-25 and 26), on `staging`.** No skill calls the new commands yet:
 - findings contract v1 with fingerprints (#144);
@@ -147,11 +147,11 @@ Every item below traces to one of these:
 - `vld8 review prepare` with `prepare.json`, `prompt.md` and a first `--tier fast` (#166). The fast tier writes only `prepare.json` and exits 1 on blocking code findings. Those come only from `--evidence` until 2.2's code findings land (#136);
 - golden-output snapshots of the generated skills (#156).
 
-`prepare` reads a PR's head and base as git objects with no checkout, and fails closed if the base can't be fetched. It pins every ref to a commit id and keeps all run state outside the worktree. Its review follow-ups are tracked under 2.1.
+`prepare` reads a PR's head and base as git objects with no checkout, and fails closed if the base can't be fetched. It pins the PR head and base to commit ids and keeps all run state outside the worktree. Its review follow-ups are tracked under 2.1.
 
 | Item | State | Source |
 |---|---|---|
-| **The eval set and the held-out harness** (#83, #57). They come first, because every later gate is measured with them | Open. Built and kept outside this repo, because the eval data is private (see the gate's *Where the data lives*) | Gate support |
+| **The eval set and the held-out harness** (#83, #57). They come first, because every later gate is measured with them | Open. It will be built and kept outside this repo, because the eval data is private (see the gate's *Where the data lives*) | Gate support |
 | **Findings contract v1** (#58): file, lines, lens, `checkId`, claim, evidence, severity, basis; plus `class` (rule, `sites[]`, `fixSite`, "closes N of N"), `source` (code, model, both), `proof`, `blocking`, `disposition`, and fingerprints per site and per class. Written alongside today's Markdown at first | **Built** (#144). Follow-ups: control characters (#154); fingerprints a model can compute (#169) | CR-1, design §9 |
 | **Choose JSON key casing on purpose.** `ENGINEERING.md` says camelCase, but the MCP output and the service map use snake_case. Convert, or record the deviation | **Decided** (#144): new contracts use camelCase; the service map and MCP output stay snake_case, recorded as deviations | CR-1 |
 | **`vld8 review report`** (#126): <br>• checks the accounting (every candidate ruled on), the citations (file, line and quote exist) and the rubric form; <br>• sets the verdict from ISSUEs only (#51); the lens table cites findings only (#55); <br>• renders md, json and SARIF; exits 0 clean, 1 blocking, 2 incomplete or invalid | **Built** (#152). Follow-ups: checking citations against the reviewed tree's objects (#170); symlink and size hardening (#161, #164, #165) | SP-2, SP-6, design §9 |
@@ -217,7 +217,7 @@ This is the stage that was never built.
 | **Proof hooks** (#139): probes, tests and canaries that confirm or refute a finding; #117 plugs in here later | Design §8, §11 |
 | **Re-review** (#140, `report --prior`): <br>• code re-runs each earlier finding's proof; a class closes when its proof passes; <br>• a finding whose class comes back is marked recurring; <br>• fix growth is shown as a signal, not a finding; <br>• the model rules on each earlier finding, then reviews the delta. <br>Recurrence marking and per-finding dispositions are already in `report --prior` (#152); proof re-runs and the rest are open | Design §11, loop analyses |
 | **Retire the security skill's pasted-in exclusion list** and its contradictions (rate limits, CVEs, ReDoS). This happens only after the validator becomes the default, because removing the list earlier would leave default users with neither | CR-3 |
-| **SARIF upload,** opt-in, for GitHub code scanning. Its states map onto still on fire, false positive and ignore (rendering lands in 2.1) | Cyrus, 2026-11-23 |
+| **SARIF upload,** opt-in, for GitHub code scanning. Its states map onto still on fire, false positive and ignore (SARIF rendering is built, #152) | Cyrus, 2026-11-23 |
 
 **Gate:** a paired run on fresh seeds. The same saved findings JSON is scored with and without the validator. Precision rises, recall is at least the unvalidated arm's − 2 on the same seeds, and every suppression is listed with its reason.
 
