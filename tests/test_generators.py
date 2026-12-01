@@ -255,7 +255,7 @@ def check_git_index_regressions() -> None:
         # #96: enclosing repo whose .gitignore hides a non-repo target falls back to walk.
         dotfiles = base / "home-dotfiles"
         _write_files(dotfiles, {
-            ".gitignore": "*\n!README.md\n",
+            ".gitignore": "*\n!*/\n!README.md\n",
             "README.md": "dotfiles\n",
         })
         _git(dotfiles, "init", "-q", "-b", "main")
@@ -267,6 +267,11 @@ def check_git_index_regressions() -> None:
             "README.md": "app\n",
             "venv/ignored.py": "print('noise')\n",
         })
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            nested_rels = set(mod.RepoAnalyzer(str(nested_go)).relative_paths())
+            check(f"{g}: RepoAnalyzer walks untracked nested target under !README.md ignore",
+                  nested_rels == {"main.go", "README.md"})
         for g, path in GENERATORS.items():
             text = generate(path, nested_go, None)
             check(f"{g}/enclosing-ignore: falls back to walk when outer repo ignores target",
@@ -282,6 +287,7 @@ def check_git_index_regressions() -> None:
         _git(ext_ignored, "commit", "-qm", "outer")
         _write_files(ext_ignored / "projects" / "only-go", {
             "main.go": "package main\n",
+            "README.md": "keep\n",
         })
 
         tracked_sub = base / "outer-tracked"
@@ -296,15 +302,21 @@ def check_git_index_regressions() -> None:
             "gen.py": "print('ignored')\n",
         })
 
-        root_all_ignored = base / "root-all-ignored"
+        root_all_ignored = base / "FreshRepo"
         _write_files(root_all_ignored, {
             ".gitignore": "*\n",
-            ".keep": "",
+            "main.go": "package main\n",
         })
         _git(root_all_ignored, "init", "-q", "-b", "main")
-        _git(root_all_ignored, "add", "-f", ".gitignore", ".keep")
-        _git(root_all_ignored, "commit", "-qm", "ignore all")
-        _write_files(root_all_ignored, {"main.go": "package main\n"})
+
+        vendor_file = make_repo(base, "vendor-file", {
+            "vendor": "root file named vendor\n",
+            "pkg/vendor/kept.py": "x = 2\n",
+        })
+        vendor_dir = make_repo(base, "vendor-dir", {
+            "vendor/dep.py": "x = 1\n",
+            "pkg/vendor/kept.py": "x = 2\n",
+        })
 
         # #97: submodule contents are scanned while respecting TRACKED_SKIP_DIRS.
         rust_sub = base / "rust-sub"
@@ -343,14 +355,27 @@ def check_git_index_regressions() -> None:
                   and "build/kept.py" in mix_rels
                   and "build/noise.go" not in mix_rels
                   and "venv/noise.py" not in mix_rels)
-            check(f"{g}: RepoAnalyzer falls back when enclosing repo ignores all matching files",
-                  "main.go" in mod.RepoAnalyzer(str(ext_ignored / "projects" / "only-go")).relative_paths())
+            ext_rels = set(mod.RepoAnalyzer(str(ext_ignored / "projects" / "only-go")).relative_paths())
+            check(f"{g}: RepoAnalyzer walks untracked nested target when pattern ignores sources",
+                  ext_rels == {"main.go", "README.md"})
             sub_rels = set(mod.RepoAnalyzer(str(tracked_sub / "services" / "api")).relative_paths())
             check(f"{g}: RepoAnalyzer keeps git index for tracked sub-project and honors .gitignore",
                   sub_rels == {"main.go"})
             root_rels = set(mod.RepoAnalyzer(str(root_all_ignored)).relative_paths())
-            check(f"{g}: RepoAnalyzer honors own root .gitignore instead of falling back to walk",
-                  "main.go" not in root_rels)
+            root_lower = base / "freshrepo"
+            if root_lower.is_dir():
+                root_rels |= set(mod.RepoAnalyzer(str(root_lower)).relative_paths())
+            check(f"{g}: RepoAnalyzer honors own root .gitignore on unborn HEAD and mixed case",
+                  root_rels == set())
+            vendor_file_rels = set(mod.RepoAnalyzer(str(vendor_file)).relative_paths())
+            vendor_dir_rels = set(mod.RepoAnalyzer(str(vendor_dir)).relative_paths())
+            check(f"{g}: RepoAnalyzer keeps root file 'vendor' and nested vendor/, skips top-level vendor/",
+                  vendor_file_rels == {"vendor", "pkg/vendor/kept.py"}
+                  and vendor_dir_rels == {"pkg/vendor/kept.py"})
+            parent_rels = set(mod.RepoAnalyzer(str(parent_sub)).relative_paths())
+            check(f"{g}: RepoAnalyzer includes submodule sources and excludes submodule node_modules",
+                  {"README.md", ".gitmodules", "crates/rustmod/Cargo.toml", "crates/rustmod/src/main.rs"} <= parent_rels
+                  and "crates/rustmod/node_modules/ignored.js" not in parent_rels)
             uninit_rels = set(mod.RepoAnalyzer(str(uninit_clone)).relative_paths())
             check(f"{g}: RepoAnalyzer handles uninitialized submodule without crashing",
                   "README.md" in uninit_rels and "crates/rustmod" not in uninit_rels)

@@ -135,48 +135,23 @@ class RepoAnalyzer:
         top-level `vendor/` (Go, PHP, Ruby) is third-party by convention; a
         nested one is often first-party, so only the top level is skipped.
         """
+        def run_git(*args: str) -> bytes:
+            return subprocess.run(
+                ["git", "-C", str(self.repo_path), *args],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                timeout=120,
+            ).stdout
+
         try:
-            top_out = subprocess.run(
-                ["git", "-C", str(self.repo_path), "rev-parse", "--show-toplevel"],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=True,
-                timeout=120,
-            ).stdout
-            toplevel_str = top_out.decode("utf-8", "surrogateescape").strip()
-            if not toplevel_str:
-                return None
-            toplevel = Path(toplevel_str).resolve()
-            tracked_out = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(self.repo_path),
-                    "ls-files",
-                    "-z",
-                    "--cached",
-                    "--recurse-submodules",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=True,
-                timeout=120,
-            ).stdout
-            others_out = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(self.repo_path),
-                    "ls-files",
-                    "-z",
-                    "--others",
-                    "--exclude-standard",
-                ],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=True,
-                timeout=120,
-            ).stdout
+            prefix = (
+                run_git("rev-parse", "--show-prefix")
+                .decode("utf-8", "surrogateescape")
+                .rstrip("\r\n")
+            )
+            tracked_out = run_git("ls-files", "-z", "--cached", "--recurse-submodules")
+            others_out = run_git("ls-files", "-z", "--others", "--exclude-standard")
         except (OSError, subprocess.SubprocessError):
             return None
 
@@ -185,25 +160,14 @@ class RepoAnalyzer:
             for p in tracked_out.decode("utf-8", "surrogateescape").split("\0")
             if p
         }
+        if prefix and not tracked_rels:
+            return None
+
         other_rels = {
             p
             for p in others_out.decode("utf-8", "surrogateescape").split("\0")
             if p
         }
-
-        if toplevel != self.repo_path and not tracked_rels:
-            try:
-                ignored = subprocess.run(
-                    ["git", "-C", str(self.repo_path), "check-ignore", "-q", "."],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    check=False,
-                    timeout=120,
-                )
-            except (OSError, subprocess.SubprocessError):
-                return None
-            if ignored.returncode != 1:
-                return None
 
         untracked_skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
         kept: set[str] = set()
@@ -220,10 +184,7 @@ class RepoAnalyzer:
                 continue
             kept.add(rel)
 
-        files = [f for rel in sorted(kept) if (f := self.repo_path / rel).is_file()]
-        if toplevel != self.repo_path and not tracked_rels and not files:
-            return None
-        return files
+        return [f for rel in sorted(kept) if (f := self.repo_path / rel).is_file()]
 
     def _walk_index(self) -> list[Path]:
         # Outside git, fall back to a walk with a name denylist. Sorted so the
