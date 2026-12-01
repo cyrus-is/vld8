@@ -1576,7 +1576,7 @@ database:
     # (and this repo's own guidance), firing two CRITICAL items in repos with no
     # MongoDB at all.
     detect_files: []
-    detect_content_exts: [".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".java", ".kt", ".scala", ".rb", ".php", ".cs", ".rs", ".swift", ".ex", ".exs", ".dart"]
+    detect_content_exts: [".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".java", ".kt", ".scala", ".rb", ".php", ".cs", ".rs", ".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".ex", ".exs", ".dart"]
     detect_content:
       - "mongoose"
       - "MongoClient"
@@ -1609,10 +1609,16 @@ auth:
     # repo whose config or docs merely mention it (including this repo's own
     # guidance files). `jose` is word-bounded so it matches the library, not
     # "purpose" or a name.
-    detect_content_exts: [".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".java", ".kt", ".scala", ".rb", ".php", ".cs", ".rs", ".swift", ".ex", ".exs", ".dart"]
+    detect_content_exts: [".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".java", ".kt", ".scala", ".rb", ".php", ".cs", ".rs", ".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".ex", ".exs", ".dart"]
     detect_content:
       - "jwt\\.sign"
       - "jwt\\.verify"
+      - "jwt\\.encode\\b"
+      - "jwt\\.decode\\b"
+      - "^\\s*import\\s+jwt\\b"
+      - "^\\s*from\\s+jwt(?:\\.\\w+)*\\s+import\\b"
+      - "\\bPyJWT\\b"
+      - "\\bPyJWK(?:Client)?\\b"
       - "\\bjose\\b"
       - "jsonwebtoken"
       - "JWTVerifier"
@@ -1650,7 +1656,7 @@ auth:
     name: OAuth 2.0
     detect_files: []
     # Source files only, for the same reason as JWT above.
-    detect_content_exts: [".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".java", ".kt", ".scala", ".rb", ".php", ".cs", ".rs", ".swift", ".ex", ".exs", ".dart"]
+    detect_content_exts: [".py", ".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte", ".java", ".kt", ".scala", ".rb", ".php", ".cs", ".rs", ".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".ex", ".exs", ".dart"]
     detect_content:
       - "oauth"
       - "client_secret"

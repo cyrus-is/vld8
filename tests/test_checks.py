@@ -418,6 +418,56 @@ def test_checks_changed() -> None:
             and all(m["path"] == "auth.py" for m in jwt_block["matchedContent"]),
         )
 
+        # #98 & #104: C/C++/Vue/Svelte sources and PyJWT usage match; lookalikes do not.
+        (repo / "src").mkdir()
+        (repo / "src" / "token.c").write_text(
+            "int ok(const char *t) { return jwt.verify(t, key); }\n",
+            encoding="utf-8",
+        )
+        (repo / "src" / "oauth.h").write_text(
+            'static const char *redirect_uri = "/cb";\n',
+            encoding="utf-8",
+        )
+        (repo / "src" / "App.vue").write_text(
+            "<script setup>\nconst tok = jwt.encode(p, k);\n</script>\n",
+            encoding="utf-8",
+        )
+        (repo / "src" / "Db.svelte").write_text(
+            '<script>\nconst m = "mongodb+srv://db.example.com";\n</script>\n',
+            encoding="utf-8",
+        )
+        (repo / "fastapi_auth.py").write_text(
+            "from jwt import InvalidTokenError\n"
+            "def read_tok(t, k):\n"
+            "    return jwt.decode(t, k, algorithms=['HS256'])\n",
+            encoding="utf-8",
+        )
+        (repo / "not_jwt.py").write_text(
+            "import jwt_helper\ndef encode(x):\n    return x\n",
+            encoding="utf-8",
+        )
+        res_cov = checks.select_checks(
+            changed=[
+                "src/token.c",
+                "src/oauth.h",
+                "src/App.vue",
+                "src/Db.svelte",
+                "fastapi_auth.py",
+                "not_jwt.py",
+            ],
+            repo=repo,
+            lens="security",
+        )
+        cov_by_key = {b["key"]: b for b in res_cov["blocks"]}
+        check(
+            "checks match C, Vue, Svelte, and PyJWT, skipping lookalikes (#98, #104)",
+            {"jwt", "oauth", "mongodb"} <= set(cov_by_key)
+            and cov_by_key["oauth"]["matchedPaths"] == ["src/oauth.h"]
+            and cov_by_key["mongodb"]["matchedPaths"] == ["src/Db.svelte"]
+            and set(cov_by_key["jwt"]["matchedPaths"])
+            == {"src/token.c", "src/App.vue", "fastapi_auth.py"},
+        )
+
         # Validation errors.
         _expect_error(
             "reject both changed and diff_range",
