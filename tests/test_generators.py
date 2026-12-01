@@ -192,6 +192,170 @@ def detection_line(text: str, platform: str) -> str:
     return next((line for line in text.splitlines() if line.endswith(f"→ **{platform}**")), "")
 
 
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t",
+         "-c", "commit.gpgsign=false", *args],
+        cwd=repo,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for rel, text in files.items():
+        p = root / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+
+def check_git_index_regressions() -> None:
+    """Cover #95 (untracked SKIP_DIRS), #96 (ignored sub-target), and #97 (submodules)."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-idx-") as tmp:
+        base = Path(tmp)
+
+        # #95: untracked build/venv directories without .gitignore never drive detection.
+        untracked = make_repo(base, "untracked-skip", {
+            "main.go": "package main\n\nfunc main() {}\n",
+        })
+        _write_files(untracked, {
+            "venv/lib/python3.14/site-packages/pkg/app.js": "console.log(1)\n",
+            "venv/Dockerfile": "FROM scratch\n",
+            "venv/lib/jwt_auth.py": "import jwt\n# oauth\n",
+            ".venv/helper.py": "print('venv')\n",
+            "build/generated.py": "print('build')\n",
+            "dist/bundle.ts": "export const x = 1;\n",
+            "target/debug/app.rs": "fn main() {}\n",
+            ".terraform/main.tf": "terraform {}\n",
+            "bower_components/lib.js": "export const y = 1;\n",
+        })
+        for g, path in GENERATORS.items():
+            text = generate(path, untracked, None)
+            check(f"{g}/untracked-skip: detects Go and ignores untracked venv/build/dist/target/.terraform",
+                  bool(detection_line(text, "Go"))
+                  and not detection_line(text, "Python")
+                  and not detection_line(text, "Docker")
+                  and not detection_line(text, "Node.js / JavaScript / TypeScript")
+                  and not detection_line(text, "Rust")
+                  and not detection_line(text, "Terraform")
+                  and not detection_line(text, "JWT Authentication")
+                  and "venv" not in text)
+
+        tracked_mix = make_repo(base, "tracked-vs-untracked", {
+            "main.go": "package main\n",
+            "build/kept.py": "print('committed build helper')\n",
+        })
+        _write_files(tracked_mix, {
+            "src/new.py": "print('real new source')\n",
+            "build/noise.go": "package main\n",
+            "venv/noise.py": "print('ignored venv')\n",
+        })
+
+        # #96: enclosing repo whose .gitignore hides a non-repo target falls back to walk.
+        dotfiles = base / "home-dotfiles"
+        _write_files(dotfiles, {
+            ".gitignore": "*\n!README.md\n",
+            "README.md": "dotfiles\n",
+        })
+        _git(dotfiles, "init", "-q", "-b", "main")
+        _git(dotfiles, "add", "-f", ".gitignore", "README.md")
+        _git(dotfiles, "commit", "-qm", "dotfiles")
+        nested_go = dotfiles / "projects" / "go-app"
+        _write_files(nested_go, {
+            "main.go": "package main\n\nfunc main() {}\n",
+            "README.md": "app\n",
+            "venv/ignored.py": "print('noise')\n",
+        })
+        for g, path in GENERATORS.items():
+            text = generate(path, nested_go, None)
+            check(f"{g}/enclosing-ignore: falls back to walk when outer repo ignores target",
+                  bool(detection_line(text, "Go")) and not detection_line(text, "Python"))
+
+        ext_ignored = base / "ext-ignored"
+        _write_files(ext_ignored, {
+            ".gitignore": "*.go\n",
+            "README.md": "outer\n",
+        })
+        _git(ext_ignored, "init", "-q", "-b", "main")
+        _git(ext_ignored, "add", "-A")
+        _git(ext_ignored, "commit", "-qm", "outer")
+        _write_files(ext_ignored / "projects" / "only-go", {
+            "main.go": "package main\n",
+        })
+
+        tracked_sub = base / "outer-tracked"
+        _write_files(tracked_sub, {
+            ".gitignore": "build/\n",
+            "services/api/main.go": "package main\n",
+        })
+        _git(tracked_sub, "init", "-q", "-b", "main")
+        _git(tracked_sub, "add", "-A")
+        _git(tracked_sub, "commit", "-qm", "outer")
+        _write_files(tracked_sub / "services" / "api" / "build", {
+            "gen.py": "print('ignored')\n",
+        })
+
+        root_all_ignored = base / "root-all-ignored"
+        _write_files(root_all_ignored, {
+            ".gitignore": "*\n",
+            ".keep": "",
+        })
+        _git(root_all_ignored, "init", "-q", "-b", "main")
+        _git(root_all_ignored, "add", "-f", ".gitignore", ".keep")
+        _git(root_all_ignored, "commit", "-qm", "ignore all")
+        _write_files(root_all_ignored, {"main.go": "package main\n"})
+
+        # #97: submodule contents are scanned while respecting TRACKED_SKIP_DIRS.
+        rust_sub = base / "rust-sub"
+        _write_files(rust_sub, {
+            "Cargo.toml": '[package]\nname = "sub"\nversion = "0.1.0"\n',
+            "src/main.rs": "fn main() {}\n",
+            "node_modules/ignored.js": "console.log(1)\n",
+        })
+        _git(rust_sub, "init", "-q", "-b", "main")
+        _git(rust_sub, "add", "-A")
+        _git(rust_sub, "commit", "-qm", "rust sub")
+
+        parent_sub = base / "parent-with-sub"
+        _write_files(parent_sub, {"README.md": "monorepo\n"})
+        _git(parent_sub, "init", "-q", "-b", "main")
+        _git(parent_sub, "add", "-A")
+        _git(parent_sub, "commit", "-qm", "parent")
+        _git(parent_sub, "-c", "protocol.file.allow=always",
+             "submodule", "-q", "add", str(rust_sub), "crates/rustmod")
+        _git(parent_sub, "commit", "-qm", "add submodule")
+
+        for g, path in GENERATORS.items():
+            text = generate(path, parent_sub, None)
+            check(f"{g}/submodule: detects Rust in submodule and excludes submodule node_modules",
+                  "`crates/rustmod` → **Rust**" in text
+                  and not detection_line(text, "Node.js / JavaScript / TypeScript"))
+
+        uninit_clone = base / "uninit-clone"
+        _git(base, "clone", "-q", str(parent_sub), str(uninit_clone))
+
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            mix_rels = set(mod.RepoAnalyzer(str(tracked_mix)).relative_paths())
+            check(f"{g}: RepoAnalyzer keeps tracked build/ and untracked src/, skips untracked build/ and venv/",
+                  "src/new.py" in mix_rels
+                  and "build/kept.py" in mix_rels
+                  and "build/noise.go" not in mix_rels
+                  and "venv/noise.py" not in mix_rels)
+            check(f"{g}: RepoAnalyzer falls back when enclosing repo ignores all matching files",
+                  "main.go" in mod.RepoAnalyzer(str(ext_ignored / "projects" / "only-go")).relative_paths())
+            sub_rels = set(mod.RepoAnalyzer(str(tracked_sub / "services" / "api")).relative_paths())
+            check(f"{g}: RepoAnalyzer keeps git index for tracked sub-project and honors .gitignore",
+                  sub_rels == {"main.go"})
+            root_rels = set(mod.RepoAnalyzer(str(root_all_ignored)).relative_paths())
+            check(f"{g}: RepoAnalyzer honors own root .gitignore instead of falling back to walk",
+                  "main.go" not in root_rels)
+            uninit_rels = set(mod.RepoAnalyzer(str(uninit_clone)).relative_paths())
+            check(f"{g}: RepoAnalyzer handles uninitialized submodule without crashing",
+                  "README.md" in uninit_rels and "crates/rustmod" not in uninit_rels)
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="vld8-gen-test-") as tmp:
         repos = fixtures(Path(tmp))
@@ -492,6 +656,7 @@ def main() -> int:
     peer_mod = load_generator(GENERATORS["peer"])
     check("peer: code_span survives inner backticks",
           peer_mod.code_span("a `b` c") == "`` a `b` c ``" and peer_mod.code_span("ls") == "`ls`")
+    check_git_index_regressions()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)

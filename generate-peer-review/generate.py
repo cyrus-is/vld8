@@ -136,21 +136,93 @@ class RepoAnalyzer:
         nested one is often first-party, so only the top level is skipped.
         """
         try:
-            out = subprocess.run(
-                ["git", "-C", str(self.repo_path), "ls-files", "-z",
-                 "--cached", "--others", "--exclude-standard"],
-                capture_output=True, check=True, timeout=120,
+            top_out = subprocess.run(
+                ["git", "-C", str(self.repo_path), "rev-parse", "--show-toplevel"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                timeout=120,
+            ).stdout
+            toplevel_str = top_out.decode("utf-8", "surrogateescape").strip()
+            if not toplevel_str:
+                return None
+            toplevel = Path(toplevel_str).resolve()
+            tracked_out = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(self.repo_path),
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--recurse-submodules",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                timeout=120,
+            ).stdout
+            others_out = subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(self.repo_path),
+                    "ls-files",
+                    "-z",
+                    "--others",
+                    "--exclude-standard",
+                ],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                timeout=120,
             ).stdout
         except (OSError, subprocess.SubprocessError):
             return None
-        files = []
-        for rel in sorted(set(p for p in out.decode("utf-8", "surrogateescape").split("\0") if p)):
+
+        tracked_rels = {
+            p
+            for p in tracked_out.decode("utf-8", "surrogateescape").split("\0")
+            if p
+        }
+        other_rels = {
+            p
+            for p in others_out.decode("utf-8", "surrogateescape").split("\0")
+            if p
+        }
+
+        if toplevel != self.repo_path and not tracked_rels:
+            try:
+                ignored = subprocess.run(
+                    ["git", "-C", str(self.repo_path), "check-ignore", "-q", "."],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    timeout=120,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if ignored.returncode != 1:
+                return None
+
+        untracked_skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
+        kept: set[str] = set()
+        for rel in tracked_rels:
             parts = Path(rel).parts
-            if parts[0] == "vendor" or any(p in self.TRACKED_SKIP_DIRS for p in parts[:-1]):
+            if (len(parts) > 1 and parts[0] == "vendor") or any(
+                p in self.TRACKED_SKIP_DIRS for p in parts[:-1]
+            ):
                 continue
-            f = self.repo_path / rel
-            if f.is_file():
-                files.append(f)
+            kept.add(rel)
+        for rel in other_rels:
+            parts = Path(rel).parts
+            if any(p in untracked_skip for p in parts[:-1]):
+                continue
+            kept.add(rel)
+
+        files = [f for rel in sorted(kept) if (f := self.repo_path / rel).is_file()]
+        if toplevel != self.repo_path and not tracked_rels and not files:
+            return None
         return files
 
     def _walk_index(self) -> list[Path]:
