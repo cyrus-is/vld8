@@ -424,6 +424,10 @@ def test_checks_changed() -> None:
             "int ok(const char *t) { return jwt.verify(t, key); }\n",
             encoding="utf-8",
         )
+        (repo / "src" / "legacy.C").write_text(
+            "void sign_tok(void) { jwt.sign(p, k); }\n",
+            encoding="utf-8",
+        )
         (repo / "src" / "oauth.h").write_text(
             'static const char *redirect_uri = "/cb";\n',
             encoding="utf-8",
@@ -437,22 +441,30 @@ def test_checks_changed() -> None:
             encoding="utf-8",
         )
         (repo / "fastapi_auth.py").write_text(
-            "from jwt import InvalidTokenError\n"
+            "from jwt.exceptions import InvalidTokenError\n"
             "def read_tok(t, k):\n"
             "    return jwt.decode(t, k, algorithms=['HS256'])\n",
             encoding="utf-8",
         )
+        (repo / "fastapi_from.py").write_text(
+            "from jwt import decode\n",
+            encoding="utf-8",
+        )
         (repo / "not_jwt.py").write_text(
-            "import jwt_helper\ndef encode(x):\n    return x\n",
+            "import jwt_helper\n"
+            "s = 'import\\njwt\\nfrom\\njwt\\nimport decode'\n"
+            "def encode(x):\n    return x\n",
             encoding="utf-8",
         )
         res_cov = checks.select_checks(
             changed=[
                 "src/token.c",
+                "src/legacy.C",
                 "src/oauth.h",
                 "src/App.vue",
                 "src/Db.svelte",
                 "fastapi_auth.py",
+                "fastapi_from.py",
                 "not_jwt.py",
             ],
             repo=repo,
@@ -465,7 +477,13 @@ def test_checks_changed() -> None:
             and cov_by_key["oauth"]["matchedPaths"] == ["src/oauth.h"]
             and cov_by_key["mongodb"]["matchedPaths"] == ["src/Db.svelte"]
             and set(cov_by_key["jwt"]["matchedPaths"])
-            == {"src/token.c", "src/App.vue", "fastapi_auth.py"},
+            == {
+                "src/token.c",
+                "src/legacy.C",
+                "src/App.vue",
+                "fastapi_auth.py",
+                "fastapi_from.py",
+            },
         )
 
         # Validation errors.

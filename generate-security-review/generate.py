@@ -328,12 +328,12 @@ class RepoAnalyzer:
                     detected[platform_key] = {**platform_data, "_category": category_name}
         return detected
 
-    def _file_matches_any(self, rel: str, regexes: list, exts=None) -> bool:
+    def _file_matches_any(self, rel: str, regexes: list, exts=None, *, _normalized: bool = False) -> bool:
         """True when the file at `rel` matches one of the compiled patterns."""
         if not exts:
             exts = self.CONTENT_EXTS
-        elif not isinstance(exts, frozenset):
-            exts = frozenset(e.lower() for e in exts)
+        elif not _normalized:
+            exts = {e.lower() for e in exts}
         f = self.repo_path / rel
         if f.suffix.lower() not in exts:
             return False
@@ -359,33 +359,35 @@ class RepoAnalyzer:
             counts: dict[str, int] = {}
             mode = pd.get("detect_mode", "files")
             contents = pd.get("detect_content") or []
-            globs = [
+            if mode == "all" and not contents:
+                component_paths[pk] = []
+                continue
+            globs = list(dict.fromkeys(
                 pattern
                 for glob_set in (pd.get("component_globs"), pd.get("detect_files"))
                 if glob_set
                 for pattern in glob_set
-            ]
-            scoped = mode == "all" and bool(contents)
+            ))
+            scoped = mode == "all"
             include_content = bool(contents) and (
                 mode == "any" or (mode != "all" and not globs)
             )
-            regexes = (
-                [re.compile(c, re.MULTILINE) for c in contents]
-                if (scoped or include_content)
-                else []
-            )
-            scope_exts = frozenset(
-                e.lower() for e in (pd.get("detect_content_exts") or self.CONTENT_EXTS)
+            need_content = scoped or include_content
+            regexes = [re.compile(c, re.MULTILINE) for c in contents] if need_content else []
+            scope_exts = (
+                {e.lower() for e in (pd.get("detect_content_exts") or self.CONTENT_EXTS)}
+                if need_content
+                else set()
             )
 
             matched_rels: set[str] = set()
             for rel in rel_paths:
                 glob_hit = any(glob_match(rel, pattern) for pattern in globs)
                 if scoped:
-                    if glob_hit and self._file_matches_any(rel, regexes, scope_exts):
+                    if glob_hit and self._file_matches_any(rel, regexes, scope_exts, _normalized=True):
                         matched_rels.add(rel)
                 elif include_content:
-                    if glob_hit or self._file_matches_any(rel, regexes, scope_exts):
+                    if glob_hit or self._file_matches_any(rel, regexes, scope_exts, _normalized=True):
                         matched_rels.add(rel)
                 elif glob_hit:
                     matched_rels.add(rel)

@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -449,6 +450,7 @@ def check_detection_coverage_regressions() -> None:
         mac_mixed = make_repo(base, "mac-mixed", {
             "Package.swift": "// swift-tools-version:5.9\n",
             "macOS/Window.swift": "import SwiftUI\n",
+            "macOS/App.entitlements": "<plist></plist>\n",
             "MyAppMac/AppDelegate.swift": "import AppKit\n",
             "iOS/App.entitlements": "<plist></plist>\n",
         }, git=False)
@@ -478,9 +480,10 @@ def check_detection_coverage_regressions() -> None:
                   and "MyApp/Plain.swift" not in ck_line)
 
             mm_line = detection_line(generate(path, mac_mixed, None), "macOS app")
-            check(f"{g}/mac-mixed: names macOS/Window and MyAppMac/AppDelegate, excludes iOS/ [{mm_line.strip()}]",
+            check(f"{g}/mac-mixed: names macOS/Window, App.entitlements, and MyAppMac/AppDelegate, excludes iOS/ [{mm_line.strip()}]",
                   mm_line and "(content detection)" not in mm_line
                   and "macOS/Window.swift" in mm_line
+                  and "macOS/App.entitlements" in mm_line
                   and "MyAppMac/AppDelegate.swift" in mm_line
                   and "iOS/" not in mm_line)
 
@@ -500,8 +503,12 @@ def check_detection_coverage_regressions() -> None:
         for label, rel, content in (
             ("pyjwt-import", "api/a.py", "import jwt\n"),
             ("pyjwt-from", "api/b.py", "from jwt.exceptions import InvalidTokenError\n"),
+            ("pyjwt-from-top", "api/g.py", "from jwt import decode\n"),
+            ("pyjwt-alias", "api/h.py", "    import jwt as pyjwt\n"),
             ("pyjwt-encode", "api/c.py", "def issue(p, k):\n    return jwt.encode(p, k, algorithm='HS256')\n"),
             ("pyjwt-decode", "api/d.py", "def read_tok(t, k):\n    return jwt.decode(t, k, algorithms=['HS256'])\n"),
+            ("pyjwt-cls", "api/i.py", "tok = PyJWT().encode(p, k)\n"),
+            ("pyjwt-jwk", "api/j.py", "key = PyJWK.from_dict(data)\n"),
             ("pyjwt-jwks", "api/e.py", "client = PyJWKClient('https://example.invalid/jwks.json')\n"),
         ):
             repo_dir = make_repo(base, label, {rel: content}, git=False)
@@ -513,16 +520,26 @@ def check_detection_coverage_regressions() -> None:
             "api/f.py": (
                 "import jwt_helper\n"
                 "# mentions jwt and PyJWTError in a comment only\n"
+                "s = '''\nimport\njwt\nfrom\njwt\nimport decode\n'''\n"
                 "def encode(x):\n    return x\n"
                 "def decode(y):\n    return y\n"
             ),
         }, git=False)
-        check("security/pyjwt-neg: unrelated helpers do not trigger JWT Authentication",
+        check("security/pyjwt-neg: unrelated helpers and newline-split lookalikes do not trigger JWT Authentication",
               not detection_line(generate(GENERATORS["security"], pyjwt_neg, None), "JWT Authentication"))
 
-        # In-process unit checks covering deduplicated ranking, default-ext fallback, and mode isolation.
+        # In-process unit checks covering deduplicated ranking, default-ext fallback, ReDoS guard, and mode isolation.
         import yaml
         guidance_peer = yaml.safe_load((ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text())
+        guidance_sec = yaml.safe_load((ROOT / "generate-security-review" / "security_guidance.yaml").read_text())
+        jwt_regexes = [re.compile(p, re.MULTILINE) for p in guidance_sec["auth"]["jwt"]["detect_content"]]
+        ws_blob = "\n" * 50_000 + " " * 50_000 + "x = 1\n"
+        t0 = time.monotonic()
+        ws_matched = any(rx.search(ws_blob) for rx in jwt_regexes)
+        ws_elapsed = time.monotonic() - t0
+        check(f"security/jwt: detect_content stays linear on whitespace-heavy input ({ws_elapsed:.3f}s)",
+              not ws_matched and ws_elapsed < 1.0)
+
         swift_only = make_repo(base, "swift-only", {
             "Package.swift": "// swift-tools-version:5.9\n",
             "Sources/Helper.swift": "module Foo\npackage func bar() {}\n",
@@ -534,8 +551,14 @@ def check_detection_coverage_regressions() -> None:
             check(f"{g}: file_contains_any and _file_matches_any match extensions case-insensitively",
                   upper_an.file_contains_any([r"jwt\.sign"], extensions=[".C"])
                   and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=[".C"])
+                  and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=frozenset({".C"}))
                   and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=None)
                   and not upper_an._file_matches_any("src/legacy.C", rx_sign, exts=[".py"]))
+            upper_sec_detected = upper_an.detect_platforms(
+                {k: v for k, v in guidance_sec.items() if k not in ("cross_cutting", "verification")}
+            )
+            check(f"{g}: map_component_paths maps content-only blocks to source files",
+                  upper_an.map_component_paths(upper_sec_detected).get("jwt") == ["src/legacy.C"])
 
             rank_an = mod.RepoAnalyzer(str(dedup_rank))
             rank_detected = rank_an.detect_platforms(
@@ -546,9 +569,12 @@ def check_detection_coverage_regressions() -> None:
                   rank_paths.get("swiftui") == ["Zeta/Mod", "App/AView.swift"])
 
             swift_an = mod.RepoAnalyzer(str(swift_only))
-            non_matching = swift_an.map_component_paths({"go": guidance_peer["backend"]["go"]})
-            check(f"{g}: map_component_paths keeps detect_mode='files' with globs away from detect_content",
-                  non_matching.get("go") == [])
+            non_matching = swift_an.map_component_paths({
+                "go": guidance_peer["backend"]["go"],
+                "empty_all": {"detect_mode": "all", "detect_files": ["**/*.swift"], "detect_content": []},
+            })
+            check(f"{g}: map_component_paths keeps detect_mode='files' away from content and returns [] for empty 'all'",
+                  non_matching.get("go") == [] and non_matching.get("empty_all") == [])
 
 
 def main() -> int:
