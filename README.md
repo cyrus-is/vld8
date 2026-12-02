@@ -153,14 +153,15 @@ The service map is optional. Without it, both reviews still work, but they can't
 ### From the shell
 
 ```bash
-pip install vld8                                     # or pipx install vld8 / uv tool install vld8
-vld8 install /path/to/your-repo                      # without a service map (fast)
-vld8 install /path/to/your-repo --crawl              # also crawl a service map with a headless `claude -p`
-vld8 install /path/to/your-repo --service-map m.json # use an existing map
-vld8 install /path/to/your-repo --force              # overwrite existing commands (e.g. to regenerate)
+pip install vld8                                      # or pipx install vld8 / uv tool install vld8
+vld8 install /path/to/your-repo                       # reuse servicemap.json if present, else skip it
+vld8 install /path/to/your-repo --no-service-map      # ignore any existing servicemap.json (map-less)
+vld8 install /path/to/your-repo --crawl               # also crawl a service map with a headless `claude -p`
+vld8 install /path/to/your-repo --service-map m.json  # use an existing map
+vld8 install /path/to/your-repo --force               # overwrite existing commands (e.g. to regenerate)
 ```
 
-`vld8 install` uses `servicemap.json` at the repo root if there is one.
+`vld8 install` uses `servicemap.json` at the repo root if there is one; pass `--no-service-map` to generate map-less skills anyway.
 
 ### Preview output
 
@@ -170,11 +171,11 @@ A change to what the reviews look for, how they rate it, or how they report it s
 vld8 install /path/to/your-repo --force --preview 2.1
 ```
 
-The regenerated commands end with a comment that names the preview, and the installer says whether it took effect. To go back to the default, reinstall with `--force` and without `--preview`. `vld8 install --help` lists the milestones that have a preview. 2.1's changes land behind its flag one at a time, so until the first one ships, the flag only adds that comment.
+The regenerated commands end with a comment naming the `vld8` version and preview milestone(s), and the installer says whether it took effect. Re-running `--preview` without `--force` succeeds when the existing review commands already carry that same `vld8` version and exact milestone set; otherwise pass `--force` to regenerate. To go back to the default, reinstall with `--force` and without `--preview`. `vld8 install --help` lists the milestones that have a preview. 2.1's changes land behind its flag one at a time, so until the first one ships, the flag only adds that comment.
 
 ### From Claude Code
 
-`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. Re-run it whenever you want a fresh map and regenerated reviews. It takes `--preview MILESTONE` too.
+`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. Re-run it whenever you want a fresh map and regenerated reviews. It takes `--no-servicemap`, `--force`, and `--preview MILESTONE` too.
 
 ### Commands the skills use
 

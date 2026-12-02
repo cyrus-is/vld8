@@ -126,9 +126,9 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             + ", ".join(
                 f"{m}, {desc}" for m, desc in sorted(paths.PREVIEW_MILESTONES.items())
             )
-            + "). Repeatable. Add --force if the review skills already exist. "
-            "Reinstalling with --force and without --preview goes back to the "
-            "default output."
+            + "). Repeatable. Add --force if the review skills already exist "
+            "without this version's preview. Reinstalling with --force and "
+            "without --preview goes back to the default output."
         ),
     )
     p.set_defaults(func=_cmd_install)
