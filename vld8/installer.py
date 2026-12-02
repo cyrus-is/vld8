@@ -182,18 +182,21 @@ _PREVIEW_FLAGS_RE = re.compile(
 def _preview_marker_line(path: Path, root: Path) -> str | None:
     """Return the trailing preview marker line if present on disk, else None.
 
-    The file is read only when it lies inside ``root`` once its directories'
-    symlinks are resolved, is a regular file and not itself a symlink, and is
-    at most ``MAX_SKILL_FILE_BYTES`` long. Anything else reads as no marker.
+    The file is read by the rule the generators write it by: ``path`` may not
+    climb out of ``root`` with ``..``, symlinked directories on the way are
+    followed (a ``.claude/`` kept in a dotfiles repo), and the file itself must
+    be a regular file, not a symlink, of at most ``MAX_SKILL_FILE_BYTES``.
+    Anything else reads as no marker.
     """
+    normalized = os.path.abspath(path)
+    if not Path(normalized).is_relative_to(os.path.abspath(root)):
+        return None
     try:
-        if not path.resolve().is_relative_to(root.resolve()):
-            return None
         fd = os.open(
-            path,
+            normalized,
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
         )
-    except OSError, RuntimeError:
+    except OSError:
         return None
     raw = checks._read_fd_bounded(fd, max_bytes=MAX_SKILL_FILE_BYTES)
     if raw is None:
