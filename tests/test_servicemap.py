@@ -11,9 +11,12 @@ Exits non-zero if any check fails.
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1457,6 +1460,97 @@ def test_api_and_cli_edge_cases() -> None:
             SM.MAX_TOTAL_EXACT_HASH_LINES = orig_exact
 
 
+def _run_main(*argv: str) -> tuple[int | None, str]:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            rc = SM.main(list(argv))
+        except RecursionError:
+            rc = None
+    return rc, out.getvalue()
+
+
+def test_main_bounded_open() -> None:
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-open-") as tmp:
+        tmp_path = Path(tmp)
+        good = tmp_path / "servicemap.json"
+        good.write_text(json.dumps(_base_v12_map()), encoding="utf-8")
+
+        if hasattr(os, "mkfifo"):
+            # The map is swapped for a FIFO just as the validator opens it. The
+            # type check has to run on the open descriptor to catch that, and the
+            # open has to be non-blocking or it would wait for a writer forever.
+            real_open = os.open
+            seen_flags: list[int] = []
+
+            def swap_to_fifo(path, flags, *args, **kwargs):
+                if os.fspath(path) == str(good):
+                    seen_flags.append(flags)
+                    good.unlink()
+                    os.mkfifo(good)
+                    if not flags & os.O_NONBLOCK:
+                        raise OSError(errno.EAGAIN, "blocking open refused by test")
+                return real_open(path, flags, *args, **kwargs)
+
+            os.open = swap_to_fifo
+            try:
+                rc_fifo, out_fifo = _run_main(str(good))
+            finally:
+                os.open = real_open
+            check(
+                "SM.main refuses a FIFO swapped in at open time, without blocking",
+                rc_fifo == 2
+                and "FATAL: Not a regular file" in out_fifo
+                and len(seen_flags) == 1,
+            )
+            good.unlink()
+            good.write_text(json.dumps(_base_v12_map()), encoding="utf-8")
+
+        orig_max = SM.MAX_MAP_BYTES
+        SM.MAX_MAP_BYTES = 16
+        try:
+            rc_big, out_big = _run_main(str(good))
+            # fstat reporting size 0 stands in for a file that grows after the
+            # check; the bounded read still stops it.
+            real_fstat = os.fstat
+            os.fstat = lambda fd: os.stat_result((stat.S_IFREG | 0o600,) + (0,) * 9)
+            try:
+                rc_grow, out_grow = _run_main(str(good))
+            finally:
+                os.fstat = real_fstat
+        finally:
+            SM.MAX_MAP_BYTES = orig_max
+        check(
+            "SM.main refuses a map over the size cap",
+            rc_big == 2 and "exceeds 16 byte limit" in out_big,
+        )
+        check(
+            "SM.main bounded read catches growth past the cap",
+            rc_grow == 2 and "exceeds 16 byte limit" in out_grow,
+        )
+
+        deep = tmp_path / "deep.json"
+        deep.write_text("[" * 4_000_000 + "]" * 4_000_000, encoding="ascii")
+        rc_deep, out_deep = _run_main(str(deep))
+        check(
+            "SM.main reports over-deep JSON instead of crashing",
+            rc_deep == 2 and "FATAL: Invalid JSON: nested too deeply" in out_deep,
+        )
+
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            locked = tmp_path / "locked.json"
+            locked.write_text("{}", encoding="utf-8")
+            locked.chmod(0)
+            try:
+                rc_locked, out_locked = _run_main(str(locked))
+            finally:
+                locked.chmod(0o600)
+            check(
+                "SM.main reports an unopenable map",
+                rc_locked == 2 and "FATAL: Cannot open" in out_locked,
+            )
+
+
 def main() -> int:
     # Copy-on-read test of legacy validate(data) global state API
     SM.validate({"bad": True})
@@ -1470,6 +1564,7 @@ def main() -> int:
     test_offline_drift_and_security()
     test_docs_and_skill_alignment()
     test_api_and_cli_edge_cases()
+    test_main_bounded_open()
 
     for name, ok in _results:
         print(("PASS " if ok else "FAIL ") + name)

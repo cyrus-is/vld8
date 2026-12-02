@@ -16,6 +16,7 @@ import bisect
 import hashlib
 import json
 import math
+import os
 import re
 import stat
 import subprocess
@@ -1264,27 +1265,36 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--repo-name must not be empty")
 
     path = Path(args.map_path)
+    safe_p = sanitize_terminal(str(path))
+    # Open first, then check the open descriptor: O_NONBLOCK keeps a FIFO from
+    # blocking the open, and fstat sees the file that is read, not whatever the
+    # path names by then.
     try:
-        st = path.stat()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
-        print(f"FATAL: File not found: {sanitize_terminal(str(path))}")
+        print(f"FATAL: File not found: {safe_p}")
         return 2
     except OSError as exc:
-        safe_p = sanitize_terminal(str(path))
-        print(f"FATAL: Cannot stat {safe_p}: {sanitize_terminal(str(exc))}")
-        return 2
-
-    if not stat.S_ISREG(st.st_mode):
-        print(f"FATAL: Not a regular file: {sanitize_terminal(str(path))}")
+        print(f"FATAL: Cannot open {safe_p}: {sanitize_terminal(str(exc))}")
         return 2
 
     try:
-        with path.open("rb") as fh:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            print(f"FATAL: Not a regular file: {safe_p}")
+            return 2
+        if st.st_size > MAX_MAP_BYTES:
+            print(f"FATAL: Map file exceeds {MAX_MAP_BYTES} byte limit")
+            return 2
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             raw = fh.read(MAX_MAP_BYTES + 1)
     except OSError as exc:
-        safe_p = sanitize_terminal(str(path))
         print(f"FATAL: Cannot read {safe_p}: {sanitize_terminal(str(exc))}")
         return 2
+    finally:
+        if fd != -1:
+            os.close(fd)
 
     if len(raw) > MAX_MAP_BYTES:
         print(f"FATAL: Map file exceeds {MAX_MAP_BYTES} byte limit")
@@ -1294,6 +1304,9 @@ def main(argv: list[str] | None = None) -> int:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"FATAL: Invalid JSON: {sanitize_terminal(str(exc))}")
+        return 2
+    except RecursionError:
+        print("FATAL: Invalid JSON: nested too deeply to parse")
         return 2
 
     repo_root = Path(args.repo) if args.repo else path.resolve().parent
