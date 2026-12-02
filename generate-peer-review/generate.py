@@ -114,19 +114,18 @@ def _read_capped(
 
     The type check runs on the open descriptor, so it covers the file actually
     read, and the read stops at max_bytes + 1. O_NONBLOCK keeps a FIFO from
-    hanging the open. allow_fifo also reads a FIFO, for a path the user named,
-    such as `-s <(cat map.json)`. Raises OSError or ValueError.
+    hanging the open. allow_fifo, for a path the user named such as
+    `-s <(cat map.json)`, reads a FIFO too and opens without O_NONBLOCK, so a
+    writer that starts late is waited for. Raises OSError or ValueError.
     """
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | (0 if allow_fifo else getattr(os, "O_NONBLOCK", 0))
     if not follow_symlinks:
         if path.is_symlink():
             raise ValueError(f"{path} is a symlink")
         flags |= getattr(os, "O_NOFOLLOW", 0)
     with open(os.open(path, flags), "rb") as f:
         mode = os.fstat(f.fileno()).st_mode
-        if allow_fifo and stat.S_ISFIFO(mode):
-            os.set_blocking(f.fileno(), True)
-        elif not stat.S_ISREG(mode):
+        if not (stat.S_ISREG(mode) or (allow_fifo and stat.S_ISFIFO(mode))):
             raise ValueError(f"{path} is not a regular file")
         data = f.read(max_bytes + 1)
     if len(data) > max_bytes:

@@ -29,6 +29,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest import mock
@@ -1707,10 +1708,15 @@ def check_gated_guidance() -> None:
 
 
 def check_named_pipes() -> None:
-    """#155: a service map or guidance the user names may be a pipe, as `<(cat x)` gives."""
+    """#155: a service map or guidance the user names may be a pipe, as `<(cat x)` gives.
+
+    The writer starts after the generator opens the pipe, as a slow producer
+    would, so the open must wait for it rather than read an empty pipe.
+    """
     guidance = {"backend": {"go": {"name": "Go", "detect_files": ["**/*.go"]}}}
     with tempfile.TemporaryDirectory(prefix="vld8-gen-pipes-") as tmp:
-        repo = make_repo(Path(tmp), "repo", {"main.go": "package main\n"}, git=False)
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
         for g, path in GENERATORS.items():
             mod = load_generator(path)
             statuses = []
@@ -1718,17 +1724,25 @@ def check_named_pipes() -> None:
                 (["-s"], json.dumps(SERVICE_MAP)),
                 (["--no-service-map", "-g"], json.dumps(guidance)),
             ):
-                read_end, write_end = os.pipe()
-                os.write(write_end, text.encode())
-                os.close(write_end)
-                try:
-                    statuses.append(
-                        run_main(mod, str(repo), *flags, f"/dev/fd/{read_end}", "-n")
-                    )
-                finally:
-                    os.close(read_end)
+                fifo = base / f"{g}-{len(statuses)}.fifo"
+                os.mkfifo(fifo)
+
+                def write_late(fifo: Path = fifo, text: str = text) -> None:
+                    time.sleep(0.2)
+                    with open(fifo, "w", encoding="utf-8") as pipe:
+                        pipe.write(text)
+
+                writer = threading.Thread(target=write_late, daemon=True)
+                writer.start()
+                statuses.append(run_main(mod, str(repo), *flags, str(fifo), "-n"))
+                writer.join(timeout=5)
+                if writer.is_alive():
+                    # The generator didn't read the pipe: release the writer.
+                    release = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+                    writer.join()
+                    os.close(release)
             check(
-                f"{g}: -s and -g accept a pipe [{statuses}]",
+                f"{g}: -s and -g wait for a pipe's writer [{statuses}]",
                 [status for status, _ in statuses] == [0, 0],
             )
 
