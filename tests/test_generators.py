@@ -1270,6 +1270,9 @@ def check_generator_path_hardening() -> None:
             dir_status, dir_err = run_main(
                 mod, str(out_repo), "--no-service-map", "-f", "-o", "a-dir"
             )
+            dry_status, dry_err = run_main(
+                mod, str(out_repo), "--no-service-map", "-n", "-o", "../escape.md"
+            )
             abs_out = outside / f"{g}-explicit.md"
             abs_status, _ = run_main(
                 mod, str(out_repo), "--no-service-map", "-f", "-o", str(abs_out)
@@ -1281,6 +1284,8 @@ def check_generator_path_hardening() -> None:
                 and up_status == 1
                 and "leads outside the repository" in up_err
                 and not (base / "escape.md").exists()
+                and dry_status == 1
+                and "leads outside the repository" in dry_err
                 and dotdot_status == 0
                 and (out_repo / f"{g}-dotdot.md").is_file()
                 and not (base / f"{g}-dotdot.md").exists()

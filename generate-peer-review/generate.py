@@ -2255,6 +2255,12 @@ def main():
     )
 
     args = parser.parse_args()
+    repo_path = Path(args.repo_path).resolve()
+    # Checked before any work, so --dry-run refuses a bad --output as well.
+    try:
+        output_path = _output_path(args.output, repo_path)
+    except ValueError as exc:
+        _exit_error(str(exc))
 
     # Load guidance
     guidance_path = (
@@ -2284,7 +2290,6 @@ def main():
     # Resolve service map: explicit --service-map, else auto-discover at repo root,
     # unless --no-service-map opts out. Silent degradation (running without a map
     # the user forgot to point at) is the worst failure mode here.
-    repo_path = Path(args.repo_path).resolve()
     sm_path = None
     if args.service_map:
         # A map the user named is theirs to choose, wherever it is or points.
@@ -2368,10 +2373,6 @@ def main():
         return
 
     # Write
-    try:
-        output_path = _output_path(args.output, repo_path)
-    except ValueError as exc:
-        _exit_error(str(exc))
     if output_path.exists() and not args.force:
         # Detect non-interactive callers (CI, agents, pipes). input() would raise
         # EOFError with a stack trace; surface a clear error instead.
