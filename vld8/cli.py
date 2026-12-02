@@ -30,7 +30,7 @@ def _run_script(script: Path, args: list[str]) -> int:
         return subprocess.run([sys.executable, str(script), *args]).returncode
     except OSError as exc:
         print(
-            f"ERROR: cannot run {script.name}: {checks.safe_error_text(exc)}",
+            f"ERROR: cannot run {script.name}: {checks.safe_error_text(str(exc))}",
             file=sys.stderr,
         )
         return 1

@@ -111,7 +111,10 @@ def main() -> int:
     check(
         "_run_script turns an OSError into a one-line error and exit 1",
         os_rc == 1
-        and os_err.startswith("ERROR: cannot run validate_servicemap.py: ")
+        and os_err.startswith(
+            "ERROR: cannot run validate_servicemap.py: [Errno 2] No such file or directory: "
+        )
+        and "FileNotFoundError(" not in os_err
         and os_err.count("\n") == 1,
     )
 
