@@ -65,7 +65,9 @@ the block that owns the surface each describes.
 ## Customizing
 
 Edit `security_guidance.yaml` to add new platforms or checklist items. Each entry needs:
-- `detect_files`: glob patterns to identify the platform
+- `detect_files`: glob patterns to identify the platform. Matching ignores case, `*` matches `/`,
+  and each `**/` matches zero or more directories; a glob may hold at most 8 `**/`, which is
+  checked for every glob when the guidance loads
 - `detect_content`: regex patterns to confirm (for content-only detection like JWT)
 - `checklist`: specific, actionable security items — not generic advice
 
@@ -73,7 +75,8 @@ Edit `security_guidance.yaml` to add new platforms or checklist items. Each entr
 
 ```
 --output, -o        Output path (default: .claude/commands/vld8-security.md)
-                    A relative path must stay inside the repo; the file itself can't be a symlink
+                    A relative path must stay inside the repo; symlinked directories are
+                    followed, but the file itself can't be a symlink
 --service-map, -s   Path to servicemap.json for richer context, read wherever it points
                     Without it, <repo>/servicemap.json is used only if it resolves inside the repo
 --guidance, -g      Custom guidance YAML path

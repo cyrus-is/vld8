@@ -2196,8 +2196,9 @@ def main():
         "--output",
         "-o",
         default=".claude/commands/vld8-review.md",
-        help="Output path. A relative path must stay inside the repo, and the file "
-        "itself can't be a symlink (default: .claude/commands/vld8-review.md)",
+        help="Output path. A relative path must stay inside the repo; symlinked "
+        "directories are followed, but the file itself can't be a symlink "
+        "(default: .claude/commands/vld8-review.md)",
     )
     sm_group = parser.add_mutually_exclusive_group()
     sm_group.add_argument(
