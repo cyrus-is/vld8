@@ -1339,6 +1339,26 @@ def check_generator_matching() -> None:
             {f"m{i}/a.py": "import jwt\n" for i in range(3)},
             git=False,
         )
+        # Globs matching would never reach: one behind a glob that already hit,
+        # one in component_globs of a block that isn't detected. A category
+        # that isn't a mapping is refused up front too.
+        unreached = {
+            "behind-a-hit": {
+                "backend": {"py": {"name": "Py", "detect_files": ["**/*.py", too_deep]}}
+            },
+            "undetected-block": {
+                "backend": {
+                    "rb": {
+                        "name": "Rb",
+                        "detect_files": ["**/*.rb"],
+                        "component_globs": [too_deep],
+                    }
+                }
+            },
+            "bad-category": {"backend": ["not", "a", "mapping"]},
+        }
+        for name, tree in unreached.items():
+            (base / f"{name}.yaml").write_text(json.dumps(tree))
         content_only = {
             "jwt": {"detect_content": ["^import jwt"], "detect_content_exts": [".py"]}
         }
@@ -1378,6 +1398,29 @@ def check_generator_matching() -> None:
                 and elapsed < 1.0
                 and status == 1
                 and "'**/' segments" in err,
+            )
+            results = {
+                name: run_main(
+                    mod,
+                    str(jwt_repo),
+                    "-g",
+                    str(base / f"{name}.yaml"),
+                    "--no-service-map",
+                    "-n",
+                )
+                for name in unreached
+            }
+            check(
+                f"{g}: every guidance glob is checked once on load, even ones matching never reaches",
+                all(
+                    status == 1
+                    and err.startswith("Error: cannot load guidance")
+                    and err.count("\n") == 1
+                    for status, err in results.values()
+                )
+                and "backend.py.detect_files: glob" in results["behind-a-hit"][1]
+                and "backend.rb.component_globs: glob"
+                in results["undetected-block"][1],
             )
 
             an = mod.RepoAnalyzer(str(jwt_repo))

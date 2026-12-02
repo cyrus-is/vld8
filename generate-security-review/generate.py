@@ -1718,6 +1718,33 @@ def load_guidance(guidance_path: Path) -> dict:
     return guidance
 
 
+def check_guidance_globs(guidance: dict) -> None:
+    """Compile every platform's globs once, so a bad one fails before any scan.
+
+    Matching stops at the first glob that hits, so one checked only on use
+    could sit behind it and never be checked at all.
+    """
+    for category, platforms in guidance.items():
+        if category in ("cross_cutting", "verification"):
+            continue
+        if not isinstance(platforms, dict) or not all(
+            isinstance(data, dict) for data in platforms.values()
+        ):
+            raise ValueError(f"{category} must map platform names to mappings")
+        for key, data in platforms.items():
+            for field in ("detect_files", "component_globs"):
+                globs = data.get(field) or []
+                if not isinstance(globs, list) or not all(
+                    isinstance(pattern, str) for pattern in globs
+                ):
+                    raise ValueError(f"{category}.{key}.{field} must list strings")
+                for pattern in globs:
+                    try:
+                        _glob_regex(pattern)
+                    except ValueError as exc:
+                        raise ValueError(f"{category}.{key}.{field}: {exc}") from None
+
+
 def get_all_platform_keys(guidance: dict) -> list[str]:
     keys = []
     for category in guidance.values():
@@ -1883,6 +1910,7 @@ def main():
     print(f"Loading guidance from: {guidance_path}")
     try:
         guidance = load_guidance(guidance_path)
+        check_guidance_globs(guidance)
     except (OSError, ValueError, yaml.YAMLError) as exc:
         _exit_error(f"cannot load guidance {guidance_path}: {exc}")
     previews = frozenset(args.preview)
@@ -1937,11 +1965,8 @@ def main():
     except ValueError as exc:
         _exit_error(str(exc))
 
-    try:
-        detected = analyzer.detect_platforms(guidance)
-        component_paths = analyzer.map_component_paths(detected)
-    except ValueError as exc:  # a guidance glob past MAX_GLOB_STARS
-        _exit_error(f"{guidance_path}: {exc}")
+    detected = analyzer.detect_platforms(guidance)
+    component_paths = analyzer.map_component_paths(detected)
     if not detected:
         print(
             "\nNo known platforms detected. The generated skill will only "
