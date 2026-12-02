@@ -1723,6 +1723,12 @@ def load_guidance(guidance_path: Path) -> dict:
         guidance = yaml.safe_load(raw.decode("utf-8"))
     except RecursionError:
         raise ValueError("the YAML is nested too deeply") from None
+    except yaml.YAMLError as exc:
+        # PyYAML's own message spans several lines, with an excerpt and a caret.
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        problem = getattr(exc, "problem", None) or "invalid YAML"
+        raise ValueError(f"{problem}{where}") from None
     if not isinstance(guidance, dict):
         raise ValueError("the top level must be a mapping")
     return guidance
@@ -1922,7 +1928,7 @@ def main():
     try:
         guidance = load_guidance(guidance_path)
         check_guidance_globs(guidance)
-    except (OSError, ValueError, yaml.YAMLError) as exc:
+    except (OSError, ValueError) as exc:
         _exit_error(f"cannot load guidance {guidance_path}: {exc}")
     previews = frozenset(args.preview)
     if previews:

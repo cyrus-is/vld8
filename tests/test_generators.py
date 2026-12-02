@@ -1475,7 +1475,12 @@ def check_generator_input_shapes() -> None:
             "datastores-object": ('{"metadata": {"shared_datastores": {}}}', set()),
             "deep": ("[" * 100_000 + "]" * 100_000, {"peer", "security"}),
         }
-        guidances = {"list": "- a\n- b\n", "empty": "", "deep": "[" * 100_000}
+        guidances = {
+            "list": "- a\n- b\n",
+            "empty": "",
+            "deep": "[" * 100_000,
+            "syntax": "a: b: c\n",
+        }
         for name, (text, _) in maps.items():
             (base / f"map-{name}.json").write_text(text)
         for name, text in guidances.items():
@@ -1509,6 +1514,10 @@ def check_generator_input_shapes() -> None:
                     and err.count("\n") == 1
                 ):
                     bad.append(f"guidance {name}: {status} {err[-120:]!r}")
+                elif name == "syntax" and not err.endswith(
+                    ": mapping values are not allowed here at line 1, column 5\n"
+                ):
+                    bad.append(f"guidance syntax: {err[-120:]!r}")
             check(
                 f"{g}: a service map or guidance of the wrong shape is a one-line error {bad}",
                 not bad,
