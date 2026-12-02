@@ -163,7 +163,7 @@ vld8 install /path/to/your-repo --force               # overwrite existing comma
 
 `vld8 install` uses `servicemap.json` at the repo root if there is one; pass `--no-service-map` to generate map-less skills anyway.
 
-A repo you install into may come from someone else, so `vld8 install` won't write through a symlink in it. A `.claude/` or `.claude/commands/` that is a symlinked directory, say into a dotfiles repo, works. But a command file that is a symlink is reported and left alone, and the install exits non-zero.
+A repo you install into may come from someone else, so `vld8 install` won't write through a symlink in it. A `.claude/` or `.claude/commands/` that is a symlinked directory, say into a dotfiles repo, works. But a command file that is a symlink is reported and left alone, and the install exits non-zero. A `servicemap.json` at the root may be a symlink to a file elsewhere in the repo, but one that leads out of the repo stops the install before the review skills are generated. A map you name with `--service-map` is used wherever it is.
 
 ### Preview output
 

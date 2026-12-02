@@ -52,6 +52,10 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 
 Unless `--no-servicemap` was passed:
 
+- If `servicemap.json` at the target root is a symlink, check where it leads (`realpath servicemap.json`).
+  If that is outside the target repo, stop and tell the user: the installer refuses a map it finds there that
+  leads out of the repo, and a crawl would write to the file the link names. They can replace it with a
+  regular file, or re-run with `--no-servicemap`.
 - If `servicemap.json` already exists at the target root and the user did not pass `--force`, reuse it.
 - Otherwise **perform the service-map crawl yourself**, following the full process in the
   `vld8-map` skill (`.claude/commands/vld8-map.md` once installed, or
@@ -74,6 +78,9 @@ vld8 install <target> --service-map servicemap.json --force
 # From a clone, no install needed:
 python -m vld8 install <target> --service-map servicemap.json --force
 ```
+
+If you reused an existing map in step 2 rather than crawling, leave out `--service-map servicemap.json`: the
+installer then finds the map at the root itself and checks where it leads.
 
 If `--no-servicemap` was requested, pass `--no-service-map` instead of `--service-map servicemap.json`
 so the installer ignores any existing `servicemap.json` and runs the generators with

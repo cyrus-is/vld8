@@ -18,11 +18,13 @@ running, so it does the crawl itself and then hands the resulting path to the
 installer via ``service_map=``.
 """
 
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from .checks import safe_error_text
 from .paths import SERVICEMAP_FILE
 
 
@@ -39,8 +41,35 @@ def claude_available() -> bool:
 
 
 def _existing_map(target: Path) -> Path | None:
+    """The map at the target root, resolved, or None when there is none.
+
+    The map comes with a repo that may not be trusted, so a symlink there is
+    followed only to a file inside the repo. One that leads out of the repo is
+    refused with ValueError, even when it names nothing, since a crawl would
+    write through it. A map the user names with ``--service-map`` is the
+    user's choice and isn't held to this.
+    """
     candidate = target / SERVICEMAP_FILE
-    return candidate if candidate.is_file() else None
+    if not os.path.lexists(candidate):
+        return None
+    root = target.resolve()
+    label = f"{SERVICEMAP_FILE} in {root}"
+    # Non-strict: a loop or a missing file resolves without raising.
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root):
+        # The link's text comes from the repo, so it is escaped for the terminal.
+        raise ValueError(
+            f"{label} is a symlink that leads outside the repository, to "
+            f"{safe_error_text(str(resolved))}; pass --service-map with that "
+            "path to use it, or --no-service-map to go without a map"
+        )
+    if not resolved.exists():
+        return None
+    if not resolved.is_file():
+        raise ValueError(
+            f"{label} is not a regular file; pass --no-service-map to go without a map"
+        )
+    return resolved
 
 
 def acquire(

@@ -29,7 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import vld8  # noqa: E402
-from vld8 import cli, installer, paths  # noqa: E402
+from vld8 import cli, installer, paths, servicemap  # noqa: E402
 
 _results: list[tuple[str, bool]] = []
 
@@ -1016,6 +1016,125 @@ def main() -> int:
             not installer._migrate_suppressions(target, logs.append)
             and old_sup.is_dir()
             and logs == [],
+        )
+
+    # A servicemap.json found at the root is followed only to a file inside the
+    # repo; one that leads out is refused before either generator runs. A map the
+    # user names with --service-map is used wherever it is.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-smlink-") as tmp:
+        base = Path(tmp).resolve()  # install reports the resolved target
+        target = base / "repo"
+        (target / "services" / "billing").mkdir(parents=True)
+        (target / "services" / "billing" / "app.py").write_text("print('ok')\n")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=target, check=True)
+        cmd = target / ".claude" / "commands"
+        map_text = json.dumps(
+            {
+                "schema_version": "1.2",
+                "components": [
+                    {
+                        "id": "svc-billing",
+                        "name": "billing-api",
+                        "type": "service",
+                        "path": "services/billing",
+                        "primary_language": "python",
+                    }
+                ],
+            }
+        )
+        sm_file = target / paths.SERVICEMAP_FILE
+
+        (target / "docs").mkdir()
+        in_repo_map = target / "docs" / "servicemap.json"
+        in_repo_map.write_text(map_text)
+        sm_file.symlink_to(Path("docs") / "servicemap.json")
+        result = installer.install(target, log=lambda *_: None)
+        review = [paths.PEER_COMMAND, paths.SECURITY_COMMAND]
+        check(
+            "install follows a servicemap.json symlink to a file inside the repo",
+            not result.failed
+            and all("billing-api" in (cmd / f).read_text() for f in review),
+        )
+        # The generators follow the map they are handed, so the installer hands
+        # on the file it checked, not the link.
+        found = servicemap.acquire(target, crawl=False)
+        check(
+            "a found servicemap.json link is handed on as the in-repo file it names",
+            found.method == "reuse"
+            and found.path == in_repo_map
+            and not found.path.is_symlink(),
+        )
+        for f in review:
+            (cmd / f).unlink(missing_ok=True)
+
+        outside_map = base / "outside-map.json"
+        map_before = pinned(outside_map, map_text)
+        sm_file.unlink()
+        sm_file.symlink_to(outside_map)
+        rc, out, err = run_cli_inproc("install", str(target))
+        check(
+            "install refuses a servicemap.json symlink out of the repo before generating",
+            rc == 1
+            and f"ERROR: {paths.SERVICEMAP_FILE} in {target} is a symlink that leads "
+            f"outside the repository, to {outside_map}"
+            in err
+            and "--no-service-map" in err
+            and "Generating review skills" not in out
+            and not os.path.lexists(cmd / paths.PEER_COMMAND)
+            and not os.path.lexists(cmd / paths.SECURITY_COMMAND)
+            and fingerprint(outside_map) == map_before,
+        )
+        for named in (outside_map, sm_file):
+            res = servicemap.acquire(target, crawl=False, service_map=named)
+            check(
+                f"a map named with --service-map is used wherever it is ({named.name})",
+                res.method == "reuse" and res.path == named,
+            )
+        res = servicemap.acquire(target, crawl=False, no_service_map=True)
+        check(
+            "--no-service-map still installs past a servicemap.json that leads out",
+            res.method == "disabled" and res.path is None,
+        )
+
+        # The crawl is stubbed, so a regression can't start a real `claude -p`.
+        def acquire_crawl() -> tuple[str, bool]:
+            with (
+                mock.patch.object(servicemap, "claude_available", return_value=True),
+                mock.patch.object(servicemap, "_crawl", return_value=sm_file) as crawl,
+            ):
+                try:
+                    servicemap.acquire(target, crawl=True)
+                    raised = ""
+                except ValueError as exc:
+                    raised = str(exc)
+            return raised, crawl.called
+
+        sm_file.unlink()
+        sm_file.symlink_to(base / "absent\x1b[2J\x07-map.json")
+        raised, crawled = acquire_crawl()
+        check(
+            "a servicemap.json symlink out of the repo is refused, not crawled over",
+            "leads outside the repository" in raised and not crawled,
+        )
+        check(
+            "the refusal escapes control characters from the link's target",
+            "absent \\x07-map.json" in raised
+            and "\x1b" not in raised
+            and "\x07" not in raised,
+        )
+        sm_file.unlink()
+        sm_file.symlink_to(Path("docs") / "absent-map.json")
+        raised, crawled = acquire_crawl()
+        check(
+            "a servicemap.json symlink to a missing file in the repo reads as no map",
+            raised == "" and crawled,
+        )
+        sm_file.unlink()
+        sm_file.mkdir()
+        raised, crawled = acquire_crawl()
+        check(
+            "a servicemap.json that is a directory is refused",
+            "is not a regular file" in raised and not crawled,
         )
 
     # The parser accepts what the skills use, so the regex above checks real choices.
