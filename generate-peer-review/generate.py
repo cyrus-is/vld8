@@ -47,6 +47,7 @@ MAX_SERVICEMAP_BYTES = 10 * 1024 * 1024
 MAX_GUIDANCE_BYTES = 10 * 1024 * 1024
 MAX_GIT_OUTPUT_BYTES = 10 * 1024 * 1024
 GIT_TIMEOUT_S = 120
+MAX_GLOB_STARS = 8
 
 # Every git command run against the analysed repo starts with this. A hostile
 # repo writes its own .git/config, and `git ls-files` runs the command its
@@ -199,6 +200,11 @@ def _render(template: str, **values) -> str:
 @functools.cache
 def _glob_regex(pattern: str) -> re.Pattern[str]:
     parts = pattern.split("**/")
+    # Each `**/` doubles the alternatives, so a long chain is refused.
+    if len(parts) - 1 > MAX_GLOB_STARS:
+        raise ValueError(
+            f"glob {pattern!r} has more than {MAX_GLOB_STARS} '**/' segments"
+        )
     candidates = {
         parts[0]
         + "".join(
@@ -208,7 +214,8 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
         for keeps in itertools.product((True, False), repeat=len(parts) - 1)
     }
     return re.compile(
-        "|".join(f"(?:{fnmatch.translate(c)})" for c in sorted(candidates))
+        "|".join(f"(?:{fnmatch.translate(c)})" for c in sorted(candidates)),
+        re.IGNORECASE,
     )
 
 
@@ -220,6 +227,10 @@ def glob_match(rel: str, pattern: str) -> bool:
     `**/*.swift` never matched a root-level file, which is why the guidance lists
     both forms of so many globs. Allowing each `**/` to be dropped gives the usual
     zero-or-more-directories meaning without changing what `*` matches.
+
+    Matching ignores case, as extension matching does and as `vld8 checks`
+    does, so `Main.SWIFT` routes the same on every filesystem. A pattern with
+    more than MAX_GLOB_STARS `**/` raises ValueError.
     """
     return _glob_regex(pattern).match(rel) is not None
 
@@ -515,7 +526,8 @@ class RepoAnalyzer:
         # returned False because the walk never reached `Sources/`. Detection
         # that depends on walk order is not detection.
         regexes = [re.compile(p, re.MULTILINE) for p in patterns]
-        exts = {e.lower() for e in extensions} if extensions else None
+        # None means every file; an explicit empty collection means none.
+        exts = None if extensions is None else {e.lower() for e in extensions}
         count = 0
         for f in self.file_index:
             if exts is not None and f.suffix.lower() not in exts:
@@ -615,7 +627,9 @@ class RepoAnalyzer:
         text = self._read_text(f)
         return bool(text) and any(r.search(text) for r in regexes)
 
-    def map_component_paths(self, detected: dict[str, dict]) -> dict[str, list[str]]:
+    def map_component_paths(
+        self, detected: dict[str, dict], max_files: int = 5000
+    ) -> dict[str, list[str]]:
         # Ordered by how much code each path actually contributes, NOT
         # alphabetically. Callers truncate this list to name a few directories in
         # the generated skill, and an alphabetical sort meant the truncation kept
@@ -628,6 +642,8 @@ class RepoAnalyzer:
         # - "any": glob match OR content match (e.g. macOS app outside `macOS/`)
         # - "files" (default): glob match when globs exist, else content match
         # Each matched file is counted once regardless of how many globs matched it.
+        # As in file_contains_any, a block reads the content of at most
+        # `max_files` files.
         component_paths = {}
         rel_paths = self.relative_paths()
         for pk, pd in detected.items():
@@ -663,20 +679,21 @@ class RepoAnalyzer:
             )
 
             matched_rels: set[str] = set()
+            reads = 0
             for rel in rel_paths:
                 glob_hit = any(glob_match(rel, pattern) for pattern in globs)
-                if scoped:
-                    if glob_hit and self._file_matches_any(
-                        rel, regexes, scope_exts, _normalized=True
-                    ):
-                        matched_rels.add(rel)
-                elif include_content:
-                    if glob_hit or self._file_matches_any(
-                        rel, regexes, scope_exts, _normalized=True
-                    ):
-                        matched_rels.add(rel)
-                elif glob_hit:
+                if glob_hit and not scoped:
                     matched_rels.add(rel)
+                elif (
+                    (glob_hit if scoped else include_content)
+                    and reads < max_files
+                    and Path(rel).suffix.lower() in scope_exts
+                ):
+                    reads += 1
+                    if self._file_matches_any(
+                        rel, regexes, scope_exts, _normalized=True
+                    ):
+                        matched_rels.add(rel)
 
             for rel in matched_rels:
                 parts = Path(rel).parts
@@ -1966,7 +1983,7 @@ def get_all_platform_keys(guidance: dict) -> list[str]:
 
 def _milestone_arg(value: str) -> str:
     """argparse type for --preview: a milestone such as 2.1, nothing else."""
-    if not re.fullmatch(r"\d+\.\d+", value):
+    if not re.fullmatch(r"\d+\.\d+", value, re.ASCII):
         raise argparse.ArgumentTypeError(f"{value!r} is not a milestone such as 2.1")
     return value
 
@@ -2180,7 +2197,11 @@ def main():
         )
         print(f"  {cc_count} cross-cutting focus areas loaded")
 
-    detected = analyzer.detect_platforms(guidance)
+    try:
+        detected = analyzer.detect_platforms(guidance)
+        component_paths = analyzer.map_component_paths(detected)
+    except ValueError as exc:  # a guidance glob past MAX_GLOB_STARS
+        _exit_error(f"{guidance_path}: {exc}")
     if not detected:
         print(
             "\nNo known platforms detected. The generated skill will only include universal lenses."
@@ -2194,7 +2215,6 @@ def main():
                 f"  ✓ {data['name']:30s} ({checks} pre-flight checks, {areas} focus areas)"
             )
 
-    component_paths = analyzer.map_component_paths(detected)
     all_known = get_all_platform_keys(guidance)
 
     # Generate

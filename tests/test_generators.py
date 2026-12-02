@@ -1235,6 +1235,90 @@ def check_generator_path_hardening() -> None:
             )
 
 
+def check_generator_matching() -> None:
+    """#155: glob case and size limits, empty extension sets, content-read caps."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-match-") as tmp:
+        base = Path(tmp)
+        too_deep = "**/" * 9 + "x"
+        evil_guidance = base / "evil.yaml"
+        evil_guidance.write_text(
+            json.dumps(
+                {"backend": {"evil": {"name": "Evil", "detect_files": [too_deep]}}}
+            )
+        )
+        jwt_repo = make_repo(
+            base,
+            "jwt",
+            {f"m{i}/a.py": "import jwt\n" for i in range(3)},
+            git=False,
+        )
+        content_only = {
+            "jwt": {"detect_content": ["^import jwt"], "detect_content_exts": [".py"]}
+        }
+        scoped = {
+            "jwt": {
+                "detect_mode": "all",
+                "detect_files": ["**/*.py"],
+                "detect_content": ["^import jwt"],
+            }
+        }
+        all_dirs = ["m0/a.py", "m1/a.py", "m2/a.py"]
+        hostile_path = "a/" * 3000 + "b"
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            check(
+                f"{g}: glob_match ignores case, as extension matching does",
+                mod.glob_match("Src/Main.SWIFT", "**/*.swift")
+                and mod.glob_match("dockerfile", "**/Dockerfile*")
+                and not mod.glob_match("Src/Main.swiftx", "**/*.swift"),
+            )
+            try:
+                mod.glob_match("x", too_deep)
+                refused = False
+            except ValueError:
+                refused = True
+            pattern = "/".join(["**/a"] * mod.MAX_GLOB_STARS) + "/c"
+            t0 = time.monotonic()
+            hostile_hit = mod.glob_match(hostile_path, pattern)
+            elapsed = time.monotonic() - t0
+            status, err = run_main(
+                mod, str(jwt_repo), "-g", str(evil_guidance), "--no-service-map", "-n"
+            )
+            check(
+                f"{g}: a glob past {mod.MAX_GLOB_STARS} '**/' is refused, and the cap stays fast on a hostile path ({elapsed:.3f}s)",
+                refused
+                and not hostile_hit
+                and elapsed < 1.0
+                and status == 1
+                and "'**/' segments" in err,
+            )
+
+            an = mod.RepoAnalyzer(str(jwt_repo))
+            check(
+                f"{g}: file_contains_any with an explicit empty extension set matches nothing",
+                an.file_contains_any([r"jwt"], extensions=[]) is False
+                and an.file_contains_any([r"jwt"], extensions=set()) is False
+                and an.file_contains_any([r"jwt"]) is True,
+            )
+            check(
+                f"{g}: map_component_paths reads at most max_files files' content per block",
+                an.map_component_paths(content_only)["jwt"] == all_dirs
+                and an.map_component_paths(content_only, max_files=1)["jwt"]
+                == ["m0/a.py"]
+                and an.map_component_paths(scoped)["jwt"] == all_dirs
+                and an.map_component_paths(scoped, max_files=2)["jwt"] == all_dirs[:2],
+            )
+            try:
+                mod._milestone_arg("٢.١")
+                non_ascii = False
+            except mod.argparse.ArgumentTypeError:
+                non_ascii = True
+            check(
+                f"{g}: --preview accepts only ASCII digits",
+                non_ascii and mod._milestone_arg("2.1") == "2.1",
+            )
+
+
 def check_git_isolation() -> None:
     """#160: fixtures build the same whatever the host's git config and variables."""
     with tempfile.TemporaryDirectory(prefix="vld8-gen-iso-") as tmp:
@@ -1922,6 +2006,7 @@ def main() -> int:
     check_detection_coverage_regressions()
     check_generator_git_hardening()
     check_generator_path_hardening()
+    check_generator_matching()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)
