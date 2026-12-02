@@ -429,6 +429,48 @@ def test_schema_v12_valid_and_malformed() -> None:
         "Unicode superscript version rejected cleanly", bool(SM.validate_map(m).errors)
     )
 
+    # Semver segments are length-bounded: int() raises ValueError past 4300
+    # digits, which used to escape as a traceback.
+    check(
+        "schema_version segment at the digit cap parses",
+        SM._parse_schema_version("1.2." + "9" * 16) == (1, 2, 10**16 - 1),
+    )
+    try:
+        huge_sv = SM._parse_schema_version("1." + "9" * 5000 + ".0")
+    except ValueError:
+        huge_sv = "raised"
+    check("schema_version with a 5000-digit segment is unparseable", huge_sv is None)
+    m = _base_v12_map()
+    m["schema_version"] = "1.2." + "9" * 17
+    check(
+        "schema_version segment over the digit cap rejected",
+        any("schema_version must be semver" in e for e in SM.validate_map(m).errors),
+    )
+
+    # `$` also matches before a trailing newline; the digest must end the string.
+    m = _base_v12_map()
+    m["components"][0]["evidence"] = [{**good_ev, "sha256": "0" * 64 + "\n"}]
+    check(
+        "evidence sha256 with a trailing newline rejected",
+        any(".sha256 must be a 64-character" in e for e in SM.validate_map(m).errors),
+    )
+    m["components"][0]["evidence"] = [good_ev]
+    check(
+        "evidence sha256 of exactly 64 hex digits accepted",
+        not any(".sha256 must be" in e for e in SM.validate_map(m).errors),
+    )
+
+    for bad_staleness in ("stale", {"repo": "sample-repo"}, None):
+        m = _base_v12_map()
+        m["metadata"]["repo_staleness"] = bad_staleness
+        check(
+            f"repo_staleness as {type(bad_staleness).__name__} is a type error",
+            any(
+                "metadata.repo_staleness must be an array" in e
+                for e in SM.validate_map(m).errors
+            ),
+        )
+
     m = _base_v12_map()
     m["components"][0]["id"] = "   "
     check("whitespace-only component id rejected", bool(SM.validate_map(m).errors))

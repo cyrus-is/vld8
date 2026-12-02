@@ -33,6 +33,9 @@ MAX_MOVE_SCAN_SPAN = 500
 MAX_MOVE_SCAN_WORK = 2_000_000
 MAX_TOTAL_MOVE_SCAN_WORK = 2_000_000
 MAX_TOTAL_EXACT_HASH_LINES = 2_000_000
+# Digits allowed per schema_version segment. int() refuses strings over 4300
+# digits with ValueError, so an unbounded segment would crash the validator.
+MAX_SEMVER_SEGMENT_DIGITS = 16
 
 VALID_COMPONENT_TYPES = {
     "service",
@@ -85,7 +88,7 @@ ID_PREFIXES = {
     "external": "ext-",
 }
 
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
@@ -170,7 +173,10 @@ def _parse_schema_version(sv: object) -> tuple[int, int, int] | None:
     if not isinstance(sv, str) or not sv:
         return None
     parts = sv.split(".")
-    if len(parts) != 3 or not all(p.isascii() and p.isdigit() for p in parts):
+    if len(parts) != 3 or not all(
+        p.isascii() and p.isdigit() and len(p) <= MAX_SEMVER_SEGMENT_DIGITS
+        for p in parts
+    ):
         return None
     return (int(parts[0]), int(parts[1]), int(parts[2]))
 
@@ -716,8 +722,12 @@ class _Validator:
             if fld not in meta:
                 self.error(f"{ctx} missing required field: {fld}")
 
-        if is_v1_1_plus and isinstance(meta.get("repo_staleness"), list):
-            for i, entry in enumerate(meta["repo_staleness"]):
+        staleness = meta.get("repo_staleness")
+        if is_v1_1_plus and "repo_staleness" in meta:
+            if not isinstance(staleness, list):
+                self.error(f"{ctx}.repo_staleness must be an array")
+                staleness = []
+            for i, entry in enumerate(staleness):
                 ectx = f"{ctx}.repo_staleness[{i}]"
                 if not isinstance(entry, dict):
                     self.error(f"{ectx} must be an object")
