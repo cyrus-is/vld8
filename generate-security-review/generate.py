@@ -106,9 +106,19 @@ def _read_capped(path: Path, max_bytes: int, *, follow_symlinks: bool = True) ->
 
 
 def _write_text(path: Path, text: str) -> None:
-    """Write text as UTF-8, refusing to write through a symlink at path."""
-    if path.is_symlink():
+    """Write text as UTF-8 to path, which must not be a symlink or a non-file.
+
+    A symlink planted at path would otherwise send the write onto any file it
+    names. Symlinked directories on the way to path are followed.
+    """
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and stat.S_ISLNK(st.st_mode):
         raise ValueError(f"{path} is a symlink")
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{path} is not a regular file")
     flags = (
         os.O_WRONLY
         | os.O_CREAT
@@ -142,7 +152,7 @@ def _checked_path(raw: str, repo: Path, flag: str) -> Path:
     A relative path is relative to the repo root and must stay in the repo once
     every symlink is resolved. An absolute path elsewhere is the user's choice,
     but one that lands in the repo is held to the same rule, so a symlink
-    planted in the repo can't send a read or a write outside it.
+    planted in the repo can't send a read outside it.
     """
     path = Path(raw)
     if path.is_absolute() and not _reaches_repo(path, repo):
@@ -154,6 +164,23 @@ def _checked_path(raw: str, repo: Path, flag: str) -> Path:
         raise ValueError(f"cannot resolve {flag} {raw}: {exc}") from exc
     if not real.is_relative_to(repo):
         raise ValueError(f"{flag} {raw} leads outside the repository {repo}")
+    return candidate
+
+
+def _output_path(raw: str, repo: Path) -> Path:
+    """Where --output writes: a relative path may not climb out of the repo.
+
+    `..` is collapsed before the check, and the collapsed path is the one
+    written, so the check covers the write. Symlinked directories on the way
+    are followed, as for the static skills `vld8 install` copies; _write_text
+    refuses a symlink at the file itself. An absolute path is the user's choice.
+    """
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    candidate = Path(os.path.normpath(repo / path))
+    if not candidate.is_relative_to(repo):
+        raise ValueError(f"--output {raw} leads outside the repository {repo}")
     return candidate
 
 
@@ -1749,8 +1776,8 @@ def main():
         "--output",
         "-o",
         default=".claude/commands/vld8-security.md",
-        help="Output path. A relative one is taken from the repo root and must "
-        "stay inside the repo once symlinks are resolved (default: .claude/commands/vld8-security.md)",
+        help="Output path. A relative path must stay inside the repo, and the file "
+        "itself can't be a symlink (default: .claude/commands/vld8-security.md)",
     )
     sm_group = parser.add_mutually_exclusive_group()
     sm_group.add_argument(
@@ -1891,7 +1918,7 @@ def main():
 
     # Write
     try:
-        output_path = _checked_path(args.output, repo_path, "--output")
+        output_path = _output_path(args.output, repo_path)
     except ValueError as exc:
         _exit_error(str(exc))
     if output_path.exists() and not args.force:

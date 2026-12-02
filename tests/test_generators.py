@@ -1153,9 +1153,9 @@ def check_generator_path_hardening() -> None:
                 and "larger than 8 bytes" in g_err,
             )
 
-        # The output: a relative path stays in the repo once symlinks are
-        # resolved, through `..` or a symlinked prefix too, and the file itself
-        # is never written through a symlink.
+        # The output: a relative path can't climb out of the repo with `..`,
+        # symlinked directories on the way are followed (a dotfiles .claude/),
+        # and the file itself is never a symlink or a non-file.
         out_repo = make_repo(
             base,
             "out-link",
@@ -1164,42 +1164,49 @@ def check_generator_path_hardening() -> None:
         )
         (out_repo / ".claude").symlink_to(outside)
         (out_repo / "out.md").symlink_to("target.md")
-        (base / "alias").symlink_to(out_repo)
+        (out_repo / "a-dir").mkdir()
         for g, path in GENERATORS.items():
             mod = load_generator(path)
-            default_status, default_err = run_main(
-                mod, str(out_repo), "--no-service-map", "-f"
-            )
-            up_status, _ = run_main(
+            command = "vld8-review.md" if g == "peer" else "vld8-security.md"
+            default_status, _ = run_main(mod, str(out_repo), "--no-service-map", "-f")
+            up_status, up_err = run_main(
                 mod, str(out_repo), "--no-service-map", "-f", "-o", "../escape.md"
             )
-            alias_status, _ = run_main(
+            # `..` is collapsed before writing, so it can't climb out of the
+            # symlinked .claude/ either.
+            dotdot_status, _ = run_main(
                 mod,
                 str(out_repo),
                 "--no-service-map",
                 "-f",
                 "-o",
-                str(base / "alias" / ".claude" / "x.md"),
+                f".claude/../{g}-dotdot.md",
             )
             link_status, link_err = run_main(
                 mod, str(out_repo), "--no-service-map", "-f", "-o", "out.md"
+            )
+            dir_status, dir_err = run_main(
+                mod, str(out_repo), "--no-service-map", "-f", "-o", "a-dir"
             )
             abs_out = outside / f"{g}-explicit.md"
             abs_status, _ = run_main(
                 mod, str(out_repo), "--no-service-map", "-f", "-o", str(abs_out)
             )
             check(
-                f"{g}: --output can't leave the repo through a symlink or '..', or write through a symlink",
-                default_status == 1
-                and "leads outside the repository" in default_err
-                and not (outside / "commands").exists()
+                f"{g}: --output follows a symlinked .claude/, but refuses '..' out of the repo and a symlink or non-file target",
+                default_status == 0
+                and "review" in (outside / "commands" / command).read_text()
                 and up_status == 1
+                and "leads outside the repository" in up_err
                 and not (base / "escape.md").exists()
-                and alias_status == 1
-                and not (outside / "x.md").exists()
+                and dotdot_status == 0
+                and (out_repo / f"{g}-dotdot.md").is_file()
+                and not (base / f"{g}-dotdot.md").exists()
                 and link_status == 1
                 and "is a symlink" in link_err
                 and (out_repo / "target.md").read_text() == "keep\n"
+                and dir_status == 1
+                and "is not a regular file" in dir_err
                 and abs_status == 0
                 and "review" in abs_out.read_text(encoding="utf-8"),
             )
