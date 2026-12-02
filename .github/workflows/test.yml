@@ -44,6 +44,9 @@ jobs:
         with:
           # diff-cover needs the PR's base branch and its merge base.
           fetch-depth: 0
+          # Nothing after checkout needs git credentials, so don't leave the
+          # token in .git/config for the suites and scripts that run here.
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}

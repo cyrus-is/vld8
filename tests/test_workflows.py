@@ -224,6 +224,10 @@ def _check_coverage_gate(test_wf: dict) -> None:
         "test.yml: checkout fetches full history for the diff-cover base",
         checkout.get("with", {}).get("fetch-depth") == 0,
     )
+    check(
+        "test.yml: checkout does not persist the token in .git/config",
+        checkout.get("with", {}).get("persist-credentials") is False,
+    )
 
     install = by_name.get("Install dependencies", {}).get("run", "")
     coverage_install = by_name.get("Install coverage tools", {})
