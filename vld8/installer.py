@@ -35,6 +35,8 @@ def _default_log(msg: str = "") -> None:
 class InstallResult:
     target: Path
     installed: list[str] = field(default_factory=list)  # command files written
+    # review skills whose generator ran and exited non-zero
+    failed: list[str] = field(default_factory=list)
     # scrutineer-era files moved to the backup folder
     retired: list[str] = field(default_factory=list)
     # renamed the MCP suppressions file
@@ -43,8 +45,12 @@ class InstallResult:
     previews: list[str] = field(default_factory=list)
     # review skills that lack the requested preview
     preview_missing: list[str] = field(default_factory=list)
+    # per-file explanation for preview_missing entries
+    preview_missing_reasons: dict[str, str] = field(default_factory=dict)
     # not regenerated; still hold an earlier preview
     preview_kept: list[str] = field(default_factory=list)
+    # per-file note explaining why preview_kept entries still hold a preview
+    preview_kept_reasons: dict[str, str] = field(default_factory=dict)
     # regenerated without the preview they held
     preview_dropped: list[str] = field(default_factory=list)
     service_map_note: str = ""
@@ -135,13 +141,13 @@ def _run_generator(
     force: bool,
     previews: list[str],
     log,
-) -> bool:
+) -> str:
     # Skip an existing skill the way _copy_skill does, rather than letting the
     # generator prompt. Its "Overwrite? [y/N]" exits 0 on N, which made a
     # declined file look regenerated.
     if (target / output_rel).exists() and not force:
         log(f"  skip {Path(output_rel).name} (exists; pass --force to regenerate)")
-        return False
+        return "skipped"
     cmd = [sys.executable, str(generator), str(target), "--output", output_rel]
     for milestone in previews:
         cmd += ["--preview", milestone]
@@ -155,28 +161,51 @@ def _run_generator(
     result = subprocess.run(cmd)
     if result.returncode != 0:
         log(f"  ✗ {generator.parent.name} failed (exit {result.returncode})")
-        return False
-    return True
+        return "failed"
+    return "installed"
+
+
+_PREVIEW_LINE_RE = re.compile(
+    r"^<!-- vld8 preview output: generated "
+    r"(?:by vld8 (?P<version>[^\s`]+) )?with `(?P<flags>[^`]+)`\..*-->$"
+)
+_PREVIEW_FLAGS_RE = re.compile(
+    r"^--preview \d+\.\d+(?: --preview \d+\.\d+)*\Z", re.ASCII
+)
+
+
+def _preview_marker_line(path: Path) -> str | None:
+    """Return the trailing preview marker line if present on disk, else None."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    last = next((ln for ln in reversed(text.splitlines()) if ln.strip()), "")
+    return last if last.startswith(paths.PREVIEW_MARKER) else None
 
 
 def _has_preview(path: Path) -> bool:
-    try:
-        return paths.PREVIEW_MARKER in path.read_text(errors="replace")
-    except OSError:
-        return False
+    return _preview_marker_line(path) is not None
 
 
-def _preview_milestones(path: Path) -> set[str]:
-    """The milestones a generated skill's preview marker names; empty if it has none."""
-    try:
-        text = path.read_text(errors="replace")
-    except OSError:
-        return set()
-    line = next(
-        (ln for ln in text.splitlines() if ln.startswith(paths.PREVIEW_MARKER)),
-        "",
-    )
-    return set(re.findall(r"--preview (\d+\.\d+)", line))
+def _preview_info(path: Path) -> tuple[str | None, set[str]]:
+    """Return (version_or_None, milestones) parsed from the trailing preview marker."""
+    line = _preview_marker_line(path)
+    if line is None:
+        return None, set()
+    match = _PREVIEW_LINE_RE.match(line)
+    if not match:
+        return None, set()
+    flags = match.group("flags")
+    if not _PREVIEW_FLAGS_RE.match(flags):
+        return None, set()
+    milestones = set(re.findall(r"--preview (\d+\.\d+)", flags, re.ASCII))
+    return match.group("version"), milestones
+
+
+def _current_version() -> str:
+    pkg = sys.modules.get(__package__ or "vld8")
+    return getattr(pkg, "__version__", "0.0.0+unknown")
 
 
 def install(
@@ -184,6 +213,7 @@ def install(
     *,
     crawl: bool = False,
     service_map: Path | str | None = None,
+    no_service_map: bool = False,
     force: bool = False,
     previews: list[str] | tuple[str, ...] = (),
     log=_default_log,
@@ -199,6 +229,8 @@ def install(
     service_map
         Explicit path to an existing service map (overrides discovery/crawl).
         The ``/vld8-setup`` skill passes the map it just crawled here.
+    no_service_map
+        Ignore any existing ``servicemap.json`` and generate map-less skills.
     force
         Overwrite existing command files / service map.
     previews
@@ -248,12 +280,13 @@ def install(
     ):
         result.installed.append(paths.SETUP_COMMAND)
 
-    # 2. Resolve a service map (existing / crawl / skip).
+    # 2. Resolve a service map (existing / crawl / disabled / skip).
     log("Resolving service map…")
     sm = servicemap.acquire(
         target,
         crawl=crawl,
         service_map=Path(service_map) if service_map is not None else None,
+        no_service_map=no_service_map,
         log=log,
     )
     result.service_map_note = sm.note
@@ -264,45 +297,64 @@ def install(
     review = [paths.PEER_COMMAND, paths.SECURITY_COMMAND]
     had_preview = {f for f in review if _has_preview(cmd_dir / f)}
     log("Generating review skills…")
-    if _run_generator(
-        paths.PEER_GENERATOR,
-        target,
-        f".claude/commands/{paths.PEER_COMMAND}",
-        sm,
-        force=force,
-        previews=result.previews,
-        log=log,
+    for generator, cmd_name in (
+        (paths.PEER_GENERATOR, paths.PEER_COMMAND),
+        (paths.SECURITY_GENERATOR, paths.SECURITY_COMMAND),
     ):
-        result.installed.append(paths.PEER_COMMAND)
-    if _run_generator(
-        paths.SECURITY_GENERATOR,
-        target,
-        f".claude/commands/{paths.SECURITY_COMMAND}",
-        sm,
-        force=force,
-        previews=result.previews,
-        log=log,
-    ):
-        result.installed.append(paths.SECURITY_COMMAND)
+        outcome = _run_generator(
+            generator,
+            target,
+            f".claude/commands/{cmd_name}",
+            sm,
+            force=force,
+            previews=result.previews,
+            log=log,
+        )
+        if outcome == "installed":
+            result.installed.append(cmd_name)
+        elif outcome == "failed":
+            result.failed.append(cmd_name)
 
-    # A preview took effect only in a file this run regenerated and whose marker
-    # names every requested milestone. A marker left by an earlier install may
-    # predate the preview content this release adds.
+    # A preview took effect when this run regenerated the skill with every
+    # requested milestone, or when an untouched file already carries the exact
+    # requested milestone set from the same vld8 version (when known).
     if result.previews:
         wanted = set(result.previews)
-        result.preview_missing = [
-            f
-            for f in review
-            if f not in result.installed
-            or not wanted <= _preview_milestones(cmd_dir / f)
-        ]
+        current_version = _current_version()
+        for f in review:
+            if f in result.failed:
+                result.preview_missing.append(f)
+                result.preview_missing_reasons[f] = "generation failed (see above)"
+                continue
+            marker_ver, marker_milestones = _preview_info(cmd_dir / f)
+            if f in result.installed:
+                if marker_ver is None or marker_milestones != wanted:
+                    result.preview_missing.append(f)
+                    result.preview_missing_reasons[f] = (
+                        "generated file is missing the expected preview marker"
+                    )
+                continue
+            same_version = (
+                current_version != "0.0.0+unknown" and marker_ver == current_version
+            )
+            if not (same_version and marker_milestones == wanted):
+                result.preview_missing.append(f)
+                result.preview_missing_reasons[f] = (
+                    "not regenerated (re-run with --force)"
+                )
     else:
-        result.preview_kept = [
-            f for f in review if f in had_preview and _has_preview(cmd_dir / f)
-        ]
-        result.preview_dropped = [
-            f for f in review if f in had_preview and not _has_preview(cmd_dir / f)
-        ]
+        for f in review:
+            if f not in had_preview:
+                continue
+            if _has_preview(cmd_dir / f):
+                result.preview_kept.append(f)
+                result.preview_kept_reasons[f] = (
+                    "Regeneration failed (see above)."
+                    if f in result.failed
+                    else "Re-run with --force to go back to the default."
+                )
+            elif f in result.installed:
+                result.preview_dropped.append(f)
 
     # 4. Retire the scrutineer-* files this install replaces, so the old and new
     #    commands don't both appear in Claude Code.

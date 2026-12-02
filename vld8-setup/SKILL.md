@@ -32,7 +32,7 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 /vld8-setup [--no-servicemap] [--force] [--preview <milestone>]
 ```
 
-- `--no-servicemap`: skip the crawl and generate map-less skills (faster; no cross-service analysis).
+- `--no-servicemap`: skip the crawl, ignore any existing `servicemap.json`, and generate map-less skills (faster; no cross-service analysis).
 - `--force`: overwrite existing command files and re-crawl the service map.
 - `--preview <milestone>`: include review output still behind that milestone's preview flag, e.g. `2.1`.
   Repeatable. `vld8 install --help` lists the milestones that have one.
@@ -75,7 +75,8 @@ vld8 install <target> --service-map servicemap.json --force
 python -m vld8 install <target> --service-map servicemap.json --force
 ```
 
-If `--no-servicemap` was requested, omit `--service-map` and the installer runs the generators with
+If `--no-servicemap` was requested, pass `--no-service-map` instead of `--service-map servicemap.json`
+so the installer ignores any existing `servicemap.json` and runs the generators with
 `--no-service-map`. The installer is idempotent; pass `--force` to overwrite. Pass each
 `--preview <milestone>` the user gave on to the installer unchanged. Without one, the review skills are
 regenerated with the default output, which also undoes an earlier preview.
@@ -96,5 +97,5 @@ Then tell the user they can run `/vld8-review` and `/vld8-security` for reviews,
 
 - This skill and the `vld8 install` CLI share one core (`vld8.installer`). The only difference is
   who produces the service map: this skill crawls inline; the CLI reuses an existing map, runs `claude -p`
-  with `--crawl`, or skips it.
+  with `--crawl`, ignores it with `--no-service-map`, or skips it when none exists.
 - `/vld8-mcp` is standalone — it audits *external* MCP servers, not this repo, and needs no service map.

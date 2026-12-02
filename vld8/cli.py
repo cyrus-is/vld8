@@ -100,6 +100,14 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         default=None,
         help="Use an existing service map at PATH instead of discovering/crawling.",
     )
+    sm.add_argument(
+        "--no-service-map",
+        action="store_true",
+        help=(
+            "Generate map-less review skills even if servicemap.json already "
+            "exists in the target repo."
+        ),
+    )
     p.add_argument(
         "--force",
         "-f",
@@ -132,6 +140,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
             args.target,
             crawl=args.crawl,
             service_map=args.service_map,
+            no_service_map=args.no_service_map,
             force=args.force,
             previews=args.preview,
         )
@@ -144,9 +153,15 @@ def _cmd_install(args: argparse.Namespace) -> int:
         print(f"✓ Installed into {result.target}/.claude/commands/:")
         for name in result.installed:
             print(f"    /{name[:-3]}")  # strip .md → slash command name
-    else:
+    elif not result.failed:
         print("Nothing was written (all targets existed; re-run with --force).")
     status = 0
+    if result.failed:
+        print(
+            f"✗ Generation failed for {_commands(result.failed)} (see above).",
+            file=sys.stderr,
+        )
+        status = 1
     if result.previews:
         listed = ", ".join(
             f"{m} ({paths.PREVIEW_MILESTONES[m]})" for m in result.previews
@@ -158,31 +173,32 @@ def _cmd_install(args: argparse.Namespace) -> int:
                 "the default."
             )
         else:
-            why = (
-                "generation failed (see above)"
-                if args.force
-                else "not regenerated (re-run with --force)"
-            )
-            print(
-                f"✗ Preview {listed} NOT applied to "
-                f"{_commands(result.preview_missing)}: {why}.",
-                file=sys.stderr,
-            )
+            for reason, group in _group_by_reason(
+                result.preview_missing,
+                result.preview_missing_reasons,
+                "not regenerated (re-run with --force)",
+            ):
+                print(
+                    f"✗ Preview {listed} NOT applied to {_commands(group)}: {reason}.",
+                    file=sys.stderr,
+                )
             status = 1
     if result.preview_kept:
-        undo = (
-            "Regeneration failed (see above)."
-            if args.force
-            else "Re-run with --force to go back to the default."
-        )
-        print(
-            f"Note: {_commands(result.preview_kept)} still hold preview output "
-            f"from an earlier install. {undo}"
-        )
+        for reason, group in _group_by_reason(
+            result.preview_kept,
+            result.preview_kept_reasons,
+            "Re-run with --force to go back to the default.",
+        ):
+            verb = "holds" if len(group) == 1 else "hold"
+            print(
+                f"Note: {_commands(group)} still {verb} preview output "
+                f"from an earlier install. {reason}"
+            )
     if result.preview_dropped:
+        verb = "is" if len(result.preview_dropped) == 1 else "are"
         print(
             f"Note: {_commands(result.preview_dropped)} held preview output and "
-            "are now back to the default. Pass --preview again to keep it."
+            f"{verb} now back to the default. Pass --preview again to keep it."
         )
     if result.moved_suppressions:
         print(f"✓ Moved the MCP suppressions file to {paths.SUPPRESSIONS_FILE}")
@@ -207,6 +223,17 @@ def _cmd_install(args: argparse.Namespace) -> int:
 
 def _commands(files: list[str]) -> str:
     return ", ".join(f"/{name[:-3]}" for name in files)
+
+
+def _group_by_reason(
+    files: list[str], reasons: dict[str, str], default: str
+) -> list[tuple[str, list[str]]]:
+    """Group filenames by their recorded reason, preserving first-seen order."""
+    grouped: dict[str, list[str]] = {}
+    for name in files:
+        reason = reasons.get(name, default)
+        grouped.setdefault(reason, []).append(name)
+    return list(grouped.items())
 
 
 def _positive_int(value: str) -> int:

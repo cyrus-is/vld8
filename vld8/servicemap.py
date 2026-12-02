@@ -4,11 +4,14 @@ The service map is the one input the deterministic installer cannot produce on
 its own: building it is an agentic crawl that only Claude can run. This module
 resolves a map by the best method available to the caller:
 
-* ``reuse``  — an existing ``servicemap.json`` at the target root is used as-is.
-* ``crawl``  — shell out to ``claude -p '/vld8-map ...'`` to run the
-               crawl headlessly. Requires the ``claude`` CLI on PATH and the
-               servicemap skill already installed in the target repo.
-* ``skip``   — no map; the generators run with ``--no-service-map``.
+* ``reuse``    — an existing ``servicemap.json`` at the target root is used as-is.
+* ``crawl``    — shell out to ``claude -p '/vld8-map ...'`` to run the
+                 crawl headlessly. Requires the ``claude`` CLI on PATH and the
+                 servicemap skill already installed in the target repo.
+* ``disabled`` — ``--no-service-map`` was passed; ignore any existing map and
+                 run the generators with ``--no-service-map``.
+* ``skip``     — no map found and crawl not requested; generators run with
+                 ``--no-service-map``.
 
 The ``/vld8-setup`` skill never calls ``crawl`` here — Claude is already
 running, so it does the crawl itself and then hands the resulting path to the
@@ -26,7 +29,7 @@ from .paths import SERVICEMAP_FILE
 @dataclass
 class ServiceMapResult:
     path: Path | None  # resolved servicemap.json, or None if there is no map
-    method: str  # "reuse" | "crawl" | "skip"
+    method: str  # "reuse" | "crawl" | "disabled" | "skip"
     note: str  # human-readable explanation for the install summary
 
 
@@ -45,14 +48,27 @@ def acquire(
     *,
     crawl: bool,
     service_map: Path | None = None,
+    no_service_map: bool = False,
     log=print,
 ) -> ServiceMapResult:
     """Resolve a service map for ``target``.
 
     ``service_map`` — an explicit path overrides discovery (used by the skill,
     which crawls first and passes the result straight through).
+    ``no_service_map`` — ignore any existing map and generate map-less skills.
     ``crawl`` — when True and no map exists, run the headless ``claude -p`` crawl.
     """
+    if no_service_map and (service_map is not None or crawl):
+        raise ValueError(
+            "--no-service-map cannot be combined with --service-map or --crawl"
+        )
+    if no_service_map:
+        return ServiceMapResult(
+            None,
+            "disabled",
+            "service map disabled (--no-service-map) — generating map-less skills",
+        )
+
     # Caller supplied a map explicitly (e.g. the /vld8-setup skill).
     if service_map is not None:
         resolved = service_map if service_map.is_absolute() else (target / service_map)
