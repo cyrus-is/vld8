@@ -30,6 +30,7 @@ jobs:
       contents: read    # checkout
       id-token: write   # required for OIDC trusted publishing
     env:
+      PIP_CONSTRAINT: ${{ github.workspace }}/requirements/ci-constraints.txt
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -48,7 +49,7 @@ jobs:
           fi
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.x"
+          python-version: "3.14"
       - name: Build sdist + wheel
         run: |
           case "$TAG" in
@@ -56,18 +57,63 @@ jobs:
             v*)            dir=.;                 want="${TAG#v}";            pkg=vld8 ;;
             *) echo "::error::tag '$TAG' is neither vX.Y.Z nor scrutineer-vX.Y.Z"; exit 1 ;;
           esac
-          python -m pip install --upgrade build
-          python -m build --outdir dist "$dir"
+          python -m pip install --require-hashes --only-binary=:all: build hatchling
+          rm -rf dist
+          python -m build --no-isolation --outdir dist "$dir"
           # Refuse to publish a version the tag doesn't name.
-          if [ ! -f "dist/${pkg}-${want}-py3-none-any.whl" ]; then
+          if [ ! -f "dist/${pkg}-${want}-py3-none-any.whl" ] || [ ! -f "dist/${pkg}-${want}.tar.gz" ]; then
             echo "::error::tag $TAG does not match the built version:"; ls dist; exit 1
           fi
           # The forwarding package requires vld8; publishing it first would leave
           # `pip install -U scrutineer` unresolvable. Check the floor is live.
           if [ "$pkg" = scrutineer ]; then
-            floor=$(sed -n 's/.*"vld8>=\([0-9.]*\),.*/\1/p' legacy/scrutineer/pyproject.toml)
-            if ! curl -fsS -o /dev/null "https://pypi.org/pypi/vld8/${floor}/json"; then
-              echo "::error::vld8 ${floor} is not on PyPI yet; publish v${floor} first"; exit 1
+            floor=$(python - <<'PY'
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          data = tomllib.loads(
+              Path("legacy/scrutineer/pyproject.toml").read_text(encoding="utf-8")
+          )
+          deps = data.get("project", {}).get("dependencies", [])
+          if not isinstance(deps, list):
+              sys.exit(
+                  "legacy/scrutineer/pyproject.toml: project.dependencies must be a list"
+              )
+          floors = []
+          for dep in deps:
+              if not isinstance(dep, str):
+                  continue
+              spec = dep.split(";", 1)[0].strip()
+              m_pkg = re.match(
+                  r"^([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])?\s*(.*)$",
+                  spec,
+                  re.ASCII,
+              )
+              if not m_pkg or m_pkg.group(1).lower() != "vld8":
+                  continue
+              for clause in m_pkg.group(2).split(","):
+                  m_ver = re.fullmatch(
+                      r"\s*>=\s*([0-9]+(?:\.[0-9]+)*)\s*", clause, re.ASCII
+                  )
+                  if m_ver:
+                      floors.append(m_ver.group(1))
+          if len(floors) != 1:
+              sys.exit(
+                  "expected exactly one vld8>=X.Y.Z floor in "
+                  f"legacy/scrutineer/pyproject.toml, found {floors!r}"
+              )
+          print(floors[0])
+          PY
+            )
+            if [ -z "$floor" ]; then
+              echo "::error::could not determine vld8 floor from legacy/scrutineer/pyproject.toml"
+              exit 1
+            fi
+            if ! curl -fsS --connect-timeout 10 --max-time 30 -o /dev/null "https://pypi.org/pypi/vld8/${floor}/json"; then
+              echo "::error::vld8 ${floor} is not on PyPI yet; publish v${floor} first"
+              exit 1
             fi
           fi
       - name: Publish to PyPI

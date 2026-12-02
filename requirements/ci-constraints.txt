@@ -1,4 +1,4 @@
-# Hash-pinned CI constraints for vld8 (used via PIP_CONSTRAINT in .github/workflows/test.yml).
+# Hash-pinned CI constraints for vld8 (used via PIP_CONSTRAINT in .github/workflows/test.yml and .github/workflows/publish.yml).
 #
 # Pin date: 2026-11-25 (issue #48; design policy D16).
 # Cooling-off rule (D16 / ENGINEERING.md): every pinned release was uploaded to PyPI
