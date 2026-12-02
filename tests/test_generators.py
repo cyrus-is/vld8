@@ -902,6 +902,72 @@ def check_detection_coverage_regressions() -> None:
             )
 
 
+def check_generator_git_hardening() -> None:
+    """#155: the analysed repo and the caller's environment can't steer git."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-git-hard-") as tmp:
+        base = Path(tmp)
+
+        # The repo's own config, and its submodule's, name a core.fsmonitor
+        # command, which `git ls-files` runs unless it is pinned off.
+        sub = make_repo(
+            base,
+            "fsmon-sub",
+            {"Cargo.toml": '[package]\nname = "s"\n', "src/main.rs": "fn main() {}\n"},
+        )
+        hostile = make_repo(base, "fsmon", {"main.go": "package main\n"})
+        _git(
+            hostile,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "-q",
+            "add",
+            str(sub),
+            "crates/sub",
+        )
+        _git(hostile, "commit", "-qm", "add submodule")
+        fsmonitor_ran = base / "fsmonitor-ran"
+        for repo_dir in (hostile, hostile / "crates" / "sub"):
+            _git(
+                repo_dir,
+                "config",
+                "core.fsmonitor",
+                f"touch {shlex.quote(str(fsmonitor_ran))}; false",
+            )
+        for g, path in GENERATORS.items():
+            text = generate(path, hostile, None)
+            rels = set(load_generator(path).RepoAnalyzer(str(hostile)).relative_paths())
+            check(
+                f"{g}: the repo's core.fsmonitor never runs, and analysis still works",
+                not fsmonitor_ran.exists()
+                and detection_line(text, "Go")
+                and "crates/sub/src/main.rs" in rels,
+            )
+
+        # Variables the caller exported must not point git at another repo.
+        decoy = make_repo(base, "decoy", {"decoy.py": "print(1)\n"})
+        target = make_repo(base, "target", {"main.go": "package main\n"})
+        saved = dict(os.environ)
+        os.environ.update(
+            GIT_DIR=str(decoy / ".git"),
+            GIT_WORK_TREE=str(decoy),
+            GIT_INDEX_FILE=str(decoy / ".git" / "index"),
+        )
+        try:
+            indexed = {
+                g: set(load_generator(path).RepoAnalyzer(str(target)).relative_paths())
+                for g, path in GENERATORS.items()
+            }
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        for g, rels in indexed.items():
+            check(
+                f"{g}: GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE don't redirect the index",
+                rels == {"main.go"},
+            )
+
+
 def check_git_isolation() -> None:
     """#160: fixtures build the same whatever the host's git config and variables."""
     with tempfile.TemporaryDirectory(prefix="vld8-gen-iso-") as tmp:
@@ -1587,6 +1653,7 @@ def main() -> int:
         )
     check_git_index_regressions()
     check_detection_coverage_regressions()
+    check_generator_git_hardening()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)

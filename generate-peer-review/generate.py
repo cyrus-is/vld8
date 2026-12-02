@@ -34,6 +34,40 @@ from pathlib import Path
 
 import yaml
 
+# Every git command run against the analysed repo starts with this. A hostile
+# repo writes its own .git/config, and `git ls-files` runs the command its
+# core.fsmonitor names, in submodules too. Command-line config outranks every
+# config file and git passes it down to submodules.
+GIT_ARGV = ("git", "-c", "core.fsmonitor=false")
+
+# What `git rev-parse --local-env-vars` lists: variables from the calling
+# process that point git at a repository, index or object store other than
+# the one under -C.
+GIT_LOCAL_ENV_VARS = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
+
+
+def _git_env() -> dict[str, str]:
+    """The environment minus the variables that would aim git at another repo."""
+    return {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV_VARS}
+
 
 def _vld8_version() -> str:
     """Resolve the vld8 release version for preview markers."""
@@ -187,11 +221,12 @@ class RepoAnalyzer:
 
         def run_git(*args: str) -> bytes:
             return subprocess.run(
-                ["git", "-C", str(self.repo_path), *args],
+                [*GIT_ARGV, "-C", str(self.repo_path), *args],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=True,
                 timeout=120,
+                env=_git_env(),
             ).stdout
 
         try:
