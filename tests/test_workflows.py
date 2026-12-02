@@ -207,6 +207,15 @@ def _check_coverage_gate(test_wf: dict) -> None:
         "test.yml: pull_request keeps the default types and re-runs on label changes",
         set(pr_types) == {"opened", "synchronize", "reopened", "labeled", "unlabeled"},
     )
+    concurrency = test_wf.get("concurrency") or {}
+    check(
+        "test.yml: superseded PR runs are cancelled; push runs never share a group",
+        concurrency.get("group")
+        == "${{ github.workflow }}-"
+        "${{ github.event.pull_request.number || github.run_id }}"
+        and concurrency.get("cancel-in-progress")
+        == "${{ github.event_name == 'pull_request' }}",
+    )
     checkout = next(
         (s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")),
         {},
