@@ -34,8 +34,8 @@ _PY_HEREDOC_RE = re.compile(
     re.DOTALL,
 )
 
-# The matrix leg that measures coverage and runs the diff-coverage gate.
-_COVERAGE_LEG = "matrix.python-version == '3.14'"
+# The matrix flag on the one leg that measures coverage and runs the gate.
+_COVERAGE_LEG = "matrix.coverage"
 # Coverage source dirs are anchored here so the mcp-review suites, which run
 # from mcp-review/, resolve them too.
 _SOURCE_ANCHOR = "${VLD8_ROOT-.}/"
@@ -185,6 +185,21 @@ def _check_coverage_gate(test_wf: dict) -> None:
     by_name = {step.get("name"): step for step in steps}
     _check_bash_syntax(TEST_YML, steps)
 
+    matrix = job.get("strategy", {}).get("matrix", {})
+    coverage_legs = [
+        entry for entry in matrix.get("include", []) if entry.get("coverage") is True
+    ]
+    check(
+        "test.yml: exactly one existing matrix leg turns coverage on",
+        len(coverage_legs) == 1
+        and coverage_legs[0].get("python-version") in matrix.get("python-version", [])
+        and "coverage" not in matrix,
+    )
+    check(
+        "test.yml: job is named test (<python-version>), the required check names",
+        job.get("name") == "test (${{ matrix.python-version }})",
+    )
+
     # PyYAML reads the bare `on:` key as the boolean True.
     pull_request = (test_wf.get(True) or {}).get("pull_request") or {}
     pr_types = pull_request.get("types", [])
@@ -202,13 +217,14 @@ def _check_coverage_gate(test_wf: dict) -> None:
     )
 
     install = by_name.get("Install dependencies", {}).get("run", "")
-    binary_only = next(
-        (line for line in install.splitlines() if "--only-binary=:all:" in line), ""
-    )
+    coverage_install = by_name.get("Install coverage tools", {})
     check(
-        "test.yml: coverage and diff-cover install hash-pinned and binary-only",
-        "--require-hashes" in binary_only
-        and {"coverage", "diff-cover"} <= set(binary_only.split()),
+        "test.yml: only the coverage leg installs coverage and diff-cover, pinned",
+        coverage_install.get("if") == _COVERAGE_LEG
+        and coverage_install.get("run", "").split()
+        == "python -m pip install --require-hashes --only-binary=:all: "
+        "coverage diff-cover".split()
+        and not {"coverage", "diff-cover"} & set(install.split()),
     )
 
     check(
@@ -254,17 +270,17 @@ def _check_coverage_gate(test_wf: dict) -> None:
         and gate.get("env", {}).get("BASE_REF") == "${{ github.base_ref }}",
     )
     check(
-        "test.yml: gate runs after the report, on the coverage leg, for PRs only",
+        "test.yml: gate runs after the report, on the coverage leg, for PRs only, "
+        "unless the PR has the coverage-override label",
         report in steps
         and gate in steps
         and steps.index(report) < steps.index(gate)
-        and _COVERAGE_LEG in gate_if
-        and "github.event_name == 'pull_request'" in gate_if,
-    )
-    check(
-        "test.yml: the coverage-override label skips the gate",
-        "!contains(github.event.pull_request.labels.*.name, 'coverage-override')"
-        in gate_if,
+        and gate_if.split(" && ")
+        == [
+            _COVERAGE_LEG,
+            "github.event_name == 'pull_request'",
+            "!contains(github.event.pull_request.labels.*.name, 'coverage-override')",
+        ],
     )
 
 

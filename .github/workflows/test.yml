@@ -16,15 +16,22 @@ permissions:
 
 jobs:
   test:
+    # Named explicitly so the required checks stay test (3.14) and test (3.15)
+    # whatever other keys, such as `coverage`, the matrix gains.
+    name: test (${{ matrix.python-version }})
     runs-on: ubuntu-latest
     env:
       PIP_CONSTRAINT: ${{ github.workspace }}/requirements/ci-constraints.txt
-      # The 3.14 leg runs the suites under coverage for the diff-coverage gate;
-      # the 3.15 leg runs them plainly.
-      RUN: ${{ matrix.python-version == '3.14' && 'coverage run' || 'python' }}
+      # The coverage leg runs the suites under coverage for the diff-coverage
+      # gate; the other leg runs them plainly.
+      RUN: ${{ matrix.coverage && 'coverage run' || 'python' }}
     strategy:
       matrix:
         python-version: ["3.14", "3.15"]
+        # Exactly one leg measures coverage and runs the gate.
+        include:
+          - python-version: "3.14"
+            coverage: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -35,8 +42,12 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: |
-          python -m pip install --require-hashes --only-binary=:all: build coverage cython diff-cover hatchling ruff setuptools wheel
+          python -m pip install --require-hashes --only-binary=:all: build cython hatchling ruff setuptools wheel
           python -m pip install --require-hashes --no-build-isolation pyyaml
+      - name: Install coverage tools
+        if: matrix.coverage
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: coverage diff-cover
       - name: Lint
         run: |
           ruff check .
@@ -100,7 +111,7 @@ jobs:
           test -f "$("$work/wheel-venv/bin/scrutineer" servicemap schema 2>/dev/null)"
           "$work/wheel-venv/bin/scrutineer" mcp analyze --help > /dev/null
       - name: Coverage report
-        if: matrix.python-version == '3.14'
+        if: matrix.coverage
         run: |
           coverage combine
           coverage xml
@@ -108,7 +119,7 @@ jobs:
         # Pull requests only: a push has no base to diff against. The
         # coverage-override label skips the gate (ENGINEERING.md).
         if: >-
-          matrix.python-version == '3.14'
+          matrix.coverage
           && github.event_name == 'pull_request'
           && !contains(github.event.pull_request.labels.*.name, 'coverage-override')
         env:
