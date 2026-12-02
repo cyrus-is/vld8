@@ -15,7 +15,9 @@ repos, built to trigger those conditions, and assert properties of the output th
 must hold for every repo.
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import re
@@ -25,6 +27,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -902,6 +905,22 @@ def check_detection_coverage_regressions() -> None:
             )
 
 
+def run_main(mod, *argv: str) -> tuple[int, str]:
+    """Run a generator's main() in-process; returns (exit status, stderr)."""
+    err = io.StringIO()
+    with (
+        mock.patch.object(sys, "argv", ["generate.py", *argv]),
+        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stderr(err),
+    ):
+        try:
+            mod.main()
+            status = 0
+        except SystemExit as exc:
+            status = exc.code if isinstance(exc.code, int) else 1
+    return status, err.getvalue()
+
+
 def check_generator_git_hardening() -> None:
     """#155: the analysed repo and the caller's environment can't steer git."""
     with tempfile.TemporaryDirectory(prefix="vld8-gen-git-hard-") as tmp:
@@ -965,6 +984,220 @@ def check_generator_git_hardening() -> None:
             check(
                 f"{g}: GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE don't redirect the index",
                 rels == {"main.go"},
+            )
+
+
+def check_generator_path_hardening() -> None:
+    """#155: symlinks, sizes and encodings of what the generators read and write."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-paths-") as tmp:
+        base = Path(tmp)
+        outside = base / "outside"
+        outside.mkdir()
+        (outside / "secret.py").write_text("import jwt\n")
+        sm_outside = outside / "servicemap.json"
+        sm_outside.write_text(json.dumps(SERVICE_MAP))
+
+        # A symlink in the repo that leads out of it is neither indexed nor read;
+        # one that stays inside is kept.
+        repos = {}
+        for kind in ("git", "walk"):
+            repo_dir = make_repo(
+                base,
+                f"links-{kind}",
+                {
+                    "main.go": "package main\n",
+                    "src/real.py": "x = 1\n",
+                    "bower_components/lib/index.js": "export const y = 1;\n",
+                    "Carthage/Checkouts/Dep/Dep.swift": "import Foundation\n",
+                },
+                git=False,
+            )
+            (repo_dir / "leak.py").symlink_to(outside / "secret.py")
+            (repo_dir / "alias.py").symlink_to(Path("src") / "real.py")
+            if kind == "git":
+                _git(repo_dir, "init", "-q", "-b", "main")
+                _git(repo_dir, "add", "-A")
+                _git(repo_dir, "commit", "-qm", "links")
+            repos[kind] = repo_dir
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            for kind, repo_dir in repos.items():
+                an = mod.RepoAnalyzer(str(repo_dir))
+                rels = set(an.relative_paths())
+                check(
+                    f"{g}/{kind}: a symlink out of the repo is not indexed or read [{sorted(rels)}]",
+                    "leak.py" not in rels
+                    and {"alias.py", "main.go", "src/real.py"} <= rels
+                    and an._read_text(repo_dir / "leak.py") is None
+                    and an._read_text(repo_dir / "alias.py") == "x = 1\n",
+                )
+            walk_rels = set(mod.RepoAnalyzer(str(repos["walk"])).relative_paths())
+            check(
+                f"{g}/walk: bower_components/ and Carthage/ are skipped like node_modules/",
+                not any(
+                    r.startswith(("bower_components/", "Carthage/")) for r in walk_rels
+                ),
+            )
+        sec_text = generate(GENERATORS["security"], repos["git"], None)
+        check(
+            "security: a symlinked file outside the repo can't trigger detection",
+            not detection_line(sec_text, "JWT Authentication"),
+        )
+
+        # The text cache is bounded by entries and by bytes.
+        cache_repo = make_repo(
+            base, "cache", {f"{n}.py": "x = 1\n" for n in "abcd"}, git=False
+        )
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            mod.MAX_TEXT_CACHE_ENTRIES = 2
+            an = mod.RepoAnalyzer(str(cache_repo))
+            texts = [an._read_text(cache_repo / f"{n}.py") for n in "abcd"]
+            by_entries = len(an._text_cache) == 2 and texts == ["x = 1\n"] * 4
+            mod.MAX_TEXT_CACHE_ENTRIES = 10_000
+            mod.MAX_TEXT_CACHE_BYTES = 12
+            an = mod.RepoAnalyzer(str(cache_repo))
+            for n in "abcd":
+                an._read_text(cache_repo / f"{n}.py")
+            check(
+                f"{g}: the text cache drops old entries past its entry and byte caps",
+                by_entries and len(an._text_cache) == 2 and an._text_cache_bytes == 12,
+            )
+            fifo = base / f"{g}.fifo"
+            os.mkfifo(fifo)
+            try:
+                mod._read_capped(fifo, 10)
+                refused = False
+            except ValueError:
+                refused = True
+            check(f"{g}: a FIFO is refused without blocking the open", refused)
+
+        # The service map: no symlink at the file, none on the way out of the
+        # repo, and a size cap. An absolute path outside is the user's choice.
+        sm_out = make_repo(base, "sm-out", {"main.go": "package main\n"}, git=False)
+        (sm_out / "servicemap.json").symlink_to(sm_outside)
+        sm_in = make_repo(
+            base,
+            "sm-in",
+            {"main.go": "package main\n", "map.json": json.dumps(SERVICE_MAP)},
+            git=False,
+        )
+        (sm_in / "servicemap.json").symlink_to("map.json")
+        sm_dir = make_repo(base, "sm-dir", {"main.go": "package main\n"}, git=False)
+        (sm_dir / "maps").symlink_to(outside)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            out_status, out_err = run_main(mod, str(sm_out), "-n")
+            in_status, in_err = run_main(mod, str(sm_in), "-n")
+            dir_status, dir_err = run_main(
+                mod, str(sm_dir), "-s", "maps/servicemap.json", "-n"
+            )
+            abs_status, _ = run_main(mod, str(sm_dir), "-s", str(sm_outside), "-n")
+            check(
+                f"{g}: a symlinked service map is refused, an explicit outside one isn't",
+                out_status == 1
+                and "leads outside the repository" in out_err
+                and in_status == 1
+                and "is a symlink" in in_err
+                and dir_status == 1
+                and "leads outside the repository" in dir_err
+                and abs_status == 0,
+            )
+            mod.MAX_SERVICEMAP_BYTES = 8
+            try:
+                mod.ServiceMapLoader(str(sm_outside))
+                sm_capped = False
+            except ValueError:
+                sm_capped = True
+            mod.MAX_GUIDANCE_BYTES = 8
+            g_status, g_err = run_main(mod, str(sm_dir), "--no-service-map", "-n")
+            check(
+                f"{g}: service map and guidance reads are size-capped",
+                sm_capped
+                and g_status == 1
+                and "cannot load guidance" in g_err
+                and "larger than 8 bytes" in g_err,
+            )
+
+        # The output: a relative path stays in the repo once symlinks are
+        # resolved, through `..` or a symlinked prefix too, and the file itself
+        # is never written through a symlink.
+        out_repo = make_repo(
+            base,
+            "out-link",
+            {"main.go": "package main\n", "target.md": "keep\n"},
+            git=False,
+        )
+        (out_repo / ".claude").symlink_to(outside)
+        (out_repo / "out.md").symlink_to("target.md")
+        (base / "alias").symlink_to(out_repo)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            default_status, default_err = run_main(
+                mod, str(out_repo), "--no-service-map", "-f"
+            )
+            up_status, _ = run_main(
+                mod, str(out_repo), "--no-service-map", "-f", "-o", "../escape.md"
+            )
+            alias_status, _ = run_main(
+                mod,
+                str(out_repo),
+                "--no-service-map",
+                "-f",
+                "-o",
+                str(base / "alias" / ".claude" / "x.md"),
+            )
+            link_status, link_err = run_main(
+                mod, str(out_repo), "--no-service-map", "-f", "-o", "out.md"
+            )
+            abs_out = outside / f"{g}-explicit.md"
+            abs_status, _ = run_main(
+                mod, str(out_repo), "--no-service-map", "-f", "-o", str(abs_out)
+            )
+            check(
+                f"{g}: --output can't leave the repo through a symlink or '..', or write through a symlink",
+                default_status == 1
+                and "leads outside the repository" in default_err
+                and not (outside / "commands").exists()
+                and up_status == 1
+                and not (base / "escape.md").exists()
+                and alias_status == 1
+                and not (outside / "x.md").exists()
+                and link_status == 1
+                and "is a symlink" in link_err
+                and (out_repo / "target.md").read_text() == "keep\n"
+                and abs_status == 0
+                and "review" in abs_out.read_text(encoding="utf-8"),
+            )
+
+        # Every text read and write names its encoding: -X warn_default_encoding
+        # turns one that doesn't into an error.
+        enc_repo = make_repo(
+            base,
+            "enc",
+            {"app.py": "print('héllo')\n", "servicemap.json": json.dumps(SERVICE_MAP)},
+        )
+        for g, path in GENERATORS.items():
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-X",
+                    "warn_default_encoding",
+                    "-W",
+                    "error::EncodingWarning",
+                    str(path),
+                    str(enc_repo),
+                    "-o",
+                    "out.md",
+                    "-f",
+                ],
+                capture_output=True,
+                text=True,
+                env=isolated_env(),
+            )
+            check(
+                f"{g}: guidance, service map, source and output use explicit UTF-8 [{proc.stderr.strip()[-200:]}]",
+                proc.returncode == 0 and (enc_repo / "out.md").stat().st_size > 0,
             )
 
 
@@ -1654,6 +1887,7 @@ def main() -> int:
     check_git_index_regressions()
     check_detection_coverage_regressions()
     check_generator_git_hardening()
+    check_generator_path_hardening()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)

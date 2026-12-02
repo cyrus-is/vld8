@@ -26,13 +26,24 @@ import itertools
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import textwrap
 import tomllib
 from pathlib import Path
+from typing import NoReturn
 
 import yaml
+
+# The repo under analysis may be hostile, so what is read from it is bounded.
+# The caps match vld8's own (vld8/checks.py), except the per-file text cap,
+# which keeps the generators' earlier 2 MB.
+MAX_TEXT_BYTES = 2_000_000
+MAX_TEXT_CACHE_BYTES = 64 * 1024 * 1024
+MAX_TEXT_CACHE_ENTRIES = 10_000
+MAX_SERVICEMAP_BYTES = 10 * 1024 * 1024
+MAX_GUIDANCE_BYTES = 10 * 1024 * 1024
 
 # Every git command run against the analysed repo starts with this. A hostile
 # repo writes its own .git/config, and `git ls-files` runs the command its
@@ -67,6 +78,84 @@ GIT_LOCAL_ENV_VARS = frozenset(
 def _git_env() -> dict[str, str]:
     """The environment minus the variables that would aim git at another repo."""
     return {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV_VARS}
+
+
+def _read_capped(path: Path, max_bytes: int, *, follow_symlinks: bool = True) -> bytes:
+    """A regular file's bytes, refusing one larger than max_bytes.
+
+    The type check runs on the open descriptor, so it covers the file actually
+    read, and the read stops at max_bytes + 1. O_NONBLOCK keeps a FIFO from
+    hanging the open. Raises OSError or ValueError.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if not follow_symlinks:
+        if path.is_symlink():
+            raise ValueError(f"{path} is a symlink")
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    with open(os.open(path, flags), "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError(f"{path} is not a regular file")
+        data = f.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"{path} is larger than {max_bytes} bytes")
+    return data
+
+
+def _write_text(path: Path, text: str) -> None:
+    """Write text as UTF-8, refusing to write through a symlink at path."""
+    if path.is_symlink():
+        raise ValueError(f"{path} is a symlink")
+    flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_TRUNC
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
+    with open(os.open(path, flags, 0o666), "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def _reaches_repo(path: Path, repo: Path) -> bool:
+    """True when path, or a directory on the way to it, resolves into the repo.
+
+    This catches a path that names the repo through a symlinked parent
+    directory, which comparing it with the resolved repo path would miss.
+    """
+    absolute = Path(os.path.abspath(path))
+    for p in (absolute, *absolute.parents):
+        try:
+            if p.resolve().is_relative_to(repo):
+                return True
+        except OSError, RuntimeError:
+            continue
+    return False
+
+
+def _checked_path(raw: str, repo: Path, flag: str) -> Path:
+    """The path a path option names, refusing one a symlink in the repo redirects.
+
+    A relative path is relative to the repo root and must stay in the repo once
+    every symlink is resolved. An absolute path elsewhere is the user's choice,
+    but one that lands in the repo is held to the same rule, so a symlink
+    planted in the repo can't send a read or a write outside it.
+    """
+    path = Path(raw)
+    if path.is_absolute() and not _reaches_repo(path, repo):
+        return path
+    candidate = repo / path
+    try:
+        real = candidate.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"cannot resolve {flag} {raw}: {exc}") from exc
+    if not real.is_relative_to(repo):
+        raise ValueError(f"{flag} {raw} leads outside the repository {repo}")
+    return candidate
+
+
+def _exit_error(message: str) -> NoReturn:
+    print(f"Error: {message}", file=sys.stderr)
+    sys.exit(1)
 
 
 def _vld8_version() -> str:
@@ -200,7 +289,9 @@ class RepoAnalyzer:
         if not self.repo_path.is_dir():
             raise ValueError(f"Not a directory: {self.repo_path}")
         self._file_index: list[Path] | None = None
-        self._text_cache: dict[str, str | None] = {}
+        # path -> (text or None, bytes read); oldest entries go first when full.
+        self._text_cache: dict[str, tuple[str | None, int]] = {}
+        self._text_cache_bytes = 0
 
     # Third-party trees that are sometimes committed. Skipped even in the git
     # index; everything else that git tracks is the repo's own code.
@@ -272,17 +363,35 @@ class RepoAnalyzer:
                 continue
             kept.add(rel)
 
-        return [f for rel in sorted(kept) if (f := self.repo_path / rel).is_file()]
+        return [
+            f
+            for rel in sorted(kept)
+            if self._repo_file(f := self.repo_path / rel) and f.is_file()
+        ]
 
     def _walk_index(self) -> list[Path]:
         # Outside git, fall back to a walk with a name denylist. Sorted so the
         # order is deterministic across filesystems.
+        skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
         files = []
         for root, dirs, names in os.walk(self.repo_path):
-            dirs[:] = sorted(d for d in dirs if d not in self.SKIP_DIRS)
-            for f in sorted(names):
-                files.append(Path(root) / f)
+            dirs[:] = sorted(d for d in dirs if d not in skip)
+            for name in sorted(names):
+                if self._repo_file(f := Path(root) / name):
+                    files.append(f)
         return files
+
+    def _repo_file(self, f: Path) -> Path | None:
+        """f with every symlink resolved, or None when that leads out of the repo.
+
+        A symlink in the analysed repo may point anywhere. Following one out
+        would read, and name in the skill, a file that isn't the repo's.
+        """
+        try:
+            real = f.resolve()
+        except OSError, RuntimeError:
+            return None
+        return real if real.is_relative_to(self.repo_path) else None
 
     def relative_paths(self) -> list[str]:
         return [str(f.relative_to(self.repo_path)) for f in self.file_index]
@@ -344,18 +453,33 @@ class RepoAnalyzer:
         ".kts",
     }
 
-    def _read_text(self, f: Path, max_bytes: int = 2_000_000) -> str | None:
-        """A file's text, read at most once per run; None if unreadable or oversized."""
+    def _read_text(self, f: Path, max_bytes: int = MAX_TEXT_BYTES) -> str | None:
+        """A file's text, cached; None if unreadable, oversized or outside the repo.
+
+        Only a regular file is read, and only when it is inside the repo with
+        every symlink resolved. The cache holds at most MAX_TEXT_CACHE_ENTRIES
+        files and MAX_TEXT_CACHE_BYTES bytes, dropping the oldest first.
+        """
         key = str(f)
-        if key not in self._text_cache:
+        if key in self._text_cache:
+            return self._text_cache[key][0]
+        text, size = None, 0
+        if real := self._repo_file(f):
             try:
-                too_big = f.stat().st_size > max_bytes
-                self._text_cache[key] = (
-                    None if too_big else f.read_text(errors="ignore")
-                )
-            except OSError, UnicodeDecodeError:
-                self._text_cache[key] = None
-        return self._text_cache[key]
+                raw = _read_capped(real, max_bytes, follow_symlinks=False)
+            except OSError, ValueError:
+                pass
+            else:
+                text, size = raw.decode("utf-8", errors="ignore"), len(raw)
+        while self._text_cache and (
+            len(self._text_cache) >= MAX_TEXT_CACHE_ENTRIES
+            or self._text_cache_bytes + size > MAX_TEXT_CACHE_BYTES
+        ):
+            oldest = next(iter(self._text_cache))
+            self._text_cache_bytes -= self._text_cache.pop(oldest)[1]
+        self._text_cache[key] = (text, size)
+        self._text_cache_bytes += size
+        return text
 
     def file_contains_any(
         self,
@@ -569,8 +693,10 @@ class ServiceMapLoader:
     """Reads servicemap.json for richer context."""
 
     def __init__(self, path: str):
-        with open(path) as f:
-            self.data = json.load(f)
+        # The map usually sits in the analysed repo, so a symlink is refused
+        # rather than followed, and its size is capped.
+        raw = _read_capped(Path(path), MAX_SERVICEMAP_BYTES, follow_symlinks=False)
+        self.data = json.loads(raw.decode("utf-8"))
         self.components = {c["id"]: c for c in self.data.get("components", [])}
 
     def get_reviewable_components(self) -> list[dict]:
@@ -1473,8 +1599,8 @@ class SkillGenerator:
 
 
 def load_guidance(guidance_path: Path) -> dict:
-    with open(guidance_path) as f:
-        return yaml.safe_load(f)
+    raw = _read_capped(guidance_path, MAX_GUIDANCE_BYTES)
+    return yaml.safe_load(raw.decode("utf-8"))
 
 
 def get_all_platform_keys(guidance: dict) -> list[str]:
@@ -1583,7 +1709,8 @@ def main():
         "--output",
         "-o",
         default=".claude/commands/vld8-security.md",
-        help="Output path relative to repo root (default: .claude/commands/vld8-security.md)",
+        help="Output path. A relative one is taken from the repo root and must "
+        "stay inside the repo once symlinks are resolved (default: .claude/commands/vld8-security.md)",
     )
     sm_group = parser.add_mutually_exclusive_group()
     sm_group.add_argument(
@@ -1639,7 +1766,10 @@ def main():
         sys.exit(1)
 
     print(f"Loading guidance from: {guidance_path}")
-    guidance = load_guidance(guidance_path)
+    try:
+        guidance = load_guidance(guidance_path)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        _exit_error(f"cannot load guidance {guidance_path}: {exc}")
     previews = frozenset(args.preview)
     if previews:
         print(f"Preview output on: {', '.join(sorted(previews))}")
@@ -1652,20 +1782,25 @@ def main():
     # Resolve service map: explicit --service-map, else auto-discover at repo root,
     # unless --no-service-map opts out. Silent degradation (running without a map
     # the user forgot to point at) is the worst failure mode here.
+    repo_path = Path(args.repo_path).resolve()
     if not args.service_map and not args.no_service_map:
-        candidate = Path(args.repo_path).resolve() / "servicemap.json"
+        candidate = repo_path / "servicemap.json"
         if candidate.exists():
             args.service_map = str(candidate)
             print(f"Auto-detected service map at: {candidate}")
 
     service_map = None
     if args.service_map:
-        sm_path = Path(args.service_map)
-        if not sm_path.is_absolute():
-            sm_path = Path(args.repo_path).resolve() / sm_path
+        try:
+            sm_path = _checked_path(args.service_map, repo_path, "--service-map")
+        except ValueError as exc:
+            _exit_error(str(exc))
         if sm_path.exists():
             print(f"Loading service map from: {sm_path}")
-            service_map = ServiceMapLoader(str(sm_path))
+            try:
+                service_map = ServiceMapLoader(str(sm_path))
+            except (OSError, ValueError) as exc:
+                _exit_error(f"cannot load service map {sm_path}: {exc}")
             reviewable = service_map.get_reviewable_components()
             unauth = service_map.get_unauthenticated_endpoints()
             shared = service_map.get_shared_datastores()
@@ -1676,7 +1811,6 @@ def main():
             print(f"Warning: service map not found at {sm_path}, proceeding without it")
 
     # Analyze repo
-    repo_path = Path(args.repo_path).resolve()
     print(f"Analyzing repository: {repo_path}")
     analyzer = RepoAnalyzer(str(repo_path))
     print(f"Indexed {len(analyzer.file_index)} files")
@@ -1710,7 +1844,10 @@ def main():
         return
 
     # Write
-    output_path = repo_path / args.output
+    try:
+        output_path = _checked_path(args.output, repo_path, "--output")
+    except ValueError as exc:
+        _exit_error(str(exc))
     if output_path.exists() and not args.force:
         # Detect non-interactive callers (CI, agents, pipes). input() would raise
         # EOFError with a stack trace; surface a clear error instead.
@@ -1729,8 +1866,11 @@ def main():
             print("Aborted.")
             sys.exit(0)
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(skill_content)
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_text(output_path, skill_content)
+    except (OSError, ValueError) as exc:
+        _exit_error(f"cannot write {output_path}: {exc}")
 
     checklist_count = sum(len(d.get("checklist", [])) for d in detected.values())
     print(f"\n✓ Generated security review skill at: {output_path}")
