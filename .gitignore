@@ -9,6 +9,10 @@ build/
 .env
 test/
 
-# Credentials live in ~/.claude/pats/ — defensive belt-and-suspenders
-# in case a *.pat ever ends up inside this repo
+# Coverage data and reports (coverage.xml embeds the absolute checkout path)
+.coverage
+.coverage.*
+coverage.xml
+
+# Never commit credential files (defensive)
 *.pat
