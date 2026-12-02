@@ -1879,9 +1879,10 @@ verification:
         - cmd: "swift build"
           when: "a Package.swift is at the repo root"
           cost: "5-20s incremental"
-        - cmd: "xcodebuild -scheme <scheme> -destination 'platform=macOS' build"
+        - cmd: "xcodebuild -scheme <scheme> -destination '<supported destination>' build"
           when: "the diff touches Package.swift, an .xcconfig, a plist, or an .entitlements — the files `swift build` cannot validate"
           cost: "30s-3min"
+          note: "Pick `<supported destination>` from `xcodebuild -scheme <scheme> -showdestinations` (for example `platform=macOS`, or an available iOS Simulator destination for an iOS-only scheme). If `xcodebuild` fails with a destination or missing-SDK/runtime error rather than a build error in the diff, treat the stage as not run (cannot verify), not a red build — earn no exclusions, continue the review, and say why in the report."
       per_repo:
         - cmd: "<the repo's own gate script, run verbatim>"
           when: "one exists — it is this repo's definition of green, and it encodes rules no checklist can"

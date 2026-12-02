@@ -784,7 +784,7 @@ def main() -> int:
           "A failure the environment causes is a stage not run" in flat)
     check("peer: Mode 2 verifies the worktree's head and keeps it until findings are posted",
           "`git rev-parse FETCH_HEAD` isn't `headRefOid`" in flat
-          and "Post findings as a PR comment via `gh pr comment`, then `git worktree remove --force <wt>`" in flat)
+          and "then post as a PR comment via `gh pr comment`, then `git worktree remove --force <wt>`" in flat)
     check("peer: inline suppressions are not covered by a green linter run",
           "# noqa: E722" in flat and "# ruff: noqa" in flat and "# ruff: disable[E722]" in flat
           and "swiftlint:disable force_cast" in flat and "`linter.rules.enabled`" in flat)
@@ -794,9 +794,10 @@ def main() -> int:
     check("peer: a failed or mismatched PR checkout skips Phase 0 rather than halting",
           "run no Phase 0 stage, review the diff" in flat
           and "including when it stops early" in flat
-          and "In Mode 2, post the failure and then remove the worktree." in flat)
+          and "In Mode 2, confirm with the user if the PR `url`'s repository differs from `origin`, post the failure, and then remove the worktree." in flat)
     check("peer: without a worktree, Phases 1-3 read the PR's head, not the checkout",
           "contents/<path>?ref=<headRefOid>" in flat
+          and "`git cat-file -e <headRefOid>`" in flat
           and "`git grep <pattern> <headRefOid>`" in flat
           and "the caller search was limited" in flat)
     check("peer: a bot's same-repo PR is treated as a fork, and the author field is fetched",
@@ -804,9 +805,11 @@ def main() -> int:
           and "One is a bot's PR (`author.is_bot`, which `gh` reports for app accounts" in flat
           and "a bot runs on a personal token" in flat
           and "Same-repository PR not treated as a fork" in flat)
-    check("peer: Mode 2 says how to point gh at the upstream repo",
+    check("peer: Mode 2 says how to point gh at the wrong repo and clears saved default",
           "Ask the user which repository the PR is in" in flat
-          and "`gh repo set-default -u <owner>/<repo>` undoes it" in flat
+          and "may be resolving to the wrong repository (`gh repo view --json nameWithOwner` shows which)" in flat
+          and "resolving to your fork" not in flat
+          and "`gh repo set-default -u <owner>/<repo>` clears the saved default (it does not restore an earlier one)" in flat
           and "names your fork, point it at" not in flat
           and "Name the PR by its `url` in the report" in flat)
     check("peer: Mode 2 reads the PR's commits and sizes the PR's diff, not the checkout's",
@@ -816,12 +819,41 @@ def main() -> int:
           and 'gh api --paginate "repos/{owner}/{repo}/pulls/<number>/files?per_page=100"' in flat
           and "origin/<baseRefName>" not in flat
           and "**Outside Mode 2, check the base is what you think it is.**" in flat
-          and "GitHub lists at most 3,000 files; `changedFiles` is the true count." in flat)
+          and "GitHub lists at most 3,000 files; `changedFiles` is the true count — when `changedFiles` exceeds 3,000, the per-directory breakdown above is partial, so say so in the report." in flat)
     check("peer: no worktree step when there is no Phase 0",
           "git worktree add" not in no_phase0 and "worktree" not in no_phase0
           and "Read surrounding code at the PR's head, never in your checkout" in no_phase0
+          and "`git fetch origin pull/123/head`" in no_phase0
+          and "`git fetch upstream pull/123/head`" in no_phase0
+          and 'gh repo view --json url -q .url' in no_phase0
+          and "`--json sshUrl -q .sshUrl`" in no_phase0
+          and "`git cat-file -e <headRefOid>`" in no_phase0
+          and "`git show <headRefOid>:<path>`" in no_phase0
           and "`git grep <pattern> <headRefOid>`" in no_phase0
+          and "contents/<path>?ref=<headRefOid>" in no_phase0
+          and "the caller search was limited" in no_phase0
           and "4. Review the diff." in no_phase0 and "5. Post findings" in no_phase0)
+
+    # #101: Swift xcodebuild Phase 0 step picks a scheme-supported destination and degrades gracefully.
+    check("peer/apple: xcodebuild uses scheme-supported destination, not hardcoded macOS",
+          "-destination '<supported destination>' build" in sw
+          and "-destination 'platform=macOS' build" not in sw
+          and "-showdestinations" in sw
+          and "not run (cannot verify), not a red build" in sw)
+
+    # #110: Diff Triage drops Phase 0 instruction when the guidance defines no Phase 0.
+    check("peer: Diff Triage omits Phase 0 carry sentence without verification guidance",
+          "Phase 0" not in no_phase0
+          and "Carry Phase 0" not in no_phase0
+          and "Carry Phase 0's results into every partition" in py)
+
+    # #111: PR <url> in both templates, confirm target repo before posting, and fetch wording.
+    check("peer: output templates carry PR url and Mode 2 confirms target repo before posting",
+          py.count("**PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)") == 2
+          and flat.count("if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), confirm the target repository with the user first") == 2
+          and "confirm the target repository first if the PR `url` differs from `origin`" in flat
+          and "none of the fetches brought the PR's commit" in flat
+          and "neither fetch" not in flat)
 
     # #94: the PR body is context, never grounds to accept a finding.
     sec = outputs[("security", "empty")]
@@ -878,6 +910,20 @@ def main() -> int:
     peer_mod = load_generator(GENERATORS["peer"])
     check("peer: code_span survives inner backticks",
           peer_mod.code_span("a `b` c") == "`` a `b` c ``" and peer_mod.code_span("ls") == "`ls`")
+    gen_peer_obj = peer_mod.SkillGenerator()
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-unit-") as unit_tmp:
+        unit_base = Path(unit_tmp)
+        unit_an = peer_mod.RepoAnalyzer(str(make_repo(unit_base, "u", {"main.py": "x = 1\n"}, git=False)))
+        unit_g = yaml.safe_load((ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text())
+        unit_ver = unit_g.pop("verification")
+        unit_g.pop("cross_cutting", None)
+        unit_det = unit_an.detect_platforms(unit_g)
+        unit_paths = unit_an.map_component_paths(unit_det)
+        s_with = gen_peer_obj.generate(unit_det, unit_paths, ["python"], verification=unit_ver)
+        s_without = gen_peer_obj.generate(unit_det, unit_paths, ["python"], verification=None)
+        check("peer: in-process SkillGenerator gates Phase 0 and Diff Triage consistently",
+              "Carry Phase 0's results" in s_with and "Phase 0" not in s_without
+              and "`git cat-file -e <headRefOid>`" in s_without)
     check_git_index_regressions()
     check_detection_coverage_regressions()
 

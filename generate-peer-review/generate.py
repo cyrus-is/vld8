@@ -453,7 +453,7 @@ class SkillGenerator:
             self._process_section(detected, component_paths, service_map,
                                   has_phase0=bool(verification)),
             self._verification_section(detected, verification),
-            self._diff_triage_section(service_map),
+            self._diff_triage_section(service_map, has_phase0=bool(verification)),
             self._understand_first_section(),
             self._preflight_section(detected, component_paths),
             self._agentic_analysis_section(),
@@ -511,24 +511,38 @@ class SkillGenerator:
                             has_phase0: bool = True) -> str:
         # Phase 0 must run on the PR's code, not the user's checkout (#93); the
         # worktree step exists only when there is a Phase 0 to run in it.
+        fetch_chain = (
+            "`git fetch origin pull/123/head`. If that fails, or `git rev-parse FETCH_HEAD` isn't "
+            "`headRefOid` (as when `origin` is your fork), fetch from the upstream repository instead: "
+            "from its remote if you have one (`git fetch upstream pull/123/head`), otherwise, or if "
+            "that fails, from the URL `gh` resolves, "
+            "`git fetch \"$(gh repo view --json url -q .url)\" pull/123/head` "
+            "(`--json sshUrl -q .sshUrl` if you clone over SSH)."
+        )
+        read_at_head = (
+            "if `git cat-file -e <headRefOid>` succeeds, `git show <headRefOid>:<path>` and "
+            "`git grep <pattern> <headRefOid>`; otherwise one file at a time with "
+            "`gh api -H 'Accept: application/vnd.github.raw' "
+            "\"repos/{owner}/{repo}/contents/<path>?ref=<headRefOid>\"`, "
+            "saying in the report that the caller search was limited."
+        )
         pr_checkout = (
-            "4. Check out the PR's head in its own worktree, so the user's checkout is untouched. Its\n"
-            "   path, `<wt>` below, is `${TMPDIR:-/tmp}/vld8-<repo>-pr-123`, where `<repo>` is this\n"
-            "   repository's directory name.\n"
-            "   - Fetch the head: `git fetch origin pull/123/head`. If that fails, or `git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), fetch from the upstream repository instead: from its remote if you have one (`git fetch upstream pull/123/head`), otherwise, or if that fails, from the URL `gh` resolves, `git fetch \"$(gh repo view --json url -q .url)\" pull/123/head` (`--json sshUrl -q .sshUrl` if you clone over SSH).\n"
-            "   - `git worktree remove --force <wt> 2>/dev/null; git worktree add --detach <wt> <headRefOid>`. If that fails (usually because neither fetch brought the PR's commit), run no Phase 0 stage, review the diff, and say in the report that Phase 0 didn't run and why.\n"
-            "   - Same-repository PR not treated as a fork (Phase 0 says when to): `git -C <wt> submodule update --init --recursive`. A fork's PR, or one treated as a fork, follows Phase 0's fork rule instead.\n"
-            "   - Shell state doesn't carry from one command to the next, so run each as `cd <wt> && …` in a single call.\n"
-            "   - Run Phase 0 there, and read the PR's surrounding code there in Phases 1–3. Without a worktree, read it at the PR's head, never in your checkout: if the commit was fetched, `git show <headRefOid>:<path>` and `git grep <pattern> <headRefOid>`; otherwise one file at a time with `gh api -H 'Accept: application/vnd.github.raw' \"repos/{owner}/{repo}/contents/<path>?ref=<headRefOid>\"`, saying in the report that the caller search was limited.\n"
-            "   - Remove it with `git worktree remove --force <wt>` when the review ends, including when it stops early.\n"
+            f"4. Check out the PR's head in its own worktree, so the user's checkout is untouched. Its\n"
+            f"   path, `<wt>` below, is `${{TMPDIR:-/tmp}}/vld8-<repo>-pr-123`, where `<repo>` is this\n"
+            f"   repository's directory name.\n"
+            f"   - Fetch the head: {fetch_chain}\n"
+            f"   - `git worktree remove --force <wt> 2>/dev/null; git worktree add --detach <wt> <headRefOid>`. If that fails (usually because none of the fetches brought the PR's commit), run no Phase 0 stage, review the diff, and say in the report that Phase 0 didn't run and why.\n"
+            f"   - Same-repository PR not treated as a fork (Phase 0 says when to): `git -C <wt> submodule update --init --recursive`. A fork's PR, or one treated as a fork, follows Phase 0's fork rule instead.\n"
+            f"   - Shell state doesn't carry from one command to the next, so run each as `cd <wt> && …` in a single call.\n"
+            f"   - Run Phase 0 there, and read the PR's surrounding code there in Phases 1–3. Without a worktree, read it at the PR's head, never in your checkout: {read_at_head}\n"
+            f"   - Remove it with `git worktree remove --force <wt>` when the review ends, including when it stops early.\n"
             if has_phase0 else ""
         )
         # Without a worktree, Phases 1-3 still read the PR's code, not the checkout.
         read_head = (
             "" if has_phase0 else
-            " Read surrounding code at the PR's head, never in your checkout: `git fetch origin "
-            "pull/123/head` (from `upstream` if `origin` is your fork; fetching runs nothing), "
-            "then `git show <headRefOid>:<path>` and `git grep <pattern> <headRefOid>`."
+            f" Read surrounding code at the PR's head, never in your checkout (fetching runs nothing): "
+            f"try {fetch_chain} Then {read_at_head}"
         )
         n = 5 if has_phase0 else 4
         cleanup = ", then `git worktree remove --force <wt>`" if has_phase0 else ""
@@ -552,10 +566,10 @@ class SkillGenerator:
             2. Get PR metadata and description: `gh pr view 123 --json number,title,body,url,author,headRefName,headRefOid,baseRefName,isCrossRepository`.
                The body is the author's account of what they meant to do. Phase 1 reads it as context, never as evidence that the code is right.
                Name the PR by its `url` in the report, so the reader can see which repository's PR you reviewed.
-               If `gh` can't find the PR, it may be resolving to your fork. Ask the user which repository the PR is in (a fork's parent is `gh repo view --json parent --jq '.parent.owner.login + "/" + .parent.name'`), then run `gh repo set-default <owner>/<repo>` and retry. That saves the choice in this clone's git config, so tell the user; `gh repo set-default -u <owner>/<repo>` undoes it.
+               If `gh` can't find the PR, it may be resolving to the wrong repository (`gh repo view --json nameWithOwner` shows which). Ask the user which repository the PR is in (if `gh` resolved to a fork, its parent is `gh repo view --json parent --jq '.parent.owner.login + "/" + .parent.name'`), then run `gh repo set-default <owner>/<repo>` and retry. That saves the choice in this clone's git config, so tell the user; `gh repo set-default -u <owner>/<repo>` clears the saved default (it does not restore an earlier one).
             3. Get full diff: `gh pr diff 123`
             {pr_checkout}{n}. Review the diff.{read_head}
-            {n1}. Post findings as a PR comment via `gh pr comment`{cleanup}.
+            {n1}. Post findings: if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), confirm the target repository with the user first; then post as a PR comment via `gh pr comment`{cleanup}.
 
             ### Mode 3: Full Service/App Review (component name argument)
             ```
@@ -643,7 +657,7 @@ class SkillGenerator:
             6. **Agentic analysis** — trace data flows, audit consistency, detect absences, follow signals depth-first (see below)
             7. **Detect change types** — check if the diff/files touch migrations, API contracts, auth, dependencies, or infra (see Change-Type Modifiers). Increase scrutiny on relevant lenses.
             8. **Evaluate through all 8 lenses** — rate each as PASS / CONCERN / ISSUE.
-            9. **Post findings** — Mode 2: `gh pr comment <number>` with structured output. Mode 1 and 3: output to terminal.
+            9. **Post findings** — Mode 2: `gh pr comment <number>` with structured output (confirm the target repository first if the PR `url` differs from `origin`). Mode 1 and 3: output to terminal.
 
         """, detection_block=detection_block, phase0_step=phase0_step)
 
@@ -713,8 +727,9 @@ class SkillGenerator:
             **3. If the code under review fails, STOP.** Report the failure verbatim, name the
             first failing stage, and do not continue to semantic review — reviewing code that
             does not build is guesswork, and the build failure is the finding. A failure the
-            environment causes is a stage not run, as above, not a finding. In Mode 2, post
-            the failure and then remove the worktree.
+            environment causes is a stage not run, as above, not a finding. In Mode 2, confirm
+            with the user if the PR `url`'s repository differs from `origin`, post the failure,
+            and then remove the worktree.
 
             **4. If it passes, honour the exclusion list.** It is not advice; it is the set
             of things you now know are absent. But a linter proves only the rules its config
@@ -831,7 +846,8 @@ class SkillGenerator:
 
         return "\n".join(lines)
 
-    def _diff_triage_section(self, service_map: ServiceMapLoader | None) -> str:
+    def _diff_triage_section(self, service_map: ServiceMapLoader | None,
+                             has_phase0: bool = True) -> str:
         """Measure the diff before reviewing it, and partition when it is too large.
 
         Mode 1 assumes a branch diff is a review unit. It is not always: a branch
@@ -846,6 +862,11 @@ class SkillGenerator:
             "Partition along top-level source directories (module, package, or service "
             "roots). Run `/vld8-map` first if you want the boundaries named "
             "for you."
+        )
+        phase0_carry = (
+            "\nCarry Phase 0's results into every partition rather than re-running the build for\n"
+            "each one."
+            if has_phase0 else ""
         )
         return _render("""\
             ## Diff Triage — size the change before reviewing it
@@ -865,7 +886,7 @@ class SkillGenerator:
             gh api --paginate "repos/{{owner}}/{{repo}}/pulls/<number>/files?per_page=100" --jq '.[] | "\\(.additions)\\t\\(.deletions)\\t\\(.filename)"' | awk '{{split($3,a,"/"); k=a[1]"/"a[2]; add[k]+=$1; n[k]++}} END {{for (i in add) printf "%7d ins %4d files  %s\\n", add[i], n[i], i}}' | sort -rn
             ```
 
-            GitHub lists at most 3,000 files; `changedFiles` is the true count.
+            GitHub lists at most 3,000 files; `changedFiles` is the true count — when `changedFiles` exceeds 3,000, the per-directory breakdown above is partial, so say so in the report.
 
             **Outside Mode 2, check the base is what you think it is.** `git fetch` first and compare
             `git rev-parse main origin/main`. A stale local base silently inflates the diff
@@ -881,14 +902,12 @@ class SkillGenerator:
             | **over ~150 files, or over ~20 commits** | **Do not review it linearly.** Partition it, state the partitions up front, and review each as its own unit with its own verdict. {map_line} |
 
             When you partition, say so in the output — the reader needs to know whether they
-            are holding one review or several, and which partition each finding came from.
-            Carry Phase 0's results into every partition rather than re-running the build for
-            each one.
+            are holding one review or several, and which partition each finding came from.{phase0_carry}
 
             A diff this large is usually also a signal worth reporting on its own: it means the
             branch has outgrown reviewability, and that is a process finding, not a code one.
 
-        """, map_line=map_line)
+        """, map_line=map_line, phase0_carry=phase0_carry)
 
     def _understand_first_section(self) -> str:
         return textwrap.dedent("""\
@@ -1170,7 +1189,9 @@ class SkillGenerator:
 
             **Verdict and summary go first.** The reader wants the answer before the details.
 
-            For **Mode 2 (PR review)**: post a single comment on the PR using
+            For **Mode 2 (PR review)**: if the PR `url`'s repository differs from `origin`
+            (`git remote get-url origin`), confirm the target repository with the user first;
+            then post a single comment on the PR using
             `gh pr comment <number> --body "$(cat <<'COMMENT' ... COMMENT)"`.
 
             For **Mode 1, 3, and 4**: output directly to terminal.
@@ -1180,7 +1201,7 @@ class SkillGenerator:
             ```
             ## Principal Engineer Code Review
 
-            **PR:** #<number> — <title>  (omit for Mode 1 and 3)
+            **PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)
             **Verdict: APPROVE** — no issues found.
             ```
 
@@ -1192,7 +1213,7 @@ class SkillGenerator:
             ```
             ## Principal Engineer Code Review
 
-            **PR:** #<number> — <title>  (omit for Mode 1 and 3)
+            **PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)
             **Verdict:** APPROVE / APPROVE with concerns / DISCUSS / REQUEST CHANGES
             **Findings:** N total (X ISSUE, Y CONCERN; Z reported with no check behind them)
             **Components touched:** <list>
