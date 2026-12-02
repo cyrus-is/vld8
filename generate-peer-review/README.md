@@ -157,6 +157,11 @@ Generate a service map first: see `../generate-servicemap/`.
 --preview MILESTONE Include output behind a milestone's preview flag (e.g. 2.1); repeatable
 ```
 
+Two limits apply to large repos. The file index holds at most 300,000 files, not counting
+skipped directories such as `node_modules/`; a repo with more stops with an error and exit 1.
+For a platform detected by file content, naming the directories that hold it reads at most
+5,000 files, so in a larger repo some of those directories can go unnamed.
+
 Guidance entries can be gated on a milestone: `preview: "2.1"` keeps an entry only under
 `--preview 2.1`, and `replaced_in: "2.1"` keeps it only without that flag.
 

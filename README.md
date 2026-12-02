@@ -219,7 +219,7 @@ cp generate-servicemap/SKILL.md /path/to/your-repo/.claude/commands/vld8-map.md
 cp mcp-review/SKILL.md /path/to/your-repo/.claude/commands/vld8-mcp.md
 ```
 
-Both generators use `servicemap.json` at the repo root when it's present. Pass `--service-map PATH` for a map stored somewhere else, or `--no-service-map` to skip it. Both also take `--preview MILESTONE`.
+Both generators use `servicemap.json` at the repo root when it's present and resolves inside the repo; one that links out of the repo is refused. Pass `--service-map PATH` for a map stored somewhere else, which is read wherever it points, or `--no-service-map` to skip it. Both also take `--preview MILESTONE`.
 
 ## Requirements
 
