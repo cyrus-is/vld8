@@ -22,6 +22,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1503,6 +1504,52 @@ def check_generator_input_shapes() -> None:
             )
 
 
+def check_generator_write() -> None:
+    """#155: the skill is encoded before it is written, then written atomically."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-write-") as tmp:
+        base = Path(tmp)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            out_dir = base / g
+            out_dir.mkdir()
+            out = out_dir / "skill.md"
+            out.write_text("old\n", encoding="utf-8")
+            out.chmod(0o640)
+            # A lone surrogate, as a non-UTF-8 file name decodes to.
+            try:
+                mod._write_text(out, "bad \udcff\n")
+                refused = False
+            except UnicodeEncodeError:
+                refused = True
+            unencodable_ok = refused and out.read_text(encoding="utf-8") == "old\n"
+            mod._write_text(out, "new \u00e9\n")
+            replaced_ok = (
+                out.read_bytes() == "new \u00e9\n".encode()
+                and stat.S_IMODE(out.stat().st_mode) == 0o640
+            )
+            with mock.patch.object(mod.os, "replace", side_effect=OSError("boom")):
+                try:
+                    mod._write_text(out, "lost\n")
+                    failed = False
+                except OSError:
+                    failed = True
+            fresh = out_dir / "fresh.md"
+            mod._write_text(fresh, "x\n")
+            umask = os.umask(0)
+            os.umask(umask)
+            fresh_mode_ok = stat.S_IMODE(fresh.stat().st_mode) == 0o666 & ~umask
+            fresh.unlink()
+            check(
+                f"{g}: _write_text encodes first, keeps the mode, and leaves no temp file on failure",
+                unencodable_ok
+                and replaced_ok
+                and fresh_mode_ok
+                and failed
+                and out.read_text(encoding="utf-8") == "new \u00e9\n"
+                and sorted(p.name for p in out_dir.iterdir()) == ["skill.md"],
+            )
+
+
 def check_git_isolation() -> None:
     """#160: fixtures build the same whatever the host's git config and variables."""
     with tempfile.TemporaryDirectory(prefix="vld8-gen-iso-") as tmp:
@@ -2192,6 +2239,7 @@ def main() -> int:
     check_generator_path_hardening()
     check_generator_matching()
     check_generator_input_shapes()
+    check_generator_write()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)

@@ -124,11 +124,14 @@ def _read_capped(path: Path, max_bytes: int, *, follow_symlinks: bool = True) ->
 
 
 def _write_text(path: Path, text: str) -> None:
-    """Write text as UTF-8 to path, which must not be a symlink or a non-file.
+    """Write text as UTF-8 to path atomically; path must not be a symlink or non-file.
 
-    A symlink planted at path would otherwise send the write onto any file it
-    names. Symlinked directories on the way to path are followed.
+    The text is encoded before anything touches disk, then written to a new
+    file beside path and renamed over it, so a failure leaves any old file
+    whole. A symlink planted at path would otherwise send the write onto any
+    file it names. Symlinked directories on the way to path are followed.
     """
+    data = text.encode("utf-8")
     try:
         st = os.lstat(path)
     except FileNotFoundError:
@@ -137,15 +140,18 @@ def _write_text(path: Path, text: str) -> None:
         raise ValueError(f"{path} is a symlink")
     if st is not None and not stat.S_ISREG(st.st_mode):
         raise ValueError(f"{path} is not a regular file")
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_TRUNC
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-    )
-    with open(os.open(path, flags, 0o666), "w", encoding="utf-8") as f:
-        f.write(text)
+    tmp = path.with_name(f".{path.name}.{os.urandom(8).hex()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o666)
+    try:
+        with open(fd, "wb") as f:
+            if st is not None:
+                os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _output_path(raw: str, repo: Path) -> Path:
