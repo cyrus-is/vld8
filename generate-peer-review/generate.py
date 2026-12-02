@@ -207,10 +207,10 @@ class RepoAnalyzer:
     # before it reaches source. Documentation extensions are deliberately absent:
     # a README that mentions `import SwiftUI` must not detect an iOS platform.
     CONTENT_EXTS = {
-        ".swift", ".m", ".mm", ".h", ".kt", ".java", ".py", ".go", ".rs", ".rb",
-        ".php", ".cs", ".ts", ".tsx", ".js", ".jsx", ".vue",
+        ".swift", ".m", ".mm", ".h", ".hh", ".kt", ".java", ".py", ".go", ".rs", ".rb",
+        ".php", ".cs", ".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte",
         ".mjs", ".cjs", ".mts", ".cts", ".dart", ".scala", ".ex", ".exs",
-        ".c", ".cc", ".cpp", ".hpp", ".sh",
+        ".c", ".cc", ".cpp", ".cxx", ".hpp", ".hxx", ".sh",
         ".yml", ".yaml", ".json", ".toml", ".tf", ".plist", ".entitlements",
         ".xcconfig", ".xcprivacy", ".pbxproj", ".resolved", ".gradle", ".kts",
     }
@@ -240,10 +240,10 @@ class RepoAnalyzer:
         # returned False because the walk never reached `Sources/`. Detection
         # that depends on walk order is not detection.
         regexes = [re.compile(p, re.MULTILINE) for p in patterns]
-        exts = set(extensions) if extensions else None
+        exts = {e.lower() for e in extensions} if extensions else None
         count = 0
         for f in self.file_index:
-            if exts is not None and f.suffix not in exts:
+            if exts is not None and f.suffix.lower() not in exts:
                 continue
             text = self._read_text(f)
             if text is None:
@@ -321,11 +321,14 @@ class RepoAnalyzer:
                     detected[platform_key] = {**platform_data, "_category": category_name}
         return detected
 
-    def _file_matches_any(self, rel: str, regexes: list, exts=None) -> bool:
+    def _file_matches_any(self, rel: str, regexes: list, exts=None, *, _normalized: bool = False) -> bool:
         """True when the file at `rel` matches one of the compiled patterns."""
-        exts = exts or self.CONTENT_EXTS
+        if not exts:
+            exts = self.CONTENT_EXTS
+        elif not _normalized:
+            exts = {e.lower() for e in exts}
         f = self.repo_path / rel
-        if f.suffix not in exts:
+        if f.suffix.lower() not in exts:
             return False
         text = self._read_text(f)
         return bool(text) and any(r.search(text) for r in regexes)
@@ -337,36 +340,55 @@ class RepoAnalyzer:
         # whichever directories sorted first — on a Swift repo that named two
         # single-file app shells and dropped every module holding the code.
         #
-        # For a `detect_mode: all` block, a path only counts if the files there
-        # actually match the block's content patterns. Otherwise a capability
-        # block ("Swift files AND they import CloudKit") would name every Swift
-        # directory in the repo and send the reviewer to files that have nothing
-        # to do with it — the same wrong-directory failure, one level down.
+        # Union matches across `component_globs` and `detect_files`, and follow
+        # `detect_mode` so each block names every real directory holding its code:
+        # - "all": glob match AND content match (capability blocks like CloudKit)
+        # - "any": glob match OR content match (e.g. macOS app outside `macOS/`)
+        # - "files" (default): glob match when globs exist, else content match
+        # Each matched file is counted once regardless of how many globs matched it.
         component_paths = {}
         rel_paths = self.relative_paths()
         for pk, pd in detected.items():
             counts: dict[str, int] = {}
-            scoped = pd.get("detect_mode") == "all" and pd.get("detect_content")
-            regexes = [re.compile(c, re.MULTILINE) for c in pd.get("detect_content", [])] \
-                if scoped else []
-            scope_exts = pd.get("detect_content_exts") or self.CONTENT_EXTS
-            # `component_globs` lets a content-gated block still name real
-            # directories. When they name none (an Xcode layout like
-            # `MyApp/Store.swift` matches no `App/`/`Sources/` glob), fall back
-            # to the detection globs rather than reporting no paths at all.
-            glob_sets = [pd.get("component_globs"), pd.get("detect_files")]
-            for globs in (g for g in glob_sets if g):
-                for pattern in globs:
-                    for rel in rel_paths:
-                        if not glob_match(rel, pattern):
-                            continue
-                        if scoped and not self._file_matches_any(rel, regexes, scope_exts):
-                            continue
-                        parts = Path(rel).parts
-                        key = f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else parts[0]
-                        counts[key] = counts.get(key, 0) + 1
-                if counts:
-                    break
+            mode = pd.get("detect_mode", "files")
+            contents = pd.get("detect_content") or []
+            if mode == "all" and not contents:
+                component_paths[pk] = []
+                continue
+            globs = list(dict.fromkeys(
+                pattern
+                for glob_set in (pd.get("component_globs"), pd.get("detect_files"))
+                if glob_set
+                for pattern in glob_set
+            ))
+            scoped = mode == "all"
+            include_content = bool(contents) and (
+                mode == "any" or (mode != "all" and not globs)
+            )
+            need_content = scoped or include_content
+            regexes = [re.compile(c, re.MULTILINE) for c in contents] if need_content else []
+            scope_exts = (
+                {e.lower() for e in (pd.get("detect_content_exts") or self.CONTENT_EXTS)}
+                if need_content
+                else set()
+            )
+
+            matched_rels: set[str] = set()
+            for rel in rel_paths:
+                glob_hit = any(glob_match(rel, pattern) for pattern in globs)
+                if scoped:
+                    if glob_hit and self._file_matches_any(rel, regexes, scope_exts, _normalized=True):
+                        matched_rels.add(rel)
+                elif include_content:
+                    if glob_hit or self._file_matches_any(rel, regexes, scope_exts, _normalized=True):
+                        matched_rels.add(rel)
+                elif glob_hit:
+                    matched_rels.add(rel)
+
+            for rel in matched_rels:
+                parts = Path(rel).parts
+                key = f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else parts[0]
+                counts[key] = counts.get(key, 0) + 1
             component_paths[pk] = [
                 p for p, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
             ]

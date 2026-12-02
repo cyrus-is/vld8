@@ -21,6 +21,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -381,6 +382,201 @@ def check_git_index_regressions() -> None:
                   "README.md" in uninit_rels and "crates/rustmod" not in uninit_rels)
 
 
+def check_detection_coverage_regressions() -> None:
+    """Cover #98 (C/Vue/Svelte scans), #100 (Apple glob union), and #104 (PyJWT)."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-cov-") as tmp:
+        base = Path(tmp)
+
+        # #98: C/C++/Vue/Svelte sources are scanned for JWT, OAuth, and MongoDB.
+        c_jwt = make_repo(base, "c-jwt", {
+            "src/token.c": "int verify_tok(const char *t) { return jwt.verify(t, key); }\n",
+        }, git=False)
+        upper_c_jwt = make_repo(base, "upper-c-jwt", {
+            "src/legacy.C": "void sign_tok(void) { jwt.sign(payload, key); }\n",
+        }, git=False)
+        c_oauth = make_repo(base, "c-oauth", {
+            "include/auth.h": 'static const char *redirect_uri = "/oauth/callback";\n',
+        }, git=False)
+        cpp_mongo = make_repo(base, "cpp-mongo", {
+            "src/db.hpp": 'MongoClient client("mongodb://localhost:27017");\n',
+        }, git=False)
+        vue_all = make_repo(base, "vue-all", {
+            "src/Auth.vue": (
+                "<script setup>\n"
+                "const u = redirect_uri;\n"
+                "const c = new MongoClient(uri);\n"
+                "const ok = jwt.verify(tok, key);\n"
+                "</script>\n"
+            ),
+        }, git=False)
+        svelte_all = make_repo(base, "svelte-all", {
+            "src/Login.svelte": (
+                "<script>\n"
+                "const s = client_secret;\n"
+                'const uri = "mongodb+srv://db.example.com";\n'
+                "const tok = jwt.sign(payload, key);\n"
+                "</script>\n"
+            ),
+        }, git=False)
+
+        for label, repo_dir, needle, path_str in (
+            ("c-jwt", c_jwt, "JWT Authentication", "src/token.c"),
+            ("upper-c-jwt", upper_c_jwt, "JWT Authentication", "src/legacy.C"),
+            ("c-oauth", c_oauth, "OAuth 2.0", "include/auth.h"),
+            ("cpp-mongo", cpp_mongo, "MongoDB", "src/db.hpp"),
+        ):
+            out = generate(GENERATORS["security"], repo_dir, None)
+            line = detection_line(out, needle)
+            check(f"security/{label}: detects {needle} and names {path_str}",
+                  line and path_str in line and "(content detection)" not in line)
+
+        for label, repo_dir, path_str in (
+            ("vue-all", vue_all, "src/Auth.vue"),
+            ("svelte-all", svelte_all, "src/Login.svelte"),
+        ):
+            out = generate(GENERATORS["security"], repo_dir, None)
+            for needle in ("JWT Authentication", "OAuth 2.0", "MongoDB"):
+                line = detection_line(out, needle)
+                check(f"security/{label}: detects {needle} and names {path_str}",
+                      line and path_str in line and "(content detection)" not in line)
+
+        # #100: union matches across glob sets and content detection; no false fallback.
+        ck_multi = make_repo(base, "ck-multi", {
+            "Package.swift": "// swift-tools-version:5.9\n",
+            "Sources/Store.swift": "import CloudKit\n",
+            "MyApp/Store.swift": "import CloudKit\n",
+            "MyApp/Plain.swift": "import Foundation\n",
+        }, git=False)
+        mac_mixed = make_repo(base, "mac-mixed", {
+            "Package.swift": "// swift-tools-version:5.9\n",
+            "macOS/Window.swift": "import SwiftUI\n",
+            "macOS/App.entitlements": "<plist></plist>\n",
+            "MyAppMac/AppDelegate.swift": "import AppKit\n",
+            "iOS/App.entitlements": "<plist></plist>\n",
+        }, git=False)
+        mac_no_dir = make_repo(base, "mac-no-dir", {
+            "Package.swift": "// swift-tools-version:5.9\n",
+            "MyAppMac/AppDelegate.swift": "import AppKit\n",
+            "iOS/App.entitlements": "<plist></plist>\n",
+        }, git=False)
+        swiftui_multi = make_repo(base, "swiftui-multi", {
+            "Package.swift": "// swift-tools-version:5.9\n",
+            "Sources/App/HomeView.swift": "import SwiftUI\n",
+            "MyApp/Modal.swift": "import SwiftUI\n",
+        }, git=False)
+        dedup_rank = make_repo(base, "dedup-rank", {
+            "Package.swift": "// swift-tools-version:5.9\n",
+            "App/AView.swift": "import SwiftUI\n",
+            "Zeta/Mod/B.swift": "import SwiftUI\n",
+            "Zeta/Mod/C.swift": "import SwiftUI\n",
+        }, git=False)
+
+        for g, path in GENERATORS.items():
+            ck_line = detection_line(generate(path, ck_multi, None), "CloudKit sync")
+            check(f"{g}/ck-multi: names Sources and MyApp Store, excludes Plain [{ck_line.strip()}]",
+                  ck_line and "(content detection)" not in ck_line
+                  and "Sources/Store.swift" in ck_line
+                  and "MyApp/Store.swift" in ck_line
+                  and "MyApp/Plain.swift" not in ck_line)
+
+            mm_line = detection_line(generate(path, mac_mixed, None), "macOS app")
+            check(f"{g}/mac-mixed: names macOS/Window, App.entitlements, and MyAppMac/AppDelegate, excludes iOS/ [{mm_line.strip()}]",
+                  mm_line and "(content detection)" not in mm_line
+                  and "macOS/Window.swift" in mm_line
+                  and "macOS/App.entitlements" in mm_line
+                  and "MyAppMac/AppDelegate.swift" in mm_line
+                  and "iOS/" not in mm_line)
+
+            mnd_line = detection_line(generate(path, mac_no_dir, None), "macOS app")
+            check(f"{g}/mac-no-dir: names MyAppMac/AppDelegate, not '(content detection)' [{mnd_line.strip()}]",
+                  mnd_line and "(content detection)" not in mnd_line
+                  and "MyAppMac/AppDelegate.swift" in mnd_line
+                  and "iOS/" not in mnd_line)
+
+            sui_line = detection_line(generate(path, swiftui_multi, None), "SwiftUI")
+            check(f"{g}/swiftui-multi: names Sources/App and MyApp/Modal [{sui_line.strip()}]",
+                  sui_line and "(content detection)" not in sui_line
+                  and "Sources/App" in sui_line
+                  and "MyApp/Modal.swift" in sui_line)
+
+        # #104: PyJWT usage in FastAPI/Python repos is detected; unrelated helpers stay negative.
+        for label, rel, content in (
+            ("pyjwt-import", "api/a.py", "import jwt\n"),
+            ("pyjwt-from", "api/b.py", "from jwt.exceptions import InvalidTokenError\n"),
+            ("pyjwt-from-top", "api/g.py", "from jwt import decode\n"),
+            ("pyjwt-alias", "api/h.py", "    import jwt as pyjwt\n"),
+            ("pyjwt-encode", "api/c.py", "def issue(p, k):\n    return jwt.encode(p, k, algorithm='HS256')\n"),
+            ("pyjwt-decode", "api/d.py", "def read_tok(t, k):\n    return jwt.decode(t, k, algorithms=['HS256'])\n"),
+            ("pyjwt-cls", "api/i.py", "tok = PyJWT().encode(p, k)\n"),
+            ("pyjwt-jwk", "api/j.py", "key = PyJWK.from_dict(data)\n"),
+            ("pyjwt-jwks", "api/e.py", "client = PyJWKClient('https://example.invalid/jwks.json')\n"),
+        ):
+            repo_dir = make_repo(base, label, {rel: content}, git=False)
+            line = detection_line(generate(GENERATORS["security"], repo_dir, None), "JWT Authentication")
+            check(f"security/{label}: detects PyJWT and names {rel}",
+                  line and rel in line and "(content detection)" not in line)
+
+        pyjwt_neg = make_repo(base, "pyjwt-neg", {
+            "api/f.py": (
+                "import jwt_helper\n"
+                "# mentions jwt and PyJWTError in a comment only\n"
+                "s = '''\nimport\njwt\nfrom\njwt\nimport decode\n'''\n"
+                "def encode(x):\n    return x\n"
+                "def decode(y):\n    return y\n"
+            ),
+        }, git=False)
+        check("security/pyjwt-neg: unrelated helpers and newline-split lookalikes do not trigger JWT Authentication",
+              not detection_line(generate(GENERATORS["security"], pyjwt_neg, None), "JWT Authentication"))
+
+        # In-process unit checks covering deduplicated ranking, default-ext fallback, ReDoS guard, and mode isolation.
+        import yaml
+        guidance_peer = yaml.safe_load((ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text())
+        guidance_sec = yaml.safe_load((ROOT / "generate-security-review" / "security_guidance.yaml").read_text())
+        jwt_regexes = [re.compile(p, re.MULTILINE) for p in guidance_sec["auth"]["jwt"]["detect_content"]]
+        ws_blob = "\n" * 50_000 + " " * 50_000 + "x = 1\n"
+        t0 = time.monotonic()
+        ws_matched = any(rx.search(ws_blob) for rx in jwt_regexes)
+        ws_elapsed = time.monotonic() - t0
+        check(f"security/jwt: detect_content stays linear on whitespace-heavy input ({ws_elapsed:.3f}s)",
+              not ws_matched and ws_elapsed < 1.0)
+
+        swift_only = make_repo(base, "swift-only", {
+            "Package.swift": "// swift-tools-version:5.9\n",
+            "Sources/Helper.swift": "module Foo\npackage func bar() {}\n",
+        }, git=False)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            upper_an = mod.RepoAnalyzer(str(upper_c_jwt))
+            rx_sign = [re.compile(r"jwt\.sign", re.MULTILINE)]
+            check(f"{g}: file_contains_any and _file_matches_any match extensions case-insensitively",
+                  upper_an.file_contains_any([r"jwt\.sign"], extensions=[".C"])
+                  and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=[".C"])
+                  and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=frozenset({".C"}))
+                  and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=None)
+                  and not upper_an._file_matches_any("src/legacy.C", rx_sign, exts=[".py"]))
+            upper_sec_detected = upper_an.detect_platforms(
+                {k: v for k, v in guidance_sec.items() if k not in ("cross_cutting", "verification")}
+            )
+            check(f"{g}: map_component_paths maps content-only blocks to source files",
+                  upper_an.map_component_paths(upper_sec_detected).get("jwt") == ["src/legacy.C"])
+
+            rank_an = mod.RepoAnalyzer(str(dedup_rank))
+            rank_detected = rank_an.detect_platforms(
+                {k: v for k, v in guidance_peer.items() if k not in ("cross_cutting", "verification")}
+            )
+            rank_paths = rank_an.map_component_paths(rank_detected)
+            check(f"{g}: map_component_paths deduplicates files across globs before ranking",
+                  rank_paths.get("swiftui") == ["Zeta/Mod", "App/AView.swift"])
+
+            swift_an = mod.RepoAnalyzer(str(swift_only))
+            non_matching = swift_an.map_component_paths({
+                "go": guidance_peer["backend"]["go"],
+                "empty_all": {"detect_mode": "all", "detect_files": ["**/*.swift"], "detect_content": []},
+            })
+            check(f"{g}: map_component_paths keeps detect_mode='files' away from content and returns [] for empty 'all'",
+                  non_matching.get("go") == [] and non_matching.get("empty_all") == [])
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="vld8-gen-test-") as tmp:
         repos = fixtures(Path(tmp))
@@ -497,12 +693,13 @@ def main() -> int:
     check("security/auth-docs: OAuth checklist absent",
           not detection_line(outputs[("security", "auth-docs")], "OAuth 2.0"))
 
-    # Content-gated Apple blocks name real directories, and only the right ones.
+    # Content-gated Apple blocks name all real matching directories, never just the first glob set.
     for g in GENERATORS:
         text = outputs[(g, "apple")]
         ck = detection_line(text, "CloudKit sync")
-        check(f"{g}/apple: CloudKit names its directories, not '(content detection)' [{ck.strip()}]",
-              ck and "(content detection)" not in ck and "Sources/Store.swift" in ck)
+        check(f"{g}/apple: CloudKit names all matching directories, not '(content detection)' [{ck.strip()}]",
+              ck and "(content detection)" not in ck
+              and "Sources/Store.swift" in ck and "MyApp/SyncStore.swift" in ck)
         mac = detection_line(text, "macOS app")
         check(f"{g}/apple: macOS paths exclude the iOS entitlements [{mac.strip()}]",
               mac and "iOS/" not in mac)
@@ -682,6 +879,7 @@ def main() -> int:
     check("peer: code_span survives inner backticks",
           peer_mod.code_span("a `b` c") == "`` a `b` c ``" and peer_mod.code_span("ls") == "`ls`")
     check_git_index_regressions()
+    check_detection_coverage_regressions()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)
