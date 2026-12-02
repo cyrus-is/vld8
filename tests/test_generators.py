@@ -23,6 +23,8 @@ import json
 import os
 import re
 import shlex
+import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1092,6 +1094,64 @@ def check_generator_git_hardening() -> None:
         finally:
             os.environ.clear()
             os.environ.update(saved)
+
+
+def check_git_timeout_kills_group() -> None:
+    """#155: the git timeout ends the read even when `git` is a wrapper that doesn't exec.
+
+    The repo's config includes a FIFO, so the real git blocks reading it. Each
+    run is a child process with its own timeout, so a regression fails here
+    instead of hanging the suite.
+    """
+    real_git = shutil.which("git")
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-git-group-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"})
+        fifo = base / "config-fifo"
+        os.mkfifo(fifo)
+        with open(repo / ".git" / "config", "a", encoding="utf-8") as config:
+            config.write(f"[include]\n\tpath = {fifo}\n")
+        wrapper = base / "wrapper" / "git"
+        wrapper.parent.mkdir()
+        wrapper.write_text(f'#!/bin/sh\n{shlex.quote(real_git)} "$@"\n')
+        wrapper.chmod(0o755)
+        env = isolated_env()
+        env["PATH"] = f"{wrapper.parent}{os.pathsep}{env.get('PATH', '')}"
+        code = (
+            "import importlib.util, json, sys\n"
+            "spec = importlib.util.spec_from_file_location('gen', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "mod.GIT_TIMEOUT_S = 0.5\n"
+            "print(json.dumps(mod.RepoAnalyzer(sys.argv[2]).relative_paths()))\n"
+        )
+        try:
+            for g, path in GENERATORS.items():
+                child = subprocess.Popen(
+                    [sys.executable, "-c", code, str(path), str(repo)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=env,
+                    start_new_session=True,
+                )
+                try:
+                    out, _ = child.communicate(timeout=30)
+                    walked = json.loads(out or "null")
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.communicate()
+                    walked = "timed out"
+                check(
+                    f"{g}: a hung git behind a wrapper script is killed and the index walks [{walked}]",
+                    walked == ["main.go"],
+                )
+        finally:
+            # Unblock any git a regression left waiting to open the FIFO.
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
 
 
 def check_generator_path_hardening() -> None:
@@ -2443,6 +2503,7 @@ def main() -> int:
     check_git_index_regressions()
     check_detection_coverage_regressions()
     check_generator_git_hardening()
+    check_git_timeout_kills_group()
     check_generator_path_hardening()
     check_generator_matching()
     check_generator_input_shapes()

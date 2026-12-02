@@ -26,6 +26,7 @@ import itertools
 import json
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -371,9 +372,24 @@ class RepoAnalyzer:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 env=_git_env(),
+                process_group=0,
             ) as proc:
+
+                def kill() -> None:
+                    # The whole group: a `git` on PATH may be a wrapper script
+                    # that runs git without exec, and that git holds the pipe.
+                    if proc.returncode is not None:
+                        return
+                    try:
+                        if hasattr(os, "killpg"):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except ProcessLookupError:
+                        pass
+
                 # A hung git is killed, which ends the read with a failed exit.
-                timer = threading.Timer(GIT_TIMEOUT_S, proc.kill)
+                timer = threading.Timer(GIT_TIMEOUT_S, kill)
                 timer.start()
                 try:
                     pending = b""
@@ -393,7 +409,7 @@ class RepoAnalyzer:
                         on_entry(pending.decode("utf-8", "surrogateescape"))
                     returncode = proc.wait()
                 except BaseException:
-                    proc.kill()
+                    kill()
                     raise
                 finally:
                     timer.cancel()
