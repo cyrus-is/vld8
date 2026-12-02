@@ -1654,6 +1654,29 @@ def check_validator_accepted_maps() -> None:
                 f"a map the validator accepts ({name}) loads in both generators [validator {validated}, {statuses}]",
                 validated == 0 and set(statuses.values()) == {0},
             )
+        # A map past the 10 MiB vld8's own commands allow, but under the
+        # validator's MAX_MAP_BYTES, which the generators' cap matches.
+        spec = importlib.util.spec_from_file_location("validate_servicemap", validator)
+        validator_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = validator_mod  # its dataclasses look themselves up
+        spec.loader.exec_module(validator_mod)
+        big = copy.deepcopy(base_map)
+        big["components"][0]["discovery_method"] = "x" * (11 * 1024 * 1024)
+        big_path = base / "big.json"
+        big_path.write_text(json.dumps(big), encoding="utf-8")
+        big_validated = subprocess.run(
+            [sys.executable, str(validator), str(big_path)],
+            capture_output=True,
+            env=isolated_env(),
+        ).returncode
+        for g, mod in mods.items():
+            status, err = run_main(mod, str(repo), "-s", str(big_path), "-n")
+            check(
+                f"{g}: an 11 MiB map the validator accepts loads [{status} {err[-80:]!r}]",
+                big_validated == 0
+                and status == 0
+                and mod.MAX_SERVICEMAP_BYTES == validator_mod.MAX_MAP_BYTES,
+            )
         rendered = repo / "security-endpoints-strings.md"
         check(
             "security: endpoints listed as strings are rendered, not dropped",

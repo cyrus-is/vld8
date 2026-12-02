@@ -41,11 +41,12 @@ import yaml
 
 # The repo under analysis may be hostile, so what is read from it is bounded.
 # The caps match vld8's own (vld8/checks.py), except the per-file text cap,
-# which keeps the generators' earlier 2 MB.
+# which keeps the generators' earlier 2 MB, and the service-map cap, which is
+# the MAX_MAP_BYTES of `vld8 map validate`, so a map it accepts is never refused.
 MAX_TEXT_BYTES = 2_000_000
 MAX_TEXT_CACHE_BYTES = 64 * 1024 * 1024
 MAX_TEXT_CACHE_ENTRIES = 10_000
-MAX_SERVICEMAP_BYTES = 10 * 1024 * 1024
+MAX_SERVICEMAP_BYTES = 50 * 1024 * 1024
 MAX_GUIDANCE_BYTES = 10 * 1024 * 1024
 # Files the index may hold, in git and non-git repos alike: three times the
 # Linux kernel's tracked tree. An indexed file costs about 0.9 KB, so the
