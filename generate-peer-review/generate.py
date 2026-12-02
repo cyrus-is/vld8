@@ -310,6 +310,8 @@ class RepoAnalyzer:
         if not self.repo_path.is_dir():
             raise ValueError(f"Not a directory: {self.repo_path}")
         self._file_index: list[Path] | None = None
+        # str(path) -> path with symlinks resolved, for each file the index kept.
+        self._real: dict[str, Path] = {}
         # path -> (text or None, bytes read); oldest entries go first when full.
         self._text_cache: dict[str, tuple[str | None, int]] = {}
         self._text_cache_bytes = 0
@@ -420,11 +422,14 @@ class RepoAnalyzer:
         except OSError, subprocess.SubprocessError:
             return None
 
-        return [
-            f
-            for rel in sorted(kept)
-            if self._repo_file(f := self.repo_path / rel) and f.is_file()
-        ]
+        files = []
+        for rel in sorted(kept):
+            f = self.repo_path / rel
+            real = self._repo_file(f)
+            if real is not None and real.is_file():
+                self._real[str(f)] = real
+                files.append(f)
+        return files
 
     def _walk_index(self) -> list[Path]:
         # Outside git, fall back to a walk with a name denylist. Sorted so the
@@ -434,7 +439,8 @@ class RepoAnalyzer:
         for root, dirs, names in os.walk(self.repo_path):
             dirs[:] = sorted(d for d in dirs if d not in skip)
             for name in sorted(names):
-                if self._repo_file(f := Path(root) / name):
+                if real := self._repo_file(f := Path(root) / name):
+                    self._real[str(f)] = real
                     files.append(f)
                     if len(files) > MAX_INDEXED_FILES:
                         raise self._too_many_files()
@@ -521,14 +527,15 @@ class RepoAnalyzer:
         """A file's text, cached; None if unreadable, oversized or outside the repo.
 
         Only a regular file is read, and only when it is inside the repo with
-        every symlink resolved. The cache holds at most MAX_TEXT_CACHE_ENTRIES
+        every symlink resolved; a file the index kept was resolved when it was
+        indexed and isn't resolved again. The cache holds at most MAX_TEXT_CACHE_ENTRIES
         files and MAX_TEXT_CACHE_BYTES bytes, dropping the oldest first.
         """
         key = str(f)
         if key in self._text_cache:
             return self._text_cache[key][0]
         text, size = None, 0
-        if real := self._repo_file(f):
+        if real := self._real.get(key) or self._repo_file(f):
             try:
                 raw = _read_capped(real, max_bytes, follow_symlinks=False)
             except OSError, ValueError:

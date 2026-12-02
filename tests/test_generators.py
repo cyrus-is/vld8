@@ -1550,6 +1550,44 @@ def check_generator_write() -> None:
             )
 
 
+def check_generator_read_text() -> None:
+    """#155: _read_text reuses the index's resolved paths and refuses what it can't read."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-read-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(
+            base,
+            "read",
+            {
+                "a/b.py": "w = 1\n",
+                "big.py": "y" * 64 + "\n",
+                "locked.py": "z = 1\n",
+                "small.py": "x = 1\n",
+            },
+            git=False,
+        )
+        (repo / "locked.py").chmod(0)
+        os.mkfifo(repo / "pipe.py")
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            an = mod.RepoAnalyzer(str(repo))
+            _ = an.file_index
+            with mock.patch.object(an, "_repo_file", wraps=an._repo_file) as resolve:
+                found = an.file_contains_any([r"^x = 1"], extensions=[".py"])
+            check(
+                f"{g}: reading indexed files reuses the paths indexing resolved",
+                found and resolve.call_count == 0,
+            )
+            fresh = mod.RepoAnalyzer(str(repo))
+            check(
+                f"{g}: _read_text gives None for an oversized, unreadable, FIFO or directory path",
+                fresh._read_text(repo / "big.py", max_bytes=8) is None
+                and fresh._read_text(repo / "small.py", max_bytes=8) == "x = 1\n"
+                and (fresh._read_text(repo / "locked.py") is None or os.geteuid() == 0)
+                and fresh._read_text(repo / "pipe.py") is None
+                and fresh._read_text(repo / "a") is None,
+            )
+
+
 def check_git_isolation() -> None:
     """#160: fixtures build the same whatever the host's git config and variables."""
     with tempfile.TemporaryDirectory(prefix="vld8-gen-iso-") as tmp:
@@ -2240,6 +2278,7 @@ def main() -> int:
     check_generator_matching()
     check_generator_input_shapes()
     check_generator_write()
+    check_generator_read_text()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)
