@@ -120,13 +120,20 @@ class ValidationResult:
 
 
 def sanitize_terminal(text: str) -> str:
-    """Strip ANSI escape sequences and escape control characters."""
+    """Strip ANSI escape sequences and escape characters that could forge output.
+
+    Control characters become ``\\xNN``. Lone UTF-16 surrogates, which can't be
+    encoded for output, and the U+2028/U+2029 line and paragraph separators
+    become ``\\uNNNN``.
+    """
     cleaned = ANSI_ESCAPE_RE.sub("", text)
     out: list[str] = []
     for ch in cleaned:
         code = ord(ch)
         if code < 0x20 or 0x7F <= code <= 0x9F:
             out.append(f"\\x{code:02x}")
+        elif 0xD800 <= code <= 0xDFFF or code in (0x2028, 0x2029):
+            out.append(f"\\u{code:04x}")
         else:
             out.append(ch)
     return "".join(out)

@@ -500,6 +500,49 @@ def test_findings_warning_and_terminal_escaping() -> None:
         "\\x0a" in joined and "forged" in joined,
     )
 
+    # json.loads turns a "\ud800" escape into a lone surrogate, which a strict
+    # UTF-8 stdout can't encode; U+2028/U+2029 render as line breaks in some
+    # terminals and log viewers. Both are escaped, not dropped.
+    lone = json.loads('"svc-\\ud800-x"')
+    check(
+        "sanitize_terminal escapes a lone surrogate",
+        SM.sanitize_terminal(lone) == "svc-\\ud800-x",
+    )
+    check(
+        "sanitize_terminal escapes a low surrogate from surrogateescape",
+        SM.sanitize_terminal(b"bad-\xff".decode("utf-8", "surrogateescape"))
+        == "bad-\\udcff",
+    )
+    check(
+        "sanitize_terminal escapes U+2028 and U+2029",
+        SM.sanitize_terminal("a b c") == "a\\u2028b\\u2029c",
+    )
+    check(
+        "sanitize_terminal keeps a decoded surrogate pair",
+        SM.sanitize_terminal(json.loads('"\\ud83d\\ude00"')) == "\U0001f600",
+    )
+
+    m4 = _base_v12_map()
+    m4["components"][0]["type"] = json.loads('"bogus-\\udc80"') + " ERROR: forged line"
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-esc-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m4), encoding="utf-8")
+        raw_out = io.BytesIO()
+        strict_out = io.TextIOWrapper(raw_out, encoding="utf-8", errors="strict")
+        try:
+            with contextlib.redirect_stdout(strict_out):
+                rc = SM.main([str(map_path)])
+            strict_out.flush()
+            printed = raw_out.getvalue().decode("utf-8")
+        except UnicodeEncodeError:
+            rc, printed = None, ""
+    check(
+        "SM.main prints surrogates and line separators escaped to strict UTF-8",
+        rc == 1
+        and "bogus-\\udc80\\u2028ERROR: forged line" in printed
+        and " " not in printed,
+    )
+
 
 def test_offline_drift_and_security() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-sm-test-") as tmp:
