@@ -65,7 +65,7 @@ check(
 check("redact url userinfo", A.redact_url("http://u:p@h/p").startswith("http://***@h"))
 check(
     "redact url keeps host",
-    "h.example.com" in A.redact_url("https://h.example.com/x?key=z"),
+    A.redact_url("https://h.example.com/x?key=z") == "https://h.example.com/x?key=***",
 )
 check(
     "mask flag+value",
