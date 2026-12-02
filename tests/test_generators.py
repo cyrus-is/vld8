@@ -1473,7 +1473,11 @@ def check_generator_input_shapes() -> None:
                 set(),
             ),
             "datastores-object": ('{"metadata": {"shared_datastores": {}}}', set()),
-            "deep": ("[" * 100_000 + "]" * 100_000, {"peer", "security"}),
+            # 3.14 parses 100k nested arrays; 1M (2 MB, under the cap) recurses.
+            "deep": (
+                '{"components": ' + "[" * 1_000_000 + "]" * 1_000_000 + "}",
+                {"peer", "security"},
+            ),
         }
         guidances = {
             "list": "- a\n- b\n",
@@ -1499,6 +1503,10 @@ def check_generator_input_shapes() -> None:
                 )
                 if refused != (g in refusers) or status not in (0, 1):
                     bad.append(f"map {name}: {status} {err[-120:]!r}")
+                elif name == "deep" and not err.endswith(
+                    ": the JSON is nested too deeply\n"
+                ):
+                    bad.append(f"map deep: {err[-120:]!r}")
             for name in guidances:
                 status, err = run_main(
                     mod,
@@ -1518,6 +1526,10 @@ def check_generator_input_shapes() -> None:
                     ": mapping values are not allowed here at line 1, column 5\n"
                 ):
                     bad.append(f"guidance syntax: {err[-120:]!r}")
+                elif name == "deep" and not err.endswith(
+                    ": the YAML is nested too deeply\n"
+                ):
+                    bad.append(f"guidance deep: {err[-120:]!r}")
             check(
                 f"{g}: a service map or guidance of the wrong shape is a one-line error {bad}",
                 not bad,
