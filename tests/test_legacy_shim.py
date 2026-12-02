@@ -25,8 +25,13 @@ def check(name: str, ok: bool) -> None:
 
 def run_shim(*args: str) -> subprocess.CompletedProcess:
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(LEGACY), str(ROOT)]))
-    return subprocess.run([sys.executable, "-m", "scrutineer", *args],
-                          capture_output=True, text=True, env=env, cwd=ROOT)
+    return subprocess.run(
+        [sys.executable, "-m", "scrutineer", *args],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=ROOT,
+    )
 
 
 def version_of(pyproject: Path) -> str:
@@ -34,32 +39,53 @@ def version_of(pyproject: Path) -> str:
 
 
 def main() -> int:
-    check("servicemap becomes map", shim.translate(["servicemap", "validate", "x"]) == ["map", "validate", "x"])
-    check("other subcommands pass through", shim.translate(["mcp", "analyze", "--help"]) == ["mcp", "analyze", "--help"])
+    check(
+        "servicemap becomes map",
+        shim.translate(["servicemap", "validate", "x"]) == ["map", "validate", "x"],
+    )
+    check(
+        "other subcommands pass through",
+        shim.translate(["mcp", "analyze", "--help"]) == ["mcp", "analyze", "--help"],
+    )
     check("no arguments pass through", shim.translate([]) == [])
 
     proc = run_shim("servicemap", "schema")
     out = proc.stdout.strip()
-    check("`scrutineer servicemap schema` prints only the schema path on stdout",
-          proc.returncode == 0 and Path(out).is_file() and "\n" not in out)
+    check(
+        "`scrutineer servicemap schema` prints only the schema path on stdout",
+        proc.returncode == 0 and Path(out).is_file() and "\n" not in out,
+    )
     check("the notice goes to stderr", "renamed vld8" in proc.stderr)
-    check("the notice covers tool installs, where vld8 isn't on PATH",
-          "pipx install vld8" in proc.stderr and "uv tool install vld8" in proc.stderr
-          and "already installed" not in proc.stderr)
+    check(
+        "the notice covers tool installs, where vld8 isn't on PATH",
+        "pipx install vld8" in proc.stderr
+        and "uv tool install vld8" in proc.stderr
+        and "already installed" not in proc.stderr,
+    )
 
     proc = run_shim("mcp", "analyze", "--help")
-    check("`scrutineer mcp analyze --help` reaches the analyzer", proc.returncode == 0 and "--config" in proc.stdout)
+    check(
+        "`scrutineer mcp analyze --help` reaches the analyzer",
+        proc.returncode == 0 and "--config" in proc.stdout,
+    )
 
     proc = run_shim("--version")
-    check("`scrutineer --version` reports vld8", proc.returncode == 0 and "vld8" in proc.stdout)
+    check(
+        "`scrutineer --version` reports vld8",
+        proc.returncode == 0 and "vld8" in proc.stdout,
+    )
 
     vld8_version = version_of(ROOT / "pyproject.toml")
     legacy_py = (LEGACY / "pyproject.toml").read_text()
     major = int(vld8_version.split(".")[0])
-    check(f"shim requires the vld8 major this repo builds ({vld8_version})",
-          f'"vld8>={major}.0.0,<{major + 1}"' in legacy_py)
-    check("shim version is above every pre-rename scrutineer release",
-          int(version_of(LEGACY / "pyproject.toml").split(".")[0]) >= 2)
+    check(
+        f"shim requires the vld8 major this repo builds ({vld8_version})",
+        f'"vld8>={major}.0.0,<{major + 1}"' in legacy_py,
+    )
+    check(
+        "shim version is above every pre-rename scrutineer release",
+        int(version_of(LEGACY / "pyproject.toml").split(".")[0]) >= 2,
+    )
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)

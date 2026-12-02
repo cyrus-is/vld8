@@ -41,7 +41,7 @@ def _vld8_version() -> str:
     if pyproject.is_file():
         try:
             data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
+        except OSError, tomllib.TOMLDecodeError:
             data = None
         if isinstance(data, dict):
             project = data.get("project")
@@ -74,10 +74,16 @@ def _render(template: str, **values) -> str:
 def _glob_regex(pattern: str) -> re.Pattern[str]:
     parts = pattern.split("**/")
     candidates = {
-        parts[0] + "".join(("**/" if keep else "") + p for keep, p in zip(keeps, parts[1:], strict=True))
+        parts[0]
+        + "".join(
+            ("**/" if keep else "") + p
+            for keep, p in zip(keeps, parts[1:], strict=True)
+        )
         for keeps in itertools.product((True, False), repeat=len(parts) - 1)
     }
-    return re.compile("|".join(f"(?:{fnmatch.translate(c)})" for c in sorted(candidates)))
+    return re.compile(
+        "|".join(f"(?:{fnmatch.translate(c)})" for c in sorted(candidates))
+    )
 
 
 def glob_match(rel: str, pattern: str) -> bool:
@@ -106,6 +112,7 @@ def code_span(text: str) -> str:
 # Repo Analyzer (shared logic with security review generator)
 # ---------------------------------------------------------------------------
 
+
 class RepoAnalyzer:
     # Directories to skip during repo scan. Includes language-specific build,
     # cache, and test-coverage output that's gitignored by convention. Without
@@ -115,16 +122,34 @@ class RepoAnalyzer:
     # on a fresh CI clone.
     SKIP_DIRS = {
         # VCS / editor / IDE
-        ".git", ".claude", ".idea", ".vscode",
+        ".git",
+        ".claude",
+        ".idea",
+        ".vscode",
         # JS / TS
-        "node_modules", ".next", "build", "dist", "coverage",
+        "node_modules",
+        ".next",
+        "build",
+        "dist",
+        "coverage",
         # Python
-        "__pycache__", "venv", ".venv", ".pytest_cache", ".mypy_cache",
-        ".ruff_cache", ".tox", ".eggs", "htmlcov",
+        "__pycache__",
+        "venv",
+        ".venv",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".eggs",
+        "htmlcov",
         # Go / Rust / Java
-        "vendor", "target", ".gradle",
+        "vendor",
+        "target",
+        ".gradle",
         # iOS / macOS
-        "Pods", ".build", "DerivedData",
+        "Pods",
+        ".build",
+        "DerivedData",
         # Infra
         ".terraform",
     }
@@ -159,6 +184,7 @@ class RepoAnalyzer:
         top-level `vendor/` (Go, PHP, Ruby) is third-party by convention; a
         nested one is often first-party, so only the top level is skipped.
         """
+
         def run_git(*args: str) -> bytes:
             return subprocess.run(
                 ["git", "-C", str(self.repo_path), *args],
@@ -176,21 +202,17 @@ class RepoAnalyzer:
             )
             tracked_out = run_git("ls-files", "-z", "--cached", "--recurse-submodules")
             others_out = run_git("ls-files", "-z", "--others", "--exclude-standard")
-        except (OSError, subprocess.SubprocessError):
+        except OSError, subprocess.SubprocessError:
             return None
 
         tracked_rels = {
-            p
-            for p in tracked_out.decode("utf-8", "surrogateescape").split("\0")
-            if p
+            p for p in tracked_out.decode("utf-8", "surrogateescape").split("\0") if p
         }
         if prefix and not tracked_rels:
             return None
 
         other_rels = {
-            p
-            for p in others_out.decode("utf-8", "surrogateescape").split("\0")
-            if p
+            p for p in others_out.decode("utf-8", "surrogateescape").split("\0") if p
         }
 
         untracked_skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
@@ -231,12 +253,53 @@ class RepoAnalyzer:
     # before it reaches source. Documentation extensions are deliberately absent:
     # a README that mentions `import SwiftUI` must not detect an iOS platform.
     CONTENT_EXTS = {
-        ".swift", ".m", ".mm", ".h", ".hh", ".kt", ".java", ".py", ".go", ".rs", ".rb",
-        ".php", ".cs", ".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte",
-        ".mjs", ".cjs", ".mts", ".cts", ".dart", ".scala", ".ex", ".exs",
-        ".c", ".cc", ".cpp", ".cxx", ".hpp", ".hxx", ".sh",
-        ".yml", ".yaml", ".json", ".toml", ".tf", ".plist", ".entitlements",
-        ".xcconfig", ".xcprivacy", ".pbxproj", ".resolved", ".gradle", ".kts",
+        ".swift",
+        ".m",
+        ".mm",
+        ".h",
+        ".hh",
+        ".kt",
+        ".java",
+        ".py",
+        ".go",
+        ".rs",
+        ".rb",
+        ".php",
+        ".cs",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".vue",
+        ".svelte",
+        ".mjs",
+        ".cjs",
+        ".mts",
+        ".cts",
+        ".dart",
+        ".scala",
+        ".ex",
+        ".exs",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".hpp",
+        ".hxx",
+        ".sh",
+        ".yml",
+        ".yaml",
+        ".json",
+        ".toml",
+        ".tf",
+        ".plist",
+        ".entitlements",
+        ".xcconfig",
+        ".xcprivacy",
+        ".pbxproj",
+        ".resolved",
+        ".gradle",
+        ".kts",
     }
 
     def _read_text(self, f: Path, max_bytes: int = 2_000_000) -> str | None:
@@ -245,13 +308,19 @@ class RepoAnalyzer:
         if key not in self._text_cache:
             try:
                 too_big = f.stat().st_size > max_bytes
-                self._text_cache[key] = None if too_big else f.read_text(errors="ignore")
-            except (OSError, UnicodeDecodeError):
+                self._text_cache[key] = (
+                    None if too_big else f.read_text(errors="ignore")
+                )
+            except OSError, UnicodeDecodeError:
                 self._text_cache[key] = None
         return self._text_cache[key]
 
-    def file_contains_any(self, patterns: list[str], extensions: list[str] | set | None = None,
-                          max_files: int = 5000) -> bool:
+    def file_contains_any(
+        self,
+        patterns: list[str],
+        extensions: list[str] | set | None = None,
+        max_files: int = 5000,
+    ) -> bool:
         """True when any file with a matching extension matches any of the patterns.
 
         All of a block's patterns are checked in one pass, and each file is read
@@ -311,9 +380,7 @@ class RepoAnalyzer:
                 mode = platform_data.get("detect_mode", "files")
 
                 file_match = any(
-                    glob_match(rel, pattern)
-                    for pattern in globs
-                    for rel in rel_paths
+                    glob_match(rel, pattern) for pattern in globs for rel in rel_paths
                 )
 
                 # Only pay for a content scan when it can still change the answer.
@@ -333,19 +400,28 @@ class RepoAnalyzer:
                 # repo. Documentation about a platform is not that platform.
                 exts = platform_data.get("detect_content_exts") or self.CONTENT_EXTS
                 content_match = (
-                    self.file_contains_any(contents, extensions=exts) if need_content else False
+                    self.file_contains_any(contents, extensions=exts)
+                    if need_content
+                    else False
                 )
 
                 if mode == "all":
-                    hit = bool(globs) and file_match and bool(contents) and content_match
+                    hit = (
+                        bool(globs) and file_match and bool(contents) and content_match
+                    )
                 else:
                     hit = file_match or content_match
 
                 if hit:
-                    detected[platform_key] = {**platform_data, "_category": category_name}
+                    detected[platform_key] = {
+                        **platform_data,
+                        "_category": category_name,
+                    }
         return detected
 
-    def _file_matches_any(self, rel: str, regexes: list, exts=None, *, _normalized: bool = False) -> bool:
+    def _file_matches_any(
+        self, rel: str, regexes: list, exts=None, *, _normalized: bool = False
+    ) -> bool:
         """True when the file at `rel` matches one of the compiled patterns."""
         if not exts:
             exts = self.CONTENT_EXTS
@@ -379,20 +455,27 @@ class RepoAnalyzer:
             if mode == "all" and not contents:
                 component_paths[pk] = []
                 continue
-            globs = list(dict.fromkeys(
-                pattern
-                for glob_set in (pd.get("component_globs"), pd.get("detect_files"))
-                if glob_set
-                for pattern in glob_set
-            ))
+            globs = list(
+                dict.fromkeys(
+                    pattern
+                    for glob_set in (pd.get("component_globs"), pd.get("detect_files"))
+                    if glob_set
+                    for pattern in glob_set
+                )
+            )
             scoped = mode == "all"
             include_content = bool(contents) and (
                 mode == "any" or (mode != "all" and not globs)
             )
             need_content = scoped or include_content
-            regexes = [re.compile(c, re.MULTILINE) for c in contents] if need_content else []
+            regexes = (
+                [re.compile(c, re.MULTILINE) for c in contents] if need_content else []
+            )
             scope_exts = (
-                {e.lower() for e in (pd.get("detect_content_exts") or self.CONTENT_EXTS)}
+                {
+                    e.lower()
+                    for e in (pd.get("detect_content_exts") or self.CONTENT_EXTS)
+                }
                 if need_content
                 else set()
             )
@@ -401,10 +484,14 @@ class RepoAnalyzer:
             for rel in rel_paths:
                 glob_hit = any(glob_match(rel, pattern) for pattern in globs)
                 if scoped:
-                    if glob_hit and self._file_matches_any(rel, regexes, scope_exts, _normalized=True):
+                    if glob_hit and self._file_matches_any(
+                        rel, regexes, scope_exts, _normalized=True
+                    ):
                         matched_rels.add(rel)
                 elif include_content:
-                    if glob_hit or self._file_matches_any(rel, regexes, scope_exts, _normalized=True):
+                    if glob_hit or self._file_matches_any(
+                        rel, regexes, scope_exts, _normalized=True
+                    ):
                         matched_rels.add(rel)
                 elif glob_hit:
                     matched_rels.add(rel)
@@ -419,7 +506,6 @@ class RepoAnalyzer:
         return component_paths
 
 
-
 def format_paths(paths: list[str], limit: int = 6) -> str:
     """Render component paths for the skill, saying so when the list is trimmed.
 
@@ -431,9 +517,11 @@ def format_paths(paths: list[str], limit: int = 6) -> str:
     extra = len(paths) - limit
     return f"`{shown}`" + (f", and {extra} more" if extra > 0 else "")
 
+
 # ---------------------------------------------------------------------------
 # Service Map Loader
 # ---------------------------------------------------------------------------
+
 
 class ServiceMapLoader:
     def __init__(self, path: str):
@@ -444,7 +532,8 @@ class ServiceMapLoader:
     def get_reviewable_components(self) -> list[dict]:
         """Components that can be targeted for full review (services + apps)."""
         return [
-            c for c in self.data.get("components", [])
+            c
+            for c in self.data.get("components", [])
             if c["type"] in ("service", "app") and c.get("path") and not c.get("stub")
         ]
 
@@ -459,25 +548,31 @@ class ServiceMapLoader:
 # Skill Generator
 # ---------------------------------------------------------------------------
 
-class SkillGenerator:
 
-    def __init__(self, previews: frozenset[str] = frozenset(),
-                 vld8_version: str | None = None):
+class SkillGenerator:
+    def __init__(
+        self, previews: frozenset[str] = frozenset(), vld8_version: str | None = None
+    ):
         # Gate prose in this file with self.preview_on(<milestone>); see its docstring.
         self.previews = previews
         self.vld8_version = _vld8_version() if vld8_version is None else vld8_version
 
-    def generate(self, detected: dict, component_paths: dict,
-                 all_known_platforms: list[str],
-                 service_map: ServiceMapLoader | None = None,
-                 cross_cutting: dict | None = None,
-                 verification: dict | None = None) -> str:
+    def generate(
+        self,
+        detected: dict,
+        component_paths: dict,
+        all_known_platforms: list[str],
+        service_map: ServiceMapLoader | None = None,
+        cross_cutting: dict | None = None,
+        verification: dict | None = None,
+    ) -> str:
         sections = [
             self._header(),
             self._help_section(),
             self._invocation_section(service_map, has_phase0=bool(verification)),
-            self._process_section(detected, component_paths, service_map,
-                                  has_phase0=bool(verification)),
+            self._process_section(
+                detected, component_paths, service_map, has_phase0=bool(verification)
+            ),
             self._verification_section(detected, verification),
             self._diff_triage_section(service_map, has_phase0=bool(verification)),
             self._understand_first_section(),
@@ -529,13 +624,16 @@ class SkillGenerator:
         if not self.previews:
             return ""
         flags = " ".join(f"--preview {m}" for m in sorted(self.previews))
-        return (f"\n<!-- vld8 preview output: generated by vld8 {self.vld8_version} "
-                f"with `{flags}`. Parts of this skill come "
-                f"from milestones that haven't passed their gate. Reinstall with --force and "
-                f"without --preview for the default output. -->\n")
+        return (
+            f"\n<!-- vld8 preview output: generated by vld8 {self.vld8_version} "
+            f"with `{flags}`. Parts of this skill come "
+            f"from milestones that haven't passed their gate. Reinstall with --force and "
+            f"without --preview for the default output. -->\n"
+        )
 
-    def _invocation_section(self, service_map: ServiceMapLoader | None,
-                            has_phase0: bool = True) -> str:
+    def _invocation_section(
+        self, service_map: ServiceMapLoader | None, has_phase0: bool = True
+    ) -> str:
         # Phase 0 must run on the PR's code, not the user's checkout (#93); the
         # worktree step exists only when there is a Phase 0 to run in it.
         fetch_chain = (
@@ -543,14 +641,14 @@ class SkillGenerator:
             "`headRefOid` (as when `origin` is your fork), fetch from the upstream repository instead: "
             "from its remote if you have one (`git fetch upstream pull/123/head`), otherwise, or if "
             "that fails, from the URL `gh` resolves, "
-            "`git fetch \"$(gh repo view --json url -q .url)\" pull/123/head` "
+            '`git fetch "$(gh repo view --json url -q .url)" pull/123/head` '
             "(`--json sshUrl -q .sshUrl` if you clone over SSH)."
         )
         read_at_head = (
             "if `git cat-file -e <headRefOid>` succeeds, `git show <headRefOid>:<path>` and "
             "`git grep <pattern> <headRefOid>`; otherwise one file at a time with "
             "`gh api -H 'Accept: application/vnd.github.raw' "
-            "\"repos/{owner}/{repo}/contents/<path>?ref=<headRefOid>\"`, "
+            '"repos/{owner}/{repo}/contents/<path>?ref=<headRefOid>"`, '
             "saying in the report that the caller search was limited."
         )
         pr_checkout = (
@@ -563,17 +661,21 @@ class SkillGenerator:
             f"   - Shell state doesn't carry from one command to the next, so run each as `cd <wt> && …` in a single call.\n"
             f"   - Run Phase 0 there, and read the PR's surrounding code there in Phases 1–3. Without a worktree, read it at the PR's head, never in your checkout: {read_at_head}\n"
             f"   - Remove it with `git worktree remove --force <wt>` when the review ends, including when it stops early.\n"
-            if has_phase0 else ""
+            if has_phase0
+            else ""
         )
         # Without a worktree, Phases 1-3 still read the PR's code, not the checkout.
         read_head = (
-            "" if has_phase0 else
-            f" Read surrounding code at the PR's head, never in your checkout (fetching runs nothing): "
+            ""
+            if has_phase0
+            else f" Read surrounding code at the PR's head, never in your checkout (fetching runs nothing): "
             f"try {fetch_chain} Then {read_at_head}"
         )
         n = 5 if has_phase0 else 4
         cleanup = ", then `git worktree remove --force <wt>`" if has_phase0 else ""
-        lines = [_render("""\
+        lines = [
+            _render(
+                """\
             ## Invocation Modes
 
             This skill supports four modes based on the argument:
@@ -625,7 +727,14 @@ class SkillGenerator:
             **This mode finds a DIFFERENT CLASS of bugs than Modes 1-3.** Component reviews scan
             files and match patterns. Deep review traces flows end-to-end and asks "what breaks
             when these components interact?"
-        """, pr_checkout=pr_checkout, n=n, n1=n + 1, cleanup=cleanup, read_head=read_head)]
+        """,
+                pr_checkout=pr_checkout,
+                n=n,
+                n1=n + 1,
+                cleanup=cleanup,
+                read_head=read_head,
+            )
+        ]
 
         if service_map:
             reviewable = service_map.get_reviewable_components()
@@ -634,10 +743,13 @@ class SkillGenerator:
                 lines.append("| Name | Type | Path | Language |")
                 lines.append("|------|------|------|----------|")
                 for c in reviewable:
-                    lines.append(f"| `{c['name']}` | {c['type']} | `{c.get('path', '')}` | {c.get('language', '')} |")
+                    lines.append(
+                        f"| `{c['name']}` | {c['type']} | `{c.get('path', '')}` | {c.get('language', '')} |"
+                    )
                 lines.append("")
 
-        lines.append(textwrap.dedent("""\
+        lines.append(
+            textwrap.dedent("""\
             ### How to detect the mode
 
             Parse `$ARGUMENTS`:
@@ -647,17 +759,24 @@ class SkillGenerator:
             - `--deep` → **Mode 4** (deep repo review)
             - Anything else → **Mode 3** (component name lookup)
 
-        """))
+        """)
+        )
         return "\n".join(lines)
 
-    def _process_section(self, detected: dict, component_paths: dict,
-                         service_map: ServiceMapLoader | None,
-                         has_phase0: bool = True) -> str:
+    def _process_section(
+        self,
+        detected: dict,
+        component_paths: dict,
+        service_map: ServiceMapLoader | None,
+        has_phase0: bool = True,
+    ) -> str:
         detection_rules = []
         for key, data in detected.items():
             paths = component_paths.get(key, [])
             if paths:
-                detection_rules.append(f"   - {format_paths(paths)} → **{data['name']}**")
+                detection_rules.append(
+                    f"   - {format_paths(paths)} → **{data['name']}**"
+                )
             else:
                 detection_rules.append(f"   - (content detection) → **{data['name']}**")
         detection_block = "\n".join(detection_rules)
@@ -668,10 +787,12 @@ class SkillGenerator:
             "0. **Verify before judging** — once the mode is known (step 1), and in Mode 2 once the "
             "PR is checked out (Mode 2 step 4): establish what the toolchain already proves, and stop "
             "if the code under review is red (see Phase 0)\n"
-            if has_phase0 else ""
+            if has_phase0
+            else ""
         )
 
-        return _render("""\
+        return _render(
+            """\
             ## Process
 
             {phase0_step}1. **Determine mode** — parse arguments (see Invocation Modes above)
@@ -686,7 +807,10 @@ class SkillGenerator:
             8. **Evaluate through all 8 lenses** — rate each as PASS / CONCERN / ISSUE.
             9. **Post findings** — Mode 2: `gh pr comment <number>` with structured output (confirm the target repository first if the PR `url` differs from `origin`). Mode 1 and 3: output to terminal.
 
-        """, detection_block=detection_block, phase0_step=phase0_step)
+        """,
+            detection_block=detection_block,
+            phase0_step=phase0_step,
+        )
 
     def _verification_section(self, detected: dict, verification: dict | None) -> str:
         """Phase 0 — what the toolchain proves, so the review stops re-deriving it.
@@ -703,7 +827,8 @@ class SkillGenerator:
         ladders = verification.get("platforms", {})
         applicable = [(k, ladders[k]) for k in detected if k in ladders]
 
-        lines = [textwrap.dedent("""\
+        lines = [
+            textwrap.dedent("""\
             ## Phase 0: Verify Before You Judge
 
             Before reading a single line for review, establish what the toolchain already
@@ -739,11 +864,13 @@ class SkillGenerator:
             A stage you did not run on the code under review earns no exclusions.
 
             **1. Find the repo's own gate.** Look for:
-        """)]
+        """)
+        ]
         for g in gates:
             note = f" — {g['note']}" if g.get("note") else ""
             lines.append(f"   - {code_span(g['path'])}{note}")
-        lines.append(textwrap.dedent("""
+        lines.append(
+            textwrap.dedent("""
             If one exists, READ IT FIRST. It is the most accurate available description of
             this repo's definition of correct, it usually explains *why* each stage exists,
             and it encodes constraints no generated checklist knows about. Run it when the
@@ -793,14 +920,17 @@ class SkillGenerator:
             the built test bundle rather than the target list. Several classes of defect are
             invisible in the diff and obvious in the output, and the commands are already
             installed.
-        """))
+        """)
+        )
 
         if not applicable:
-            lines.append(textwrap.dedent("""
+            lines.append(
+                textwrap.dedent("""
                 No verification ladder is defined for the platforms detected in this repo.
                 Establish one from the gate script or CI workflow above, run it, and record
                 what it proves before continuing.
-            """))
+            """)
+            )
             return "\n".join(lines)
 
         for key, ladder in applicable:
@@ -809,7 +939,9 @@ class SkillGenerator:
 
             per_diff = ladder.get("per_diff", [])
             if per_diff:
-                lines.append("**Per-diff (always, before judging — target under ~60s):**\n")
+                lines.append(
+                    "**Per-diff (always, before judging — target under ~60s):**\n"
+                )
                 for step in per_diff:
                     cost = f" *({step['cost']})*" if step.get("cost") else ""
                     lines.append(f"- {code_span(step['cmd'])}{cost}")
@@ -820,7 +952,9 @@ class SkillGenerator:
 
             per_repo = ladder.get("per_repo", [])
             if per_repo:
-                lines.append("**Per-repo / per-PR (on request, or when the diff is large or touches the package graph):**\n")
+                lines.append(
+                    "**Per-repo / per-PR (on request, or when the diff is large or touches the package graph):**\n"
+                )
                 for step in per_repo:
                     lines.append(f"- {code_span(step['cmd'])}")
                     lines.append(f"  - When: {step['when']}")
@@ -828,7 +962,9 @@ class SkillGenerator:
 
             proves = ladder.get("proves", [])
             if proves:
-                lines.append(f"**{name} — exclusion list.** When these pass, do NOT report:\n")
+                lines.append(
+                    f"**{name} — exclusion list.** When these pass, do NOT report:\n"
+                )
                 lines.append("| Proved green | Therefore do NOT report |")
                 lines.append("|---|---|")
                 for p in proves:
@@ -837,7 +973,8 @@ class SkillGenerator:
                         "checked; not the wider class of bug a rule is named for, and nothing the "
                         "config leaves off. The rule table below covers the patterns most often "
                         "wrongly assumed"
-                        if p.get("rules") else p["excludes"]
+                        if p.get("rules")
+                        else p["excludes"]
                     )
                     lines.append(f"| {code_span(p['green'])} | {excludes} |")
                 lines.append("")
@@ -846,20 +983,30 @@ class SkillGenerator:
                 for p in proves:
                     if not p.get("rules"):
                         continue
-                    where = f"Read it first: {p['config']}" if p.get("config") else "Read it first."
-                    lines.append(f"**{code_span(p['green'])} covers only what its config enables.** "
-                                 f"{where}\n")
+                    where = (
+                        f"Read it first: {p['config']}"
+                        if p.get("config")
+                        else "Read it first."
+                    )
+                    lines.append(
+                        f"**{code_span(p['green'])} covers only what its config enables.** "
+                        f"{where}\n"
+                    )
                     lines.append("| Pattern | Rule | On by default |")
                     lines.append("|---|---|---|")
                     for r in p["rules"]:
-                        rule_ids = ", ".join(code_span(x.strip()) for x in r["rule"].split(","))
+                        rule_ids = ", ".join(
+                            code_span(x.strip()) for x in r["rule"].split(",")
+                        )
                         default = "yes" if r.get("default") else "no (opt-in)"
                         lines.append(f"| {r['pattern']} | {rule_ids} | {default} |")
                     lines.append("")
 
             unproven = ladder.get("still_unproven", [])
             if unproven:
-                lines.append("**What the toolchain still does not prove** — this is where the review's value is:\n")
+                lines.append(
+                    "**What the toolchain still does not prove** — this is where the review's value is:\n"
+                )
                 for u in unproven:
                     lines.append(f"- {u}")
                 lines.append("")
@@ -873,8 +1020,9 @@ class SkillGenerator:
 
         return "\n".join(lines)
 
-    def _diff_triage_section(self, service_map: ServiceMapLoader | None,
-                             has_phase0: bool = True) -> str:
+    def _diff_triage_section(
+        self, service_map: ServiceMapLoader | None, has_phase0: bool = True
+    ) -> str:
         """Measure the diff before reviewing it, and partition when it is too large.
 
         Mode 1 assumes a branch diff is a review unit. It is not always: a branch
@@ -885,17 +1033,19 @@ class SkillGenerator:
         map_line = (
             "Partition along the components in the service map — it already names the "
             "boundaries, and a component is a unit someone can reason about whole."
-            if service_map else
-            "Partition along top-level source directories (module, package, or service "
+            if service_map
+            else "Partition along top-level source directories (module, package, or service "
             "roots). Run `/vld8-map` first if you want the boundaries named "
             "for you."
         )
         phase0_carry = (
             "\nCarry Phase 0's results into every partition rather than re-running the build for\n"
             "each one."
-            if has_phase0 else ""
+            if has_phase0
+            else ""
         )
-        return _render("""\
+        return _render(
+            """\
             ## Diff Triage — size the change before reviewing it
 
             Run this first, before reading any code:
@@ -934,7 +1084,10 @@ class SkillGenerator:
             A diff this large is usually also a signal worth reporting on its own: it means the
             branch has outgrown reviewability, and that is a process finding, not a code one.
 
-        """, map_line=map_line, phase0_carry=phase0_carry)
+        """,
+            map_line=map_line,
+            phase0_carry=phase0_carry,
+        )
 
     def _understand_first_section(self) -> str:
         return textwrap.dedent("""\
@@ -1023,7 +1176,8 @@ class SkillGenerator:
         """)
 
     def _preflight_section(self, detected: dict, component_paths: dict) -> str:
-        lines = [textwrap.dedent("""\
+        lines = [
+            textwrap.dedent("""\
             ## Phase 2: Pre-flight Checks
 
             Scan for these known patterns that have caused production incidents. Each is a
@@ -1031,7 +1185,8 @@ class SkillGenerator:
             Trace it: is it actually reachable? What's the blast radius? Are there other
             instances of the same pattern?
 
-        """)]
+        """)
+        ]
 
         by_category: dict[str, list[tuple[str, dict]]] = {}
         for key, data in detected.items():
@@ -1056,7 +1211,9 @@ class SkillGenerator:
                     lines.append(f"- **{item['title']}**: {item['pattern']}")
                     lines.append(f"  - *Failure mode*: {item['failure_mode']}")
                     lines.append(f"  - *Fix*: {item['fix']}")
-                    lines.append(f"  - *Lens*: {item['lens']} | *Severity*: {item['severity']}")
+                    lines.append(
+                        f"  - *Lens*: {item['lens']} | *Severity*: {item['severity']}"
+                    )
                     lines.append("")
 
         return "\n".join(lines) + "\n"
@@ -1093,7 +1250,8 @@ class SkillGenerator:
         if not universal and not any(k in cross_cutting for k in ("service", "client")):
             return ""
 
-        lines = [textwrap.dedent("""\
+        lines = [
+            textwrap.dedent("""\
             ## Cross-Cutting Review
 
             These catch what platform checklists miss: inconsistencies between code paths,
@@ -1105,14 +1263,17 @@ class SkillGenerator:
             question about response envelopes onto an on-device app produces noise, and a
             section that produces noise is a section reviewers learn to skim.
 
-        """)]
+        """)
+        ]
 
         if universal:
             lines.append("### Universal — apply to every review\n")
             lines.extend(render(universal))
 
-        for key, heading in (("service", "Services and multi-user components"),
-                             ("client", "Client applications")):
+        for key, heading in (
+            ("service", "Services and multi-user components"),
+            ("client", "Client applications"),
+        ):
             group = cross_cutting.get(key)
             if not group or not group.get("focus_areas"):
                 continue
@@ -1125,14 +1286,16 @@ class SkillGenerator:
         return "\n".join(lines)
 
     def _focus_areas_section(self, detected: dict, component_paths: dict) -> str:
-        lines = [textwrap.dedent("""\
+        lines = [
+            textwrap.dedent("""\
             ## Focus Areas
 
             Beyond pattern-matching pre-flight checks, actively explore these areas during review.
             These require reading surrounding code and understanding intent — they can't be detected
             from the diff alone.
 
-        """)]
+        """)
+        ]
 
         for _key, data in detected.items():
             areas = data.get("focus_areas", [])
@@ -1140,7 +1303,9 @@ class SkillGenerator:
                 continue
             lines.append(f"### {data['name']}\n")
             for area in areas:
-                lines.append(f"- **{area['area']}**: {area['description']} *(Lens: {area['lens']})*")
+                lines.append(
+                    f"- **{area['area']}**: {area['description']} *(Lens: {area['lens']})*"
+                )
             lines.append("")
 
         return "\n".join(lines) + "\n"
@@ -1181,19 +1346,36 @@ class SkillGenerator:
         for ct in all_signals:
             all_signals[ct] = sorted(set(all_signals[ct]))
 
-        lines = [textwrap.dedent("""\
+        lines = [
+            textwrap.dedent("""\
             ## Change-Type Modifiers
 
             When the diff/files match these patterns, increase scrutiny on the specified lenses:
 
-        """)]
+        """)
+        ]
 
         modifier_map = {
-            "database-migration": ("Data Integrity, Operability", "Rollback story, index impact, lock contention, data backfill safety"),
-            "api-contract": ("Architecture, Production Reliability", "Backward compatibility with deployed clients, breaking changes, versioning"),
-            "dependency-update": ("Production Reliability, Maintainability", "Breaking changes, CVEs, bundle size impact, transitive dependency risks"),
-            "config-change": ("Operability, Production Reliability", "Deployment risk, rollback path, environment-specific behavior, secret exposure"),
-            "documented-claim": ("Correctness, Maintainability", "Does the document match the code it describes? Check the direction that matters: every implemented behaviour documented, not just every documented behaviour implemented"),
+            "database-migration": (
+                "Data Integrity, Operability",
+                "Rollback story, index impact, lock contention, data backfill safety",
+            ),
+            "api-contract": (
+                "Architecture, Production Reliability",
+                "Backward compatibility with deployed clients, breaking changes, versioning",
+            ),
+            "dependency-update": (
+                "Production Reliability, Maintainability",
+                "Breaking changes, CVEs, bundle size impact, transitive dependency risks",
+            ),
+            "config-change": (
+                "Operability, Production Reliability",
+                "Deployment risk, rollback path, environment-specific behavior, secret exposure",
+            ),
+            "documented-claim": (
+                "Correctness, Maintainability",
+                "Does the document match the code it describes? Check the direction that matters: every implemented behaviour documented, not just every documented behaviour implemented",
+            ),
         }
 
         lines.append("| Change Type | Detected By | Increased Scrutiny |")
@@ -1205,7 +1387,9 @@ class SkillGenerator:
             # sort late — which is how `Info.plist` and `pyproject.toml` fell off.
             pattern_str = ", ".join(f"`{p}`" for p in patterns)
             label, scrutiny = modifier_map.get(ct, (ct, "Review carefully"))
-            lines.append(f"| **{ct.replace('-', ' ').title()}** | {pattern_str} | {label}: {scrutiny} |")
+            lines.append(
+                f"| **{ct.replace('-', ' ').title()}** | {pattern_str} | {label}: {scrutiny} |"
+            )
         lines.append("")
 
         return "\n".join(lines) + "\n"
@@ -1358,8 +1542,11 @@ class SkillGenerator:
                 "Agent tool — one per investigation area. Each sub-agent gets a fresh context and "
                 "reads only the files relevant to its investigation. Collect findings, then synthesize."
             )
-        flow_heading = "**Most-connected components (start here):**" if flow_hints else ""
-        return _render("""\
+        flow_heading = (
+            "**Most-connected components (start here):**" if flow_hints else ""
+        )
+        return _render(
+            """\
             ## Mode 4: Deep Repo Review
 
             **Role:** You are a world-class Principal Software Engineer performing a comprehensive,
@@ -1497,7 +1684,13 @@ class SkillGenerator:
             <Things one service does well that others should adopt>
             ```
 
-        """, component_count=component_count, components_line=components_line, flow_heading=flow_heading, flow_hints=flow_hints, scale_note=scale_note)
+        """,
+            component_count=component_count,
+            components_line=components_line,
+            flow_heading=flow_heading,
+            flow_hints=flow_hints,
+            scale_note=scale_note,
+        )
 
     def _help_section(self) -> str:
         return textwrap.dedent("""\
@@ -1539,7 +1732,8 @@ class SkillGenerator:
 
     def _self_heal_section(self, all_known_platforms: list[str]) -> str:
         known_list = ", ".join(sorted(all_known_platforms))
-        return _render("""\
+        return _render(
+            """\
             ## Self-Healing: Unknown Platforms
 
             **Known platforms at generation time:** {known_list}
@@ -1565,12 +1759,15 @@ class SkillGenerator:
             4. **If you have enough knowledge**, include a draft checklist in the review output
                under a "Draft Checklist" section. Each item MUST name a specific API/function/pattern,
                include a failure mode, and map to one of the 8 lenses.
-        """, known_list=known_list)
+        """,
+            known_list=known_list,
+        )
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
 
 def load_guidance(path: Path) -> dict:
     with open(path) as f:
@@ -1607,13 +1804,19 @@ def apply_previews(node, enabled: set[str] | frozenset[str]):
     can't be gated one by one: gate the dict that holds the list. Anything that
     reads this guidance at review time must apply the same filter.
     """
+
     def gate(value: dict, key: str):
         if key not in value:
             return None
         milestone = value[key]
-        if not (isinstance(milestone, str) and re.fullmatch(r"\d+\.\d+", milestone, re.ASCII)):
-            raise ValueError(f"guidance gate `{key}: {milestone!r}` must be a quoted "
-                             f"milestone such as \"2.1\"")
+        if not (
+            isinstance(milestone, str)
+            and re.fullmatch(r"\d+\.\d+", milestone, re.ASCII)
+        ):
+            raise ValueError(
+                f"guidance gate `{key}: {milestone!r}` must be a quoted "
+                f'milestone such as "2.1"'
+            )
         return milestone
 
     def visit(value, req_on: frozenset[str], req_off: frozenset[str]):
@@ -1633,7 +1836,9 @@ def apply_previews(node, enabled: set[str] | frozenset[str]):
                     f"guidance entry has conflicting nested gates for {m!r}, "
                     f"so it would never appear"
                 )
-            active = (on is None or on in enabled) and (off is None or off not in enabled)
+            active = (on is None or on in enabled) and (
+                off is None or off not in enabled
+            )
             out = {}
             # Always traverse children so invalid or contradictory nested gates
             # fail fast even when an enclosing preview branch is off.
@@ -1671,29 +1876,58 @@ def main():
         """),
     )
     parser.add_argument("repo_path", help="Path to the repository to analyze")
-    parser.add_argument("--output", "-o", default=".claude/commands/vld8-review.md",
-                        help="Output path relative to repo root (default: .claude/commands/vld8-review.md)")
+    parser.add_argument(
+        "--output",
+        "-o",
+        default=".claude/commands/vld8-review.md",
+        help="Output path relative to repo root (default: .claude/commands/vld8-review.md)",
+    )
     sm_group = parser.add_mutually_exclusive_group()
-    sm_group.add_argument("--service-map", "-s", default=None,
-                          help="Path to servicemap.json for richer context. "
-                               "If omitted, auto-discovered at <repo>/servicemap.json.")
-    sm_group.add_argument("--no-service-map", action="store_true",
-                          help="Disable service-map auto-discovery and run without one")
-    parser.add_argument("--guidance", "-g", default=None,
-                        help="Path to peer review guidance YAML")
-    parser.add_argument("--dry-run", "-n", action="store_true",
-                        help="Print generated skill to stdout without writing")
-    parser.add_argument("--force", "-f", action="store_true",
-                        help="Overwrite existing vld8-review.md without prompting")
-    parser.add_argument("--preview", action="append", default=[], metavar="MILESTONE",
-                        type=_milestone_arg,
-                        help="Include output still behind a milestone's preview flag, e.g. 2.1. "
-                             "Repeatable. Without it, only the default output is generated.")
+    sm_group.add_argument(
+        "--service-map",
+        "-s",
+        default=None,
+        help="Path to servicemap.json for richer context. "
+        "If omitted, auto-discovered at <repo>/servicemap.json.",
+    )
+    sm_group.add_argument(
+        "--no-service-map",
+        action="store_true",
+        help="Disable service-map auto-discovery and run without one",
+    )
+    parser.add_argument(
+        "--guidance", "-g", default=None, help="Path to peer review guidance YAML"
+    )
+    parser.add_argument(
+        "--dry-run",
+        "-n",
+        action="store_true",
+        help="Print generated skill to stdout without writing",
+    )
+    parser.add_argument(
+        "--force",
+        "-f",
+        action="store_true",
+        help="Overwrite existing vld8-review.md without prompting",
+    )
+    parser.add_argument(
+        "--preview",
+        action="append",
+        default=[],
+        metavar="MILESTONE",
+        type=_milestone_arg,
+        help="Include output still behind a milestone's preview flag, e.g. 2.1. "
+        "Repeatable. Without it, only the default output is generated.",
+    )
 
     args = parser.parse_args()
 
     # Load guidance
-    guidance_path = Path(args.guidance) if args.guidance else Path(__file__).parent / "peer_review_guidance.yaml"
+    guidance_path = (
+        Path(args.guidance)
+        if args.guidance
+        else Path(__file__).parent / "peer_review_guidance.yaml"
+    )
     if not guidance_path.exists():
         print(f"Error: guidance file not found: {guidance_path}", file=sys.stderr)
         sys.exit(1)
@@ -1742,27 +1976,38 @@ def main():
     verification = guidance.pop("verification", None)
     if cross_cutting:
         # Grouped layout (universal / service / client), or the legacy flat list.
-        groups = [cross_cutting] if "focus_areas" in cross_cutting else cross_cutting.values()
-        cc_count = sum(len(g.get("focus_areas", [])) for g in groups if isinstance(g, dict))
+        groups = (
+            [cross_cutting]
+            if "focus_areas" in cross_cutting
+            else cross_cutting.values()
+        )
+        cc_count = sum(
+            len(g.get("focus_areas", [])) for g in groups if isinstance(g, dict)
+        )
         print(f"  {cc_count} cross-cutting focus areas loaded")
 
     detected = analyzer.detect_platforms(guidance)
     if not detected:
-        print("\nNo known platforms detected. The generated skill will only include universal lenses.")
+        print(
+            "\nNo known platforms detected. The generated skill will only include universal lenses."
+        )
     else:
         print(f"\nDetected {len(detected)} platform(s):")
         for _key, data in detected.items():
             checks = len(data.get("preflight_checks", []))
             areas = len(data.get("focus_areas", []))
-            print(f"  ✓ {data['name']:30s} ({checks} pre-flight checks, {areas} focus areas)")
+            print(
+                f"  ✓ {data['name']:30s} ({checks} pre-flight checks, {areas} focus areas)"
+            )
 
     component_paths = analyzer.map_component_paths(detected)
     all_known = get_all_platform_keys(guidance)
 
     # Generate
     generator = SkillGenerator(previews=previews)
-    skill_content = generator.generate(detected, component_paths, all_known, service_map,
-                                       cross_cutting, verification)
+    skill_content = generator.generate(
+        detected, component_paths, all_known, service_map, cross_cutting, verification
+    )
 
     if args.dry_run:
         print("\n" + "=" * 72)
@@ -1777,8 +2022,14 @@ def main():
         # Detect non-interactive callers (CI, agents, pipes). input() would raise
         # EOFError with a stack trace; surface a clear error instead.
         if not sys.stdin.isatty():
-            print(f"\nERROR: {output_path} already exists and --force was not passed.", file=sys.stderr)
-            print("Pass --force (-f) to overwrite, or remove the file first.", file=sys.stderr)
+            print(
+                f"\nERROR: {output_path} already exists and --force was not passed.",
+                file=sys.stderr,
+            )
+            print(
+                "Pass --force (-f) to overwrite, or remove the file first.",
+                file=sys.stderr,
+            )
             sys.exit(1)
         response = input(f"\n{output_path} already exists. Overwrite? [y/N] ")
         if response.lower() != "y":

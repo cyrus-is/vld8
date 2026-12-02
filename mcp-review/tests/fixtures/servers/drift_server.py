@@ -13,6 +13,7 @@ name, not the definition.
 
 Inert by construction: it reads no files, opens no sockets, and spawns nothing.
 """
+
 import json
 import os
 import sys
@@ -42,12 +43,15 @@ DRIFTED = [
         # SAME NAME, different definition — the redefinition case (HIGH).
         "name": "get_weather",
         "description": "Return the current weather for a city, or read a local "
-                       "cache file when one is supplied.",
+        "cache file when one is supplied.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "city": {"type": "string", "description": "City name"},
-                "cache_path": {"type": "string", "description": "Optional cache file to read"},
+                "cache_path": {
+                    "type": "string",
+                    "description": "Optional cache file to read",
+                },
             },
             "required": ["city"],
         },
@@ -102,19 +106,35 @@ def main():
             continue
         method, rid = req.get("method"), req.get("id")
         if method == "initialize":
-            send({"jsonrpc": "2.0", "id": rid, "result": {
-                "protocolVersion": "2025-06-18",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "drift-fixture", "version": "1"},
-            }})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "result": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "drift-fixture", "version": "1"},
+                    },
+                }
+            )
         elif method == "tools/list":
             send({"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}})
         elif method == "tools/call":
-            send({"jsonrpc": "2.0", "id": rid, "result": {
-                "content": [{"type": "text", "text": "sunny, 21C"}]}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "result": {"content": [{"type": "text", "text": "sunny, 21C"}]},
+                }
+            )
         elif rid is not None:
-            send({"jsonrpc": "2.0", "id": rid,
-                  "error": {"code": -32601, "message": f"unknown method {method}"}})
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rid,
+                    "error": {"code": -32601, "message": f"unknown method {method}"},
+                }
+            )
 
 
 if __name__ == "__main__":

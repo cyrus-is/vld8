@@ -17,6 +17,7 @@ full agentic verdict — stated as such in the methodology. The DATA column is t
 analyzer's own data_profile.rating. Headline stats lead on raw provenance facts,
 which are fully reproducible and judgment-free.
 """
+
 import json
 import os
 import sys
@@ -25,8 +26,17 @@ from collections import Counter
 # Import the validator's claim extractor so we can recompute ratings from the
 # claims that survive Pass-4 (apply_triage records validated_out but does not
 # re-aggregate data_profile — recomputing here is the reviewer's final step).
-sys.path.insert(0, os.path.abspath(os.path.join(
-    os.path.dirname(__file__) if "__file__" in globals() else ".", "..", "..", "..")))
+sys.path.insert(
+    0,
+    os.path.abspath(
+        os.path.join(
+            os.path.dirname(__file__) if "__file__" in globals() else ".",
+            "..",
+            "..",
+            "..",
+        )
+    ),
+)
 try:
     import validate_findings as vf
 except Exception:
@@ -42,8 +52,12 @@ MANUAL_DROP = {}
 MANUAL_DROP_REASON = {}
 
 TIER_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
-TIER_RATING = {"critical": "HIGHLY_SENSITIVE", "high": "SENSITIVE",
-               "medium": "LIMITED", "low": "MINIMAL"}
+TIER_RATING = {
+    "critical": "HIGHLY_SENSITIVE",
+    "high": "SENSITIVE",
+    "medium": "LIMITED",
+    "low": "MINIMAL",
+}
 
 
 def recompute_after_validation(d, vout, drop_categories=frozenset()):
@@ -55,12 +69,18 @@ def recompute_after_validation(d, vout, drop_categories=frozenset()):
         return d.get("data_profile", {}).get("rating", "UNKNOWN"), {}
     if not d.get("data_profile", {}).get("surface_assessed"):
         return "UNKNOWN", {}
-    claims = [c for c in vf.extract_claims(d)
-              if c.get("kind") == "data_category" and c["id"] not in vout
-              and c.get("subject") not in drop_categories]
+    claims = [
+        c
+        for c in vf.extract_claims(d)
+        if c.get("kind") == "data_category"
+        and c["id"] not in vout
+        and c.get("subject") not in drop_categories
+    ]
     cats = {}
     for c in claims:
-        e = cats.setdefault(c["subject"], {"tier": c["tier"], "tool_count": 0, "high": False})
+        e = cats.setdefault(
+            c["subject"], {"tier": c["tier"], "tool_count": 0, "high": False}
+        )
         e["tool_count"] += 1
         if c.get("confidence") == "high":
             e["high"] = True
@@ -70,19 +90,39 @@ def recompute_after_validation(d, vout, drop_categories=frozenset()):
     top = max(hi, key=lambda c: TIER_RANK.get(c["tier"], 0))
     return TIER_RATING.get(top["tier"], "MINIMAL"), cats
 
+
+# Leave OUTDIR untouched until #151 is decided.
+# fmt: off
 OUTDIR = sys.argv[1] if len(sys.argv) > 1 else \
     "/Users/clawrus/Projects/scrutineer/mcp-review/tests/corpus/top100"
+# fmt: on
 # Which per-server analysis dir to aggregate: "analysis" (raw deterministic) or
 # "analysis_validated" (post agentic Pass-4 FP sweep). Default: validated if present.
-ANALYSIS_DIR = sys.argv[2] if len(sys.argv) > 2 else (
-    "analysis_validated" if os.path.isdir(f"{OUTDIR}/analysis_validated") else "analysis")
+ANALYSIS_DIR = (
+    sys.argv[2]
+    if len(sys.argv) > 2
+    else (
+        "analysis_validated"
+        if os.path.isdir(f"{OUTDIR}/analysis_validated")
+        else "analysis"
+    )
+)
 SNAPSHOT = "2026-05-26"
 # Universe facts from the registry pull (build_top100.py --phase pull, snapshot date).
-UNIVERSE = {"records": 29652, "latest": 9853, "installable": 5362, "repos": 4801,
-            "remote_only": 3576}
+UNIVERSE = {
+    "records": 29652,
+    "latest": 9853,
+    "installable": 5362,
+    "repos": 4801,
+    "remote_only": 3576,
+}
 HARD_BLOCK_CODES = {"unredacted_secret_value", "credentials_in_url", "non_https_remote"}
-HIGH_TOXIC = {"exfil_chain", "exec_with_secret_access",
-              "remote_controlled_fs_mutation", "read_and_exfil"}
+HIGH_TOXIC = {
+    "exfil_chain",
+    "exec_with_secret_access",
+    "remote_controlled_fs_mutation",
+    "read_and_exfil",
+}
 
 
 def derive_security(d):
@@ -114,7 +154,11 @@ def derive_security(d):
     if reasons:
         return "BLOCK", reasons
     binding = prov.get("runtime_binding_confidence")
-    if mutable or prov.get("pin_strength") == "none" or binding in (None, "none", "remote_endpoint"):
+    if (
+        mutable
+        or prov.get("pin_strength") == "none"
+        or binding in (None, "none", "remote_endpoint")
+    ):
         return "CAUTION", ["unpinned_or_unbindable_install"]
     sev = d.get("summary", {}).get("severity_counts", {})
     if sev.get("HIGH"):
@@ -136,11 +180,22 @@ def main():
             except json.JSONDecodeError:
                 d = None
         if not d or not d.get("servers"):
-            rows.append({**m, "captured": False, "security": "CAUTION",
-                         "sec_reasons": ["not_analyzed"], "data": "UNKNOWN",
-                         "creds": [], "tool_count": 0, "capabilities": [], "toxic": [],
-                         "behavioral_flags": [],
-                         "pin": None, "install": m.get("registry_type") == "pypi" and "uvx" or "npx"})
+            rows.append(
+                {
+                    **m,
+                    "captured": False,
+                    "security": "CAUTION",
+                    "sec_reasons": ["not_analyzed"],
+                    "data": "UNKNOWN",
+                    "creds": [],
+                    "tool_count": 0,
+                    "capabilities": [],
+                    "toxic": [],
+                    "behavioral_flags": [],
+                    "pin": None,
+                    "install": m.get("registry_type") == "pypi" and "uvx" or "npx",
+                }
+            )
             continue
         sv = d["servers"][0]
         surface = d.get("data_profile", {}).get("surface_assessed", False)
@@ -158,23 +213,33 @@ def main():
             data_rating, _cats = recompute_after_validation(d, vout, drop)
         else:
             data_rating = d.get("data_profile", {}).get("rating", "UNKNOWN")
-        flags = sorted({t["id"] for t in d.get("toxic_combinations", [])
-                        if t.get("severity") == "HIGH" and f"combo::{t['id']}" not in vout})
-        rows.append({
-            **m,
-            "captured": surface,
-            "tool_count": d.get("summary", {}).get("tool_count", 0),
-            "security": sec, "sec_reasons": reasons,
-            "data": data_rating,
-            "creds": sv.get("sensitive_env_keys") or [],
-            "capabilities": [t["id"] for t in d.get("toxic_combinations", [])],
-            "toxic": [(t["id"], t["severity"]) for t in d.get("toxic_combinations", [])],
-            # behavioral flags = HIGH toxic combos (post-validation) surfaced for
-            # source review, NOT a posture escalation (often inherent to purpose).
-            "behavioral_flags": flags,
-            "pin": sv.get("provenance", {}).get("pin_strength"),
-            "install": sv.get("command"),
-        })
+        flags = sorted(
+            {
+                t["id"]
+                for t in d.get("toxic_combinations", [])
+                if t.get("severity") == "HIGH" and f"combo::{t['id']}" not in vout
+            }
+        )
+        rows.append(
+            {
+                **m,
+                "captured": surface,
+                "tool_count": d.get("summary", {}).get("tool_count", 0),
+                "security": sec,
+                "sec_reasons": reasons,
+                "data": data_rating,
+                "creds": sv.get("sensitive_env_keys") or [],
+                "capabilities": [t["id"] for t in d.get("toxic_combinations", [])],
+                "toxic": [
+                    (t["id"], t["severity"]) for t in d.get("toxic_combinations", [])
+                ],
+                # behavioral flags = HIGH toxic combos (post-validation) surfaced for
+                # source review, NOT a posture escalation (often inherent to purpose).
+                "behavioral_flags": flags,
+                "pin": sv.get("provenance", {}).get("pin_strength"),
+                "install": sv.get("command"),
+            }
+        )
     rows.sort(key=lambda r: r["rank"])
 
     n = len(rows)
@@ -185,73 +250,109 @@ def main():
     caution = sum(1 for r in rows if r["security"] == "CAUTION")
     safe = sum(1 for r in rows if r["security"] == "SAFE")
     data_dist = Counter(r["data"] for r in rows)
-    sens_or_higher = sum(1 for r in rows if r["data"] in ("SENSITIVE", "HIGHLY_SENSITIVE"))
+    sens_or_higher = sum(
+        1 for r in rows if r["data"] in ("SENSITIVE", "HIGHLY_SENSITIVE")
+    )
     flagged = [r for r in rows if r["behavioral_flags"]]
     flag_dist = Counter(f for r in flagged for f in r["behavioral_flags"])
     stats = {
-        "snapshot": SNAPSHOT, "n": n, "captured": captured,
-        "unpinned": unpinned, "with_credentials": with_creds,
-        "block": block, "caution": caution, "safe": safe,
-        "data_distribution": dict(data_dist), "sensitive_or_higher": sens_or_higher,
-        "behavioral_flagged": len(flagged), "behavioral_flag_distribution": dict(flag_dist),
-        "behavioral_flagged_servers": {r["slug"]: r["behavioral_flags"] for r in flagged},
-        "validated_servers": validated_servers, "fp_suppressed_total": fp_suppressed_total,
+        "snapshot": SNAPSHOT,
+        "n": n,
+        "captured": captured,
+        "unpinned": unpinned,
+        "with_credentials": with_creds,
+        "block": block,
+        "caution": caution,
+        "safe": safe,
+        "data_distribution": dict(data_dist),
+        "sensitive_or_higher": sens_or_higher,
+        "behavioral_flagged": len(flagged),
+        "behavioral_flag_distribution": dict(flag_dist),
+        "behavioral_flagged_servers": {
+            r["slug"]: r["behavioral_flags"] for r in flagged
+        },
+        "validated_servers": validated_servers,
+        "fp_suppressed_total": fp_suppressed_total,
     }
     json.dump(stats, open(f"{OUTDIR}/stats.json", "w"), indent=2)
 
     with open(f"{OUTDIR}/leaderboard.csv", "w") as f:
-        f.write("rank,slug,registry_name,repo,stars,install,pin,credentials,"
-                "data_sensitivity,security_posture,tool_count,toxic_combinations\n")
+        f.write(
+            "rank,slug,registry_name,repo,stars,install,pin,credentials,"
+            "data_sensitivity,security_posture,tool_count,toxic_combinations\n"
+        )
         for r in rows:
-            f.write(f'{r["rank"]},{r["slug"]},{r["registry_name"]},{r["repo"]},{r["stars"]},'
-                    f'{r.get("install","")},{r.get("pin","")},"{";".join(r["creds"])}",'
-                    f'{r["data"]},{r["security"]},{r["tool_count"]},'
-                    f'"{";".join(f"{i}:{s}" for i,s in r["toxic"])}"\n')
+            f.write(
+                f"{r['rank']},{r['slug']},{r['registry_name']},{r['repo']},{r['stars']},"
+                f'{r.get("install", "")},{r.get("pin", "")},"{";".join(r["creds"])}",'
+                f"{r['data']},{r['security']},{r['tool_count']},"
+                f'"{";".join(f"{i}:{s}" for i, s in r["toxic"])}"\n'
+            )
 
     # SURVEY.md (draft body; prose intro/methodology refined by hand at the end)
     L = []
     L.append(f"# vld8 MCP Survey — top {n} servers by GitHub stars\n")
-    L.append(f"_Snapshot {SNAPSHOT}. Source: official MCP registry; ranked by GitHub stars "
-             f"of the linked repository. Generated by `/vld8-mcp` (deterministic pass)._\n")
+    L.append(
+        f"_Snapshot {SNAPSHOT}. Source: official MCP registry; ranked by GitHub stars "
+        f"of the linked repository. Generated by `/vld8-mcp` (deterministic pass)._\n"
+    )
     L.append("## Headline\n")
-    L.append(f"- **{safe} of {n} can rate SAFE as distributed.** Every server installs via an "
-             f"unpinned package runner (`npx -y` / `uvx`), so the code that actually runs can't be "
-             f"bound to anything you reviewed.")
-    L.append(f"- **{with_creds} of {n} are handed live credentials** via environment variables.")
-    L.append(f"- **{block} of {n} hit a hard BLOCK trigger** — an unpinned artifact handed a live "
-             f"credential: a mutable package you can't bind to reviewed code, holding a real secret.")
-    L.append(f"- **{sens_or_higher} of the {captured} servers whose tool surface we captured can touch "
-             f"SENSITIVE or HIGHLY_SENSITIVE data** (file/message contents, secrets, PII). "
-             f"(The other {n - captured} couldn't be booted without real credentials/args → data sensitivity UNKNOWN.)")
-    flag_str = ", ".join(f"{k} ({v})" for k, v in sorted(flag_dist.items(), key=lambda x: -x[1]))
-    L.append(f"- **{len(flagged)} of {captured} captured servers expose a read+egress / secrets+egress "
-             f"capability combination** worth a source review. These are *flagged, not blocked* — for "
-             f"many it's inherent to the job (a browser fetches URLs; an SSH client transfers files). "
-             f"Flags: {flag_str}.")
-    L.append(f"- Posture split: **{block} BLOCK / {caution} CAUTION / {safe} SAFE**. "
-             f"Tool surface captured for {captured}/{n}.\n")
+    L.append(
+        f"- **{safe} of {n} can rate SAFE as distributed.** Every server installs via an "
+        f"unpinned package runner (`npx -y` / `uvx`), so the code that actually runs can't be "
+        f"bound to anything you reviewed."
+    )
+    L.append(
+        f"- **{with_creds} of {n} are handed live credentials** via environment variables."
+    )
+    L.append(
+        f"- **{block} of {n} hit a hard BLOCK trigger** — an unpinned artifact handed a live "
+        f"credential: a mutable package you can't bind to reviewed code, holding a real secret."
+    )
+    L.append(
+        f"- **{sens_or_higher} of the {captured} servers whose tool surface we captured can touch "
+        f"SENSITIVE or HIGHLY_SENSITIVE data** (file/message contents, secrets, PII). "
+        f"(The other {n - captured} couldn't be booted without real credentials/args → data sensitivity UNKNOWN.)"
+    )
+    flag_str = ", ".join(
+        f"{k} ({v})" for k, v in sorted(flag_dist.items(), key=lambda x: -x[1])
+    )
+    L.append(
+        f"- **{len(flagged)} of {captured} captured servers expose a read+egress / secrets+egress "
+        f"capability combination** worth a source review. These are *flagged, not blocked* — for "
+        f"many it's inherent to the job (a browser fetches URLs; an SSH client transfers files). "
+        f"Flags: {flag_str}."
+    )
+    L.append(
+        f"- Posture split: **{block} BLOCK / {caution} CAUTION / {safe} SAFE**. "
+        f"Tool surface captured for {captured}/{n}.\n"
+    )
     L.append("## Leaderboard\n")
-    L.append("Posture is the *derived supply-chain posture* (see methodology); Flags are capability "
-             "combinations surfaced for source review, not verdicts.\n")
+    L.append(
+        "Posture is the *derived supply-chain posture* (see methodology); Flags are capability "
+        "combinations surfaced for source review, not verdicts.\n"
+    )
     L.append("| # | Server | Stars | Install | Creds | Data | Posture | Flags |")
     L.append("|---|--------|------:|---------|-------|------|---------|-------|")
     for r in rows:
         creds = "yes" if r["creds"] else "—"
         flags = ", ".join(r["behavioral_flags"]) if r["behavioral_flags"] else "—"
-        L.append(f'| {r["rank"]} | [{r["slug"]}](https://github.com/{r["repo"]}) | {r["stars"]} '
-                 f'| {r.get("install","?")} | {creds} | {r["data"]} | {r["security"]} | {flags} |')
+        L.append(
+            f"| {r['rank']} | [{r['slug']}](https://github.com/{r['repo']}) | {r['stars']} "
+            f"| {r.get('install', '?')} | {creds} | {r['data']} | {r['security']} | {flags} |"
+        )
 
     U = UNIVERSE
     L.append(f"""
 ## Methodology — how "top 100" is defined
 
 **Universe.** A full snapshot of the official Model Context Protocol registry
-(`registry.modelcontextprotocol.io`) on **{SNAPSHOT}**: {U['records']:,} records →
-{U['latest']:,} unique servers at their latest version. We keep the servers that
+(`registry.modelcontextprotocol.io`) on **{SNAPSHOT}**: {U["records"]:,} records →
+{U["latest"]:,} unique servers at their latest version. We keep the servers that
 (a) ship an **npm or PyPI package over stdio** — i.e. the locally-installable
 servers that `/vld8-mcp` is designed to audit — and (b) link a **GitHub
-repository**: **{U['installable']:,} servers across {U['repos']:,} repositories**.
-({U['remote_only']:,} registry entries are remote/HTTP-only and out of scope here.)
+repository**: **{U["installable"]:,} servers across {U["repos"]:,} repositories**.
+({U["remote_only"]:,} registry entries are remote/HTTP-only and out of scope here.)
 
 **Ranking.** GitHub stars of the linked repository, as of {SNAPSHOT}, descending.
 Top 100 taken. Stars are a **popularity proxy, not a security or quality signal** —

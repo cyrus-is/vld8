@@ -61,10 +61,10 @@ from urllib.request import Request, urlopen
 # ---------------------------------------------------------------------------
 # Caps — a fetched artifact is untrusted input; bound it before it bounds you.
 # ---------------------------------------------------------------------------
-MAX_TOTAL_BYTES = 256 * 1024 * 1024      # 256 MiB extracted total (tar/zip bomb)
-MAX_ENTRY_BYTES = 64 * 1024 * 1024       # 64 MiB per file
-MAX_ENTRIES = 20000                      # member count
-MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024   # 128 MiB on the wire
+MAX_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MiB extracted total (tar/zip bomb)
+MAX_ENTRY_BYTES = 64 * 1024 * 1024  # 64 MiB per file
+MAX_ENTRIES = 20000  # member count
+MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024  # 128 MiB on the wire
 HTTP_TIMEOUT = 30
 USER_AGENT = "vld8-mcp-review-fetch/1 (+https://github.com/cyrus-is/vld8)"
 
@@ -73,14 +73,21 @@ PYPI_JSON = "https://pypi.org/pypi"
 GH_CODELOAD = "https://codeload.github.com"
 
 # source_artifact_match values — the headline the verdict rubric reads.
-MATCH_VERIFIED = "verified"           # reviewed bytes ARE the runtime artifact (exact pin / commit SHA)
-MATCH_UNVERIFIABLE = "unverifiable"   # fetched *a* version; runtime may differ (tag/range/latest/branch)
-MATCH_UNFETCHABLE = "unfetchable"     # remote endpoint / local binary / closed source — nothing to bind
+MATCH_VERIFIED = (
+    "verified"  # reviewed bytes ARE the runtime artifact (exact pin / commit SHA)
+)
+MATCH_UNVERIFIABLE = (
+    "unverifiable"  # fetched *a* version; runtime may differ (tag/range/latest/branch)
+)
+MATCH_UNFETCHABLE = (
+    "unfetchable"  # remote endpoint / local binary / closed source — nothing to bind
+)
 
 
 # ---------------------------------------------------------------------------
 # Digests
 # ---------------------------------------------------------------------------
+
 
 def canonical(obj) -> str:
     """Stable JSON serialization for digesting — key-order independent.
@@ -115,7 +122,7 @@ def split_npm_spec(spec: str) -> tuple[str, str]:
     """('@scope/pkg@1.2.3') -> ('@scope/pkg', '1.2.3'); ('pkg') -> ('pkg', '')."""
     s = (spec or "").strip()
     scope = ""
-    if s.startswith("@"):                # keep a leading @scope/ intact
+    if s.startswith("@"):  # keep a leading @scope/ intact
         scope, s = "@", s[1:]
     name, _, ver = s.partition("@")
     return scope + name, ver
@@ -129,9 +136,9 @@ def split_pypi_spec(spec: str) -> tuple[str, str]:
         return s, ""
     name = s[: m.start()].strip()
     op = m.group(1)
-    rest = s[m.end():].strip()
+    rest = s[m.end() :].strip()
     # Only '==' / '===' bind a single version; every other operator is a range.
-    if op in ("==", "===") and "," not in s[m.start():]:
+    if op in ("==", "===") and "," not in s[m.start() :]:
         return name, rest
     return name, ""
 
@@ -168,6 +175,7 @@ def predict_match(ecosystem: str, exact: bool) -> str:
 # Offline plan (default; no network)
 # ---------------------------------------------------------------------------
 
+
 def plan_npm(spec: str) -> dict:
     name, ver = split_npm_spec(spec)
     exact = is_exact_npm_version(ver)
@@ -202,7 +210,9 @@ def plan_pypi(spec: str) -> dict:
         "pin_is_exact": exact,
         "predicted_match": predict_match("pypi", exact),
         # PyPI artifact URLs are content-hashed, so even an exact pin needs metadata.
-        "would_fetch": [f"{PYPI_JSON}/{quote(name)}/json (metadata: locate sdist), then the sdist artifact"],
+        "would_fetch": [
+            f"{PYPI_JSON}/{quote(name)}/json (metadata: locate sdist), then the sdist artifact"
+        ],
     }
 
 
@@ -215,7 +225,9 @@ def plan_github(owner: str, repo: str, ref: str) -> dict:
         "version_spec": ref or "(default branch)",
         "pin_is_exact": exact,
         "predicted_match": predict_match("github", exact),
-        "would_fetch": [f"{GH_CODELOAD}/{owner}/{repo}/tar.gz/{ref or 'HEAD'} (artifact, no git hooks)"],
+        "would_fetch": [
+            f"{GH_CODELOAD}/{owner}/{repo}/tar.gz/{ref or 'HEAD'} (artifact, no git hooks)"
+        ],
         "_owner": owner,
         "_repo": repo,
         "_ref": ref,
@@ -225,6 +237,7 @@ def plan_github(owner: str, repo: str, ref: str) -> dict:
 # ---------------------------------------------------------------------------
 # Network — only reached under --fetch
 # ---------------------------------------------------------------------------
+
 
 def http_get(url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
     """GET with a size cap and timeout. Reads in chunks and aborts if the body
@@ -262,7 +275,7 @@ def verify_npm_integrity(data: bytes, integrity: str):
             continue
         try:
             want = base64.b64decode(b64)
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             continue
         checked = True
         if hashlib.new(algo, data).digest() == want:
@@ -279,20 +292,22 @@ def resolve_npm(spec: str) -> dict:
     exact = is_exact_npm_version(ver)
     if exact and ver in versions:
         resolved = ver
-    elif ver in dist_tags:                       # a dist-tag like 'latest', 'next'
+    elif ver in dist_tags:  # a dist-tag like 'latest', 'next'
         resolved = dist_tags[ver]
-    else:                                        # range / branch / unknown -> registry's latest
+    else:  # range / branch / unknown -> registry's latest
         resolved = dist_tags.get("latest")
     if not resolved or resolved not in versions:
-        raise ValueError(f"could not resolve npm version for {spec!r} (resolved={resolved})")
+        raise ValueError(
+            f"could not resolve npm version for {spec!r} (resolved={resolved})"
+        )
     dist = versions[resolved].get("dist", {})
     return {
         "ecosystem": "npm",
         "name": name,
         "resolved_version": resolved,
         "artifact_url": dist.get("tarball"),
-        "integrity": dist.get("integrity") or "",      # SRI (base64); modern packages
-        "shasum": dist.get("shasum") or "",            # legacy sha1 hex fallback
+        "integrity": dist.get("integrity") or "",  # SRI (base64); modern packages
+        "shasum": dist.get("shasum") or "",  # legacy sha1 hex fallback
         "pin_is_exact": exact and ver == resolved,
         "archive_kind": "tar",
     }
@@ -316,14 +331,18 @@ def resolve_pypi(spec: str) -> dict:
         files = releases.get(resolved) or meta.get("urls", []) or []
     sdist = next((f for f in files if f.get("packagetype") == "sdist"), None)
     if sdist is None:
-        raise ValueError(f"no source distribution (sdist) published for {name} {resolved}")
+        raise ValueError(
+            f"no source distribution (sdist) published for {name} {resolved}"
+        )
     url = sdist.get("url", "")
     return {
         "ecosystem": "pypi",
         "name": name,
         "resolved_version": resolved,
         "artifact_url": url,
-        "integrity": "sha256-" + sdist["digests"]["sha256"] if sdist.get("digests", {}).get("sha256") else "",
+        "integrity": "sha256-" + sdist["digests"]["sha256"]
+        if sdist.get("digests", {}).get("sha256")
+        else "",
         "pin_is_exact": exact,
         "archive_kind": "zip" if url.endswith(".zip") else "tar",
     }
@@ -331,6 +350,7 @@ def resolve_pypi(spec: str) -> dict:
 
 def resolve_github(owner: str, repo: str, ref: str) -> dict:
     exact = bool(_GIT_SHA.match(ref))
+
     # Percent-encode each path segment so an exotic owner/repo/ref cannot inject
     # extra path structure (the host stays pinned to codeload.github.com).
     def seg(x: str) -> str:
@@ -341,7 +361,7 @@ def resolve_github(owner: str, repo: str, ref: str) -> dict:
         "name": f"{owner}/{repo}",
         "resolved_version": ref or "HEAD",
         "artifact_url": f"{GH_CODELOAD}/{seg(owner)}/{seg(repo)}/tar.gz/{seg(ref) or 'HEAD'}",
-        "integrity": "",            # codeload is bound to the ref, not a published digest
+        "integrity": "",  # codeload is bound to the ref, not a published digest
         "pin_is_exact": exact,
         "archive_kind": "tar",
     }
@@ -351,12 +371,13 @@ def resolve_github(owner: str, repo: str, ref: str) -> dict:
 # Safe extraction — the security-critical core
 # ---------------------------------------------------------------------------
 
+
 def _name_target(name: str, dest_real: str):
     """Resolve an archive member name under dest. Returns the absolute target
     path, or None if the entry is absolute or escapes the destination."""
     if not name or name.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:[\\/]", name):
-        return None                                   # absolute path
-    if ".." in Path(name.replace("\\", "/")).parts:    # explicit parent ref
+        return None  # absolute path
+    if ".." in Path(name.replace("\\", "/")).parts:  # explicit parent ref
         return None
     target = os.path.realpath(os.path.join(dest_real, name))
     # Because we never create symlinks, realpath can't be redirected out of dest.
@@ -370,15 +391,29 @@ def _reject(report: dict, name: str, reason: str) -> None:
 
 
 def _new_report(dest: Path) -> dict:
-    return {"dest": str(dest), "extracted": 0, "total_bytes": 0,
-            "root_dirs": [], "rejected": [], "tampering_detected": False}
+    return {
+        "dest": str(dest),
+        "extracted": 0,
+        "total_bytes": 0,
+        "root_dirs": [],
+        "rejected": [],
+        "tampering_detected": False,
+    }
 
 
 # Reasons that signal active malice (vs. a benign oversized file).
-_MALICIOUS_REASONS = {"path_escape", "absolute_path", "symlink", "hardlink", "special_file"}
+_MALICIOUS_REASONS = {
+    "path_escape",
+    "absolute_path",
+    "symlink",
+    "hardlink",
+    "special_file",
+}
 
 
-def _safe_write(target: str, dest_real: str, payload: bytes, report: dict, name: str) -> bool:
+def _safe_write(
+    target: str, dest_real: str, payload: bytes, report: dict, name: str
+) -> bool:
     """Write one validated member's bytes. Rejects (rather than crashes on) a
     name that resolves onto an existing directory — e.g. a member literally
     named '.' or 'pkg/.' — which would otherwise raise IsADirectoryError and
@@ -388,9 +423,9 @@ def _safe_write(target: str, dest_real: str, payload: bytes, report: dict, name:
         return False
     try:
         os.makedirs(os.path.dirname(target) or dest_real, exist_ok=True)
-        with open(target, "wb") as fh:                # write bytes; never execute
+        with open(target, "wb") as fh:  # write bytes; never execute
             fh.write(payload)
-        os.chmod(target, 0o600)                        # strip any setuid/exec bits from the archive
+        os.chmod(target, 0o600)  # strip any setuid/exec bits from the archive
     except OSError:
         _reject(report, name, "write_error")
         return False
@@ -428,13 +463,20 @@ def safe_extract_tar(data: bytes, dest: Path) -> dict:
                 continue
             target = _name_target(member.name, dest_real)
             if target is None:
-                reason = "absolute_path" if (member.name or "").startswith(("/", "\\")) else "path_escape"
+                reason = (
+                    "absolute_path"
+                    if (member.name or "").startswith(("/", "\\"))
+                    else "path_escape"
+                )
                 _reject(report, member.name, reason)
                 continue
             if member.isdir():
                 os.makedirs(target, exist_ok=True)
-                report["root_dirs"].append(Path(member.name.replace("\\", "/")).parts[0]
-                                           if member.name.strip("/") else "")
+                report["root_dirs"].append(
+                    Path(member.name.replace("\\", "/")).parts[0]
+                    if member.name.strip("/")
+                    else ""
+                )
                 continue
             if not member.isfile():
                 _reject(report, member.name, "special_file")
@@ -448,7 +490,7 @@ def safe_extract_tar(data: bytes, dest: Path) -> dict:
             try:
                 src = tar.extractfile(member)
                 payload = src.read(MAX_ENTRY_BYTES + 1) if src is not None else None
-            except (OSError, tarfile.TarError):
+            except OSError, tarfile.TarError:
                 _reject(report, member.name, "unreadable")
                 continue
             if payload is None:
@@ -486,7 +528,9 @@ def safe_extract_zip(data: bytes, dest: Path) -> dict:
                 continue
             target = _name_target(name, dest_real)
             if target is None:
-                reason = "absolute_path" if name.startswith(("/", "\\")) else "path_escape"
+                reason = (
+                    "absolute_path" if name.startswith(("/", "\\")) else "path_escape"
+                )
                 _reject(report, name, reason)
                 continue
             if name.endswith("/"):
@@ -502,7 +546,7 @@ def safe_extract_zip(data: bytes, dest: Path) -> dict:
             try:
                 with zf.open(info) as src:
                     payload = src.read(MAX_ENTRY_BYTES + 1)
-            except (OSError, zipfile.BadZipFile, RuntimeError):
+            except OSError, zipfile.BadZipFile, RuntimeError:
                 _reject(report, name, "unreadable")
                 continue
             if len(payload) > MAX_ENTRY_BYTES:
@@ -520,12 +564,17 @@ def safe_extract_zip(data: bytes, dest: Path) -> dict:
 
 
 def safe_extract(data: bytes, dest: Path, archive_kind: str) -> dict:
-    return safe_extract_zip(data, dest) if archive_kind == "zip" else safe_extract_tar(data, dest)
+    return (
+        safe_extract_zip(data, dest)
+        if archive_kind == "zip"
+        else safe_extract_tar(data, dest)
+    )
 
 
 # ---------------------------------------------------------------------------
 # Fetch + manifest
 # ---------------------------------------------------------------------------
+
 
 def compute_match(resolved: dict, extraction: dict, integrity_verified) -> str:
     """The verdict-facing confidence — deliberately strict, since a false
@@ -563,11 +612,11 @@ def fetch_and_extract(resolved: dict, dest: Path) -> dict:
     shasum = resolved.get("shasum", "")
     integrity_verified = None
     if resolved["ecosystem"] == "pypi" and integrity.startswith("sha256-"):
-        integrity_verified = (integrity.split("-", 1)[1] == content_sha256)
-    elif integrity:                                  # npm SRI (sha512/384/256)
+        integrity_verified = integrity.split("-", 1)[1] == content_sha256
+    elif integrity:  # npm SRI (sha512/384/256)
         integrity_verified = verify_npm_integrity(data, integrity)
-    elif shasum:                                     # legacy npm: sha1 hex
-        integrity_verified = (hashlib.sha1(data).hexdigest() == shasum)
+    elif shasum:  # legacy npm: sha1 hex
+        integrity_verified = hashlib.sha1(data).hexdigest() == shasum
     if integrity_verified is False:
         # A digest mismatch means the bytes are not what the registry published.
         raise ValueError(f"integrity check FAILED for {url} (registry digest mismatch)")
@@ -593,7 +642,7 @@ def fetch_and_extract(resolved: dict, dest: Path) -> dict:
         "source_artifact_match": match,
         "extraction": extraction,
         "manifest_digest": digest(binding),
-        "executed_anything": False,          # invariant: this tool never runs fetched code
+        "executed_anything": False,  # invariant: this tool never runs fetched code
     }
     return manifest
 
@@ -602,12 +651,15 @@ def fetch_and_extract(resolved: dict, dest: Path) -> dict:
 # Input resolution (provenance / analysis / explicit flags)
 # ---------------------------------------------------------------------------
 
+
 def from_analysis(analysis_path: Path, server_name: str) -> tuple[str, dict]:
     """Pull (ecosystem, plan) from an analyze_mcp.py output for one server.
     Uses the server's provenance.source_type + spec and its launch command to
     distinguish npm (npx/bunx/pnpm/yarn) from pypi (uvx/pipx/pip)."""
     data = json.loads(Path(analysis_path).read_text())
-    server = next((s for s in data.get("servers", []) if s.get("name") == server_name), None)
+    server = next(
+        (s for s in data.get("servers", []) if s.get("name") == server_name), None
+    )
     if server is None:
         raise ValueError(f"server {server_name!r} not found in {analysis_path}")
     prov = server.get("provenance", {})
@@ -619,7 +671,7 @@ def from_analysis(analysis_path: Path, server_name: str) -> tuple[str, dict]:
         cmd = os.path.basename((server.get("command") or "").lower())
         if cmd in ("uvx", "uv", "pipx", "pip", "pip3", "python", "python3"):
             return "pypi", plan_pypi(spec)
-        return "npm", plan_npm(spec)        # npx/bunx/pnpm/yarn (default registry runner)
+        return "npm", plan_npm(spec)  # npx/bunx/pnpm/yarn (default registry runner)
     # remote endpoint / local binary / unknown — nothing to fetch.
     return stype or "unknown", {
         "ecosystem": stype or "unknown",
@@ -628,7 +680,9 @@ def from_analysis(analysis_path: Path, server_name: str) -> tuple[str, dict]:
         "predicted_match": MATCH_UNFETCHABLE,
         "would_fetch": [],
         "note": f"source_type={stype!r}: no fetchable artifact (review the on-disk binary "
-                f"or treat as closed-source)" if stype else "unknown source type",
+        f"or treat as closed-source)"
+        if stype
+        else "unknown source type",
     }
 
 
@@ -648,6 +702,7 @@ def plan_to_resolved(plan: dict) -> dict:
 # CLI
 # ---------------------------------------------------------------------------
 
+
 def safe_cleanup(path: str) -> dict:
     """Remove a fetch_source temp extract dir after a review is done with it.
 
@@ -659,9 +714,14 @@ def safe_cleanup(path: str) -> dict:
         raise ValueError(
             f"refusing to delete {path!r}: not a fetch_source temp dir (its name "
             "must start with 'mcp-review-src-'). If you passed your own --dest, "
-            "remove it yourself.")
+            "remove it yourself."
+        )
     if not p.is_dir():
-        return {"cleaned": False, "path": str(p), "reason": "not a directory (already removed?)"}
+        return {
+            "cleaned": False,
+            "path": str(p),
+            "reason": "not a directory (already removed?)",
+        }
     shutil.rmtree(p)
     return {"cleaned": True, "path": str(p)}
 
@@ -674,16 +734,28 @@ def main():
     src = parser.add_mutually_exclusive_group(required=False)
     src.add_argument("--npm", help="npm spec, e.g. '@scope/pkg@1.2.3'")
     src.add_argument("--pypi", help="PyPI spec, e.g. 'pkg==1.2.3'")
-    src.add_argument("--github", help="GitHub 'owner/repo' (use --ref for the commit/tag)")
-    src.add_argument("--analysis", help="analyze_mcp.py output JSON (use with --server)")
+    src.add_argument(
+        "--github", help="GitHub 'owner/repo' (use --ref for the commit/tag)"
+    )
+    src.add_argument(
+        "--analysis", help="analyze_mcp.py output JSON (use with --server)"
+    )
     parser.add_argument("--server", help="server name to select from --analysis")
-    parser.add_argument("--ref", default="", help="commit SHA / tag / branch for --github")
-    parser.add_argument("--fetch", action="store_true",
-                        help="actually download + extract (default: offline plan only)")
+    parser.add_argument(
+        "--ref", default="", help="commit SHA / tag / branch for --github"
+    )
+    parser.add_argument(
+        "--fetch",
+        action="store_true",
+        help="actually download + extract (default: offline plan only)",
+    )
     parser.add_argument("--dest", help="extract dir (default: a throwaway temp dir)")
-    parser.add_argument("--cleanup", metavar="DIR",
-                        help="safely remove a fetch_source temp extract dir "
-                             "(name must start with 'mcp-review-src-') and exit")
+    parser.add_argument(
+        "--cleanup",
+        metavar="DIR",
+        help="safely remove a fetch_source temp extract dir "
+        "(name must start with 'mcp-review-src-') and exit",
+    )
     parser.add_argument("--indent", type=int, default=2, help="JSON output indent")
     args = parser.parse_args()
 
@@ -695,7 +767,9 @@ def main():
             sys.exit(1)
         return
     if not (args.npm or args.pypi or args.github or args.analysis):
-        parser.error("one of --npm / --pypi / --github / --analysis is required (or --cleanup DIR)")
+        parser.error(
+            "one of --npm / --pypi / --github / --analysis is required (or --cleanup DIR)"
+        )
 
     try:
         if args.analysis:
@@ -718,16 +792,30 @@ def main():
         public = {k: v for k, v in plan.items() if not k.startswith("_")}
         public.setdefault("mode", "dry-run")
         public["mode"] = "dry-run"
-        public["hint"] = "re-run with --fetch to download + extract (no code is executed)"
+        public["hint"] = (
+            "re-run with --fetch to download + extract (no code is executed)"
+        )
         print(json.dumps(public, indent=args.indent))
         return
 
     if not plan.get("would_fetch") and plan.get("predicted_match") == MATCH_UNFETCHABLE:
-        print(json.dumps({**{k: v for k, v in plan.items() if not k.startswith("_")},
-                          "mode": "fetch", "source_artifact_match": MATCH_UNFETCHABLE}, indent=args.indent))
+        print(
+            json.dumps(
+                {
+                    **{k: v for k, v in plan.items() if not k.startswith("_")},
+                    "mode": "fetch",
+                    "source_artifact_match": MATCH_UNFETCHABLE,
+                },
+                indent=args.indent,
+            )
+        )
         return
 
-    dest = Path(args.dest) if args.dest else Path(tempfile.mkdtemp(prefix="mcp-review-src-"))
+    dest = (
+        Path(args.dest)
+        if args.dest
+        else Path(tempfile.mkdtemp(prefix="mcp-review-src-"))
+    )
     try:
         resolved = plan_to_resolved(plan)
         manifest = fetch_and_extract(resolved, dest)
