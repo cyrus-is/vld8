@@ -86,3 +86,30 @@ select = ["E", "F", "W", "I", "B", "UP"]
 "mcp-review/tests/corpus/top100/validate_all.py" = ["E501"] # Pre-existing long header description line.
 "tests/test_cli.py" = ["E501"]                     # Pre-existing long CLI test assertion lines.
 "tests/test_generators.py" = ["E501"]              # Pre-existing long generator test assertion lines.
+
+# Coverage for the CI diff-coverage gate (.github/workflows/test.yml).
+# patch = subprocess measures the generators, the vld8 CLI and the other
+# scripts the suites run with sys.executable; it implies parallel data files,
+# which CI merges with `coverage combine` before `coverage xml`.
+[tool.coverage.run]
+# Paths are anchored at VLD8_ROOT (default: the current directory) because the
+# mcp-review suites run from mcp-review/. Absolute recorded paths (the
+# relative_files default) keep that cwd out of the data, and `coverage xml` run
+# from the repo root then writes repo-relative names that match `git diff`.
+source_dirs = [
+    "${VLD8_ROOT-.}/vld8",
+    "${VLD8_ROOT-.}/generate-peer-review",
+    "${VLD8_ROOT-.}/generate-security-review",
+    "${VLD8_ROOT-.}/generate-servicemap",
+    "${VLD8_ROOT-.}/mcp-review",
+    "${VLD8_ROOT-.}/legacy",
+]
+omit = ["*/mcp-review/tests/*"]
+data_file = "${VLD8_ROOT-.}/.coverage"
+patch = ["subprocess"]
+
+[tool.coverage.report]
+# Also look for never-executed files in directories without an __init__.py
+# (legacy/scrutineer/, a new mcp-review/lib/), so they are reported at 0%
+# rather than left out of coverage.xml, where diff-cover would skip them.
+include_namespace_packages = true

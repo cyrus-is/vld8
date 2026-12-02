@@ -65,6 +65,27 @@ The service map schema is documented in `references/schema.md`. If you're propos
 4. Test by running the generator against a repo that uses the platform you're adding
 5. Open a PR with a description of what you added and why
 
+## Tests and coverage
+
+The suites are plain scripts, listed in `.github/workflows/test.yml`. Run the ones in `tests/` from the repo root and the ones in `mcp-review/tests/` from `mcp-review/`, each with `python tests/<name>.py`.
+
+On a pull request, CI also requires at least 80% of the changed lines in `vld8/`, `generate-*/`, `mcp-review/` and `legacy/` to be covered (see [ENGINEERING.md](ENGINEERING.md)). The suites run under `coverage run`, which also measures the scripts they start as subprocesses. To reproduce the gate on Python 3.14:
+
+```bash
+export PIP_CONSTRAINT=requirements/ci-constraints.txt
+pip install --require-hashes --only-binary=:all: pyyaml coverage diff-cover
+for t in tests/test_*.py; do coverage run "$t" || break; done
+# The coverage config and data file live at the repo root.
+(cd mcp-review && for t in tests/test_*.py; do
+  COVERAGE_RCFILE=../pyproject.toml VLD8_ROOT=.. coverage run "$t" || break
+done)
+coverage combine
+coverage xml
+diff-cover coverage.xml --compare-branch=origin/staging --fail-under=80  # your PR's base branch
+```
+
+If a change can't reasonably be covered, ask for the `coverage-override` label and give a one-line justification in the PR description. CI skips the gate while the label is on. Don't write assertions just to clear the bar.
+
 ## Code style
 
 - YAML: 2-space indent, quoted strings for patterns and descriptions

@@ -6,8 +6,9 @@ Dependency-free aside from PyYAML; run from the repo root with:
     python tests/test_workflows.py
 
 Tests YAML structure, pinned action SHAs, shell syntax via ``bash -n``,
-strict ``vld8`` floor extraction on real and synthetic manifests, and
-Dependabot coverage without running workflows or creating tags/releases.
+strict ``vld8`` floor extraction on real and synthetic manifests, the
+diff-coverage gate and its coverage config, and Dependabot coverage without
+running workflows or creating tags/releases.
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -24,12 +26,19 @@ ROOT = Path(__file__).resolve().parent.parent
 PUBLISH_YML = ROOT / ".github" / "workflows" / "publish.yml"
 TEST_YML = ROOT / ".github" / "workflows" / "test.yml"
 DEPENDABOT_YML = ROOT / ".github" / "dependabot.yml"
+PYPROJECT = ROOT / "pyproject.toml"
 
 _SHA_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}\Z", re.ASCII)
 _PY_HEREDOC_RE = re.compile(
     r"python - <<'PY'\n(?P<code>.*?)\nPY\n",
     re.DOTALL,
 )
+
+# The matrix flag on the one leg that measures coverage and runs the gate.
+_COVERAGE_LEG = "matrix.coverage"
+# Coverage source dirs are anchored here so the mcp-review suites, which run
+# from mcp-review/, resolve them too.
+_SOURCE_ANCHOR = "${VLD8_ROOT-.}/"
 
 _results: list[tuple[str, bool]] = []
 
@@ -59,8 +68,7 @@ def _check_action_pins(workflow_path: Path, workflow: dict) -> None:
     check(f"{workflow_path.name}: all action references are SHA-pinned {bad}", not bad)
 
 
-def _check_bash_syntax(workflow: dict) -> None:
-    steps = workflow["jobs"]["publish"]["steps"]
+def _check_bash_syntax(workflow_path: Path, steps: list[dict]) -> None:
     bad: list[str] = []
     for idx, step in enumerate(steps):
         script = step.get("run")
@@ -74,12 +82,12 @@ def _check_bash_syntax(workflow: dict) -> None:
         )
         if proc.returncode != 0:
             bad.append(f"step[{idx}]: {proc.stderr.strip()}")
-    check(f"publish.yml: every run block passes bash -n {bad}", not bad)
+    check(f"{workflow_path.name}: every run block passes bash -n {bad}", not bad)
 
 
 def _check_publish_workflow(publish: dict) -> None:
     _check_action_pins(PUBLISH_YML, publish)
-    _check_bash_syntax(publish)
+    _check_bash_syntax(PUBLISH_YML, publish["jobs"]["publish"]["steps"])
 
     job = publish["jobs"]["publish"]
     env = job.get("env", {})
@@ -171,6 +179,172 @@ def _check_publish_workflow(publish: dict) -> None:
             )
 
 
+def _check_coverage_gate(test_wf: dict) -> None:
+    job = test_wf["jobs"]["test"]
+    steps = job["steps"]
+    by_name = {step.get("name"): step for step in steps}
+    _check_bash_syntax(TEST_YML, steps)
+
+    matrix = job.get("strategy", {}).get("matrix", {})
+    coverage_legs = [
+        entry for entry in matrix.get("include", []) if entry.get("coverage") is True
+    ]
+    check(
+        "test.yml: exactly one existing matrix leg turns coverage on",
+        len(coverage_legs) == 1
+        and coverage_legs[0].get("python-version") in matrix.get("python-version", [])
+        and "coverage" not in matrix,
+    )
+    check(
+        "test.yml: job is named test (<python-version>), the required check names",
+        job.get("name") == "test (${{ matrix.python-version }})",
+    )
+
+    # PyYAML reads the bare `on:` key as the boolean True.
+    pull_request = (test_wf.get(True) or {}).get("pull_request") or {}
+    pr_types = pull_request.get("types", [])
+    check(
+        "test.yml: pull_request keeps the default types and re-runs on label changes",
+        set(pr_types) == {"opened", "synchronize", "reopened", "labeled", "unlabeled"},
+    )
+    concurrency = test_wf.get("concurrency") or {}
+    check(
+        "test.yml: superseded PR runs are cancelled; push runs never share a group",
+        concurrency.get("group")
+        == "${{ github.workflow }}-"
+        "${{ github.event.pull_request.number || github.run_id }}"
+        and concurrency.get("cancel-in-progress")
+        == "${{ github.event_name == 'pull_request' }}",
+    )
+    checkout = next(
+        (s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")),
+        {},
+    )
+    check(
+        "test.yml: checkout fetches full history for the diff-cover base",
+        checkout.get("with", {}).get("fetch-depth") == 0,
+    )
+    check(
+        "test.yml: checkout does not persist the token in .git/config",
+        checkout.get("with", {}).get("persist-credentials") is False,
+    )
+
+    install = by_name.get("Install dependencies", {}).get("run", "")
+    coverage_install = by_name.get("Install coverage tools", {})
+    check(
+        "test.yml: only the coverage leg installs coverage and diff-cover, pinned",
+        coverage_install.get("if") == _COVERAGE_LEG
+        and coverage_install.get("run", "").split()
+        == "python -m pip install --require-hashes --only-binary=:all: "
+        "coverage diff-cover".split()
+        and not {"coverage", "diff-cover"} & set(install.split()),
+    )
+
+    check(
+        "test.yml: RUN is `coverage run` on the coverage leg and python otherwise",
+        job.get("env", {}).get("RUN")
+        == "${{ " + _COVERAGE_LEG + " && 'coverage run' || 'python' }}",
+    )
+    suite_lines = [
+        line.strip()
+        for name in ("Generator and CLI tests", "MCP review tests")
+        for line in by_name.get(name, {}).get("run", "").splitlines()
+        if line.strip()
+    ]
+    check(
+        "test.yml: every suite runs through $RUN",
+        suite_lines
+        and all(
+            re.fullmatch(r"\$RUN tests/test_\w+\.py", line) for line in suite_lines
+        ),
+    )
+    mcp = by_name.get("MCP review tests", {})
+    check(
+        "test.yml: mcp-review suites use the root coverage config and data file",
+        mcp.get("working-directory") == "mcp-review"
+        and mcp.get("env")
+        == {"COVERAGE_RCFILE": "../pyproject.toml", "VLD8_ROOT": ".."},
+    )
+
+    report = by_name.get("Coverage report", {})
+    check(
+        "test.yml: coverage leg combines the parallel data and writes coverage.xml",
+        report.get("if") == _COVERAGE_LEG
+        and report.get("run", "").split() == ["coverage", "combine", "coverage", "xml"],
+    )
+    gate = by_name.get("Diff coverage gate", {})
+    gate_if = gate.get("if", "")
+    check(
+        "test.yml: diff-cover fails PRs under 80% of changed lines against the base",
+        gate.get("run", "").startswith(
+            'diff-cover coverage.xml --compare-branch="origin/$BASE_REF" '
+        )
+        and "--fail-under=80" in gate.get("run", "").split()
+        and gate.get("env", {}).get("BASE_REF") == "${{ github.base_ref }}",
+    )
+    check(
+        "test.yml: gate runs after the report, on the coverage leg, for PRs only, "
+        "unless the PR has the coverage-override label",
+        report in steps
+        and gate in steps
+        and steps.index(report) < steps.index(gate)
+        and gate_if.split(" && ")
+        == [
+            _COVERAGE_LEG,
+            "github.event_name == 'pull_request'",
+            "!contains(github.event.pull_request.labels.*.name, 'coverage-override')",
+        ],
+    )
+
+
+def _check_coverage_config() -> None:
+    pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    coverage_cfg = pyproject.get("tool", {}).get("coverage", {})
+    run_cfg = coverage_cfg.get("run", {})
+    check(
+        "pyproject.toml: coverage measures subprocesses",
+        run_cfg.get("patch") == ["subprocess"],
+    )
+    check(
+        "pyproject.toml: coverage reports never-executed files outside packages",
+        coverage_cfg.get("report", {}).get("include_namespace_packages") is True,
+    )
+    check(
+        "pyproject.toml: coverage omits only the mcp-review tests",
+        run_cfg.get("omit") == ["*/mcp-review/tests/*"],
+    )
+    check(
+        "pyproject.toml: coverage records absolute paths, not cwd-relative ones",
+        not run_cfg.get("relative_files", False),
+    )
+    source_dirs = run_cfg.get("source_dirs", [])
+    check(
+        "pyproject.toml: coverage source dirs and data file are anchored at VLD8_ROOT",
+        source_dirs
+        and all(d.startswith(_SOURCE_ANCHOR) for d in source_dirs)
+        and run_cfg.get("data_file") == _SOURCE_ANCHOR + ".coverage",
+    )
+    measured = [d.removeprefix(_SOURCE_ANCHOR) + "/" for d in source_dirs]
+    tracked = subprocess.run(
+        ["git", "ls-files", "-z", "--", "*.py"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split("\0")
+    unmeasured = [
+        path
+        for path in tracked
+        if path
+        and not path.startswith(("tests/", "mcp-review/tests/"))
+        and not path.startswith(tuple(measured))
+    ]
+    check(
+        f"pyproject.toml: coverage measures every non-test Python file {unmeasured}",
+        not unmeasured,
+    )
+
+
 def _check_dependabot(dependabot: dict, test_wf: dict) -> None:
     _check_action_pins(TEST_YML, test_wf)
     check("dependabot.yml: version is 2", dependabot.get("version") == 2)
@@ -227,6 +401,8 @@ def main() -> int:
     dependabot = yaml.safe_load(DEPENDABOT_YML.read_text(encoding="utf-8"))
 
     _check_publish_workflow(publish)
+    _check_coverage_gate(test_wf)
+    _check_coverage_config()
     _check_dependabot(dependabot, test_wf)
 
     for name, ok in _results:
