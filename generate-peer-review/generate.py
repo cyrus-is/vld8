@@ -148,43 +148,6 @@ def _write_text(path: Path, text: str) -> None:
         f.write(text)
 
 
-def _reaches_repo(path: Path, repo: Path) -> bool:
-    """True when path, or a directory on the way to it, resolves into the repo.
-
-    This catches a path that names the repo through a symlinked parent
-    directory, which comparing it with the resolved repo path would miss.
-    """
-    absolute = Path(os.path.abspath(path))
-    for p in (absolute, *absolute.parents):
-        try:
-            if p.resolve().is_relative_to(repo):
-                return True
-        except OSError, RuntimeError:
-            continue
-    return False
-
-
-def _checked_path(raw: str, repo: Path, flag: str) -> Path:
-    """The path a path option names, refusing one a symlink in the repo redirects.
-
-    A relative path is relative to the repo root and must stay in the repo once
-    every symlink is resolved. An absolute path elsewhere is the user's choice,
-    but one that lands in the repo is held to the same rule, so a symlink
-    planted in the repo can't send a read outside it.
-    """
-    path = Path(raw)
-    if path.is_absolute() and not _reaches_repo(path, repo):
-        return path
-    candidate = repo / path
-    try:
-        real = candidate.resolve()
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"cannot resolve {flag} {raw}: {exc}") from exc
-    if not real.is_relative_to(repo):
-        raise ValueError(f"{flag} {raw} leads outside the repository {repo}")
-    return candidate
-
-
 def _output_path(raw: str, repo: Path) -> Path:
     """Where --output writes: a relative path may not climb out of the repo.
 
@@ -792,9 +755,7 @@ def format_paths(paths: list[str], limit: int = 6) -> str:
 
 class ServiceMapLoader:
     def __init__(self, path: str):
-        # The map usually sits in the analysed repo, so a symlink is refused
-        # rather than followed, and its size is capped.
-        raw = _read_capped(Path(path), MAX_SERVICEMAP_BYTES, follow_symlinks=False)
+        raw = _read_capped(Path(path), MAX_SERVICEMAP_BYTES)
         self.data = json.loads(raw.decode("utf-8"))
         self.components = {c["id"]: c for c in self.data.get("components", [])}
 
@@ -2156,8 +2117,8 @@ def main():
         "--service-map",
         "-s",
         default=None,
-        help="Path to servicemap.json for richer context. "
-        "If omitted, auto-discovered at <repo>/servicemap.json.",
+        help="Path to servicemap.json for richer context, read wherever it points. "
+        "If omitted, <repo>/servicemap.json is used when it resolves inside the repo.",
     )
     sm_group.add_argument(
         "--no-service-map",
@@ -2219,18 +2180,22 @@ def main():
     # unless --no-service-map opts out. Silent degradation (running without a map
     # the user forgot to point at) is the worst failure mode here.
     repo_path = Path(args.repo_path).resolve()
-    if not args.service_map and not args.no_service_map:
+    sm_path = None
+    if args.service_map:
+        # A map the user named is theirs to choose, wherever it is or points.
+        sm_path = repo_path / args.service_map
+    elif not args.no_service_map:
         candidate = repo_path / "servicemap.json"
         if candidate.exists():
-            args.service_map = str(candidate)
             print(f"Auto-detected service map at: {candidate}")
+            # The repo's own map is the repo's to plant, so it must resolve
+            # inside the repo; a link to another file in the repo is fine.
+            sm_path = candidate.resolve()
+            if not sm_path.is_relative_to(repo_path):
+                _exit_error(f"{candidate} leads outside the repository {repo_path}")
 
     service_map = None
-    if args.service_map:
-        try:
-            sm_path = _checked_path(args.service_map, repo_path, "--service-map")
-        except ValueError as exc:
-            _exit_error(str(exc))
+    if sm_path is not None:
         if sm_path.exists():
             print(f"Loading service map from: {sm_path}")
             try:

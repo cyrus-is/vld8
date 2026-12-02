@@ -1171,36 +1171,45 @@ def check_generator_path_hardening() -> None:
                 refused = True
             check(f"{g}: a FIFO is refused without blocking the open", refused)
 
-        # The service map: no symlink at the file, none on the way out of the
-        # repo, and a size cap. An absolute path outside is the user's choice.
+        # The service map. One the user names is read wherever it is or points;
+        # the repo's own servicemap.json must resolve inside the repo, so a link
+        # to another file in the repo works and one out of it is refused.
         sm_out = make_repo(base, "sm-out", {"main.go": "package main\n"}, git=False)
         (sm_out / "servicemap.json").symlink_to(sm_outside)
         sm_in = make_repo(
             base,
             "sm-in",
-            {"main.go": "package main\n", "map.json": json.dumps(SERVICE_MAP)},
+            {"main.go": "package main\n", "docs/map.json": json.dumps(SERVICE_MAP)},
             git=False,
         )
-        (sm_in / "servicemap.json").symlink_to("map.json")
+        (sm_in / "servicemap.json").symlink_to(Path("docs") / "map.json")
         sm_dir = make_repo(base, "sm-dir", {"main.go": "package main\n"}, git=False)
         (sm_dir / "maps").symlink_to(outside)
+        (sm_dir / "link.json").symlink_to(sm_outside)
+        sm_fifo = make_repo(base, "sm-fifo", {"main.go": "package main\n"}, git=False)
+        os.mkfifo(sm_fifo / "servicemap.json")
         for g, path in GENERATORS.items():
             mod = load_generator(path)
             out_status, out_err = run_main(mod, str(sm_out), "-n")
-            in_status, in_err = run_main(mod, str(sm_in), "-n")
-            dir_status, dir_err = run_main(
-                mod, str(sm_dir), "-s", "maps/servicemap.json", "-n"
-            )
-            abs_status, _ = run_main(mod, str(sm_dir), "-s", str(sm_outside), "-n")
+            in_status, _ = run_main(mod, str(sm_in), "-n")
+            fifo_status, fifo_err = run_main(mod, str(sm_fifo), "-n")
+            named = [
+                run_main(mod, str(sm_dir), "-s", arg, "-n")[0]
+                for arg in (
+                    "maps/servicemap.json",
+                    "link.json",
+                    f"../{outside.name}/servicemap.json",
+                    str(sm_outside),
+                )
+            ]
             check(
-                f"{g}: a symlinked service map is refused, an explicit outside one isn't",
+                f"{g}: a named service map is read wherever it points; the repo's own must resolve inside",
                 out_status == 1
                 and "leads outside the repository" in out_err
-                and in_status == 1
-                and "is a symlink" in in_err
-                and dir_status == 1
-                and "leads outside the repository" in dir_err
-                and abs_status == 0,
+                and in_status == 0
+                and fifo_status == 1
+                and "is not a regular file" in fifo_err
+                and named == [0, 0, 0, 0],
             )
             mod.MAX_SERVICEMAP_BYTES = 8
             try:
