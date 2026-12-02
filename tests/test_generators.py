@@ -906,7 +906,11 @@ def check_detection_coverage_regressions() -> None:
 
 
 def run_main(mod, *argv: str) -> tuple[int, str]:
-    """Run a generator's main() in-process; returns (exit status, stderr)."""
+    """Run a generator's main() in-process; returns (exit status, stderr).
+
+    An uncaught exception, which a user would see as a traceback, comes back
+    as status -1 with the exception in place of stderr.
+    """
     err = io.StringIO()
     with (
         mock.patch.object(sys, "argv", ["generate.py", *argv]),
@@ -918,6 +922,8 @@ def run_main(mod, *argv: str) -> tuple[int, str]:
             status = 0
         except SystemExit as exc:
             status = exc.code if isinstance(exc.code, int) else 1
+        except Exception as exc:
+            return -1, f"{type(exc).__name__}: {exc}"
     return status, err.getvalue()
 
 
@@ -1397,6 +1403,60 @@ def check_generator_matching() -> None:
             check(
                 f"{g}: --preview accepts only ASCII digits",
                 non_ascii and mod._milestone_arg("2.1") == "2.1",
+            )
+
+
+def check_generator_input_shapes() -> None:
+    """#155: a service map or guidance of the wrong shape is a one-line error."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-shapes-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "shapes", {"main.go": "package main\n"}, git=False)
+        maps = {
+            "list": "[]",
+            "empty-component": '{"components": [{}]}',
+            "components-number": '{"components": 5}',
+            "bad-connection": '{"connections": [1]}',
+            "metadata-list": '{"metadata": []}',
+            "endpoint-string": '{"metadata": {"unauthenticated_public_endpoints": ["x"]}}',
+            "datastores-object": '{"metadata": {"shared_datastores": {}}}',
+            "deep": "[" * 100_000 + "]" * 100_000,
+        }
+        guidances = {"list": "- a\n- b\n", "empty": "", "deep": "[" * 100_000}
+        for name, text in maps.items():
+            (base / f"map-{name}.json").write_text(text)
+        for name, text in guidances.items():
+            (base / f"guidance-{name}.yaml").write_text(text)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            bad = []
+            for name in maps:
+                status, err = run_main(
+                    mod, str(repo), "-s", str(base / f"map-{name}.json"), "-n"
+                )
+                if not (
+                    status == 1
+                    and err.startswith("Error: cannot load service map")
+                    and err.count("\n") == 1
+                ):
+                    bad.append(f"map {name}: {status} {err[-120:]!r}")
+            for name in guidances:
+                status, err = run_main(
+                    mod,
+                    str(repo),
+                    "-g",
+                    str(base / f"guidance-{name}.yaml"),
+                    "--no-service-map",
+                    "-n",
+                )
+                if not (
+                    status == 1
+                    and err.startswith("Error: cannot load guidance")
+                    and err.count("\n") == 1
+                ):
+                    bad.append(f"guidance {name}: {status} {err[-120:]!r}")
+            check(
+                f"{g}: a service map or guidance of the wrong shape is a one-line error {bad}",
+                not bad,
             )
 
 
@@ -2088,6 +2148,7 @@ def main() -> int:
     check_generator_git_hardening()
     check_generator_path_hardening()
     check_generator_matching()
+    check_generator_input_shapes()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)

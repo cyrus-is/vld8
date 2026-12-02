@@ -753,10 +753,50 @@ def format_paths(paths: list[str], limit: int = 6) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _check_service_map(data) -> None:
+    """Raise ValueError unless a service map has the shape the skill sections read."""
+    if not isinstance(data, dict):
+        raise ValueError("the top level must be a JSON object")
+    components = data.get("components", [])
+    if not isinstance(components, list) or not all(
+        isinstance(c, dict)
+        and all(isinstance(c.get(k), str) for k in ("id", "name", "type"))
+        for c in components
+    ):
+        raise ValueError(
+            "components must be a list of objects with string id, name and type"
+        )
+    connections = data.get("connections", [])
+    if not isinstance(connections, list) or not all(
+        isinstance(c, dict)
+        and all(isinstance(c.get(k), str) for k in ("source", "target"))
+        for c in connections
+    ):
+        raise ValueError(
+            "connections must be a list of objects with string source and target"
+        )
+    metadata = data.get("metadata", {})
+    if not isinstance(metadata, dict):
+        raise ValueError("metadata must be an object")
+    endpoints = metadata.get("unauthenticated_public_endpoints", [])
+    if not isinstance(endpoints, list) or not all(
+        isinstance(e, dict) for e in endpoints
+    ):
+        raise ValueError(
+            "metadata.unauthenticated_public_endpoints must be a list of objects"
+        )
+    if not isinstance(metadata.get("shared_datastores", []), list):
+        raise ValueError("metadata.shared_datastores must be a list")
+
+
 class ServiceMapLoader:
     def __init__(self, path: str):
         raw = _read_capped(Path(path), MAX_SERVICEMAP_BYTES)
-        self.data = json.loads(raw.decode("utf-8"))
+        try:
+            self.data = json.loads(raw.decode("utf-8"))
+        except RecursionError:
+            raise ValueError("the JSON is nested too deeply") from None
+        _check_service_map(self.data)
         self.components = {c["id"]: c for c in self.data.get("components", [])}
 
     def get_reviewable_components(self) -> list[dict]:
@@ -2000,7 +2040,14 @@ class SkillGenerator:
 
 
 def load_guidance(path: Path) -> dict:
-    return yaml.safe_load(_read_capped(path, MAX_GUIDANCE_BYTES).decode("utf-8"))
+    raw = _read_capped(path, MAX_GUIDANCE_BYTES)
+    try:
+        guidance = yaml.safe_load(raw.decode("utf-8"))
+    except RecursionError:
+        raise ValueError("the YAML is nested too deeply") from None
+    if not isinstance(guidance, dict):
+        raise ValueError("the top level must be a mapping")
+    return guidance
 
 
 def get_all_platform_keys(guidance: dict) -> list[str]:
