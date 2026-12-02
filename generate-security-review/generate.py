@@ -30,6 +30,7 @@ import stat
 import subprocess
 import sys
 import textwrap
+import threading
 import tomllib
 from pathlib import Path
 from typing import NoReturn
@@ -44,6 +45,8 @@ MAX_TEXT_CACHE_BYTES = 64 * 1024 * 1024
 MAX_TEXT_CACHE_ENTRIES = 10_000
 MAX_SERVICEMAP_BYTES = 10 * 1024 * 1024
 MAX_GUIDANCE_BYTES = 10 * 1024 * 1024
+MAX_GIT_OUTPUT_BYTES = 10 * 1024 * 1024
+GIT_TIMEOUT_S = 120
 
 # Every git command run against the analysed repo starts with this. A hostile
 # repo writes its own .git/config, and `git ls-files` runs the command its
@@ -315,17 +318,37 @@ class RepoAnalyzer:
         the way. What git would commit is what the review is about. A
         top-level `vendor/` (Go, PHP, Ruby) is third-party by convention; a
         nested one is often first-party, so only the top level is skipped.
+
+        Raises ValueError when git lists more than MAX_GIT_OUTPUT_BYTES.
         """
 
         def run_git(*args: str) -> bytes:
-            return subprocess.run(
+            # Read at most the cap from the pipe, so a huge listing can't
+            # exhaust memory, and kill git if it hangs past the timeout.
+            with subprocess.Popen(
                 [*GIT_ARGV, "-C", str(self.repo_path), *args],
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=True,
-                timeout=120,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 env=_git_env(),
-            ).stdout
+            ) as proc:
+                timer = threading.Timer(GIT_TIMEOUT_S, proc.kill)
+                timer.start()
+                try:
+                    out = proc.stdout.read(MAX_GIT_OUTPUT_BYTES + 1)
+                    if len(out) > MAX_GIT_OUTPUT_BYTES:
+                        proc.kill()
+                        raise ValueError(
+                            f"`git {args[0]}` listed more than "
+                            f"{MAX_GIT_OUTPUT_BYTES} bytes of paths in "
+                            f"{self.repo_path}"
+                        )
+                    returncode = proc.wait()
+                finally:
+                    timer.cancel()
+            if returncode:
+                raise subprocess.CalledProcessError(returncode, args)
+            return out
 
         try:
             prefix = (
@@ -1812,8 +1835,11 @@ def main():
 
     # Analyze repo
     print(f"Analyzing repository: {repo_path}")
-    analyzer = RepoAnalyzer(str(repo_path))
-    print(f"Indexed {len(analyzer.file_index)} files")
+    try:
+        analyzer = RepoAnalyzer(str(repo_path))
+        print(f"Indexed {len(analyzer.file_index)} files")
+    except ValueError as exc:
+        _exit_error(str(exc))
 
     detected = analyzer.detect_platforms(guidance)
     if not detected:

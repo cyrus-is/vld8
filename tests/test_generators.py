@@ -986,6 +986,40 @@ def check_generator_git_hardening() -> None:
                 rels == {"main.go"},
             )
 
+        # A git that prints without end: the reader stops at the cap and kills
+        # it, so the fake never gets to finish its output.
+        fake_bin = base / "fake-bin"
+        fake_bin.mkdir()
+        finished = base / "fake-git-finished"
+        fake_git = fake_bin / "git"
+        fake_git.write_text(
+            "#!/bin/sh\n"
+            "dd if=/dev/zero bs=65536 count=256 2>/dev/null\n"
+            f"touch {shlex.quote(str(finished))}\n"
+        )
+        fake_git.chmod(0o755)
+        os.environ["PATH"] = f"{fake_bin}{os.pathsep}{saved.get('PATH', '')}"
+        try:
+            for g, path in GENERATORS.items():
+                mod = load_generator(path)
+                mod.MAX_GIT_OUTPUT_BYTES = 4096
+                try:
+                    _ = mod.RepoAnalyzer(str(target)).file_index
+                    capped = False
+                except ValueError:
+                    capped = True
+                status, err = run_main(mod, str(target), "--no-service-map", "-n")
+                check(
+                    f"{g}: git output past the cap fails closed, unread",
+                    capped
+                    and not finished.exists()
+                    and status == 1
+                    and err.startswith("Error: `git rev-parse` listed more than 4096"),
+                )
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
 
 def check_generator_path_hardening() -> None:
     """#155: symlinks, sizes and encodings of what the generators read and write."""
