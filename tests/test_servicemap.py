@@ -582,7 +582,7 @@ def test_findings_warning_and_terminal_escaping() -> None:
     )
     check(
         "sanitize_terminal escapes U+2028 and U+2029",
-        SM.sanitize_terminal("a b c") == "a\\u2028b\\u2029c",
+        SM.sanitize_terminal("a\u2028b\u2029c") == "a\\u2028b\\u2029c",
     )
     check(
         "sanitize_terminal keeps a decoded surrogate pair",
@@ -590,7 +590,9 @@ def test_findings_warning_and_terminal_escaping() -> None:
     )
 
     m4 = _base_v12_map()
-    m4["components"][0]["type"] = json.loads('"bogus-\\udc80"') + " ERROR: forged line"
+    m4["components"][0]["type"] = (
+        json.loads('"bogus-\\udc80"') + "\u2028ERROR: forged line"
+    )
     with tempfile.TemporaryDirectory(prefix="vld8-sm-esc-") as tmp:
         map_path = Path(tmp) / "servicemap.json"
         map_path.write_text(json.dumps(m4), encoding="utf-8")
@@ -607,7 +609,7 @@ def test_findings_warning_and_terminal_escaping() -> None:
         "SM.main prints surrogates and line separators escaped to strict UTF-8",
         rc == 1
         and "bogus-\\udc80\\u2028ERROR: forged line" in printed
-        and " " not in printed,
+        and "\u2028" not in printed,
     )
 
 
