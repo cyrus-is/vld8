@@ -963,14 +963,17 @@ def check_generator_git_hardening() -> None:
                 and "crates/sub/src/main.rs" in rels,
             )
 
-        # Variables the caller exported must not point git at another repo.
+        # Variables the caller exported must not point git at another repo, or
+        # turn the untracked listing's :(exclude) pathspecs into literal names.
         decoy = make_repo(base, "decoy", {"decoy.py": "print(1)\n"})
         target = make_repo(base, "target", {"main.go": "package main\n"})
+        (target / "new.py").write_text("print(2)\n")
         saved = dict(os.environ)
         os.environ.update(
             GIT_DIR=str(decoy / ".git"),
             GIT_WORK_TREE=str(decoy),
             GIT_INDEX_FILE=str(decoy / ".git" / "index"),
+            GIT_LITERAL_PATHSPECS="1",
         )
         try:
             indexed = {
@@ -982,39 +985,101 @@ def check_generator_git_hardening() -> None:
             os.environ.update(saved)
         for g, rels in indexed.items():
             check(
-                f"{g}: GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE don't redirect the index",
-                rels == {"main.go"},
+                f"{g}: GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and GIT_LITERAL_PATHSPECS don't change the index",
+                rels == {"main.go", "new.py"},
             )
 
-        # A git that prints without end: the reader stops at the cap and kills
-        # it, so the fake never gets to finish its output.
+        # The index cap counts files kept, not paths git lists: skipped
+        # directories, tracked or not, cost nothing against it.
+        junk = make_repo(
+            base,
+            "junk",
+            {"main.go": "package main\n"}
+            | {f"node_modules/dep{i}/index.js": "x\n" for i in range(20)},
+        )
+        _write_files(
+            junk,
+            {f"node_modules/new{i}/index.js": "x\n" for i in range(50)}
+            | {f"Pods/Lib{i}/Lib.swift": "x\n" for i in range(20)},
+        )
+        over = make_repo(base, "over", {f"src/f{i}.py": "x = 1\n" for i in range(11)})
+        over_walk = make_repo(
+            base, "over-walk", {f"src/f{i}.py": "x = 1\n" for i in range(11)}, git=False
+        )
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            mod.MAX_INDEXED_FILES = 10
+            junk_rels = mod.RepoAnalyzer(str(junk)).relative_paths()
+            errors = []
+            for repo_dir in (over, over_walk):
+                try:
+                    _ = mod.RepoAnalyzer(str(repo_dir)).file_index
+                except ValueError as exc:
+                    errors.append(str(exc))
+            status, err = run_main(mod, str(over), "--no-service-map", "-n")
+            check(
+                f"{g}: the index caps kept files the same way with and without git",
+                junk_rels == ["main.go"]
+                and errors
+                == [
+                    f"{over.resolve()} has more than 10 files to index",
+                    f"{over_walk.resolve()} has more than 10 files to index",
+                ]
+                and status == 1
+                and err == f"Error: {over.resolve()} has more than 10 files to index\n",
+            )
+
+        # A git that lists without end is read as a stream and killed at the
+        # cap, so the fake never finishes; so is one printing a path with no end.
         fake_bin = base / "fake-bin"
         fake_bin.mkdir()
         finished = base / "fake-git-finished"
+        fifo = base / "fake-git-fifo"
+        os.mkfifo(fifo)
         fake_git = fake_bin / "git"
         fake_git.write_text(
             "#!/bin/sh\n"
-            "dd if=/dev/zero bs=65536 count=256 2>/dev/null\n"
+            'case "$FAKE_GIT" in\n'
+            '  many) case "$*" in *rev-parse*) echo; exit 0 ;; esac\n'
+            "    seq 1 2000000 | tr '\\n' '\\000' ;;\n"
+            "  long) dd if=/dev/zero bs=65536 count=256 2>/dev/null | tr '\\000' a ;;\n"
+            f"  hang) exec cat {shlex.quote(str(fifo))} ;;\n"
+            "esac\n"
             f"touch {shlex.quote(str(finished))}\n"
         )
         fake_git.chmod(0o755)
+        ignored = make_repo(
+            base, "ignored-log", {".gitignore": "*.log\n", "main.go": "package main\n"}
+        )
+        (ignored / "debug.log").write_text("noise\n")
         os.environ["PATH"] = f"{fake_bin}{os.pathsep}{saved.get('PATH', '')}"
         try:
             for g, path in GENERATORS.items():
                 mod = load_generator(path)
-                mod.MAX_GIT_OUTPUT_BYTES = 4096
-                try:
-                    _ = mod.RepoAnalyzer(str(target)).file_index
-                    capped = False
-                except ValueError:
-                    capped = True
-                status, err = run_main(mod, str(target), "--no-service-map", "-n")
+                mod.MAX_INDEXED_FILES = 1000
+                outcomes = {}
+                for mode in ("many", "long"):
+                    os.environ["FAKE_GIT"] = mode
+                    try:
+                        _ = mod.RepoAnalyzer(str(target)).file_index
+                        outcomes[mode] = "indexed"
+                    except ValueError as exc:
+                        outcomes[mode] = str(exc)
                 check(
-                    f"{g}: git output past the cap fails closed, unread",
-                    capped
-                    and not finished.exists()
-                    and status == 1
-                    and err.startswith("Error: `git rev-parse` listed more than 4096"),
+                    f"{g}: git's listing is streamed and cut off at the cap, unread",
+                    outcomes["many"].endswith("has more than 1000 files to index")
+                    and "listed a path longer than 65536 bytes" in outcomes["long"]
+                    and not finished.exists(),
+                )
+                # A git that hangs is killed at the timeout, and the index
+                # falls back to a walk, which doesn't read .gitignore.
+                os.environ["FAKE_GIT"] = "hang"
+                mod.GIT_TIMEOUT_S = 0.05
+                hung_rels = set(mod.RepoAnalyzer(str(ignored)).relative_paths())
+                check(
+                    f"{g}: a hung git is killed at the timeout and the index walks instead",
+                    hung_rels == {".gitignore", "debug.log", "main.go"}
+                    and not finished.exists(),
                 )
         finally:
             os.environ.clear()

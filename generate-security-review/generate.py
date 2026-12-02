@@ -32,6 +32,7 @@ import sys
 import textwrap
 import threading
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from typing import NoReturn
 
@@ -45,7 +46,12 @@ MAX_TEXT_CACHE_BYTES = 64 * 1024 * 1024
 MAX_TEXT_CACHE_ENTRIES = 10_000
 MAX_SERVICEMAP_BYTES = 10 * 1024 * 1024
 MAX_GUIDANCE_BYTES = 10 * 1024 * 1024
-MAX_GIT_OUTPUT_BYTES = 10 * 1024 * 1024
+# Files the index may hold, in git and non-git repos alike: three times the
+# Linux kernel's tracked tree. An indexed file costs about 0.9 KB, so the
+# index stays near 270 MB at the cap. Skipped directories don't count.
+MAX_INDEXED_FILES = 300_000
+# PATH_MAX is 4096 on Linux and 1024 on macOS; anything longer isn't a path.
+MAX_GIT_PATH_BYTES = 64 * 1024
 GIT_TIMEOUT_S = 120
 MAX_GLOB_STARS = 8
 
@@ -78,10 +84,22 @@ GIT_LOCAL_ENV_VARS = frozenset(
     }
 )
 
+# Variables that change how git reads a pathspec: GIT_LITERAL_PATHSPECS would
+# turn the :(exclude) pathspecs _git_index passes into names that match nothing.
+GIT_PATHSPEC_ENV_VARS = frozenset(
+    {
+        "GIT_GLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+    }
+)
+
 
 def _git_env() -> dict[str, str]:
-    """The environment minus the variables that would aim git at another repo."""
-    return {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV_VARS}
+    """The environment minus variables that aim git elsewhere or reread pathspecs."""
+    dropped = GIT_LOCAL_ENV_VARS | GIT_PATHSPEC_ENV_VARS
+    return {k: v for k, v in os.environ.items() if k not in dropped}
 
 
 def _read_capped(path: Path, max_bytes: int, *, follow_symlinks: bool = True) -> bytes:
@@ -357,12 +375,15 @@ class RepoAnalyzer:
         top-level `vendor/` (Go, PHP, Ruby) is third-party by convention; a
         nested one is often first-party, so only the top level is skipped.
 
-        Raises ValueError when git lists more than MAX_GIT_OUTPUT_BYTES.
+        git's listing is read as a stream and skipped paths are dropped as they
+        arrive, so a large skipped directory costs time, not memory. Raises
+        ValueError past MAX_INDEXED_FILES kept files, or for a listed path
+        longer than MAX_GIT_PATH_BYTES.
         """
 
-        def run_git(*args: str) -> bytes:
-            # Read at most the cap from the pipe, so a huge listing can't
-            # exhaust memory, and kill git if it hangs past the timeout.
+        def run_git(args: list[str], on_entry: Callable[[str], None]) -> int:
+            """Pass each NUL-separated entry git prints to on_entry; return how many."""
+            count = 0
             with subprocess.Popen(
                 [*GIT_ARGV, "-C", str(self.repo_path), *args],
                 stdin=subprocess.DEVNULL,
@@ -370,59 +391,72 @@ class RepoAnalyzer:
                 stderr=subprocess.DEVNULL,
                 env=_git_env(),
             ) as proc:
+                # A hung git is killed, which ends the read with a failed exit.
                 timer = threading.Timer(GIT_TIMEOUT_S, proc.kill)
                 timer.start()
                 try:
-                    out = proc.stdout.read(MAX_GIT_OUTPUT_BYTES + 1)
-                    if len(out) > MAX_GIT_OUTPUT_BYTES:
-                        proc.kill()
-                        raise ValueError(
-                            f"`git {args[0]}` listed more than "
-                            f"{MAX_GIT_OUTPUT_BYTES} bytes of paths in "
-                            f"{self.repo_path}"
-                        )
+                    pending = b""
+                    while chunk := proc.stdout.read1(65536):
+                        *entries, pending = (pending + chunk).split(b"\0")
+                        if len(pending) > MAX_GIT_PATH_BYTES:
+                            raise ValueError(
+                                f"`git {args[0]}` listed a path longer than "
+                                f"{MAX_GIT_PATH_BYTES} bytes in {self.repo_path}"
+                            )
+                        for raw in entries:
+                            if raw:
+                                count += 1
+                                on_entry(raw.decode("utf-8", "surrogateescape"))
+                    if pending:
+                        count += 1
+                        on_entry(pending.decode("utf-8", "surrogateescape"))
                     returncode = proc.wait()
+                except BaseException:
+                    proc.kill()
+                    raise
                 finally:
                     timer.cancel()
             if returncode:
                 raise subprocess.CalledProcessError(returncode, args)
-            return out
-
-        try:
-            prefix = (
-                run_git("rev-parse", "--show-prefix")
-                .decode("utf-8", "surrogateescape")
-                .rstrip("\r\n")
-            )
-            tracked_out = run_git("ls-files", "-z", "--cached", "--recurse-submodules")
-            others_out = run_git("ls-files", "-z", "--others", "--exclude-standard")
-        except OSError, subprocess.SubprocessError:
-            return None
-
-        tracked_rels = {
-            p for p in tracked_out.decode("utf-8", "surrogateescape").split("\0") if p
-        }
-        if prefix and not tracked_rels:
-            return None
-
-        other_rels = {
-            p for p in others_out.decode("utf-8", "surrogateescape").split("\0") if p
-        }
+            return count
 
         untracked_skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
         kept: set[str] = set()
-        for rel in tracked_rels:
+
+        def keep(rel: str, skipped: set[str], top_vendor: bool) -> None:
             parts = Path(rel).parts
-            if (len(parts) > 1 and parts[0] == "vendor") or any(
-                p in self.TRACKED_SKIP_DIRS for p in parts[:-1]
+            if (top_vendor and len(parts) > 1 and parts[0] == "vendor") or any(
+                p in skipped for p in parts[:-1]
             ):
-                continue
+                return
             kept.add(rel)
-        for rel in other_rels:
-            parts = Path(rel).parts
-            if any(p in untracked_skip for p in parts[:-1]):
-                continue
-            kept.add(rel)
+            if len(kept) > MAX_INDEXED_FILES:
+                raise self._too_many_files()
+
+        prefix = ""
+
+        def set_prefix(entry: str) -> None:
+            nonlocal prefix
+            prefix = entry.rstrip("\r\n")
+
+        # An untracked file under a skipped directory isn't even listed: the
+        # :(exclude) pathspecs prune git's walk, so an un-ignored node_modules/
+        # costs nothing. The filter in keep() still decides.
+        excludes = [f":(exclude,glob)**/{d}/**" for d in sorted(untracked_skip)]
+        try:
+            run_git(["rev-parse", "--show-prefix"], set_prefix)
+            tracked = run_git(
+                ["ls-files", "-z", "--cached", "--recurse-submodules"],
+                lambda rel: keep(rel, self.TRACKED_SKIP_DIRS, True),
+            )
+            if prefix and not tracked:
+                return None
+            run_git(
+                ["ls-files", "-z", "--others", "--exclude-standard", "--", *excludes],
+                lambda rel: keep(rel, untracked_skip, False),
+            )
+        except OSError, subprocess.SubprocessError:
+            return None
 
         return [
             f
@@ -440,7 +474,14 @@ class RepoAnalyzer:
             for name in sorted(names):
                 if self._repo_file(f := Path(root) / name):
                     files.append(f)
+                    if len(files) > MAX_INDEXED_FILES:
+                        raise self._too_many_files()
         return files
+
+    def _too_many_files(self) -> ValueError:
+        return ValueError(
+            f"{self.repo_path} has more than {MAX_INDEXED_FILES} files to index"
+        )
 
     def _repo_file(self, f: Path) -> Path | None:
         """f with every symlink resolved, or None when that leads out of the repo.
