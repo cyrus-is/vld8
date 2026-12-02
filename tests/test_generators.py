@@ -1589,6 +1589,33 @@ def check_validator_accepted_maps() -> None:
         )
 
 
+def check_named_pipes() -> None:
+    """#155: a service map or guidance the user names may be a pipe, as `<(cat x)` gives."""
+    guidance = {"backend": {"go": {"name": "Go", "detect_files": ["**/*.go"]}}}
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-pipes-") as tmp:
+        repo = make_repo(Path(tmp), "repo", {"main.go": "package main\n"}, git=False)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            statuses = []
+            for flags, text in (
+                (["-s"], json.dumps(SERVICE_MAP)),
+                (["--no-service-map", "-g"], json.dumps(guidance)),
+            ):
+                read_end, write_end = os.pipe()
+                os.write(write_end, text.encode())
+                os.close(write_end)
+                try:
+                    statuses.append(
+                        run_main(mod, str(repo), *flags, f"/dev/fd/{read_end}", "-n")
+                    )
+                finally:
+                    os.close(read_end)
+            check(
+                f"{g}: -s and -g accept a pipe [{statuses}]",
+                [status for status, _ in statuses] == [0, 0],
+            )
+
+
 def check_generator_write() -> None:
     """#155: the skill is encoded before it is written, then written atomically."""
     with tempfile.TemporaryDirectory(prefix="vld8-gen-write-") as tmp:
@@ -2363,6 +2390,7 @@ def main() -> int:
     check_generator_matching()
     check_generator_input_shapes()
     check_validator_accepted_maps()
+    check_named_pipes()
     check_generator_write()
     check_generator_read_text()
 

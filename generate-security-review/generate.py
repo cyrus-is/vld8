@@ -102,12 +102,19 @@ def _git_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in dropped}
 
 
-def _read_capped(path: Path, max_bytes: int, *, follow_symlinks: bool = True) -> bytes:
+def _read_capped(
+    path: Path,
+    max_bytes: int,
+    *,
+    follow_symlinks: bool = True,
+    allow_fifo: bool = False,
+) -> bytes:
     """A regular file's bytes, refusing one larger than max_bytes.
 
     The type check runs on the open descriptor, so it covers the file actually
     read, and the read stops at max_bytes + 1. O_NONBLOCK keeps a FIFO from
-    hanging the open. Raises OSError or ValueError.
+    hanging the open. allow_fifo also reads a FIFO, for a path the user named,
+    such as `-s <(cat map.json)`. Raises OSError or ValueError.
     """
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
     if not follow_symlinks:
@@ -115,7 +122,10 @@ def _read_capped(path: Path, max_bytes: int, *, follow_symlinks: bool = True) ->
             raise ValueError(f"{path} is a symlink")
         flags |= getattr(os, "O_NOFOLLOW", 0)
     with open(os.open(path, flags), "rb") as f:
-        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        mode = os.fstat(f.fileno()).st_mode
+        if allow_fifo and stat.S_ISFIFO(mode):
+            os.set_blocking(f.fileno(), True)
+        elif not stat.S_ISREG(mode):
             raise ValueError(f"{path} is not a regular file")
         data = f.read(max_bytes + 1)
     if len(data) > max_bytes:
@@ -801,8 +811,9 @@ def _check_service_map(data) -> None:
 class ServiceMapLoader:
     """Reads servicemap.json for richer context."""
 
-    def __init__(self, path: str):
-        raw = _read_capped(Path(path), MAX_SERVICEMAP_BYTES)
+    def __init__(self, path: str, *, named: bool = False):
+        # A map the user named may be a pipe; one found in the repo may not.
+        raw = _read_capped(Path(path), MAX_SERVICEMAP_BYTES, allow_fifo=named)
         try:
             self.data = json.loads(raw.decode("utf-8"))
         except RecursionError:
@@ -1718,7 +1729,8 @@ class SkillGenerator:
 
 
 def load_guidance(guidance_path: Path) -> dict:
-    raw = _read_capped(guidance_path, MAX_GUIDANCE_BYTES)
+    # Guidance is always named by the user or bundled, so it may be a pipe.
+    raw = _read_capped(guidance_path, MAX_GUIDANCE_BYTES, allow_fifo=True)
     try:
         guidance = yaml.safe_load(raw.decode("utf-8"))
     except RecursionError:
@@ -1962,7 +1974,9 @@ def main():
         if sm_path.exists():
             print(f"Loading service map from: {sm_path}")
             try:
-                service_map = ServiceMapLoader(str(sm_path))
+                service_map = ServiceMapLoader(
+                    str(sm_path), named=bool(args.service_map)
+                )
             except (OSError, ValueError) as exc:
                 _exit_error(f"cannot load service map {sm_path}: {exc}")
             reviewable = service_map.get_reviewable_components()
