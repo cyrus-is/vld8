@@ -1749,6 +1749,48 @@ def check_discovered_map_shown() -> None:
             )
 
 
+def check_null_guidance_lists() -> None:
+    """#155: a null list field in guidance reads as empty, not a traceback."""
+    platforms = {
+        "backend": {
+            "nul": {"name": "Nul", "detect_files": None},
+            "go": {
+                "name": "Go",
+                "detect_files": ["**/*.go"],
+                "preflight_checks": None,
+                "focus_areas": None,
+                "change_type_signals": None,
+                "checklist": None,
+            },
+        }
+    }
+    peer_only = {
+        "cross_cutting": {"universal": {"focus_areas": None}},
+        "verification": {"gate_candidates": None, "platforms": {}},
+    }
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-null-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
+        for g, path in GENERATORS.items():
+            guidance = base / f"{g}.yaml"
+            tree = platforms | (peer_only if g == "peer" else {})
+            guidance.write_text(json.dumps(tree))
+            status, err = run_main(
+                load_generator(path),
+                str(repo),
+                "-g",
+                str(guidance),
+                "--no-service-map",
+                "-f",
+                "-o",
+                f"{g}.md",
+            )
+            check(
+                f"{g}: null list fields in guidance read as empty [{status} {err[-120:]!r}]",
+                status == 0 and detection_line((repo / f"{g}.md").read_text(), "Go"),
+            )
+
+
 def check_named_pipes() -> None:
     """#155: a service map or guidance the user names may be a pipe, as `<(cat x)` gives.
 
@@ -2566,6 +2608,7 @@ def main() -> int:
     check_validator_accepted_maps()
     check_named_pipes()
     check_discovered_map_shown()
+    check_null_guidance_lists()
     check_gated_guidance()
     check_generator_write()
     check_generator_read_text()

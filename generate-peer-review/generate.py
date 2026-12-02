@@ -639,7 +639,7 @@ class RepoAnalyzer:
         rel_paths = self.relative_paths()
         for category_name, platforms in guidance.items():
             for platform_key, platform_data in platforms.items():
-                globs = platform_data.get("detect_files", [])
+                globs = platform_data.get("detect_files") or []
                 contents = platform_data.get("detect_content", [])
                 mode = platform_data.get("detect_mode", "files")
 
@@ -1131,7 +1131,7 @@ class SkillGenerator:
         if not verification:
             return ""
 
-        gates = verification.get("gate_candidates", [])
+        gates = verification.get("gate_candidates") or []
         ladders = verification.get("platforms", {})
         applicable = [(k, ladders[k]) for k in detected if k in ladders]
 
@@ -1646,7 +1646,7 @@ class SkillGenerator:
         # Collect all change type signals from detected platforms
         all_signals: dict[str, list[str]] = {}
         for _key, data in detected.items():
-            for change in data.get("change_type_signals", []):
+            for change in data.get("change_type_signals") or []:
                 ct = change["type"]
                 all_signals.setdefault(ct, []).extend(change["patterns"])
 
@@ -2363,7 +2363,7 @@ def main():
             else cross_cutting.values()
         )
         cc_count = sum(
-            len(g.get("focus_areas", [])) for g in groups if isinstance(g, dict)
+            len(g.get("focus_areas") or []) for g in groups if isinstance(g, dict)
         )
         print(f"  {cc_count} cross-cutting focus areas loaded")
 
@@ -2376,8 +2376,8 @@ def main():
     else:
         print(f"\nDetected {len(detected)} platform(s):")
         for _key, data in detected.items():
-            checks = len(data.get("preflight_checks", []))
-            areas = len(data.get("focus_areas", []))
+            checks = len(data.get("preflight_checks") or [])
+            areas = len(data.get("focus_areas") or [])
             print(
                 f"  ✓ {data['name']:30s} ({checks} pre-flight checks, {areas} focus areas)"
             )
@@ -2422,8 +2422,8 @@ def main():
     except (OSError, ValueError) as exc:
         _exit_error(f"cannot write {output_path}: {exc}")
 
-    check_count = sum(len(d.get("preflight_checks", [])) for d in detected.values())
-    area_count = sum(len(d.get("focus_areas", [])) for d in detected.values())
+    check_count = sum(len(d.get("preflight_checks") or []) for d in detected.values())
+    area_count = sum(len(d.get("focus_areas") or []) for d in detected.values())
     print(f"\n✓ Generated peer review skill at: {output_path}")
     print(f"  Platforms: {len(detected)}")
     print(f"  Pre-flight checks: {check_count}")

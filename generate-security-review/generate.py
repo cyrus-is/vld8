@@ -646,7 +646,7 @@ class RepoAnalyzer:
         rel_paths = self.relative_paths()
         for category_name, platforms in guidance.items():
             for platform_key, platform_data in platforms.items():
-                globs = platform_data.get("detect_files", [])
+                globs = platform_data.get("detect_files") or []
                 contents = platform_data.get("detect_content", [])
                 mode = platform_data.get("detect_mode", "files")
 
@@ -1153,7 +1153,7 @@ class SkillGenerator:
 
     def _platform_checklist(self, key: str, data: dict, paths: list[str]) -> str:
         name = data["name"]
-        checklist_items = data.get("checklist", [])
+        checklist_items = data.get("checklist") or []
 
         if paths:
             trigger = f"When reviewing {format_paths(paths)}:"
@@ -2036,7 +2036,7 @@ def main():
     else:
         print(f"\nDetected {len(detected)} platform(s):")
         for _key, data in detected.items():
-            count = len(data.get("checklist", []))
+            count = len(data.get("checklist") or [])
             print(f"  ✓ {data['name']:30s} ({count} checklist items)")
 
     all_known = get_all_platform_keys(guidance)
@@ -2079,7 +2079,7 @@ def main():
     except (OSError, ValueError) as exc:
         _exit_error(f"cannot write {output_path}: {exc}")
 
-    checklist_count = sum(len(d.get("checklist", [])) for d in detected.values())
+    checklist_count = sum(len(d.get("checklist") or []) for d in detected.values())
     print(f"\n✓ Generated security review skill at: {output_path}")
     print(f"  Platforms: {len(detected)}")
     print(
