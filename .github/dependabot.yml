@@ -8,13 +8,20 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  # The frozen forwarding shim (/legacy/scrutineer) intentionally caps vld8<3
+  # and is omitted from Dependabot pip updates.
   - package-ecosystem: pip
-    directory: /requirements
+    directories:
+      - /
+      - /requirements
+      - /generate-peer-review
+      - /generate-security-review
+      - /mcp-review
     target-branch: staging
     schedule:
       interval: weekly
     cooldown:
       default-days: 7
     groups:
-      ci-python:
+      python-deps:
         patterns: ["*"]
