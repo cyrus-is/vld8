@@ -145,6 +145,7 @@ Generate a service map first: see `../generate-servicemap/`.
 
 ```
 --output, -o        Output path (default: .claude/commands/vld8-review.md)
+                    A relative path must stay inside the repo; the file itself can't be a symlink
 --service-map, -s   Path to servicemap.json for richer context
 --guidance, -g      Custom guidance YAML path
 --dry-run, -n       Preview without writing

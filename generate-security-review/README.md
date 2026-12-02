@@ -73,6 +73,7 @@ Edit `security_guidance.yaml` to add new platforms or checklist items. Each entr
 
 ```
 --output, -o        Output path (default: .claude/commands/vld8-security.md)
+                    A relative path must stay inside the repo; the file itself can't be a symlink
 --service-map, -s   Path to servicemap.json for richer context
 --guidance, -g      Custom guidance YAML path
 --dry-run, -n       Preview without writing
