@@ -1671,10 +1671,30 @@ def test_main_bounded_open() -> None:
         deep = tmp_path / "deep.json"
         deep.write_text("[" * 4_000_000 + "]" * 4_000_000, encoding="ascii")
         rc_deep, out_deep = _run_main(str(deep))
-        check(
-            "SM.main reports over-deep JSON instead of crashing",
-            rc_deep == 2 and "FATAL: Invalid JSON: nested too deeply" in out_deep,
+        too_deep = (
+            f"FATAL: Invalid JSON: nested too deeply (over {SM.MAX_MAP_DEPTH} levels)"
         )
+        check(
+            "SM.main reports JSON too deep to parse instead of crashing",
+            rc_deep == 2 and too_deep in out_deep,
+        )
+
+        # Nesting that parses is capped too; the top-level object is level 1.
+        nest = tmp_path / "nest.json"
+        for levels, label in (
+            (SM.MAX_MAP_DEPTH - 1, "at the depth cap is validated"),
+            (SM.MAX_MAP_DEPTH, "one level over the depth cap is refused"),
+            (100_000, "deep enough to crash formatting is refused"),
+        ):
+            nest.write_text(
+                '{"schema_version": ' + "[" * levels + "]" * levels + "}", "ascii"
+            )
+            rc_nest, out_nest = _run_main(str(nest))
+            if levels < SM.MAX_MAP_DEPTH:
+                ok = rc_nest == 1 and "schema_version must be semver" in out_nest
+            else:
+                ok = rc_nest == 2 and too_deep in out_nest
+            check(f"SM.main: nesting {label}", ok)
 
         # json.loads raises a plain ValueError for an integer past Python's
         # 4300-digit int-conversion limit.

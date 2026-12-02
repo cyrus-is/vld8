@@ -47,10 +47,32 @@ from typing import NoReturn
 # Same cap as vld8's findings files (vld8.findings.MAX_FINDINGS_BYTES). This
 # script runs standalone, so it keeps its own copy rather than importing vld8.
 MAX_JSON_BYTES = 10 * 1024 * 1024
+# Nesting allowed after parsing. The test corpus's analysis files nest 7
+# levels; on Python 3.14 json.loads accepts around 100k, which later crashes
+# repr() and string formatting with RecursionError.
+MAX_JSON_DEPTH = 256
 
 
 class InputError(Exception):
     """An --analysis or --triage file that can't be read as a JSON object."""
+
+
+def _nests_deeper_than(value: object, max_depth: int) -> bool:
+    """True if ``value`` nests objects and arrays more than ``max_depth`` deep.
+
+    The top-level container is level 1. The walk is iterative, so the check
+    itself can't hit the recursion limit.
+    """
+    stack = [(value, 1)] if isinstance(value, (dict, list)) else []
+    while stack:
+        item, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        children = item.values() if isinstance(item, dict) else item
+        stack.extend(
+            (child, depth + 1) for child in children if isinstance(child, (dict, list))
+        )
+    return False
 
 
 def load_json_file(path: str, label: str, max_bytes: int = MAX_JSON_BYTES) -> dict:
@@ -84,6 +106,7 @@ def load_json_file(path: str, label: str, max_bytes: int = MAX_JSON_BYTES) -> di
     if len(raw) > max_bytes:
         raise InputError(f"{label} file exceeds the {max_bytes}-byte limit")
 
+    too_deep = f"{label} file nests JSON too deeply (over {MAX_JSON_DEPTH} levels)"
     try:
         data = json.loads(raw.decode("utf-8"))
     except UnicodeDecodeError as exc:
@@ -101,7 +124,9 @@ def load_json_file(path: str, label: str, max_bytes: int = MAX_JSON_BYTES) -> di
         reason = str(exc).split(":", 1)[0][:200]
         raise InputError(f"{label} file is not valid JSON ({reason})") from exc
     except RecursionError as exc:
-        raise InputError(f"{label} file nests JSON too deeply to parse") from exc
+        raise InputError(too_deep) from exc
+    if _nests_deeper_than(data, MAX_JSON_DEPTH):
+        raise InputError(too_deep)
     if not isinstance(data, dict):
         raise InputError(f"{label} file must contain a JSON object")
     return data

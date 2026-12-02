@@ -897,6 +897,8 @@ def _vmain(*argv):
             V.main(list(argv))
         except SystemExit as exc:
             code = exc.code
+        except RecursionError:
+            code = "crashed"
     return code, out.getvalue(), err.getvalue()
 
 
@@ -981,9 +983,41 @@ with tempfile.TemporaryDirectory(prefix="vld8-vf-") as _vtmp:
     )
     _vdeep = _vdir / "deep.json"
     _vdeep.write_text("[" * 4_000_000 + "]" * 4_000_000, encoding="ascii")
+    _vtoo_deep = (
+        f"--analysis file nests JSON too deeply (over {V.MAX_JSON_DEPTH} levels)"
+    )
     check(
-        "validator load: deep nesting refused, not a crash",
-        _vload_error(_vdeep) == "--analysis file nests JSON too deeply to parse",
+        "validator load: nesting too deep to parse refused, not a crash",
+        _vload_error(_vdeep) == _vtoo_deep,
+    )
+    # Nesting that parses is capped too; the top-level object is level 1.
+    _vnest = _vdir / "nest.json"
+    _vlevels = V.MAX_JSON_DEPTH - 1
+    _vnest.write_text('{"x": ' + "[" * _vlevels + "]" * _vlevels + "}", "ascii")
+    check(
+        "validator load: nesting at the depth cap accepted",
+        _vload_error(_vnest) is None,
+    )
+    _vlevels = V.MAX_JSON_DEPTH
+    _vnest.write_text('{"x": ' + "[" * _vlevels + "]" * _vlevels + "}", "ascii")
+    check(
+        "validator load: nesting one level over the depth cap refused",
+        _vload_error(_vnest) == _vtoo_deep,
+    )
+    # Deep enough to parse on 3.14 but to crash extract_claims() when it
+    # formats the tool name.
+    _vlevels = 100_000
+    _vnest.write_text(
+        '{"tools": [{"name": '
+        + "[" * _vlevels
+        + "]" * _vlevels
+        + ', "candidate_capabilities": [{"capability": "x"}]}]}',
+        "ascii",
+    )
+    _vcode, _vout, _verr = _vmain("--analysis", str(_vnest), "--emit-prompt")
+    check(
+        "validator CLI: deeply nested tool name exits 1, not a crash",
+        _vcode == 1 and _verr == f"Error: {_vtoo_deep}\n",
     )
     # json.loads raises a plain ValueError for an integer past Python's
     # 4300-digit int-conversion limit.

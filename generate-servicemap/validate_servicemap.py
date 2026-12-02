@@ -27,6 +27,10 @@ from datetime import datetime
 from pathlib import Path
 
 MAX_MAP_BYTES = 50 * 1024 * 1024
+# Nesting allowed after parsing. The fixture map nests 6 levels; on Python 3.14
+# json.loads accepts around 100k, which later crashes repr() and string
+# formatting with RecursionError.
+MAX_MAP_DEPTH = 256
 MAX_EVIDENCE_FILE_BYTES = 2 * 1024 * 1024
 MAX_MOVE_SCAN_LINES = 50_000
 MAX_MOVE_SCAN_SPAN = 500
@@ -140,6 +144,24 @@ def sanitize_terminal(text: str) -> str:
         else:
             out.append(ch)
     return "".join(out)
+
+
+def _nests_deeper_than(value: object, max_depth: int) -> bool:
+    """True if ``value`` nests objects and arrays more than ``max_depth`` deep.
+
+    The top-level container is level 1. The walk is iterative, so the check
+    itself can't hit the recursion limit.
+    """
+    stack = [(value, 1)] if isinstance(value, (dict, list)) else []
+    while stack:
+        item, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        children = item.values() if isinstance(item, dict) else item
+        stack.extend(
+            (child, depth + 1) for child in children if isinstance(child, (dict, list))
+        )
+    return False
 
 
 def _is_non_empty_str(value: object) -> bool:
@@ -1317,13 +1339,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FATAL: Map file exceeds {MAX_MAP_BYTES} byte limit")
         return 2
 
+    too_deep = f"FATAL: Invalid JSON: nested too deeply (over {MAX_MAP_DEPTH} levels)"
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         print(f"FATAL: Invalid JSON: {sanitize_terminal(str(exc))}")
         return 2
     except RecursionError:
-        print("FATAL: Invalid JSON: nested too deeply to parse")
+        print(too_deep)
+        return 2
+    if _nests_deeper_than(data, MAX_MAP_DEPTH):
+        print(too_deep)
         return 2
 
     repo_root = Path(args.repo) if args.repo else path.resolve().parent
