@@ -11,8 +11,14 @@ toxic combinations, and approval drift — the things a regression would silentl
 break.
 """
 
+import contextlib
+import errno
+import io
 import json
+import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -872,6 +878,155 @@ check(
     "validator: summary counts the false positive",
     _vres["validation"]["counts"]["false_positive"] == 1,
 )
+
+
+# --- validator: --analysis / --triage reads are bounded ---
+def _vload_error(path, max_bytes=V.MAX_JSON_BYTES):
+    try:
+        V.load_json_file(str(path), "--analysis", max_bytes=max_bytes)
+    except V.InputError as exc:
+        return str(exc)
+    return None
+
+
+def _vmain(*argv):
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            V.main(list(argv))
+        except SystemExit as exc:
+            code = exc.code
+    return code, out.getvalue(), err.getvalue()
+
+
+with tempfile.TemporaryDirectory(prefix="vld8-vf-") as _vtmp:
+    _vdir = Path(_vtmp)
+    _vgood = _vdir / "analysis.json"
+    _vgood.write_text(json.dumps(_van), encoding="utf-8")
+    check(
+        "validator load: reads a JSON object",
+        V.load_json_file(str(_vgood), "--analysis") == _van,
+    )
+    check(
+        "validator load: missing file is an open error",
+        (_vload_error(_vdir / "missing.json") or "").startswith(
+            "cannot open --analysis file:"
+        ),
+    )
+    check(
+        "validator load: directory refused",
+        _vload_error(_vdir) == "--analysis file is not a regular file",
+    )
+
+    if hasattr(os, "mkfifo"):
+        _vfifo = _vdir / "analysis.fifo"
+        os.mkfifo(_vfifo)
+        _real_open = os.open
+        _vflags = []
+
+        def _guarded_open(path, flags, *args, **kwargs):
+            _vflags.append(flags)
+            if not flags & os.O_NONBLOCK:
+                # A blocking open of a FIFO with no writer would hang the suite.
+                raise OSError(errno.EAGAIN, "blocking open refused by the test")
+            return _real_open(path, flags, *args, **kwargs)
+
+        os.open = _guarded_open
+        try:
+            _vfifo_err = _vload_error(_vfifo)
+        finally:
+            os.open = _real_open
+        check(
+            "validator load: FIFO refused after a non-blocking open",
+            _vfifo_err == "--analysis file is not a regular file" and len(_vflags) == 1,
+        )
+
+    _vbig = _vdir / "big.json"
+    _vbig.write_text(json.dumps({"pad": "x" * 64}), encoding="utf-8")
+    check(
+        "validator load: oversized file refused before reading",
+        _vload_error(_vbig, max_bytes=16)
+        == f"--analysis file is {_vbig.stat().st_size} bytes, over the 16-byte limit",
+    )
+    # A file that grows after fstat (simulated by fstat reporting size 0) is
+    # still cut off by the bounded read.
+    _real_fstat = os.fstat
+    os.fstat = lambda fd: os.stat_result((stat.S_IFREG | 0o600,) + (0,) * 9)
+    try:
+        _vgrow_err = _vload_error(_vbig, max_bytes=16)
+    finally:
+        os.fstat = _real_fstat
+    check(
+        "validator load: bounded read catches growth past the cap",
+        _vgrow_err == "--analysis file exceeds the 16-byte limit",
+    )
+
+    _vbytes = _vdir / "latin1.json"
+    _vbytes.write_bytes(b'{"k": "\xff"}')
+    check(
+        "validator load: invalid UTF-8 refused",
+        (_vload_error(_vbytes) or "").startswith(
+            "--analysis file is not valid UTF-8 (byte 7:"
+        ),
+    )
+    _vbad = _vdir / "bad.json"
+    _vbad.write_text('{"token": "SEKRET-CANARY-1234", oops}', encoding="utf-8")
+    _vbad_err = _vload_error(_vbad) or ""
+    check(
+        "validator load: invalid JSON reported without echoing content",
+        _vbad_err.startswith("--analysis file is not valid JSON (")
+        and "SEKRET" not in _vbad_err
+        and "oops" not in _vbad_err,
+    )
+    _vdeep = _vdir / "deep.json"
+    _vdeep.write_text("[" * 4_000_000 + "]" * 4_000_000, encoding="ascii")
+    check(
+        "validator load: deep nesting refused, not a crash",
+        _vload_error(_vdeep) == "--analysis file nests JSON too deeply to parse",
+    )
+    _vlist = _vdir / "list.json"
+    _vlist.write_text("[]", encoding="utf-8")
+    check(
+        "validator load: non-object JSON refused",
+        _vload_error(_vlist) == "--analysis file must contain a JSON object",
+    )
+
+    _vcode, _vout, _verr = _vmain("--analysis", str(_vbad), "--emit-prompt")
+    check(
+        "validator CLI: bad --analysis exits 1 with a one-line error",
+        _vcode == 1
+        and _vout == ""
+        and _verr.startswith("Error: --analysis file is not valid JSON (")
+        and _verr.count("\n") == 1
+        and "SEKRET" not in _verr,
+    )
+    _vcode, _vout, _verr = _vmain(
+        "--analysis", str(_vgood), "--triage", str(_vdir / "missing.json")
+    )
+    check(
+        "validator CLI: bad --triage exits 1 naming the flag",
+        _vcode == 1 and _verr.startswith("Error: cannot open --triage file:"),
+    )
+    _vtri_file = _vdir / "triage.json"
+    _vtri_file.write_text(json.dumps(_vtri), encoding="utf-8")
+    _vout_file = _vdir / "validated.json"
+    _vcode, _vout, _verr = _vmain(
+        "--analysis",
+        str(_vgood),
+        "--triage",
+        str(_vtri_file),
+        "--out",
+        str(_vout_file),
+    )
+    check(
+        "validator CLI: --triage applies and writes --out",
+        _vcode == 0
+        and json.loads(_vout_file.read_text(encoding="utf-8"))["validation"]["counts"][
+            "false_positive"
+        ]
+        == 1,
+    )
 
 # --- Phase 10: behavioral plumbing (basis="observed", schema@4) ---
 # This module stays static: it never produces an observed finding, it only
