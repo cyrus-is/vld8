@@ -18,7 +18,24 @@
 # Python 3.15: coverage, chardet and markupsafe ship C extensions; all three publish
 # cp314 and cp315 manylinux wheels (coverage and chardet also a py3-none-any wheel),
 # and diff-cover, jinja2 and pygments are pure Python, so every coverage/diff-cover
-# package installs with --only-binary=:all: on both CI Pythons.
+# package installs with --only-binary=:all: on either CI Python (test.yml installs
+# them only on its coverage leg).
+#
+# Provenance (D16: published with provenance where the ecosystem supports it),
+# checked 2026-12-02 against PyPI's simple JSON API
+# (Accept: application/vnd.pypi.simple.v1+json), from the `provenance` field of
+# every pinned file:
+#   - Attested (every pinned artifact has a PyPI attestation): build, chardet,
+#     coverage, hatchling, jinja2, markupsafe, packaging, pathspec, pluggy,
+#     pyproject-hooks, trove-classifiers, wheel.
+#   - Not attested (no pinned artifact has one, and no release of the package has
+#     ever had one, so there is no attested alternative); accepted for its role:
+#     * diff-cover: the diff-coverage tool ENGINEERING.md names
+#     * pygments: a required dependency of diff-cover
+#     * ruff: the Python formatter and linter ENGINEERING.md names
+#     * pyyaml: vld8's only runtime dependency
+#     * cython, setuptools: build pyyaml 6.0.3 from its sdist on Python 3.15 (below)
+#     * tomlkit: a required dependency of hatchling, the build backend
 #
 # Why pyyaml 6.0.3 + cython/setuptools/wheel are pinned:
 #   pyyaml 6.0.3 has no cp315 wheel on PyPI, so Python 3.15 CI builds it from sdist
@@ -34,6 +51,9 @@
 #   2. Fetch https://pypi.org/pypi/<pkg>/<ver>/json and emit every file's
 #      `--hash=sha256:<digest>` sorted deterministically by (sha256, filename).
 #   3. Verify in fresh venvs with PIP_CONSTRAINT=... pip install --require-hashes ...
+#   4. Update the provenance lists above: fetch https://pypi.org/simple/<pkg>/ with
+#      `Accept: application/vnd.pypi.simple.v1+json` and check the `provenance`
+#      field of every pinned file.
 
 # build 1.6.1 (uploaded 2026-09-10; 2 artifacts; MIT)
 build==1.6.1 \
