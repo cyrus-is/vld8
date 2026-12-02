@@ -235,6 +235,44 @@ def test_globs_and_previews() -> None:
         checks._apply_previews,
         {"items": [{"preview": "2.1", "replaced_in": "2.1"}]},
     )
+    for label, bad_tree in (
+        (
+            "parent preview / child replaced_in",
+            {"items": [{"preview": "2.1", "sub": {"replaced_in": "2.1"}}]},
+        ),
+        (
+            "parent replaced_in / child preview",
+            {"items": [{"replaced_in": "2.1", "sub": {"preview": "2.1"}}]},
+        ),
+        (
+            "invalid gate inside inactive branch",
+            {"items": [{"preview": "2.2", "sub": {"preview": 2.1}}]},
+        ),
+        ("top-level bad gate", {"preview": 2.1, "items": []}),
+        (
+            "top-level conflicting gates",
+            {"preview": "2.1", "replaced_in": "2.1", "items": []},
+        ),
+    ):
+        for enabled in (frozenset(), frozenset({"2.1"})):
+            _expect_error(
+                f"_apply_previews rejects {label} under {sorted(enabled)}",
+                checks._apply_previews,
+                bad_tree,
+                enabled,
+            )
+    top_gated = {"preview": "2.1", "items": [{"id": "x"}]}
+    check(
+        "_apply_previews handles top-level and same-direction nested gates",
+        checks._apply_previews(top_gated, frozenset()) == {}
+        and checks._apply_previews(top_gated, frozenset({"2.1"}))
+        == {"items": [{"id": "x"}]}
+        and checks._apply_previews(
+            {"items": [{"preview": "2.1", "sub": {"preview": "2.1", "id": "ok"}}]},
+            frozenset({"2.1"}),
+        )
+        == {"items": [{"sub": {"id": "ok"}}]},
+    )
 
     norm_code = checks._normalize_code_checks(
         [{"id": "c1", "title": "t", "kind": "hybrid", "tier": "fast"}]

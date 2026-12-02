@@ -11,18 +11,41 @@ The only step the shared core cannot do by itself is the agentic service-map
 crawl. See :mod:`vld8.servicemap` for how each front door supplies one.
 """
 
+import tomllib
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _pkg_version
+from pathlib import Path
 
-from .installer import InstallResult, install
+
+# Single source of truth is pyproject's [project].version. Read the repo's
+# pyproject.toml when running from a source tree (so both clone runs and preview
+# markers report the real version instead of 0.0.0+unknown), and fall back to
+# installed package metadata in a built wheel where _assets/ is bundled.
+def _resolve_version() -> str:
+    pkg_dir = Path(__file__).resolve().parent
+    if not (pkg_dir / "_assets" / "generate-peer-review").is_dir():
+        pyproject = pkg_dir.parent / "pyproject.toml"
+        if pyproject.is_file():
+            try:
+                data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            except OSError, tomllib.TOMLDecodeError:
+                data = None
+            if isinstance(data, dict):
+                project = data.get("project")
+                if isinstance(project, dict) and project.get("name") == "vld8":
+                    ver = project.get("version")
+                    if isinstance(ver, str):
+                        ver = ver.strip()
+                        if ver and not any(ch.isspace() or ch == "`" for ch in ver):
+                            return ver
+    try:
+        return _pkg_version("vld8")
+    except PackageNotFoundError:  # running without package metadata or pyproject.toml
+        return "0.0.0+unknown"
+
+
+__version__ = _resolve_version()
+
+from .installer import InstallResult, install  # noqa: E402
 
 __all__ = ["install", "InstallResult"]
-
-# Single source of truth is pyproject's [project].version. Derive the runtime
-# string from the installed package metadata so `vld8 --version` can never
-# drift from what was actually published (it did once: 1.6.0 shipped reporting
-# 1.5.0 because this was hardcoded). Fall back for a clone with no install.
-try:
-    __version__ = _pkg_version("vld8")
-except PackageNotFoundError:  # running from a source tree without an install
-    __version__ = "0.0.0+unknown"

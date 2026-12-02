@@ -443,23 +443,45 @@ def _apply_previews(
             raise ChecksError(f"guidance gate `{key}` must be a milestone string")
         return milestone
 
-    def keep(value: Any) -> bool:
-        if not isinstance(value, dict):
-            return True
-        on, off = gate(value, "preview"), gate(value, "replaced_in")
-        if on is not None and on == off:
-            raise ChecksError(f"guidance entry has conflicting gates for {on!r}")
-        return (on is None or on in enabled) and (off is None or off not in enabled)
+    def visit(
+        value: Any, req_on: frozenset[str], req_off: frozenset[str]
+    ) -> tuple[bool, Any]:
+        if isinstance(value, dict):
+            on, off = gate(value, "preview"), gate(value, "replaced_in")
+            next_on = req_on | ({on} if on is not None else frozenset())
+            next_off = req_off | ({off} if off is not None else frozenset())
+            conflict = next_on & next_off
+            if conflict:
+                m = sorted(conflict)[0]
+                if on == m and off == m:
+                    raise ChecksError(f"guidance entry has conflicting gates for {m!r}")
+                raise ChecksError(
+                    f"guidance entry has conflicting nested gates for {m!r}"
+                )
+            active = (on is None or on in enabled) and (
+                off is None or off not in enabled
+            )
+            out: dict[str, Any] = {}
+            for k, v in value.items():
+                if k in ("preview", "replaced_in"):
+                    continue
+                child_kept, filtered = visit(v, next_on, next_off)
+                if child_kept:
+                    out[k] = filtered
+            return active, out
+        if isinstance(value, list):
+            out_list: list[Any] = []
+            for v in value:
+                child_kept, filtered = visit(v, req_on, req_off)
+                if child_kept:
+                    out_list.append(filtered)
+            return True, out_list
+        return True, value
 
-    if isinstance(node, dict):
-        return {
-            k: _apply_previews(v, enabled)
-            for k, v in node.items()
-            if k not in ("preview", "replaced_in") and keep(v)
-        }
-    if isinstance(node, list):
-        return [_apply_previews(v, enabled) for v in node if keep(v)]
-    return node
+    kept, filtered = visit(node, frozenset(), frozenset())
+    if not kept:
+        return {} if isinstance(node, dict) else []
+    return filtered
 
 
 def _load_guidance(path: Path) -> dict[str, Any]:
