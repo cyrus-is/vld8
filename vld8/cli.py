@@ -163,9 +163,15 @@ def _cmd_install(args: argparse.Namespace) -> int:
         print(f"✓ Installed into {result.target}/.claude/commands/:")
         for name in result.installed:
             print(f"    /{name[:-3]}")  # strip .md → slash command name
-    elif not result.failed:
+    elif not result.failed and not result.copy_failed:
         print("Nothing was written (all targets existed; re-run with --force).")
     status = 0
+    if result.copy_failed:
+        print(
+            f"✗ Could not copy {_commands(result.copy_failed)} (see above).",
+            file=sys.stderr,
+        )
+        status = 1
     if result.failed:
         print(
             f"✗ Generation failed for {_commands(result.failed)} (see above).",

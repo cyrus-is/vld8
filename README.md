@@ -163,6 +163,8 @@ vld8 install /path/to/your-repo --force               # overwrite existing comma
 
 `vld8 install` uses `servicemap.json` at the repo root if there is one; pass `--no-service-map` to generate map-less skills anyway.
 
+A repo you install into may come from someone else, so `vld8 install` won't write through a symlink in it. A `.claude/` or `.claude/commands/` that is a symlinked directory, say into a dotfiles repo, works. But a command file that is a symlink is reported and left alone, and the install exits non-zero.
+
 ### Preview output
 
 A change to what the reviews look for, how they rate it, or how they report it ships behind a preview flag until it has been measured (see the [roadmap](docs/ROADMAP.md)). To try a milestone's changes early:

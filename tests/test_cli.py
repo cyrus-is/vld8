@@ -16,6 +16,7 @@ the CLI actually accepts.
 import contextlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -51,6 +52,30 @@ def run_cli_inproc(*args: str) -> tuple[int, str, str]:
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = cli.main(list(args))
     return rc, out.getvalue(), err.getvalue()
+
+
+# An mtime well before any test run, so a write during the test shows.
+_OLD_NS = 10**18
+
+
+def pinned(path: Path, content: str) -> tuple[bytes, int]:
+    """Write a file outside the repo with an old mtime; return its fingerprint."""
+    path.write_text(content, encoding="utf-8")
+    os.utime(path, ns=(_OLD_NS, _OLD_NS))
+    return fingerprint(path)
+
+
+def fingerprint(path: Path) -> tuple[bytes, int]:
+    return path.read_bytes(), os.stat(path).st_mtime_ns
+
+
+def legacy_repo(target: Path) -> tuple[Path, Path]:
+    """A repo whose .claude/commands already holds every vld8 replacement."""
+    cmd = target / ".claude" / "commands"
+    cmd.mkdir(parents=True)
+    for new_name, _marker in paths.LEGACY_COMMANDS.values():
+        (cmd / new_name).write_text("new\n")
+    return target, cmd
 
 
 def main() -> int:
@@ -722,6 +747,275 @@ def main() -> int:
         check(
             "the mcp skill names the suppressions file the installer moves to",
             paths.SUPPRESSIONS_FILE in (cmd_dir / paths.MCP_COMMAND).read_text(),
+        )
+
+    # A command file planted as a symlink, or as something other than a regular
+    # file, is refused with --force or without, and what a link names is untouched.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-cmdlink-") as tmp:
+        base = Path(tmp)
+        repo = base / "repo"
+        cmd = repo / ".claude" / "commands"
+        cmd.mkdir(parents=True)
+        (repo / "index.ts").write_text("export const x = 1;\n")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        outside = base / "outside.md"
+        before = pinned(outside, "keep me\n")
+        absent = base / "absent.md"
+        (cmd / paths.SERVICEMAP_COMMAND).symlink_to(outside)
+        (cmd / paths.MCP_COMMAND).symlink_to(absent)
+        (cmd / paths.SETUP_COMMAND).mkdir()
+        (cmd / paths.PEER_COMMAND).symlink_to(outside)
+        # Its replacement is a refused symlink, so it must stay put.
+        legacy_map = cmd / "scrutineer-servicemap.md"
+        legacy_map.write_text("---\nname: scrutineer-servicemap\n---\n")
+        for force in ((), ("--force",)):
+            mode = " ".join(force) or "without --force"
+            rc, out, err = run_cli_inproc("install", str(repo), *force)
+            check(
+                f"install {mode} refuses symlinked and non-regular static skill "
+                "files, exits 1 and leaves link targets alone",
+                rc == 1
+                and "Could not copy /vld8-map, /vld8-mcp, /vld8-setup (see above)."
+                in err
+                and "✗ cannot write vld8-map.md: it is a symlink" in out
+                and "✗ cannot write vld8-mcp.md: it is a symlink" in out
+                and "✗ cannot write vld8-setup.md: it is not a regular file" in out
+                and fingerprint(outside) == before
+                and not os.path.lexists(absent)
+                and (cmd / paths.SERVICEMAP_COMMAND).is_symlink()
+                and (cmd / paths.MCP_COMMAND).is_symlink()
+                and (cmd / paths.SETUP_COMMAND).is_dir(),
+            )
+            check(
+                f"install {mode} refuses a symlinked review skill and still "
+                "generates the other",
+                "Generation failed for /vld8-review (see above)." in err
+                and "/vld8-security" not in err
+                and "✗ cannot write vld8-review.md: it is a symlink" in out
+                and (cmd / paths.PEER_COMMAND).is_symlink()
+                and fingerprint(outside) == before
+                and (cmd / paths.SECURITY_COMMAND).is_file(),
+            )
+            check(
+                f"install {mode} keeps a scrutineer file whose replacement was refused",
+                legacy_map.is_file(),
+            )
+
+        # The write itself doesn't follow a symlink that appears after the check.
+        late = cmd / "late.md"
+        late.symlink_to(outside)
+        logs: list[str] = []
+        with mock.patch.object(installer, "_command_file_exists", return_value=False):
+            outcome = installer._copy_skill(
+                paths.MCP_SKILL, late, force=True, log=logs.append
+            )
+        check(
+            "_copy_skill opens the file without following a symlink",
+            outcome == "failed"
+            and logs[0].startswith("  ✗ cannot write late.md: ")
+            and fingerprint(outside) == before,
+        )
+        blocker = base / "blocker"
+        blocker.write_text("a file, not a directory\n")
+        logs = []
+        outcome = installer._copy_skill(
+            paths.MCP_SKILL, blocker / paths.MCP_COMMAND, force=False, log=logs.append
+        )
+        check(
+            "_copy_skill reports an OSError as one line and a failed outcome",
+            outcome == "failed"
+            and len(logs) == 1
+            and logs[0].startswith(f"  ✗ cannot write {paths.MCP_COMMAND}: "),
+        )
+
+    # A .claude/ symlinked to a dotfiles directory still works end to end, legacy
+    # files and the suppressions file included: directories on the way are followed.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-dotclaude-") as tmp:
+        base = Path(tmp)
+        dot = base / "dotfiles" / "claude"
+        (dot / "commands").mkdir(parents=True)
+        (dot / "commands" / "scrutineer-mcp.md").write_text(
+            "---\nname: scrutineer-mcp\n---\nold\n"
+        )
+        (dot / "scrutineer-mcp-suppressions.json").write_text('{"suppressions": []}\n')
+        repo = base / "repo"
+        repo.mkdir()
+        (repo / "index.ts").write_text("export const x = 1;\n")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        (repo / ".claude").symlink_to(dot)
+        result = installer.install(repo, log=lambda *_: None)
+        check(
+            "install through a symlinked .claude writes, retires and migrates there",
+            not result.failed
+            and not result.copy_failed
+            and set(result.installed)
+            == {
+                paths.SERVICEMAP_COMMAND,
+                paths.MCP_COMMAND,
+                paths.SETUP_COMMAND,
+                paths.PEER_COMMAND,
+                paths.SECURITY_COMMAND,
+            }
+            and all((dot / "commands" / f).is_file() for f in result.installed)
+            and result.retired == ["scrutineer-mcp.md"]
+            and (dot / "scrutineer-backup" / "scrutineer-mcp.md").is_file()
+            and result.moved_suppressions
+            and (dot / "vld8-mcp-suppressions.json").is_file(),
+        )
+
+    # Retiring scrutineer files reads them capped and without following a
+    # symlink, and the move can't leave the backup folder or replace a file.
+    # Each case gets its own repo with every replacement in place.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-retire-") as tmp:
+        base = Path(tmp)
+
+        target, cmd = legacy_repo(base / "links")
+        outside = base / "outside-legacy.md"
+        before = pinned(outside, "---\nname: scrutineer-mcp\n---\n")
+        (cmd / "scrutineer-mcp.md").symlink_to(outside)
+        code_marker = paths.LEGACY_COMMANDS["scrutineer-code.md"][1]
+        big = cmd / "scrutineer-code.md"
+        big.write_text(
+            code_marker + "\n" + "x" * installer.MAX_SKILL_FILE_BYTES, encoding="utf-8"
+        )
+        (cmd / "scrutineer-setup.md").mkdir()
+        logs: list[str] = []
+        retired = installer._retire_legacy(target, cmd, logs.append)
+        backup = target / paths.LEGACY_BACKUP_DIR
+        check(
+            "a symlinked scrutineer file is kept, and the file it names is untouched",
+            "scrutineer-mcp.md" not in retired
+            and (cmd / "scrutineer-mcp.md").is_symlink()
+            and fingerprint(outside) == before
+            and not os.path.lexists(backup / "scrutineer-mcp.md")
+            and "  kept scrutineer-mcp.md (it is a symlink; delete it by hand if it "
+            "is stale)"
+            in logs,
+        )
+        check(
+            "a scrutineer file over the read cap is kept, not read whole",
+            "scrutineer-code.md" not in retired
+            and big.is_file()
+            and any(
+                line.startswith("  kept scrutineer-code.md (could not read it")
+                for line in logs
+            ),
+        )
+        check(
+            "a scrutineer name that is a directory is left alone silently",
+            (cmd / "scrutineer-setup.md").is_dir()
+            and not any("scrutineer-setup.md" in line for line in logs),
+        )
+
+        sec_marker = paths.LEGACY_COMMANDS["scrutineer-security.md"][1] + "\n"
+
+        target, cmd = legacy_repo(base / "linked-backup")
+        sec = cmd / "scrutineer-security.md"
+        sec.write_text(sec_marker)
+        outside_dir = base / "outside-dir"
+        outside_dir.mkdir()
+        (target / paths.LEGACY_BACKUP_DIR).symlink_to(outside_dir)
+        logs = []
+        retired = installer._retire_legacy(target, cmd, logs.append)
+        check(
+            "a symlinked backup folder stops the move, and nothing lands where it points",
+            retired == []
+            and sec.is_file()
+            and list(outside_dir.iterdir()) == []
+            and logs
+            == [
+                f"  kept scrutineer-security.md (could not move it: "
+                f"{paths.LEGACY_BACKUP_DIR} is a symlink)"
+            ],
+        )
+
+        target, cmd = legacy_repo(base / "file-backup")
+        sec = cmd / "scrutineer-security.md"
+        sec.write_text(sec_marker)
+        backup = target / paths.LEGACY_BACKUP_DIR
+        backup.write_text("not a folder\n")
+        logs = []
+        try:
+            retired = installer._retire_legacy(target, cmd, logs.append)
+        except OSError as exc:
+            retired = [f"raised {exc!r}"]
+        check(
+            "a backup folder that is a file stops the move with a one-line reason",
+            retired == []
+            and sec.is_file()
+            and backup.read_text() == "not a folder\n"
+            and logs
+            == [
+                f"  kept scrutineer-security.md (could not move it: "
+                f"{paths.LEGACY_BACKUP_DIR} is not a directory)"
+            ],
+        )
+
+        target, cmd = legacy_repo(base / "link-in-backup")
+        (cmd / "scrutineer-security.md").write_text(sec_marker)
+        backup = target / paths.LEGACY_BACKUP_DIR
+        backup.mkdir()
+        absent = base / "absent-backup.md"
+        (backup / "scrutineer-security.md").symlink_to(absent)
+        retired = installer._retire_legacy(target, cmd, lambda *_: None)
+        check(
+            "a symlink in the backup folder is never moved onto",
+            retired == ["scrutineer-security.md"]
+            and (backup / "scrutineer-security.md").is_symlink()
+            and (backup / "scrutineer-security.1.md").read_text() == sec_marker
+            and not os.path.lexists(absent),
+        )
+
+        # The MCP suppressions file: a symlink at the old name stays, and a
+        # symlink at the new name counts as taken.
+        target, _cmd = legacy_repo(base / "sup-link")
+        old_sup = target / paths.LEGACY_SUPPRESSIONS_FILE
+        new_sup = target / paths.SUPPRESSIONS_FILE
+        outside_sup = base / "outside-sup.json"
+        sup_before = pinned(outside_sup, '{"suppressions": ["x"]}\n')
+        old_sup.symlink_to(outside_sup)
+        logs = []
+        moved = installer._migrate_suppressions(target, logs.append)
+        check(
+            "a symlinked scrutineer suppressions file is kept, and its target untouched",
+            not moved
+            and old_sup.is_symlink()
+            and not os.path.lexists(new_sup)
+            and fingerprint(outside_sup) == sup_before
+            and logs
+            == [
+                f"  kept {paths.LEGACY_SUPPRESSIONS_FILE} (it is a symlink; rename or "
+                f"copy it to {paths.SUPPRESSIONS_FILE} by hand)"
+            ],
+        )
+
+        target, _cmd = legacy_repo(base / "sup-taken")
+        old_sup = target / paths.LEGACY_SUPPRESSIONS_FILE
+        new_sup = target / paths.SUPPRESSIONS_FILE
+        old_sup.write_text('{"suppressions": []}\n')
+        absent_sup = base / "absent-sup.json"
+        new_sup.symlink_to(absent_sup)
+        logs = []
+        moved = installer._migrate_suppressions(target, logs.append)
+        check(
+            "a symlink at the vld8 suppressions name counts as an existing file",
+            not moved
+            and old_sup.is_file()
+            and new_sup.is_symlink()
+            and not os.path.lexists(absent_sup)
+            and len(logs) == 1
+            and "already exists" in logs[0],
+        )
+
+        target, _cmd = legacy_repo(base / "sup-dir")
+        old_sup = target / paths.LEGACY_SUPPRESSIONS_FILE
+        old_sup.mkdir()
+        logs = []
+        check(
+            "a scrutineer suppressions name that is a directory is left alone",
+            not installer._migrate_suppressions(target, logs.append)
+            and old_sup.is_dir()
+            and logs == [],
         )
 
     # The parser accepts what the skills use, so the regex above checks real choices.
