@@ -107,3 +107,9 @@ source_dirs = [
 omit = ["*/mcp-review/tests/*"]
 data_file = "${VLD8_ROOT-.}/.coverage"
 patch = ["subprocess"]
+
+[tool.coverage.report]
+# Also look for never-executed files in directories without an __init__.py
+# (legacy/scrutineer/, a new mcp-review/lib/), so they are reported at 0%
+# rather than left out of coverage.xml, where diff-cover would skip them.
+include_namespace_packages = true

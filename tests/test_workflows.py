@@ -270,10 +270,19 @@ def _check_coverage_gate(test_wf: dict) -> None:
 
 def _check_coverage_config() -> None:
     pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
-    run_cfg = pyproject.get("tool", {}).get("coverage", {}).get("run", {})
+    coverage_cfg = pyproject.get("tool", {}).get("coverage", {})
+    run_cfg = coverage_cfg.get("run", {})
     check(
         "pyproject.toml: coverage measures subprocesses",
         run_cfg.get("patch") == ["subprocess"],
+    )
+    check(
+        "pyproject.toml: coverage reports never-executed files outside packages",
+        coverage_cfg.get("report", {}).get("include_namespace_packages") is True,
+    )
+    check(
+        "pyproject.toml: coverage omits only the mcp-review tests",
+        run_cfg.get("omit") == ["*/mcp-review/tests/*"],
     )
     check(
         "pyproject.toml: coverage records absolute paths, not cwd-relative ones",
