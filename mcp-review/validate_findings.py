@@ -37,9 +37,100 @@ Usage:
 
 import argparse
 import json
+import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
+
+# Same cap as vld8's findings files (vld8.findings.MAX_FINDINGS_BYTES). This
+# script runs standalone, so it keeps its own copy rather than importing vld8.
+MAX_JSON_BYTES = 10 * 1024 * 1024
+# Nesting allowed after parsing. The test corpus's analysis files nest 7
+# levels; on Python 3.14 json.loads accepts around 100k, which later crashes
+# repr() and string formatting with RecursionError.
+MAX_JSON_DEPTH = 256
+
+
+class InputError(Exception):
+    """An --analysis or --triage file that can't be read as a JSON object."""
+
+
+def _nests_deeper_than(value: object, max_depth: int) -> bool:
+    """True if ``value`` nests objects and arrays more than ``max_depth`` deep.
+
+    The top-level container is level 1. The walk is iterative, so the check
+    itself can't hit the recursion limit.
+    """
+    stack = [(value, 1)] if isinstance(value, (dict, list)) else []
+    while stack:
+        item, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        children = item.values() if isinstance(item, dict) else item
+        stack.extend(
+            (child, depth + 1) for child in children if isinstance(child, (dict, list))
+        )
+    return False
+
+
+def load_json_file(path: str, label: str, max_bytes: int = MAX_JSON_BYTES) -> dict:
+    """Read a JSON object from a regular file of at most ``max_bytes``.
+
+    O_NONBLOCK keeps a FIFO from blocking the open, and the type and size checks
+    run on the open descriptor, so they apply to the file that is read. Errors
+    name ``label`` and the failure, never the file's content.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError) as exc:
+        detail = getattr(exc, "strerror", None) or str(exc)
+        raise InputError(f"cannot open {label} file: {detail}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InputError(f"{label} file is not a regular file")
+        if st.st_size > max_bytes:
+            raise InputError(
+                f"{label} file is {st.st_size} bytes, over the {max_bytes}-byte limit"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    except OSError as exc:
+        raise InputError(f"cannot read {label} file: {exc.strerror or exc}") from exc
+    finally:
+        if fd != -1:
+            os.close(fd)
+    if len(raw) > max_bytes:
+        raise InputError(f"{label} file exceeds the {max_bytes}-byte limit")
+
+    too_deep = f"{label} file nests JSON too deeply (over {MAX_JSON_DEPTH} levels)"
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise InputError(
+            f"{label} file is not valid UTF-8 (byte {exc.start}: {exc.reason})"
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise InputError(
+            f"{label} file is not valid JSON ({exc.msg} at line {exc.lineno} "
+            f"column {exc.colno})"
+        ) from exc
+    except ValueError as exc:
+        # e.g. an integer past Python's int-conversion digit limit. Keep the
+        # reason before the first colon; the message never quotes the input.
+        reason = str(exc).split(":", 1)[0][:200]
+        raise InputError(f"{label} file is not valid JSON ({reason})") from exc
+    except RecursionError as exc:
+        raise InputError(too_deep) from exc
+    if _nests_deeper_than(data, MAX_JSON_DEPTH):
+        raise InputError(too_deep)
+    if not isinstance(data, dict):
+        raise InputError(f"{label} file must contain a JSON object")
+    return data
+
 
 # ---------------------------------------------------------------------------
 # Claim extraction — the inferred signals worth validating. Config findings
@@ -211,25 +302,41 @@ def apply_triage(analysis: dict, triage: dict) -> dict:
     return analysis
 
 
-def main():
+def _fail(exc: InputError) -> NoReturn:
+    print(f"Error: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+
+def main(argv: list[str] | None = None):
+    limit_mib = MAX_JSON_BYTES // (1024 * 1024)
     ap = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    ap.add_argument("--analysis", required=True, help="analyze_mcp.py output JSON")
+    ap.add_argument(
+        "--analysis",
+        required=True,
+        help=f"analyze_mcp.py output JSON (at most {limit_mib} MiB)",
+    )
     ap.add_argument(
         "--emit-prompt",
         action="store_true",
         help="print the validation prompt and exit",
     )
-    ap.add_argument("--triage", help="apply a triage JSON produced elsewhere")
+    ap.add_argument(
+        "--triage",
+        help=f"apply a triage JSON produced elsewhere (at most {limit_mib} MiB)",
+    )
     ap.add_argument(
         "--run", action="store_true", help="run the agentic sweep via `claude -p`"
     )
     ap.add_argument("--model", default="haiku", help="model for --run (default: haiku)")
     ap.add_argument("--out", help="write the validated analysis here (default: stdout)")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
-    analysis = json.loads(Path(args.analysis).read_text())
+    try:
+        analysis = load_json_file(args.analysis, "--analysis")
+    except InputError as exc:
+        _fail(exc)
     claims = extract_claims(analysis)
 
     if args.emit_prompt:
@@ -237,7 +344,10 @@ def main():
         return
 
     if args.triage:
-        triage = json.loads(Path(args.triage).read_text())
+        try:
+            triage = load_json_file(args.triage, "--triage")
+        except InputError as exc:
+            _fail(exc)
     elif args.run:
         triage = run_claude(build_prompt(claims), args.model)
         triage["method"] = f"agentic:{args.model}"

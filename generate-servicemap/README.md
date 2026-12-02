@@ -5,35 +5,26 @@ A Claude Code skill that performs a deep, phased crawl of a repository and produ
 > **Most users don't copy this manually.** The top-level installer places the skill for you —
 > `vld8 install <repo>`, or the `/vld8-setup` skill which also runs the crawl; see the
 > [main README](../README.md). The setup below is for installing the skill by hand. The default
-> output is `./servicemap.json` with `./references/schema.md` alongside; the `tools/` paths below are
-> just an example of pointing `--path` elsewhere.
+> output is `./servicemap.json`; the `tools/` path below is just an example of pointing `--path`
+> elsewhere.
 
 ## Setup
 
-1. Copy `SKILL.md` into your repo's `.claude/commands/` directory (rename to `vld8-map.md`)
-2. Place `references/schema.md` as a sibling `references/` folder next to where you want the output:
-
-```
-your-repo/
-├── .claude/commands/
-│   └── vld8-map.md              ← copy of SKILL.md
-├── tools/
-│   ├── references/
-│   │   └── schema.md            ← schema reference
-│   └── servicemap.json          ← generated output (after running)
-```
-
-The schema must be at `references/schema.md` relative to the output directory. The skill looks for it there automatically.
+1. Copy `SKILL.md` into your repo's `.claude/commands/` directory (rename to `vld8-map.md`).
+2. Install the vld8 CLI (`pip install vld8`). The skill reads the schema from the path that
+   `vld8 map schema` prints, which is the copy bundled with the CLI, or from `references/schema.md`
+   in a clone of the vld8 repo. It doesn't look for a schema next to the output, so there's nothing
+   else to copy.
 
 ## Usage
 
 From Claude Code in your repo:
 
 ```
-# Default: writes to ./servicemap.json, looks for ./references/schema.md
+# Default: writes to ./servicemap.json
 /vld8-map
 
-# Specify output path: writes to tools/servicemap.json, looks for tools/references/schema.md
+# Specify output path: writes to tools/servicemap.json
 /vld8-map --path tools/servicemap.json
 ```
 
@@ -60,8 +51,11 @@ After generating, validate the output (optionally checking `evidence[]` hashes o
 `--repo <repo-root>` when the map sits in a subdirectory such as `tools/servicemap.json`):
 
 ```bash
-python3 validate_servicemap.py path/to/servicemap.json --check-evidence --repo . [--repo-name NAME] [--strict]
+vld8 map validate path/to/servicemap.json --check-evidence --repo . [--repo-name NAME] [--strict]
 ```
+
+From a clone of the vld8 repo, `python3 generate-servicemap/validate_servicemap.py` takes the same
+arguments.
 
 ## Incremental updates
 

@@ -16,6 +16,7 @@ import bisect
 import hashlib
 import json
 import math
+import os
 import re
 import stat
 import subprocess
@@ -26,12 +27,19 @@ from datetime import datetime
 from pathlib import Path
 
 MAX_MAP_BYTES = 50 * 1024 * 1024
+# Nesting allowed after parsing. The fixture map nests 6 levels; on Python 3.14
+# json.loads accepts around 100k, which later crashes repr() and string
+# formatting with RecursionError.
+MAX_MAP_DEPTH = 256
 MAX_EVIDENCE_FILE_BYTES = 2 * 1024 * 1024
 MAX_MOVE_SCAN_LINES = 50_000
 MAX_MOVE_SCAN_SPAN = 500
 MAX_MOVE_SCAN_WORK = 2_000_000
 MAX_TOTAL_MOVE_SCAN_WORK = 2_000_000
 MAX_TOTAL_EXACT_HASH_LINES = 2_000_000
+# Digits allowed per schema_version segment. int() refuses strings over 4300
+# digits with ValueError, so an unbounded segment would crash the validator.
+MAX_SEMVER_SEGMENT_DIGITS = 16
 
 VALID_COMPONENT_TYPES = {
     "service",
@@ -84,7 +92,7 @@ ID_PREFIXES = {
     "external": "ext-",
 }
 
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z")
 DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
@@ -119,16 +127,41 @@ class ValidationResult:
 
 
 def sanitize_terminal(text: str) -> str:
-    """Strip ANSI escape sequences and escape control characters."""
+    """Strip ANSI escape sequences and escape characters that could forge output.
+
+    Control characters become ``\\xNN``. Lone UTF-16 surrogates, which can't be
+    encoded for output, and the U+2028/U+2029 line and paragraph separators
+    become ``\\uNNNN``.
+    """
     cleaned = ANSI_ESCAPE_RE.sub("", text)
     out: list[str] = []
     for ch in cleaned:
         code = ord(ch)
         if code < 0x20 or 0x7F <= code <= 0x9F:
             out.append(f"\\x{code:02x}")
+        elif 0xD800 <= code <= 0xDFFF or code in (0x2028, 0x2029):
+            out.append(f"\\u{code:04x}")
         else:
             out.append(ch)
     return "".join(out)
+
+
+def _nests_deeper_than(value: object, max_depth: int) -> bool:
+    """True if ``value`` nests objects and arrays more than ``max_depth`` deep.
+
+    The top-level container is level 1. The walk is iterative, so the check
+    itself can't hit the recursion limit.
+    """
+    stack = [(value, 1)] if isinstance(value, (dict, list)) else []
+    while stack:
+        item, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        children = item.values() if isinstance(item, dict) else item
+        stack.extend(
+            (child, depth + 1) for child in children if isinstance(child, (dict, list))
+        )
+    return False
 
 
 def _is_non_empty_str(value: object) -> bool:
@@ -162,7 +195,10 @@ def _parse_schema_version(sv: object) -> tuple[int, int, int] | None:
     if not isinstance(sv, str) or not sv:
         return None
     parts = sv.split(".")
-    if len(parts) != 3 or not all(p.isascii() and p.isdigit() for p in parts):
+    if len(parts) != 3 or not all(
+        p.isascii() and p.isdigit() and len(p) <= MAX_SEMVER_SEGMENT_DIGITS
+        for p in parts
+    ):
         return None
     return (int(parts[0]), int(parts[1]), int(parts[2]))
 
@@ -708,8 +744,12 @@ class _Validator:
             if fld not in meta:
                 self.error(f"{ctx} missing required field: {fld}")
 
-        if is_v1_1_plus and isinstance(meta.get("repo_staleness"), list):
-            for i, entry in enumerate(meta["repo_staleness"]):
+        staleness = meta.get("repo_staleness")
+        if is_v1_1_plus and "repo_staleness" in meta:
+            if not isinstance(staleness, list):
+                self.error(f"{ctx}.repo_staleness must be an array")
+                staleness = []
+            for i, entry in enumerate(staleness):
                 ectx = f"{ctx}.repo_staleness[{i}]"
                 if not isinstance(entry, dict):
                     self.error(f"{ectx} must be an object")
@@ -1264,36 +1304,52 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--repo-name must not be empty")
 
     path = Path(args.map_path)
+    safe_p = sanitize_terminal(str(path))
+    # Open first, then check the open descriptor: O_NONBLOCK keeps a FIFO from
+    # blocking the open, and fstat sees the file that is read, not whatever the
+    # path names by then.
     try:
-        st = path.stat()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
     except FileNotFoundError:
-        print(f"FATAL: File not found: {sanitize_terminal(str(path))}")
+        print(f"FATAL: File not found: {safe_p}")
         return 2
     except OSError as exc:
-        safe_p = sanitize_terminal(str(path))
-        print(f"FATAL: Cannot stat {safe_p}: {sanitize_terminal(str(exc))}")
-        return 2
-
-    if not stat.S_ISREG(st.st_mode):
-        print(f"FATAL: Not a regular file: {sanitize_terminal(str(path))}")
+        print(f"FATAL: Cannot open {safe_p}: {sanitize_terminal(str(exc))}")
         return 2
 
     try:
-        with path.open("rb") as fh:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            print(f"FATAL: Not a regular file: {safe_p}")
+            return 2
+        if st.st_size > MAX_MAP_BYTES:
+            print(f"FATAL: Map file exceeds {MAX_MAP_BYTES} byte limit")
+            return 2
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             raw = fh.read(MAX_MAP_BYTES + 1)
     except OSError as exc:
-        safe_p = sanitize_terminal(str(path))
         print(f"FATAL: Cannot read {safe_p}: {sanitize_terminal(str(exc))}")
         return 2
+    finally:
+        if fd != -1:
+            os.close(fd)
 
     if len(raw) > MAX_MAP_BYTES:
         print(f"FATAL: Map file exceeds {MAX_MAP_BYTES} byte limit")
         return 2
 
+    too_deep = f"FATAL: Invalid JSON: nested too deeply (over {MAX_MAP_DEPTH} levels)"
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         print(f"FATAL: Invalid JSON: {sanitize_terminal(str(exc))}")
+        return 2
+    except RecursionError:
+        print(too_deep)
+        return 2
+    if _nests_deeper_than(data, MAX_MAP_DEPTH):
+        print(too_deep)
         return 2
 
     repo_root = Path(args.repo) if args.repo else path.resolve().parent

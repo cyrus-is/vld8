@@ -11,9 +11,12 @@ Exits non-zero if any check fails.
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import io
 import json
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -211,6 +214,31 @@ def test_backward_compat() -> None:
     }
     res10 = SM.validate_map(v10)
     check("1.0.0 synthetic map validates with no errors", not res10.errors)
+
+    # The 1.0 migration as SKILL.md and schema.md describe it yields a valid map,
+    # and skipping the schema_version bump does not.
+    migrated = json.loads(json.dumps(v10))
+    old_repo = migrated.pop("repository")
+    migrated["repositories"] = [{**old_repo, "last_crawled": migrated["generated_at"]}]
+    for comp in migrated["components"]:
+        comp["source_repo"] = None if comp["stub"] else old_repo["name"]
+    migrated["metadata"]["repo_staleness"] = [
+        {
+            "repo": old_repo["name"],
+            "last_crawled": migrated["generated_at"],
+            "components": len(migrated["components"]),
+            "age_days": 0,
+        }
+    ]
+    check(
+        "migrated 1.0 map left at 1.0.0 fails validation",
+        bool(SM.validate_map(migrated).errors),
+    )
+    migrated["schema_version"] = "1.2.0"
+    check(
+        "1.0 map migrated as documented validates with no errors",
+        not SM.validate_map(migrated).errors,
+    )
 
     v11 = _base_v12_map()
     v11["schema_version"] = "1.1.0"
@@ -426,6 +454,48 @@ def test_schema_v12_valid_and_malformed() -> None:
         "Unicode superscript version rejected cleanly", bool(SM.validate_map(m).errors)
     )
 
+    # Semver segments are length-bounded: int() raises ValueError past 4300
+    # digits, which used to escape as a traceback.
+    check(
+        "schema_version segment at the digit cap parses",
+        SM._parse_schema_version("1.2." + "9" * 16) == (1, 2, 10**16 - 1),
+    )
+    try:
+        huge_sv = SM._parse_schema_version("1." + "9" * 5000 + ".0")
+    except ValueError:
+        huge_sv = "raised"
+    check("schema_version with a 5000-digit segment is unparseable", huge_sv is None)
+    m = _base_v12_map()
+    m["schema_version"] = "1.2." + "9" * 17
+    check(
+        "schema_version segment over the digit cap rejected",
+        any("schema_version must be semver" in e for e in SM.validate_map(m).errors),
+    )
+
+    # `$` also matches before a trailing newline; the digest must end the string.
+    m = _base_v12_map()
+    m["components"][0]["evidence"] = [{**good_ev, "sha256": "0" * 64 + "\n"}]
+    check(
+        "evidence sha256 with a trailing newline rejected",
+        any(".sha256 must be a 64-character" in e for e in SM.validate_map(m).errors),
+    )
+    m["components"][0]["evidence"] = [good_ev]
+    check(
+        "evidence sha256 of exactly 64 hex digits accepted",
+        not any(".sha256 must be" in e for e in SM.validate_map(m).errors),
+    )
+
+    for bad_staleness in ("stale", {"repo": "sample-repo"}, None):
+        m = _base_v12_map()
+        m["metadata"]["repo_staleness"] = bad_staleness
+        check(
+            f"repo_staleness as {type(bad_staleness).__name__} is a type error",
+            any(
+                "metadata.repo_staleness must be an array" in e
+                for e in SM.validate_map(m).errors
+            ),
+        )
+
     m = _base_v12_map()
     m["components"][0]["id"] = "   "
     check("whitespace-only component id rejected", bool(SM.validate_map(m).errors))
@@ -495,6 +565,51 @@ def test_findings_warning_and_terminal_escaping() -> None:
     check(
         "newline escaped in untrusted component ID",
         "\\x0a" in joined and "forged" in joined,
+    )
+
+    # json.loads turns a "\ud800" escape into a lone surrogate, which a strict
+    # UTF-8 stdout can't encode; U+2028/U+2029 render as line breaks in some
+    # terminals and log viewers. Both are escaped, not dropped.
+    lone = json.loads('"svc-\\ud800-x"')
+    check(
+        "sanitize_terminal escapes a lone surrogate",
+        SM.sanitize_terminal(lone) == "svc-\\ud800-x",
+    )
+    check(
+        "sanitize_terminal escapes a low surrogate from surrogateescape",
+        SM.sanitize_terminal(b"bad-\xff".decode("utf-8", "surrogateescape"))
+        == "bad-\\udcff",
+    )
+    check(
+        "sanitize_terminal escapes U+2028 and U+2029",
+        SM.sanitize_terminal("a\u2028b\u2029c") == "a\\u2028b\\u2029c",
+    )
+    check(
+        "sanitize_terminal keeps a decoded surrogate pair",
+        SM.sanitize_terminal(json.loads('"\\ud83d\\ude00"')) == "\U0001f600",
+    )
+
+    m4 = _base_v12_map()
+    m4["components"][0]["type"] = (
+        json.loads('"bogus-\\udc80"') + "\u2028ERROR: forged line"
+    )
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-esc-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m4), encoding="utf-8")
+        raw_out = io.BytesIO()
+        strict_out = io.TextIOWrapper(raw_out, encoding="utf-8", errors="strict")
+        try:
+            with contextlib.redirect_stdout(strict_out):
+                rc = SM.main([str(map_path)])
+            strict_out.flush()
+            printed = raw_out.getvalue().decode("utf-8")
+        except UnicodeEncodeError:
+            rc, printed = None, ""
+    check(
+        "SM.main prints surrogates and line separators escaped to strict UTF-8",
+        rc == 1
+        and "bogus-\\udc80\\u2028ERROR: forged line" in printed
+        and "\u2028" not in printed,
     )
 
 
@@ -781,6 +896,35 @@ def test_docs_and_skill_alignment() -> None:
         check(f"SKILL.md includes {token}", token in skill_md)
 
     check("README.md documents --check-evidence", "--check-evidence" in readme_md)
+
+    meta_block = schema_md.split("\n## metadata\n", 1)[1]
+    meta_example = json.loads(meta_block.split("```json\n", 1)[1].split("\n```", 1)[0])
+    check(
+        "schema.md metadata example: component_counts sum to total_components",
+        sum(meta_example["component_counts"].values())
+        == meta_example["total_components"],
+    )
+    check(
+        "schema.md metadata example: repo_staleness counts sum to total_components",
+        sum(r["components"] for r in meta_example["repo_staleness"])
+        == meta_example["total_components"],
+    )
+    for doc_name, doc in (("schema.md", schema_md), ("SKILL.md", skill_md)):
+        check(
+            f"{doc_name} 1.0 migration says to set schema_version",
+            "set `schema_version` to" in doc,
+        )
+
+    sm_readme = (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8")
+    check(
+        "servicemap README locates the schema with `vld8 map schema`",
+        "`vld8 map schema`" in sm_readme,
+    )
+    check(
+        "servicemap README no longer asks for a schema copy beside the output",
+        "relative to the output directory" not in sm_readme
+        and "tools/references/schema.md" not in sm_readme,
+    )
 
 
 def test_api_and_cli_edge_cases() -> None:
@@ -1457,6 +1601,129 @@ def test_api_and_cli_edge_cases() -> None:
             SM.MAX_TOTAL_EXACT_HASH_LINES = orig_exact
 
 
+def _run_main(*argv: str) -> tuple[int | None, str]:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        try:
+            rc = SM.main(list(argv))
+        except RecursionError, ValueError:
+            rc = None
+    return rc, out.getvalue()
+
+
+def test_main_bounded_open() -> None:
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-open-") as tmp:
+        tmp_path = Path(tmp)
+        good = tmp_path / "servicemap.json"
+        good.write_text(json.dumps(_base_v12_map()), encoding="utf-8")
+
+        if hasattr(os, "mkfifo"):
+            # The map is swapped for a FIFO just as the validator opens it. The
+            # type check has to run on the open descriptor to catch that, and the
+            # open has to be non-blocking or it would wait for a writer forever.
+            real_open = os.open
+            seen_flags: list[int] = []
+
+            def swap_to_fifo(path, flags, *args, **kwargs):
+                if os.fspath(path) == str(good):
+                    seen_flags.append(flags)
+                    good.unlink()
+                    os.mkfifo(good)
+                    if not flags & os.O_NONBLOCK:
+                        raise OSError(errno.EAGAIN, "blocking open refused by test")
+                return real_open(path, flags, *args, **kwargs)
+
+            os.open = swap_to_fifo
+            try:
+                rc_fifo, out_fifo = _run_main(str(good))
+            finally:
+                os.open = real_open
+            check(
+                "SM.main refuses a FIFO swapped in at open time, without blocking",
+                rc_fifo == 2
+                and "FATAL: Not a regular file" in out_fifo
+                and len(seen_flags) == 1,
+            )
+            good.unlink()
+            good.write_text(json.dumps(_base_v12_map()), encoding="utf-8")
+
+        orig_max = SM.MAX_MAP_BYTES
+        SM.MAX_MAP_BYTES = 16
+        try:
+            rc_big, out_big = _run_main(str(good))
+            # fstat reporting size 0 stands in for a file that grows after the
+            # check; the bounded read still stops it.
+            real_fstat = os.fstat
+            os.fstat = lambda fd: os.stat_result((stat.S_IFREG | 0o600,) + (0,) * 9)
+            try:
+                rc_grow, out_grow = _run_main(str(good))
+            finally:
+                os.fstat = real_fstat
+        finally:
+            SM.MAX_MAP_BYTES = orig_max
+        check(
+            "SM.main refuses a map over the size cap",
+            rc_big == 2 and "exceeds 16 byte limit" in out_big,
+        )
+        check(
+            "SM.main bounded read catches growth past the cap",
+            rc_grow == 2 and "exceeds 16 byte limit" in out_grow,
+        )
+
+        deep = tmp_path / "deep.json"
+        deep.write_text("[" * 4_000_000 + "]" * 4_000_000, encoding="ascii")
+        rc_deep, out_deep = _run_main(str(deep))
+        too_deep = (
+            f"FATAL: Invalid JSON: nested too deeply (over {SM.MAX_MAP_DEPTH} levels)"
+        )
+        check(
+            "SM.main reports JSON too deep to parse instead of crashing",
+            rc_deep == 2 and too_deep in out_deep,
+        )
+
+        # Nesting that parses is capped too; the top-level object is level 1.
+        nest = tmp_path / "nest.json"
+        for levels, label in (
+            (SM.MAX_MAP_DEPTH - 1, "at the depth cap is validated"),
+            (SM.MAX_MAP_DEPTH, "one level over the depth cap is refused"),
+            (100_000, "deep enough to crash formatting is refused"),
+        ):
+            nest.write_text(
+                '{"schema_version": ' + "[" * levels + "]" * levels + "}", "ascii"
+            )
+            rc_nest, out_nest = _run_main(str(nest))
+            if levels < SM.MAX_MAP_DEPTH:
+                ok = rc_nest == 1 and "schema_version must be semver" in out_nest
+            else:
+                ok = rc_nest == 2 and too_deep in out_nest
+            check(f"SM.main: nesting {label}", ok)
+
+        # json.loads raises a plain ValueError for an integer past Python's
+        # 4300-digit int-conversion limit.
+        long_int = tmp_path / "long-int.json"
+        long_int.write_text('{"n": ' + "7" * 5000 + "}", encoding="ascii")
+        rc_long, out_long = _run_main(str(long_int))
+        check(
+            "SM.main reports an over-long JSON integer instead of crashing",
+            rc_long == 2
+            and "FATAL: Invalid JSON:" in out_long
+            and "77777" not in out_long,
+        )
+
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            locked = tmp_path / "locked.json"
+            locked.write_text("{}", encoding="utf-8")
+            locked.chmod(0)
+            try:
+                rc_locked, out_locked = _run_main(str(locked))
+            finally:
+                locked.chmod(0o600)
+            check(
+                "SM.main reports an unopenable map",
+                rc_locked == 2 and "FATAL: Cannot open" in out_locked,
+            )
+
+
 def main() -> int:
     # Copy-on-read test of legacy validate(data) global state API
     SM.validate({"bad": True})
@@ -1470,6 +1737,7 @@ def main() -> int:
     test_offline_drift_and_security()
     test_docs_and_skill_alignment()
     test_api_and_cli_edge_cases()
+    test_main_bounded_open()
 
     for name, ok in _results:
         print(("PASS " if ok else "FAIL ") + name)
