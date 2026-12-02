@@ -23,7 +23,17 @@ def _run_script(script: Path, args: list[str]) -> int:
     if not script.exists():
         print(f"ERROR: bundled script is missing: {script}", file=sys.stderr)
         return 1
-    return subprocess.run([sys.executable, str(script), *args]).returncode
+    if any("\0" in arg for arg in args):
+        print("ERROR: script arguments must not contain NUL bytes", file=sys.stderr)
+        return 1
+    try:
+        return subprocess.run([sys.executable, str(script), *args]).returncode
+    except OSError as exc:
+        print(
+            f"ERROR: cannot run {script.name}: {checks.safe_error_text(exc)}",
+            file=sys.stderr,
+        )
+        return 1
 
 
 def _add_mcp_parser(sub: argparse._SubParsersAction) -> None:

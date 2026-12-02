@@ -88,6 +88,33 @@ def main() -> int:
         check("`vld8 map validate` fails an invalid map", proc.returncode != 0)
     check("unknown mcp script is rejected", run_cli("mcp", "bogus").returncode != 0)
 
+    # #155: _run_script refuses NUL bytes and reports an interpreter it can't start
+    # as one line and a failing exit, not a traceback.
+    def run_script_inproc(args: list[str]) -> tuple[int | None, str]:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            try:
+                rc = cli._run_script(paths.SERVICEMAP_VALIDATOR, args)
+            except ValueError, OSError:
+                rc = None
+        return rc, err.getvalue()
+
+    nul_rc, nul_err = run_script_inproc(["a\0b"])
+    check(
+        "_run_script rejects an argument holding a NUL byte",
+        nul_rc == 1
+        and nul_err == "ERROR: script arguments must not contain NUL bytes\n",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        with mock.patch.object(sys, "executable", str(Path(tmp) / "no-python")):
+            os_rc, os_err = run_script_inproc(["--help"])
+    check(
+        "_run_script turns an OSError into a one-line error and exit 1",
+        os_rc == 1
+        and os_err.startswith("ERROR: cannot run validate_servicemap.py: ")
+        and os_err.count("\n") == 1,
+    )
+
     # Install into a throwaway repo, then check what the installed skills ask for.
     with tempfile.TemporaryDirectory(prefix="vld8-cli-test-") as tmp:
         target = Path(tmp) / "repo"
