@@ -985,6 +985,20 @@ with tempfile.TemporaryDirectory(prefix="vld8-vf-") as _vtmp:
         "validator load: deep nesting refused, not a crash",
         _vload_error(_vdeep) == "--analysis file nests JSON too deeply to parse",
     )
+    # json.loads raises a plain ValueError for an integer past Python's
+    # 4300-digit int-conversion limit.
+    _vlong = _vdir / "long-int.json"
+    _vlong.write_text('{"n": ' + "7" * 5000 + "}", encoding="ascii")
+    try:
+        _vlong_err = _vload_error(_vlong) or ""
+    except ValueError:
+        _vlong_err = "raised"
+    check(
+        "validator load: over-long JSON integer refused, not a crash",
+        _vlong_err.startswith("--analysis file is not valid JSON (")
+        and "digits" in _vlong_err
+        and "77777" not in _vlong_err,
+    )
     _vlist = _vdir / "list.json"
     _vlist.write_text("[]", encoding="utf-8")
     check(

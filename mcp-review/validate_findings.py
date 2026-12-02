@@ -95,6 +95,11 @@ def load_json_file(path: str, label: str, max_bytes: int = MAX_JSON_BYTES) -> di
             f"{label} file is not valid JSON ({exc.msg} at line {exc.lineno} "
             f"column {exc.colno})"
         ) from exc
+    except ValueError as exc:
+        # e.g. an integer past Python's int-conversion digit limit. Keep the
+        # reason before the first colon; the message never quotes the input.
+        reason = str(exc).split(":", 1)[0][:200]
+        raise InputError(f"{label} file is not valid JSON ({reason})") from exc
     except RecursionError as exc:
         raise InputError(f"{label} file nests JSON too deeply to parse") from exc
     if not isinstance(data, dict):

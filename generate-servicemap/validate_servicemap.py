@@ -1319,7 +1319,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         print(f"FATAL: Invalid JSON: {sanitize_terminal(str(exc))}")
         return 2
     except RecursionError:

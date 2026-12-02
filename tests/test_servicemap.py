@@ -1604,7 +1604,7 @@ def _run_main(*argv: str) -> tuple[int | None, str]:
     with contextlib.redirect_stdout(out):
         try:
             rc = SM.main(list(argv))
-        except RecursionError:
+        except RecursionError, ValueError:
             rc = None
     return rc, out.getvalue()
 
@@ -1674,6 +1674,18 @@ def test_main_bounded_open() -> None:
         check(
             "SM.main reports over-deep JSON instead of crashing",
             rc_deep == 2 and "FATAL: Invalid JSON: nested too deeply" in out_deep,
+        )
+
+        # json.loads raises a plain ValueError for an integer past Python's
+        # 4300-digit int-conversion limit.
+        long_int = tmp_path / "long-int.json"
+        long_int.write_text('{"n": ' + "7" * 5000 + "}", encoding="ascii")
+        rc_long, out_long = _run_main(str(long_int))
+        check(
+            "SM.main reports an over-long JSON integer instead of crashing",
+            rc_long == 2
+            and "FATAL: Invalid JSON:" in out_long
+            and "77777" not in out_long,
         )
 
         if hasattr(os, "geteuid") and os.geteuid() != 0:
