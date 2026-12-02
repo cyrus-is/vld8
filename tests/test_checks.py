@@ -452,7 +452,7 @@ def test_checks_changed() -> None:
         )
         (repo / "not_jwt.py").write_text(
             "import jwt_helper\n"
-            "s = 'import\\njwt\\nfrom\\njwt\\nimport decode'\n"
+            "s = '''\nimport\njwt\nfrom\njwt\nimport decode\n'''\n"
             "def encode(x):\n    return x\n",
             encoding="utf-8",
         )
