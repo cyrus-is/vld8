@@ -5,6 +5,9 @@ name: Tests
 # prompted this workflow only appear when no clone is present.
 on:
   pull_request:
+    # labeled/unlabeled re-run the job so adding or removing the
+    # coverage-override label takes effect without a new push.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main, staging]
 
@@ -16,17 +19,23 @@ jobs:
     runs-on: ubuntu-latest
     env:
       PIP_CONSTRAINT: ${{ github.workspace }}/requirements/ci-constraints.txt
+      # The 3.14 leg runs the suites under coverage for the diff-coverage gate;
+      # the 3.15 leg runs them plainly.
+      RUN: ${{ matrix.python-version == '3.14' && 'coverage run' || 'python' }}
     strategy:
       matrix:
         python-version: ["3.14", "3.15"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # diff-cover needs the PR's base branch and its merge base.
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: |
-          python -m pip install --require-hashes --only-binary=:all: build cython hatchling ruff setuptools wheel
+          python -m pip install --require-hashes --only-binary=:all: build coverage cython diff-cover hatchling ruff setuptools wheel
           python -m pip install --require-hashes --no-build-isolation pyyaml
       - name: Lint
         run: |
@@ -34,24 +43,28 @@ jobs:
           ruff format --check .
       - name: Generator and CLI tests
         run: |
-          python tests/test_generators.py
-          python tests/test_snapshots.py
-          python tests/test_cli.py
-          python tests/test_legacy_shim.py
-          python tests/test_servicemap.py
-          python tests/test_findings.py
-          python tests/test_review_report.py
-          python tests/test_checks.py
-          python tests/test_prepare_trust.py
-          python tests/test_prepare_packet.py
-          python tests/test_review_prepare.py
-          python tests/test_workflows.py
+          $RUN tests/test_generators.py
+          $RUN tests/test_snapshots.py
+          $RUN tests/test_cli.py
+          $RUN tests/test_legacy_shim.py
+          $RUN tests/test_servicemap.py
+          $RUN tests/test_findings.py
+          $RUN tests/test_review_report.py
+          $RUN tests/test_checks.py
+          $RUN tests/test_prepare_trust.py
+          $RUN tests/test_prepare_packet.py
+          $RUN tests/test_review_prepare.py
+          $RUN tests/test_workflows.py
       - name: MCP review tests
         working-directory: mcp-review
+        env:
+          # The coverage config and data file live at the repo root.
+          COVERAGE_RCFILE: ../pyproject.toml
+          VLD8_ROOT: ..
         run: |
-          python tests/test_analyze_mcp.py
-          python tests/test_fetch_source.py
-          python tests/test_capture_runtime.py
+          $RUN tests/test_analyze_mcp.py
+          $RUN tests/test_fetch_source.py
+          $RUN tests/test_capture_runtime.py
       - name: Wheel install smoke test
         run: |
           work=$(mktemp -d)
@@ -86,3 +99,18 @@ jobs:
           # The old command still works through the forwarding package.
           test -f "$("$work/wheel-venv/bin/scrutineer" servicemap schema 2>/dev/null)"
           "$work/wheel-venv/bin/scrutineer" mcp analyze --help > /dev/null
+      - name: Coverage report
+        if: matrix.python-version == '3.14'
+        run: |
+          coverage combine
+          coverage xml
+      - name: Diff coverage gate
+        # Pull requests only: a push has no base to diff against. The
+        # coverage-override label skips the gate (ENGINEERING.md).
+        if: >-
+          matrix.python-version == '3.14'
+          && github.event_name == 'pull_request'
+          && !contains(github.event.pull_request.labels.*.name, 'coverage-override')
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: diff-cover coverage.xml --compare-branch="origin/$BASE_REF" --fail-under=80 --ignore-staged --ignore-unstaged
