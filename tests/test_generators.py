@@ -17,7 +17,9 @@ must hold for every repo.
 
 import importlib.util
 import json
+import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -41,6 +43,50 @@ def check(name: str, cond) -> None:
     _results.append((name, bool(cond)))
 
 
+# Git here must not see the host's config, hooks or repository variables. A
+# global core.hooksPath, commit.gpgsign or excludes file on the machine, or a
+# GIT_DIR exported by a hook that runs this suite, would change or break the
+# fixtures. Every git call, and every generator run, gets isolated_env(); _git
+# also sets an identity and turns hooks and signing off.
+_GIT_SANDBOX = tempfile.TemporaryDirectory(prefix="vld8-gen-git-")
+_GIT_HOOKS = Path(_GIT_SANDBOX.name) / "hooks"
+_GIT_HOOKS.mkdir()
+
+
+def isolated_env() -> dict[str, str]:
+    """os.environ without GIT_* variables and without global or system git config."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        # The default excludes and attributes files live under here.
+        XDG_CONFIG_HOME=_GIT_SANDBOX.name,
+    )
+    return env
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            f"core.hooksPath={_GIT_HOOKS}",
+            *args,
+        ],
+        cwd=repo,
+        env=isolated_env(),
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def make_repo(base: Path, name: str, files: dict[str, str], git: bool = True) -> Path:
     repo = base / name
     for rel, text in files.items():
@@ -49,22 +95,9 @@ def make_repo(base: Path, name: str, files: dict[str, str], git: bool = True) ->
         p.write_text(text)
     if not git:
         return repo
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.email=t@example.invalid",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        cwd=repo,
-        check=True,
-    )
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "fixture")
     return repo
 
 
@@ -199,7 +232,7 @@ def generate(
     for milestone in previews:
         cmd += ["--preview", milestone]
     cmd += ["--service-map", str(service_map)] if service_map else ["--no-service-map"]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=isolated_env())
     if proc.returncode != 0:
         raise RuntimeError(
             f"{generator.parent.name} failed on {repo.name}:\n{proc.stderr}"
@@ -263,25 +296,6 @@ def detection_line(text: str, platform: str) -> str:
     """The Process step-3 line naming where a platform was found ('' if absent)."""
     return next(
         (line for line in text.splitlines() if line.endswith(f"→ **{platform}**")), ""
-    )
-
-
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.email=t@example.invalid",
-            "-c",
-            "user.name=t",
-            "-c",
-            "commit.gpgsign=false",
-            *args,
-        ],
-        cwd=repo,
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
     )
 
 
@@ -888,7 +902,63 @@ def check_detection_coverage_regressions() -> None:
             )
 
 
+def check_git_isolation() -> None:
+    """#160: fixtures build the same whatever the host's git config and variables."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-iso-") as tmp:
+        base = Path(tmp)
+        hooks = base / "host-hooks"
+        hooks.mkdir()
+        hook_ran = base / "host-hook-ran"
+        hook = hooks / "pre-commit"
+        hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(hook_ran))}\nexit 1\n")
+        hook.chmod(0o755)
+        host_config = base / "host.gitconfig"
+        host_config.write_text(
+            f"[core]\n\thooksPath = {hooks}\n"
+            "[commit]\n\tgpgsign = true\n"
+            "[gpg]\n\tprogram = false\n"
+        )
+        decoy = make_repo(base, "decoy", {"decoy.txt": "decoy\n"})
+        repo = base / "isolated"
+        saved = dict(os.environ)
+        os.environ.update(
+            GIT_CONFIG_GLOBAL=str(host_config),
+            GIT_DIR=str(decoy / ".git"),
+            GIT_INDEX_FILE=str(base / "host-index"),
+        )
+        try:
+            make_repo(base, repo.name, {"main.go": "package main\n"})
+            built = True
+        except subprocess.CalledProcessError:
+            built = False
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+        def git_out(cwd: Path, *args: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(cwd), *args],
+                env=isolated_env(),
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        check(
+            "#160: make_repo ignores the host's GIT_DIR, hooks and commit signing",
+            built
+            and git_out(repo, "ls-files") == "main.go"
+            and git_out(repo, "rev-list", "--count", "HEAD") == "1"
+            and git_out(decoy, "rev-list", "--count", "HEAD") == "1"
+            and not hook_ran.exists(),
+        )
+
+
 def main() -> int:
+    # In-process RepoAnalyzer calls run git with this process's environment.
+    env = isolated_env()
+    os.environ.clear()
+    os.environ.update(env)
+    check_git_isolation()
     with tempfile.TemporaryDirectory(prefix="vld8-gen-test-") as tmp:
         repos = fixtures(Path(tmp))
         outputs = {
