@@ -302,7 +302,11 @@ removed from the map automatically. They can only be:
 1. Read and parse the existing map.
 2. Check `schema_version` compatibility. If the major version differs, warn the user and offer to
    regenerate from scratch. If `repository` (singular, 1.0 format) exists, migrate to
-   `repositories[]` array format.
+   `repositories[]` array format and set `schema_version` to `"1.2.0"`. The validator picks the
+   required fields by `schema_version`, so a migrated map left at `1.0.x` fails it. Then fill what
+   1.1 made required: `last_crawled` on the migrated repository entry (the old map's
+   `generated_at`) and `source_repo` on the carried-over components (that repository's name;
+   `null` for stubs).
 3. Identify the current repo (from git remote or working directory name).
 4. Crawl the current repo as normal (all four phases).
 5. Merge strategy:

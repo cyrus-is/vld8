@@ -215,6 +215,31 @@ def test_backward_compat() -> None:
     res10 = SM.validate_map(v10)
     check("1.0.0 synthetic map validates with no errors", not res10.errors)
 
+    # The 1.0 migration as SKILL.md and schema.md describe it yields a valid map,
+    # and skipping the schema_version bump does not.
+    migrated = json.loads(json.dumps(v10))
+    old_repo = migrated.pop("repository")
+    migrated["repositories"] = [{**old_repo, "last_crawled": migrated["generated_at"]}]
+    for comp in migrated["components"]:
+        comp["source_repo"] = None if comp["stub"] else old_repo["name"]
+    migrated["metadata"]["repo_staleness"] = [
+        {
+            "repo": old_repo["name"],
+            "last_crawled": migrated["generated_at"],
+            "components": len(migrated["components"]),
+            "age_days": 0,
+        }
+    ]
+    check(
+        "migrated 1.0 map left at 1.0.0 fails validation",
+        bool(SM.validate_map(migrated).errors),
+    )
+    migrated["schema_version"] = "1.2.0"
+    check(
+        "1.0 map migrated as documented validates with no errors",
+        not SM.validate_map(migrated).errors,
+    )
+
     v11 = _base_v12_map()
     v11["schema_version"] = "1.1.0"
     res11 = SM.validate_map(v11)
@@ -869,6 +894,35 @@ def test_docs_and_skill_alignment() -> None:
         check(f"SKILL.md includes {token}", token in skill_md)
 
     check("README.md documents --check-evidence", "--check-evidence" in readme_md)
+
+    meta_block = schema_md.split("\n## metadata\n", 1)[1]
+    meta_example = json.loads(meta_block.split("```json\n", 1)[1].split("\n```", 1)[0])
+    check(
+        "schema.md metadata example: component_counts sum to total_components",
+        sum(meta_example["component_counts"].values())
+        == meta_example["total_components"],
+    )
+    check(
+        "schema.md metadata example: repo_staleness counts sum to total_components",
+        sum(r["components"] for r in meta_example["repo_staleness"])
+        == meta_example["total_components"],
+    )
+    for doc_name, doc in (("schema.md", schema_md), ("SKILL.md", skill_md)):
+        check(
+            f"{doc_name} 1.0 migration says to set schema_version",
+            "set `schema_version` to" in doc,
+        )
+
+    sm_readme = (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8")
+    check(
+        "servicemap README locates the schema with `vld8 map schema`",
+        "`vld8 map schema`" in sm_readme,
+    )
+    check(
+        "servicemap README no longer asks for a schema copy beside the output",
+        "relative to the output directory" not in sm_readme
+        and "tools/references/schema.md" not in sm_readme,
+    )
 
 
 def test_api_and_cli_edge_cases() -> None:

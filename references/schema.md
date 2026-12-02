@@ -33,7 +33,10 @@ them separately outside the map.
 | `metadata` | object | yes | Crawl metadata and summary statistics. |
 
 **Migration from 1.0**: If `repository` (singular object) is present instead of `repositories` (array),
-wrap it in an array: `"repositories": [<old repository object>]`.
+wrap it in an array: `"repositories": [<old repository object>]`, and set `schema_version` to the
+current version. Validators pick the required fields by `schema_version`, so a migrated map still
+marked `1.0.x` fails. Then add the fields 1.1 made required: `last_crawled` on the repository entry,
+`source_repo` on every component (`null` only for unresolved stubs), and `metadata.repo_staleness`.
 
 ---
 
@@ -544,13 +547,13 @@ Links any component or connection to exact source lines so `vld8 map validate --
   "total_connections": 47,
   "total_stubs": 5,
   "component_counts": {
-    "service": 8,
-    "app": 3,
-    "library": 4,
-    "infrastructure": 3,
-    "pipeline": 5,
-    "datastore": 4,
-    "external": 6
+    "service": 6,
+    "app": 2,
+    "library": 3,
+    "infrastructure": 2,
+    "pipeline": 3,
+    "datastore": 3,
+    "external": 4
   },
   "low_confidence_components": ["svc-legacy-worker"],
   "shared_datastores": ["datastore-analytics-db"],
