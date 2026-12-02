@@ -2096,10 +2096,11 @@ def load_guidance(path: Path) -> dict:
     return guidance
 
 
-def check_guidance_globs(guidance: dict) -> None:
-    """Compile every platform's globs once, so a bad one fails before any scan.
+def check_guidance_patterns(guidance: dict) -> None:
+    """Compile every platform's globs and content regexes once, before any scan.
 
-    Matching stops at the first glob that hits, so one checked only on use
+    A bad one is then a one-line error rather than a traceback mid-scan, and
+    matching stops at the first glob that hits, so one checked only on use
     could sit behind it and never be checked at all. This runs before
     apply_previews, so it passes over the `preview` and `replaced_in` gate keys
     and checks gated-off entries too.
@@ -2125,6 +2126,18 @@ def check_guidance_globs(guidance: dict) -> None:
                         _glob_regex(pattern)
                     except ValueError as exc:
                         raise ValueError(f"{category}.{key}.{field}: {exc}") from None
+            regexes = data.get("detect_content") or []
+            if not isinstance(regexes, list) or not all(
+                isinstance(pattern, str) for pattern in regexes
+            ):
+                raise ValueError(f"{category}.{key}.detect_content must list strings")
+            for pattern in regexes:
+                try:
+                    re.compile(pattern, re.MULTILINE)
+                except re.error as exc:
+                    raise ValueError(
+                        f"{category}.{key}.detect_content: bad regex {pattern!r}: {exc}"
+                    ) from None
 
 
 def get_all_platform_keys(guidance: dict) -> list[str]:
@@ -2296,7 +2309,7 @@ def main():
     print(f"Loading guidance from: {guidance_path}")
     try:
         guidance = load_guidance(guidance_path)
-        check_guidance_globs(guidance)
+        check_guidance_patterns(guidance)
     except (OSError, ValueError) as exc:
         _exit_error(f"cannot load guidance {guidance_path}: {exc}")
     previews = frozenset(args.preview)

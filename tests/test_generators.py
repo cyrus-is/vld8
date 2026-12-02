@@ -1425,6 +1425,9 @@ def check_generator_matching() -> None:
                 }
             },
             "bad-category": {"backend": ["not", "a", "mapping"]},
+            "bad-regex": {
+                "backend": {"py": {"name": "Py", "detect_content": ["^import ("]}}
+            },
             "gated-off-category": {
                 "ai": {
                     "preview": "2.1",
@@ -1486,7 +1489,7 @@ def check_generator_matching() -> None:
                 for name in unreached
             }
             check(
-                f"{g}: every guidance glob is checked once on load, even ones matching never reaches",
+                f"{g}: every guidance glob and content regex is checked on load, even ones matching never reaches",
                 all(
                     status == 1
                     and err.startswith("Error: cannot load guidance")
@@ -1494,8 +1497,9 @@ def check_generator_matching() -> None:
                     for status, err in results.values()
                 )
                 and "backend.py.detect_files: glob" in results["behind-a-hit"][1]
-                and "backend.rb.component_globs: glob"
-                in results["undetected-block"][1],
+                and "backend.rb.component_globs: glob" in results["undetected-block"][1]
+                and "backend.py.detect_content: bad regex '^import ('"
+                in results["bad-regex"][1],
             )
 
             an = mod.RepoAnalyzer(str(jwt_repo))
