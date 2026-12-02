@@ -1363,6 +1363,12 @@ def check_generator_matching() -> None:
                 }
             },
             "bad-category": {"backend": ["not", "a", "mapping"]},
+            "gated-off-category": {
+                "ai": {
+                    "preview": "2.1",
+                    "llm": {"name": "LLM", "detect_files": [too_deep]},
+                }
+            },
         }
         for name, tree in unreached.items():
             (base / f"{name}.yaml").write_text(json.dumps(tree))
@@ -1592,6 +1598,52 @@ def check_validator_accepted_maps() -> None:
             rendered.is_file()
             and "- `svc-gateway GET /health`" in rendered.read_text(encoding="utf-8"),
         )
+
+
+def check_gated_guidance() -> None:
+    """#155: guidance gated at the top, on a category or on a platform still loads."""
+    gated = {
+        "preview": "2.1",
+        "replaced_in": "2.2",
+        "ai": {"preview": "2.1", "llm": {"name": "LLM", "detect_files": ["**/*.go"]}},
+        "backend": {
+            "gated_go": {
+                "name": "Gated Go",
+                "preview": "2.1",
+                "detect_files": ["**/*.go"],
+            }
+        },
+    }
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-gated-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
+        guidance_path = base / "gated.yaml"
+        guidance_path.write_text(json.dumps(gated))
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            outputs = {}
+            for label, extra in (("off", ()), ("on", ("--preview", "2.1"))):
+                status, _ = run_main(
+                    mod,
+                    str(repo),
+                    "-g",
+                    str(guidance_path),
+                    "--no-service-map",
+                    "-f",
+                    "-o",
+                    f"{g}-{label}.md",
+                    *extra,
+                )
+                out = repo / f"{g}-{label}.md"
+                outputs[label] = (status, out.read_text() if out.is_file() else "")
+            check(
+                f"{g}: gated guidance loads, and --preview 2.1 detects its gated platforms",
+                outputs["off"][0] == 0
+                and outputs["on"][0] == 0
+                and not detection_line(outputs["off"][1], "LLM")
+                and detection_line(outputs["on"][1], "LLM")
+                and detection_line(outputs["on"][1], "Gated Go"),
+            )
 
 
 def check_named_pipes() -> None:
@@ -2396,6 +2448,7 @@ def main() -> int:
     check_generator_input_shapes()
     check_validator_accepted_maps()
     check_named_pipes()
+    check_gated_guidance()
     check_generator_write()
     check_generator_read_text()
 

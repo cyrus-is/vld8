@@ -1750,16 +1750,20 @@ def check_guidance_globs(guidance: dict) -> None:
     """Compile every platform's globs once, so a bad one fails before any scan.
 
     Matching stops at the first glob that hits, so one checked only on use
-    could sit behind it and never be checked at all.
+    could sit behind it and never be checked at all. This runs before
+    apply_previews, so it passes over the `preview` and `replaced_in` gate keys
+    and checks gated-off entries too.
     """
+    gate_keys = ("preview", "replaced_in")
     for category, platforms in guidance.items():
-        if category in ("cross_cutting", "verification"):
+        if category in ("cross_cutting", "verification", *gate_keys):
             continue
-        if not isinstance(platforms, dict) or not all(
-            isinstance(data, dict) for data in platforms.values()
-        ):
+        if not isinstance(platforms, dict):
             raise ValueError(f"{category} must map platform names to mappings")
-        for key, data in platforms.items():
+        entries = {k: v for k, v in platforms.items() if k not in gate_keys}
+        if not all(isinstance(data, dict) for data in entries.values()):
+            raise ValueError(f"{category} must map platform names to mappings")
+        for key, data in entries.items():
             for field in ("detect_files", "component_globs"):
                 globs = data.get(field) or []
                 if not isinstance(globs, list) or not all(
