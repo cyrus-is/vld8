@@ -41,7 +41,7 @@ def _vld8_version() -> str:
     if pyproject.is_file():
         try:
             data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError):
+        except OSError, tomllib.TOMLDecodeError:
             data = None
         if isinstance(data, dict):
             project = data.get("project")
@@ -74,10 +74,16 @@ def _render(template: str, **values) -> str:
 def _glob_regex(pattern: str) -> re.Pattern[str]:
     parts = pattern.split("**/")
     candidates = {
-        parts[0] + "".join(("**/" if keep else "") + p for keep, p in zip(keeps, parts[1:], strict=True))
+        parts[0]
+        + "".join(
+            ("**/" if keep else "") + p
+            for keep, p in zip(keeps, parts[1:], strict=True)
+        )
         for keeps in itertools.product((True, False), repeat=len(parts) - 1)
     }
-    return re.compile("|".join(f"(?:{fnmatch.translate(c)})" for c in sorted(candidates)))
+    return re.compile(
+        "|".join(f"(?:{fnmatch.translate(c)})" for c in sorted(candidates))
+    )
 
 
 def glob_match(rel: str, pattern: str) -> bool:
@@ -111,6 +117,7 @@ UNIVERSAL_AREAS = [
 # Repo Analyzer
 # ---------------------------------------------------------------------------
 
+
 class RepoAnalyzer:
     """Scans a repository to detect languages, frameworks, and infrastructure."""
 
@@ -122,16 +129,34 @@ class RepoAnalyzer:
     # on a fresh CI clone.
     SKIP_DIRS = {
         # VCS / editor / IDE
-        ".git", ".claude", ".idea", ".vscode",
+        ".git",
+        ".claude",
+        ".idea",
+        ".vscode",
         # JS / TS
-        "node_modules", ".next", "build", "dist", "coverage",
+        "node_modules",
+        ".next",
+        "build",
+        "dist",
+        "coverage",
         # Python
-        "__pycache__", "venv", ".venv", ".pytest_cache", ".mypy_cache",
-        ".ruff_cache", ".tox", ".eggs", "htmlcov",
+        "__pycache__",
+        "venv",
+        ".venv",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".eggs",
+        "htmlcov",
         # Go / Rust / Java
-        "vendor", "target", ".gradle",
+        "vendor",
+        "target",
+        ".gradle",
         # iOS / macOS
-        "Pods", ".build", "DerivedData",
+        "Pods",
+        ".build",
+        "DerivedData",
         # Infra
         ".terraform",
     }
@@ -166,6 +191,7 @@ class RepoAnalyzer:
         top-level `vendor/` (Go, PHP, Ruby) is third-party by convention; a
         nested one is often first-party, so only the top level is skipped.
         """
+
         def run_git(*args: str) -> bytes:
             return subprocess.run(
                 ["git", "-C", str(self.repo_path), *args],
@@ -183,21 +209,17 @@ class RepoAnalyzer:
             )
             tracked_out = run_git("ls-files", "-z", "--cached", "--recurse-submodules")
             others_out = run_git("ls-files", "-z", "--others", "--exclude-standard")
-        except (OSError, subprocess.SubprocessError):
+        except OSError, subprocess.SubprocessError:
             return None
 
         tracked_rels = {
-            p
-            for p in tracked_out.decode("utf-8", "surrogateescape").split("\0")
-            if p
+            p for p in tracked_out.decode("utf-8", "surrogateescape").split("\0") if p
         }
         if prefix and not tracked_rels:
             return None
 
         other_rels = {
-            p
-            for p in others_out.decode("utf-8", "surrogateescape").split("\0")
-            if p
+            p for p in others_out.decode("utf-8", "surrogateescape").split("\0") if p
         }
 
         untracked_skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
@@ -238,12 +260,53 @@ class RepoAnalyzer:
     # before it reaches source. Documentation extensions are deliberately absent:
     # a README that mentions `import SwiftUI` must not detect an iOS platform.
     CONTENT_EXTS = {
-        ".swift", ".m", ".mm", ".h", ".hh", ".kt", ".java", ".py", ".go", ".rs", ".rb",
-        ".php", ".cs", ".ts", ".tsx", ".js", ".jsx", ".vue", ".svelte",
-        ".mjs", ".cjs", ".mts", ".cts", ".dart", ".scala", ".ex", ".exs",
-        ".c", ".cc", ".cpp", ".cxx", ".hpp", ".hxx", ".sh",
-        ".yml", ".yaml", ".json", ".toml", ".tf", ".plist", ".entitlements",
-        ".xcconfig", ".xcprivacy", ".pbxproj", ".resolved", ".gradle", ".kts",
+        ".swift",
+        ".m",
+        ".mm",
+        ".h",
+        ".hh",
+        ".kt",
+        ".java",
+        ".py",
+        ".go",
+        ".rs",
+        ".rb",
+        ".php",
+        ".cs",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".vue",
+        ".svelte",
+        ".mjs",
+        ".cjs",
+        ".mts",
+        ".cts",
+        ".dart",
+        ".scala",
+        ".ex",
+        ".exs",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".hpp",
+        ".hxx",
+        ".sh",
+        ".yml",
+        ".yaml",
+        ".json",
+        ".toml",
+        ".tf",
+        ".plist",
+        ".entitlements",
+        ".xcconfig",
+        ".xcprivacy",
+        ".pbxproj",
+        ".resolved",
+        ".gradle",
+        ".kts",
     }
 
     def _read_text(self, f: Path, max_bytes: int = 2_000_000) -> str | None:
@@ -252,13 +315,19 @@ class RepoAnalyzer:
         if key not in self._text_cache:
             try:
                 too_big = f.stat().st_size > max_bytes
-                self._text_cache[key] = None if too_big else f.read_text(errors="ignore")
-            except (OSError, UnicodeDecodeError):
+                self._text_cache[key] = (
+                    None if too_big else f.read_text(errors="ignore")
+                )
+            except OSError, UnicodeDecodeError:
                 self._text_cache[key] = None
         return self._text_cache[key]
 
-    def file_contains_any(self, patterns: list[str], extensions: list[str] | set | None = None,
-                          max_files: int = 5000) -> bool:
+    def file_contains_any(
+        self,
+        patterns: list[str],
+        extensions: list[str] | set | None = None,
+        max_files: int = 5000,
+    ) -> bool:
         """True when any file with a matching extension matches any of the patterns.
 
         All of a block's patterns are checked in one pass, and each file is read
@@ -318,9 +387,7 @@ class RepoAnalyzer:
                 mode = platform_data.get("detect_mode", "files")
 
                 file_match = any(
-                    glob_match(rel, pattern)
-                    for pattern in globs
-                    for rel in rel_paths
+                    glob_match(rel, pattern) for pattern in globs for rel in rel_paths
                 )
 
                 # Only pay for a content scan when it can still change the answer.
@@ -340,19 +407,28 @@ class RepoAnalyzer:
                 # repo. Documentation about a platform is not that platform.
                 exts = platform_data.get("detect_content_exts") or self.CONTENT_EXTS
                 content_match = (
-                    self.file_contains_any(contents, extensions=exts) if need_content else False
+                    self.file_contains_any(contents, extensions=exts)
+                    if need_content
+                    else False
                 )
 
                 if mode == "all":
-                    hit = bool(globs) and file_match and bool(contents) and content_match
+                    hit = (
+                        bool(globs) and file_match and bool(contents) and content_match
+                    )
                 else:
                     hit = file_match or content_match
 
                 if hit:
-                    detected[platform_key] = {**platform_data, "_category": category_name}
+                    detected[platform_key] = {
+                        **platform_data,
+                        "_category": category_name,
+                    }
         return detected
 
-    def _file_matches_any(self, rel: str, regexes: list, exts=None, *, _normalized: bool = False) -> bool:
+    def _file_matches_any(
+        self, rel: str, regexes: list, exts=None, *, _normalized: bool = False
+    ) -> bool:
         """True when the file at `rel` matches one of the compiled patterns."""
         if not exts:
             exts = self.CONTENT_EXTS
@@ -386,20 +462,27 @@ class RepoAnalyzer:
             if mode == "all" and not contents:
                 component_paths[pk] = []
                 continue
-            globs = list(dict.fromkeys(
-                pattern
-                for glob_set in (pd.get("component_globs"), pd.get("detect_files"))
-                if glob_set
-                for pattern in glob_set
-            ))
+            globs = list(
+                dict.fromkeys(
+                    pattern
+                    for glob_set in (pd.get("component_globs"), pd.get("detect_files"))
+                    if glob_set
+                    for pattern in glob_set
+                )
+            )
             scoped = mode == "all"
             include_content = bool(contents) and (
                 mode == "any" or (mode != "all" and not globs)
             )
             need_content = scoped or include_content
-            regexes = [re.compile(c, re.MULTILINE) for c in contents] if need_content else []
+            regexes = (
+                [re.compile(c, re.MULTILINE) for c in contents] if need_content else []
+            )
             scope_exts = (
-                {e.lower() for e in (pd.get("detect_content_exts") or self.CONTENT_EXTS)}
+                {
+                    e.lower()
+                    for e in (pd.get("detect_content_exts") or self.CONTENT_EXTS)
+                }
                 if need_content
                 else set()
             )
@@ -408,10 +491,14 @@ class RepoAnalyzer:
             for rel in rel_paths:
                 glob_hit = any(glob_match(rel, pattern) for pattern in globs)
                 if scoped:
-                    if glob_hit and self._file_matches_any(rel, regexes, scope_exts, _normalized=True):
+                    if glob_hit and self._file_matches_any(
+                        rel, regexes, scope_exts, _normalized=True
+                    ):
                         matched_rels.add(rel)
                 elif include_content:
-                    if glob_hit or self._file_matches_any(rel, regexes, scope_exts, _normalized=True):
+                    if glob_hit or self._file_matches_any(
+                        rel, regexes, scope_exts, _normalized=True
+                    ):
                         matched_rels.add(rel)
                 elif glob_hit:
                     matched_rels.add(rel)
@@ -426,7 +513,6 @@ class RepoAnalyzer:
         return component_paths
 
 
-
 def format_paths(paths: list[str], limit: int = 6) -> str:
     """Render component paths for the skill, saying so when the list is trimmed.
 
@@ -438,9 +524,11 @@ def format_paths(paths: list[str], limit: int = 6) -> str:
     extra = len(paths) - limit
     return f"`{shown}`" + (f", and {extra} more" if extra > 0 else "")
 
+
 # ---------------------------------------------------------------------------
 # Service Map Loader
 # ---------------------------------------------------------------------------
+
 
 class ServiceMapLoader:
     """Reads servicemap.json for richer context."""
@@ -453,7 +541,8 @@ class ServiceMapLoader:
     def get_reviewable_components(self) -> list[dict]:
         """Components that can be targeted for full review (services + apps)."""
         return [
-            c for c in self.data.get("components", [])
+            c
+            for c in self.data.get("components", [])
             if c["type"] in ("service", "app") and c.get("path") and not c.get("stub")
         ]
 
@@ -470,19 +559,24 @@ class ServiceMapLoader:
 # Skill Generator
 # ---------------------------------------------------------------------------
 
+
 class SkillGenerator:
     """Generates the vld8-security.md skill file."""
 
-    def __init__(self, previews: frozenset[str] = frozenset(),
-                 vld8_version: str | None = None):
+    def __init__(
+        self, previews: frozenset[str] = frozenset(), vld8_version: str | None = None
+    ):
         # Gate prose in this file with self.preview_on(<milestone>); see its docstring.
         self.previews = previews
         self.vld8_version = _vld8_version() if vld8_version is None else vld8_version
 
-    def generate(self, detected: dict[str, dict],
-                 component_paths: dict[str, list[str]],
-                 all_known_platforms: list[str],
-                 service_map: ServiceMapLoader | None = None) -> str:
+    def generate(
+        self,
+        detected: dict[str, dict],
+        component_paths: dict[str, list[str]],
+        all_known_platforms: list[str],
+        service_map: ServiceMapLoader | None = None,
+    ) -> str:
         sections = [
             self._header(),
             self._help_section(),
@@ -500,9 +594,13 @@ class SkillGenerator:
 
         for _category, platforms in by_category.items():
             for platform_key, platform_data in platforms:
-                sections.append(self._platform_checklist(
-                    platform_key, platform_data, component_paths.get(platform_key, [])
-                ))
+                sections.append(
+                    self._platform_checklist(
+                        platform_key,
+                        platform_data,
+                        component_paths.get(platform_key, []),
+                    )
+                )
 
         sections.append(self._agentic_security_analysis())
         sections.append(self._false_positive_filtering(detected))
@@ -548,13 +646,16 @@ class SkillGenerator:
         if not self.previews:
             return ""
         flags = " ".join(f"--preview {m}" for m in sorted(self.previews))
-        return (f"\n<!-- vld8 preview output: generated by vld8 {self.vld8_version} "
-                f"with `{flags}`. Parts of this skill come "
-                f"from milestones that haven't passed their gate. Reinstall with --force and "
-                f"without --preview for the default output. -->\n")
+        return (
+            f"\n<!-- vld8 preview output: generated by vld8 {self.vld8_version} "
+            f"with `{flags}`. Parts of this skill come "
+            f"from milestones that haven't passed their gate. Reinstall with --force and "
+            f"without --preview for the default output. -->\n"
+        )
 
     def _invocation_section(self, service_map: ServiceMapLoader | None) -> str:
-        lines = [textwrap.dedent("""\
+        lines = [
+            textwrap.dedent("""\
             ## Invocation Modes
 
             This skill supports four modes based on the argument:
@@ -603,7 +704,8 @@ class SkillGenerator:
             to runtime, and chains low-severity findings into exploit paths. This is the most
             thorough mode — it finds cross-service authorization gaps, secret exposure across
             layers, and attack chains that per-component reviews miss.
-        """)]
+        """)
+        ]
 
         if service_map:
             reviewable = service_map.get_reviewable_components()
@@ -612,10 +714,13 @@ class SkillGenerator:
                 lines.append("| Name | Type | Path | Language |")
                 lines.append("|------|------|------|----------|")
                 for c in reviewable:
-                    lines.append(f"| `{c['name']}` | {c['type']} | `{c.get('path', '')}` | {c.get('language', '')} |")
+                    lines.append(
+                        f"| `{c['name']}` | {c['type']} | `{c.get('path', '')}` | {c.get('language', '')} |"
+                    )
                 lines.append("")
 
-        lines.append(textwrap.dedent("""\
+        lines.append(
+            textwrap.dedent("""\
             ### How to detect the mode
 
             Parse `$ARGUMENTS`:
@@ -625,7 +730,8 @@ class SkillGenerator:
             - `--deep` → **Mode 4** (deep repo security audit)
             - Anything else → **Mode 3** (component name lookup)
 
-        """))
+        """)
+        )
         return "\n".join(lines)
 
     def _process_section(self, detected: dict, component_paths: dict) -> str:
@@ -633,12 +739,15 @@ class SkillGenerator:
         for key, data in detected.items():
             paths = component_paths.get(key, [])
             if paths:
-                detection_rules.append(f"   - {format_paths(paths)} → **{data['name']}**")
+                detection_rules.append(
+                    f"   - {format_paths(paths)} → **{data['name']}**"
+                )
             else:
                 detection_rules.append(f"   - (content detection) → **{data['name']}**")
         detection_block = "\n".join(detection_rules)
 
-        return _render("""\
+        return _render(
+            """\
             ## Process
 
             1. **Determine mode** — parse arguments (see Invocation Modes above)
@@ -653,7 +762,9 @@ class SkillGenerator:
             9. **False positive filtering** — apply hard exclusions and precedent rules, assign confidence scores, discard findings below threshold (see below)
             10. **Self-heal check** — if the code touches platforms not covered by any checklist, flag them
 
-        """, detection_block=detection_block)
+        """,
+            detection_block=detection_block,
+        )
 
     def _threat_model_section(self) -> str:
         return textwrap.dedent("""\
@@ -691,12 +802,14 @@ class SkillGenerator:
         """)
 
     def _universal_checklist(self, service_map: ServiceMapLoader | None) -> str:
-        lines = [textwrap.dedent("""\
+        lines = [
+            textwrap.dedent("""\
             ## Universal Checklist (all platforms)
 
             Use these as investigation prompts, not a grep list. For each area, actively
             look for the concern — don't just check if a pattern exists.
-        """)]
+        """)
+        ]
         lines.append("\n".join(f"- {area}" for area in UNIVERSAL_AREAS) + "\n")
 
         # Enrich with service map data if available
@@ -705,17 +818,25 @@ class SkillGenerator:
             shared = service_map.get_shared_datastores()
 
             if unauth:
-                lines.append("\n### Known Unauthenticated Endpoints (from service map)\n")
-                lines.append("These endpoints are intentionally public — verify any new unauthenticated "
-                             "endpoints are intentional and rate-limited:\n")
+                lines.append(
+                    "\n### Known Unauthenticated Endpoints (from service map)\n"
+                )
+                lines.append(
+                    "These endpoints are intentionally public — verify any new unauthenticated "
+                    "endpoints are intentional and rate-limited:\n"
+                )
                 for ep in unauth:
-                    lines.append(f"- `{ep.get('component', '')}`: `{ep.get('endpoint', '')}`")
+                    lines.append(
+                        f"- `{ep.get('component', '')}`: `{ep.get('endpoint', '')}`"
+                    )
                 lines.append("")
 
             if shared:
                 lines.append("\n### Shared Datastores (from service map)\n")
-                lines.append("These datastores are accessed by multiple services — pay extra attention "
-                             "to tenant scoping and access control on queries touching them:\n")
+                lines.append(
+                    "These datastores are accessed by multiple services — pay extra attention "
+                    "to tenant scoping and access control on queries touching them:\n"
+                )
                 for ds_id in shared:
                     lines.append(f"- `{ds_id}`")
                 lines.append("")
@@ -734,12 +855,16 @@ class SkillGenerator:
 
         lines = [f"## {name} Checklist\n"]
         lines.append(f"{trigger}")
-        lines.append("Each item is a starting point — when you find a match, investigate: is it reachable? What's the blast radius? Are there other instances?\n")
+        lines.append(
+            "Each item is a starting point — when you find a match, investigate: is it reachable? What's the blast radius? Are there other instances?\n"
+        )
 
         for item in checklist_items:
             lines.append(f"- **{item['title']}**: {item['pattern']}")
             lines.append(f"  - *Fix*: {item['secure_alternative']}")
-            lines.append(f"  - *OWASP*: {item['owasp']} | *Default severity*: {item['severity_if_found']}")
+            lines.append(
+                f"  - *OWASP*: {item['owasp']} | *Default severity*: {item['severity_if_found']}"
+            )
             lines.append("")
 
         return "\n".join(lines) + "\n"
@@ -826,7 +951,9 @@ class SkillGenerator:
             memory_safe_langs.append("Rust")
         if "go" in platform_keys:
             memory_safe_langs.append("Go")
-        if "java" in platform_keys or "android" in platform_keys:  # no "kotlin" key exists
+        if (
+            "java" in platform_keys or "android" in platform_keys
+        ):  # no "kotlin" key exists
             memory_safe_langs.append("Java/Kotlin")
         if "swift" in platform_keys:
             memory_safe_langs.append("Swift")
@@ -872,7 +999,8 @@ class SkillGenerator:
                 "loaders and actions run on the server, and missing auth there IS reportable."
             )
 
-        return _render("""\
+        return _render(
+            """\
             ## False Positive Filtering
 
             A security review that floods the report with noise is worse than no review.
@@ -972,7 +1100,11 @@ class SkillGenerator:
             3. **Threshold**: Only findings that survive Pass 2 with confidence ≥ 0.8
                appear in the final report.
 
-        """, client_side_note=client_side_note, memory_safe_note=memory_safe_note, xss_safe_note=xss_safe_note)
+        """,
+            client_side_note=client_side_note,
+            memory_safe_note=memory_safe_note,
+            xss_safe_note=xss_safe_note,
+        )
 
     def _output_format(self) -> str:
         return textwrap.dedent("""\
@@ -1105,7 +1237,8 @@ class SkillGenerator:
                 "Agent tool — one per investigation area. Each sub-agent gets a fresh context. "
                 "Collect findings, then synthesize and chain."
             )
-        return _render("""\
+        return _render(
+            """\
             ## Mode 4: Deep Repo Security Audit
 
             **Role:** You are a world-class Security Auditor performing a comprehensive security
@@ -1241,11 +1374,16 @@ class SkillGenerator:
             | MEDIUM   | N     |
             ```
 
-        """, component_count=component_count, components_line=components_line, scale_note=scale_note)
+        """,
+            component_count=component_count,
+            components_line=components_line,
+            scale_note=scale_note,
+        )
 
     def _self_heal_section(self, all_known_platforms: list[str]) -> str:
         known_list = ", ".join(sorted(all_known_platforms))
-        return _render("""\
+        return _render(
+            """\
             ## Self-Healing: Unknown Platforms
 
             This skill was generated with checklists for a known set of platforms. If the code
@@ -1289,12 +1427,15 @@ class SkillGenerator:
 
             If you cannot meet this bar for a platform, say so — a missing checklist is
             better than a checklist full of generic "validate your input" noise.
-        """, known_list=known_list)
+        """,
+            known_list=known_list,
+        )
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+
 
 def load_guidance(guidance_path: Path) -> dict:
     with open(guidance_path) as f:
@@ -1331,13 +1472,19 @@ def apply_previews(node, enabled: set[str] | frozenset[str]):
     can't be gated one by one: gate the dict that holds the list. Anything that
     reads this guidance at review time must apply the same filter.
     """
+
     def gate(value: dict, key: str):
         if key not in value:
             return None
         milestone = value[key]
-        if not (isinstance(milestone, str) and re.fullmatch(r"\d+\.\d+", milestone, re.ASCII)):
-            raise ValueError(f"guidance gate `{key}: {milestone!r}` must be a quoted "
-                             f"milestone such as \"2.1\"")
+        if not (
+            isinstance(milestone, str)
+            and re.fullmatch(r"\d+\.\d+", milestone, re.ASCII)
+        ):
+            raise ValueError(
+                f"guidance gate `{key}: {milestone!r}` must be a quoted "
+                f'milestone such as "2.1"'
+            )
         return milestone
 
     def visit(value, req_on: frozenset[str], req_off: frozenset[str]):
@@ -1357,7 +1504,9 @@ def apply_previews(node, enabled: set[str] | frozenset[str]):
                     f"guidance entry has conflicting nested gates for {m!r}, "
                     f"so it would never appear"
                 )
-            active = (on is None or on in enabled) and (off is None or off not in enabled)
+            active = (on is None or on in enabled) and (
+                off is None or off not in enabled
+            )
             out = {}
             # Always traverse children so invalid or contradictory nested gates
             # fail fast even when an enclosing preview branch is off.
@@ -1395,29 +1544,61 @@ def main():
         """),
     )
     parser.add_argument("repo_path", help="Path to the repository to analyze")
-    parser.add_argument("--output", "-o", default=".claude/commands/vld8-security.md",
-                        help="Output path relative to repo root (default: .claude/commands/vld8-security.md)")
+    parser.add_argument(
+        "--output",
+        "-o",
+        default=".claude/commands/vld8-security.md",
+        help="Output path relative to repo root (default: .claude/commands/vld8-security.md)",
+    )
     sm_group = parser.add_mutually_exclusive_group()
-    sm_group.add_argument("--service-map", "-s", default=None,
-                          help="Path to servicemap.json for richer context. "
-                               "If omitted, auto-discovered at <repo>/servicemap.json.")
-    sm_group.add_argument("--no-service-map", action="store_true",
-                          help="Disable service-map auto-discovery and run without one")
-    parser.add_argument("--guidance", "-g", default=None,
-                        help="Path to security guidance YAML (default: bundled security_guidance.yaml)")
-    parser.add_argument("--dry-run", "-n", action="store_true",
-                        help="Print the generated skill to stdout without writing")
-    parser.add_argument("--force", "-f", action="store_true",
-                        help="Overwrite existing vld8-security.md without prompting")
-    parser.add_argument("--preview", action="append", default=[], metavar="MILESTONE",
-                        type=_milestone_arg,
-                        help="Include output still behind a milestone's preview flag, e.g. 2.1. "
-                             "Repeatable. Without it, only the default output is generated.")
+    sm_group.add_argument(
+        "--service-map",
+        "-s",
+        default=None,
+        help="Path to servicemap.json for richer context. "
+        "If omitted, auto-discovered at <repo>/servicemap.json.",
+    )
+    sm_group.add_argument(
+        "--no-service-map",
+        action="store_true",
+        help="Disable service-map auto-discovery and run without one",
+    )
+    parser.add_argument(
+        "--guidance",
+        "-g",
+        default=None,
+        help="Path to security guidance YAML (default: bundled security_guidance.yaml)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        "-n",
+        action="store_true",
+        help="Print the generated skill to stdout without writing",
+    )
+    parser.add_argument(
+        "--force",
+        "-f",
+        action="store_true",
+        help="Overwrite existing vld8-security.md without prompting",
+    )
+    parser.add_argument(
+        "--preview",
+        action="append",
+        default=[],
+        metavar="MILESTONE",
+        type=_milestone_arg,
+        help="Include output still behind a milestone's preview flag, e.g. 2.1. "
+        "Repeatable. Without it, only the default output is generated.",
+    )
 
     args = parser.parse_args()
 
     # Load guidance
-    guidance_path = Path(args.guidance) if args.guidance else Path(__file__).parent / "security_guidance.yaml"
+    guidance_path = (
+        Path(args.guidance)
+        if args.guidance
+        else Path(__file__).parent / "security_guidance.yaml"
+    )
     if not guidance_path.exists():
         print(f"Error: guidance file not found: {guidance_path}", file=sys.stderr)
         sys.exit(1)
@@ -1467,8 +1648,10 @@ def main():
 
     detected = analyzer.detect_platforms(guidance)
     if not detected:
-        print("\nNo known platforms detected. The generated skill will only "
-              "include the universal checklist.")
+        print(
+            "\nNo known platforms detected. The generated skill will only "
+            "include the universal checklist."
+        )
     else:
         print(f"\nDetected {len(detected)} platform(s):")
         for _key, data in detected.items():
@@ -1480,7 +1663,9 @@ def main():
 
     # Generate
     generator = SkillGenerator(previews=previews)
-    skill_content = generator.generate(detected, component_paths, all_known, service_map)
+    skill_content = generator.generate(
+        detected, component_paths, all_known, service_map
+    )
 
     if args.dry_run:
         print("\n" + "=" * 72)
@@ -1495,8 +1680,14 @@ def main():
         # Detect non-interactive callers (CI, agents, pipes). input() would raise
         # EOFError with a stack trace; surface a clear error instead.
         if not sys.stdin.isatty():
-            print(f"\nERROR: {output_path} already exists and --force was not passed.", file=sys.stderr)
-            print("Pass --force (-f) to overwrite, or remove the file first.", file=sys.stderr)
+            print(
+                f"\nERROR: {output_path} already exists and --force was not passed.",
+                file=sys.stderr,
+            )
+            print(
+                "Pass --force (-f) to overwrite, or remove the file first.",
+                file=sys.stderr,
+            )
             sys.exit(1)
         response = input(f"\n{output_path} already exists. Overwrite? [y/N] ")
         if response.lower() != "y":
@@ -1509,7 +1700,9 @@ def main():
     checklist_count = sum(len(d.get("checklist", [])) for d in detected.values())
     print(f"\n✓ Generated security review skill at: {output_path}")
     print(f"  Platforms: {len(detected)}")
-    print(f"  Checklist items: {checklist_count} platform-specific + {len(UNIVERSAL_AREAS)} universal")
+    print(
+        f"  Checklist items: {checklist_count} platform-specific + {len(UNIVERSAL_AREAS)} universal"
+    )
     if service_map:
         reviewable = service_map.get_reviewable_components()
         print(f"  Reviewable components: {len(reviewable)} (from service map)")

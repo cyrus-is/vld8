@@ -63,6 +63,7 @@ import yaml
 # Helpers
 # ---------------------------------------------------------------------------
 
+
 def canonical(obj) -> str:
     """Stable JSON serialization for digesting — key order independent."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
@@ -148,7 +149,7 @@ def _redact_embedded_url(a: str) -> str:
     m = _URL_IN_TEXT.search(a)
     if not m:
         return a
-    return a[:m.start()] + redact_url(m.group(0)) + a[m.end():]
+    return a[: m.start()] + redact_url(m.group(0)) + a[m.end() :]
 
 
 def mask_args(args: list) -> list:
@@ -208,6 +209,7 @@ BASIS_RANK = {"declared": 0, "implemented": 1, "observed": 2}
 # Guidance
 # ---------------------------------------------------------------------------
 
+
 class Guidance:
     def __init__(self, path: Path):
         with open(path) as fh:
@@ -217,10 +219,13 @@ class Guidance:
         self.shell_binaries = set(s.lower() for s in lists.get("shell_binaries", []))
         self.package_runners = set(s.lower() for s in lists.get("package_runners", []))
         self.auto_accept_flags = set(lists.get("runner_auto_accept_flags", []))
-        self.placeholder_markers = [m.lower() for m in lists.get("placeholder_markers", [])]
+        self.placeholder_markers = [
+            m.lower() for m in lists.get("placeholder_markers", [])
+        ]
         self.broad_fs_paths = lists.get("broad_fs_paths", [])
         self.sensitive_key_res = [
-            re.compile(p, re.IGNORECASE) for p in self.data.get("sensitive_env_key_patterns", [])
+            re.compile(p, re.IGNORECASE)
+            for p in self.data.get("sensitive_env_key_patterns", [])
         ]
         self.capabilities = self.data.get("dangerous_capabilities", {})
         self._cap_res = {
@@ -234,7 +239,8 @@ class Guidance:
         }
         self.tool_injection = self.data.get("tool_injection", {})
         self._injection_res = [
-            re.compile(p, re.IGNORECASE) for p in self.tool_injection.get("patterns", [])
+            re.compile(p, re.IGNORECASE)
+            for p in self.tool_injection.get("patterns", [])
         ]
         # Behavioral (basis="observed") catalog + probe config. Loaded here so
         # capture_runtime.py can drive detection from the same tunable file; this
@@ -242,9 +248,15 @@ class Guidance:
         self.behavioral_findings = self.data.get("behavioral_findings", {})
         self.probe = self.data.get("behavioral_probe", {})
         sig = self.data.get("tool_schema_signals", {})
-        self._power_param_res = [re.compile(p, re.IGNORECASE) for p in sig.get("power_params", [])]
-        self._destructive_flag_res = [re.compile(p, re.IGNORECASE) for p in sig.get("destructive_flags", [])]
-        self._arbitrary_arg_names = set(n.lower() for n in sig.get("arbitrary_arg_names", []))
+        self._power_param_res = [
+            re.compile(p, re.IGNORECASE) for p in sig.get("power_params", [])
+        ]
+        self._destructive_flag_res = [
+            re.compile(p, re.IGNORECASE) for p in sig.get("destructive_flags", [])
+        ]
+        self._arbitrary_arg_names = set(
+            n.lower() for n in sig.get("arbitrary_arg_names", [])
+        )
 
     def smell(self, code, detail, evidence=None):
         spec = self.smells.get(code, {})
@@ -258,8 +270,15 @@ class Guidance:
             evidence=evidence,
         )
 
-    def observed(self, code, detail, evidence=None, severity=None,
-                 confidence=None, recommendation=None) -> dict:
+    def observed(
+        self,
+        code,
+        detail,
+        evidence=None,
+        severity=None,
+        confidence=None,
+        recommendation=None,
+    ) -> dict:
         """Build a behavioral finding from the YAML catalog — the basis="observed"
         sibling of smell(). severity/confidence may be overridden with a computed
         value (approval_drift sets severity inline the same way): a manifest_drift
@@ -273,7 +292,12 @@ class Guidance:
             title=spec.get("title", code),
             detail=detail,
             recommendation=" ".join(
-                (recommendation if recommendation is not None else spec.get("recommendation", "") or "").split()),
+                (
+                    recommendation
+                    if recommendation is not None
+                    else spec.get("recommendation", "") or ""
+                ).split()
+            ),
             evidence=evidence,
         )
         f["basis"] = "observed"
@@ -289,8 +313,13 @@ class Guidance:
             return True
         return any(m in v for m in self.placeholder_markers)
 
-    def capability_hits(self, name: str, description: str,
-                        param_names: list[str], param_descs: list[str]) -> list[dict]:
+    def capability_hits(
+        self,
+        name: str,
+        description: str,
+        param_names: list[str],
+        param_descs: list[str],
+    ) -> list[dict]:
         # RECALL-ORIENTED CANDIDATES from metadata, not a classification.
         # basis="declared" marks the signal is the tool's own metadata; the skill
         # refines via schema semantics and, where available, handler source.
@@ -314,16 +343,24 @@ class Guidance:
             ev = _first_zone_match(regexes, zones)
             if ev:
                 spec = self.capabilities[cap]
-                hits.append({
-                    "capability": cap,
-                    "title": spec.get("title", cap),
-                    "severity": spec.get("severity", "MEDIUM"),
-                    "default_classification": spec.get("default_classification", "ask"),
-                    "basis": "declared",
-                    "confidence": ev["confidence"],
-                    "evidence": {k: ev[k] for k in ("zone", "matched", "pattern", "snippet")},
-                    "rationale": " ".join((spec.get("rationale", "") or "").split()),
-                })
+                hits.append(
+                    {
+                        "capability": cap,
+                        "title": spec.get("title", cap),
+                        "severity": spec.get("severity", "MEDIUM"),
+                        "default_classification": spec.get(
+                            "default_classification", "ask"
+                        ),
+                        "basis": "declared",
+                        "confidence": ev["confidence"],
+                        "evidence": {
+                            k: ev[k] for k in ("zone", "matched", "pattern", "snippet")
+                        },
+                        "rationale": " ".join(
+                            (spec.get("rationale", "") or "").split()
+                        ),
+                    }
+                )
         return hits
 
     def schema_intent_signals(self, schema: dict) -> dict:
@@ -348,13 +385,23 @@ class Guidance:
             if isinstance(props, dict):
                 for pname, pspec in props.items():
                     pn = str(pname).lower()
-                    if any(r.search(pn) for r in self._power_param_res) and pname not in seen_power:
+                    if (
+                        any(r.search(pn) for r in self._power_param_res)
+                        and pname not in seen_power
+                    ):
                         seen_power.add(pname)
                         out["power_params"].append(pname)
-                    if any(r.search(pn) for r in self._destructive_flag_res) and pname not in seen_destr:
+                    if (
+                        any(r.search(pn) for r in self._destructive_flag_res)
+                        and pname not in seen_destr
+                    ):
                         seen_destr.add(pname)
                         out["destructive_flags"].append(pname)
-                    if pn in self._arbitrary_arg_names and isinstance(pspec, dict) and pspec.get("type") == "array":
+                    if (
+                        pn in self._arbitrary_arg_names
+                        and isinstance(pspec, dict)
+                        and pspec.get("type") == "array"
+                    ):
                         out["arbitrary_input"] = True
                     walk(pspec, depth + 1)
             items = node.get("items")
@@ -381,15 +428,22 @@ class Guidance:
             m = r.search(text)
             if m:
                 s, e = m.start(), m.end()
-                hits.append({
-                    "matched": m.group(0),
-                    "pattern": r.pattern,
-                    "snippet": text[max(0, s - 25):e + 35].strip(),
-                })
+                hits.append(
+                    {
+                        "matched": m.group(0),
+                        "pattern": r.pattern,
+                        "snippet": text[max(0, s - 25) : e + 35].strip(),
+                    }
+                )
         return hits
 
-    def data_category_hits(self, name: str, description: str,
-                          param_names: list[str], param_descs: list[str]) -> list[dict]:
+    def data_category_hits(
+        self,
+        name: str,
+        description: str,
+        param_names: list[str],
+        param_descs: list[str],
+    ) -> list[dict]:
         zones = [
             ("name", _both(name), "high"),
             ("param_name", _both(" ".join(param_names)), "high"),
@@ -400,20 +454,27 @@ class Guidance:
             ev = _first_zone_match(regexes, zones)
             if ev:
                 spec = self.data_sensitivity[cat]
-                hits.append({
-                    "category": cat,
-                    "label": spec.get("label", cat),
-                    "tier": spec.get("tier", "medium"),
-                    "confidence": ev["confidence"],
-                    "evidence": {k: ev[k] for k in ("zone", "matched", "pattern", "snippet")},
-                    "rationale": " ".join((spec.get("rationale", "") or "").split()),
-                })
+                hits.append(
+                    {
+                        "category": cat,
+                        "label": spec.get("label", cat),
+                        "tier": spec.get("tier", "medium"),
+                        "confidence": ev["confidence"],
+                        "evidence": {
+                            k: ev[k] for k in ("zone", "matched", "pattern", "snippet")
+                        },
+                        "rationale": " ".join(
+                            (spec.get("rationale", "") or "").split()
+                        ),
+                    }
+                )
         return hits
 
 
 # ---------------------------------------------------------------------------
 # Config parsing + smell detection
 # ---------------------------------------------------------------------------
+
 
 def find_server_map(cfg: dict) -> dict:
     """Locate the mcpServers map across the common config shapes:
@@ -426,8 +487,7 @@ def find_server_map(cfg: dict) -> dict:
     # Fall back to treating the top level as the map if its values look like
     # server entries (have a command or a url).
     if cfg and all(
-        isinstance(v, dict) and ("command" in v or "url" in v)
-        for v in cfg.values()
+        isinstance(v, dict) and ("command" in v or "url" in v) for v in cfg.values()
     ):
         return cfg
     return {}
@@ -447,7 +507,9 @@ def classify_transport(entry: dict) -> str:
     return "unknown"
 
 
-def runner_spec(command: str, args: list[str], g: Guidance) -> tuple[str | None, list[str]]:
+def runner_spec(
+    command: str, args: list[str], g: Guidance
+) -> tuple[str | None, list[str]]:
     """If the command (or a 'dlx' arg) is a package runner, return (spec, flags)
     where spec is the first positional package argument. Returns (None, []) when
     not a runner."""
@@ -481,7 +543,15 @@ _GIT_SEMVER_TAG = re.compile(r"#v?\d+\.\d+\.\d+", re.IGNORECASE)
 # is FALSE ASSURANCE: a "version-shaped" spec (a dist-tag, a range, a branch ref)
 # looks pinned but can still resolve to a freshly-compromised release. Only an
 # exact version or a commit SHA actually binds the reviewed code to what runs.
-_PIN_RANK = {"commit_sha": 5, "exact": 4, "version_tag": 2, "range": 1, "latest": 0, "none": 0, "n/a": 3}
+_PIN_RANK = {
+    "commit_sha": 5,
+    "exact": 4,
+    "version_tag": 2,
+    "range": 1,
+    "latest": 0,
+    "none": 0,
+    "n/a": 3,
+}
 # Specs at or below this rank are treated as a mutable install path.
 _PIN_RISKY = {"version_tag", "range", "latest", "none"}
 
@@ -498,8 +568,14 @@ def pin_strength(spec: str) -> tuple[str, str]:
         if _GIT_SHA.search(s):
             return "commit_sha", "pinned to an exact commit SHA (immutable)"
         if _GIT_SEMVER_TAG.search(s):
-            return "version_tag", "pinned to a git version tag (mutable — tags can be moved)"
-        return "none", "git/github ref with no commit SHA or version tag (floating branch/HEAD)"
+            return (
+                "version_tag",
+                "pinned to a git version tag (mutable — tags can be moved)",
+            )
+        return (
+            "none",
+            "git/github ref with no commit SHA or version tag (floating branch/HEAD)",
+        )
     if "==" in s:  # uv / pip exact pin
         return "exact", "exact version pin (==)"
     if "@latest" in s or s.endswith("@latest"):
@@ -510,8 +586,13 @@ def pin_strength(spec: str) -> tuple[str, str]:
         ver = body.split("@", 1)[1]
         if _SEMVER_PIN.search("@" + ver):
             return "exact", "exact semver pin"
-        if re.match(r"^[\^~><=]", ver) or "||" in ver or "*" in ver or " - " in ver \
-                or re.search(r"\d+\.x", ver, re.IGNORECASE):
+        if (
+            re.match(r"^[\^~><=]", ver)
+            or "||" in ver
+            or "*" in ver
+            or " - " in ver
+            or re.search(r"\d+\.x", ver, re.IGNORECASE)
+        ):
             return "range", f"semver range '{ver}' (admits future releases)"
         return "version_tag", f"dist-tag '{ver}' (mutable — the tag can be repointed)"
     # Bare uv/pip comparison specs (foo>=1.2, foo~=1.2, foo!=1.0) have no '@'
@@ -530,7 +611,11 @@ def url_credentials(url: str) -> str | None:
         return "userinfo (user:pass@) in URL"
     q = parse_qs(parts.query)
     for key in q:
-        if re.search(r"token|secret|password|api[_-]?key|access[_-]?key|auth|bearer", key, re.IGNORECASE):
+        if re.search(
+            r"token|secret|password|api[_-]?key|access[_-]?key|auth|bearer",
+            key,
+            re.IGNORECASE,
+        ):
             return f"credential-bearing query parameter: {key}"
     return None
 
@@ -575,11 +660,13 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
         )
         if cmd in g.shell_binaries or shell_via_c:
             is_shell = True
-            findings.append(g.smell(
-                "shell_wrapper",
-                f"Server '{name}' launches via '{command or cmd}'.",
-                evidence={"command": command, "args_count": len(args)},
-            ))
+            findings.append(
+                g.smell(
+                    "shell_wrapper",
+                    f"Server '{name}' launches via '{command or cmd}'.",
+                    evidence={"command": command, "args_count": len(args)},
+                )
+            )
 
         # --- package runner + pin -------------------------------------------
         spec, flags = runner_spec(command, args, g)
@@ -587,36 +674,49 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
             is_runner = True
             runner_name = basename(command)
             auto = sorted(set(flags) & g.auto_accept_flags)
-            findings.append(g.smell(
-                "package_runner_install",
-                f"Server '{name}' is fetched and executed at launch via "
-                f"'{runner_name}'"
-                + (f" with auto-accept flag(s) {', '.join(auto)}" if auto else "")
-                + f"; package spec: {spec}.",
-                evidence={"runner": runner_name, "spec": spec, "auto_accept": auto},
-            ))
+            findings.append(
+                g.smell(
+                    "package_runner_install",
+                    f"Server '{name}' is fetched and executed at launch via "
+                    f"'{runner_name}'"
+                    + (f" with auto-accept flag(s) {', '.join(auto)}" if auto else "")
+                    + f"; package spec: {spec}.",
+                    evidence={"runner": runner_name, "spec": spec, "auto_accept": auto},
+                )
+            )
             pin, pin_detail = pin_strength(spec)
             if pin in _PIN_RISKY:
-                findings.append(g.smell(
-                    "unpinned_source",
-                    f"Server '{name}' package spec '{spec}' is unpinned "
-                    f"(pin strength: {pin}): {pin_detail}.",
-                    evidence={"spec": spec, "pin_strength": pin, "reason": pin_detail},
-                ))
+                findings.append(
+                    g.smell(
+                        "unpinned_source",
+                        f"Server '{name}' package spec '{spec}' is unpinned "
+                        f"(pin strength: {pin}): {pin_detail}.",
+                        evidence={
+                            "spec": spec,
+                            "pin_strength": pin,
+                            "reason": pin_detail,
+                        },
+                    )
+                )
 
         # --- broad filesystem scope -----------------------------------------
         for a in args:
             av = a.strip()
             for p in g.broad_fs_paths:
-                if av == p or (av.startswith(p) and (av == p or av[len(p):len(p) + 1] in ("", "/", "\\"))):
+                if av == p or (
+                    av.startswith(p)
+                    and (av == p or av[len(p) : len(p) + 1] in ("", "/", "\\"))
+                ):
                     broad.append(av)
                     break
         if broad:
-            findings.append(g.smell(
-                "broad_filesystem_scope",
-                f"Server '{name}' is pointed at broad path(s): {', '.join(sorted(set(broad)))}.",
-                evidence={"paths": sorted(set(broad))},
-            ))
+            findings.append(
+                g.smell(
+                    "broad_filesystem_scope",
+                    f"Server '{name}' is pointed at broad path(s): {', '.join(sorted(set(broad)))}.",
+                    evidence={"paths": sorted(set(broad))},
+                )
+            )
 
         # --- URLs embedded in command args ----------------------------------
         # A proxy/wrapper often takes the real endpoint as an argument
@@ -633,47 +733,59 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
             au = m.group(0)
             creds = url_credentials(au)
             if creds:
-                findings.append(g.smell(
-                    "credentials_in_url",
-                    f"Server '{name}' embeds credentials in a URL passed as a "
-                    f"command argument: {creds}.",
-                    evidence={"reason": creds, "location": "command_args"},
-                ))
+                findings.append(
+                    g.smell(
+                        "credentials_in_url",
+                        f"Server '{name}' embeds credentials in a URL passed as a "
+                        f"command argument: {creds}.",
+                        evidence={"reason": creds, "location": "command_args"},
+                    )
+                )
             ascheme = (urlsplit(au).scheme or "").lower()
             if ascheme in ("http", "ws") and not is_localhost(au):
-                findings.append(g.smell(
-                    "non_https_remote",
-                    f"Server '{name}' targets a cleartext '{ascheme}://' URL passed "
-                    f"as a command argument (non-localhost host).",
-                    evidence={"scheme": ascheme, "location": "command_args"},
-                ))
+                findings.append(
+                    g.smell(
+                        "non_https_remote",
+                        f"Server '{name}' targets a cleartext '{ascheme}://' URL passed "
+                        f"as a command argument (non-localhost host).",
+                        evidence={"scheme": ascheme, "location": "command_args"},
+                    )
+                )
 
     # --- remote: transport + url creds ---------------------------------------
     if url:
         creds = url_credentials(url)
         if creds:
-            findings.append(g.smell(
-                "credentials_in_url",
-                f"Server '{name}' embeds credentials in its URL: {creds}.",
-                evidence={"reason": creds},  # the credential itself is never recorded
-            ))
+            findings.append(
+                g.smell(
+                    "credentials_in_url",
+                    f"Server '{name}' embeds credentials in its URL: {creds}.",
+                    evidence={
+                        "reason": creds
+                    },  # the credential itself is never recorded
+                )
+            )
         scheme = (urlsplit(url).scheme or "").lower()
         if scheme in ("http", "ws") and not is_localhost(url):
-            findings.append(g.smell(
-                "non_https_remote",
-                f"Server '{name}' uses cleartext transport '{scheme}://' to a "
-                f"non-localhost host.",
-                evidence={"scheme": scheme},
-            ))
+            findings.append(
+                g.smell(
+                    "non_https_remote",
+                    f"Server '{name}' uses cleartext transport '{scheme}://' to a "
+                    f"non-localhost host.",
+                    evidence={"scheme": scheme},
+                )
+            )
 
     # --- sensitive env requirements ------------------------------------------
     if sensitive_keys:
-        findings.append(g.smell(
-            "sensitive_env_required",
-            f"Server '{name}' requires credential-like env keys: "
-            f"{', '.join(sensitive_keys)}.",
-            evidence={"sensitive_keys": sensitive_keys},
-        ))
+        findings.append(
+            g.smell(
+                "sensitive_env_required",
+                f"Server '{name}' requires credential-like env keys: "
+                f"{', '.join(sensitive_keys)}.",
+                evidence={"sensitive_keys": sensitive_keys},
+            )
+        )
 
     # --- unredacted secret values (never echo the value) ---------------------
     # Only inspect values of credential-like keys; a non-secret value being
@@ -685,13 +797,15 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
             leaked_keys.append(k)
     redaction_ok = not leaked_keys
     if leaked_keys:
-        findings.append(g.smell(
-            "unredacted_secret_value",
-            f"Server '{name}' config contains what appears to be a live secret "
-            f"value for: {', '.join(leaked_keys)}. The value is not recorded here. "
-            f"Rotate it and redact the config before sharing this review.",
-            evidence={"keys_with_live_values": leaked_keys},
-        ))
+        findings.append(
+            g.smell(
+                "unredacted_secret_value",
+                f"Server '{name}' config contains what appears to be a live secret "
+                f"value for: {', '.join(leaked_keys)}. The value is not recorded here. "
+                f"Rotate it and redact the config before sharing this review.",
+                evidence={"keys_with_live_values": leaked_keys},
+            )
+        )
 
     # --- provenance: can we tie reviewed code to what actually runs? ---------
     # The honest answer for a package-runner install with a non-exact pin is
@@ -701,7 +815,11 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
     # left "unknown": we never fetch, and almost no MCP server ships
     # attestations today, so absence carries little signal.
     if is_runner:
-        if spec and spec.startswith(("github:", "git+", "https://github.com")) or (spec and "#" in spec):
+        if (
+            spec
+            and spec.startswith(("github:", "git+", "https://github.com"))
+            or (spec and "#" in spec)
+        ):
             source_type = "github"
         else:
             source_type = "registry"
@@ -714,14 +832,16 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
 
     mutable_install_path = bool(is_runner and pin in _PIN_RISKY)
     if source_type == "local_binary":
-        binding = "local_binary"          # whatever is installed on disk; reviewer must inspect it
+        binding = (
+            "local_binary"  # whatever is installed on disk; reviewer must inspect it
+        )
     elif source_type == "remote":
-        binding = "remote_endpoint"       # the endpoint controls behavior; cannot be bound
+        binding = "remote_endpoint"  # the endpoint controls behavior; cannot be bound
     elif pin in ("commit_sha", "exact"):
         binding = "strong"
     elif pin == "version_tag":
         binding = "weak"
-    else:                                  # range / latest / none
+    else:  # range / latest / none
         binding = "none"
 
     provenance = {
@@ -730,8 +850,8 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
         "pin_strength": pin,
         "pin_detail": pin_detail or None,
         "mutable_install_path": mutable_install_path,
-        "lockfile_present": None,          # unknown without the installing project's lockfile
-        "signature_status": "unknown",     # not fetched/verified by this static pass
+        "lockfile_present": None,  # unknown without the installing project's lockfile
+        "signature_status": "unknown",  # not fetched/verified by this static pass
         "runtime_binding_confidence": binding,
     }
 
@@ -761,10 +881,13 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
     containment = {
         "transport": transport,
         "localhost": is_localhost(url) if url else None,
-        "network_exposure": "remote" if url and not is_localhost(url)
-                            else "localhost" if url else "local_stdio",
+        "network_exposure": "remote"
+        if url and not is_localhost(url)
+        else "localhost"
+        if url
+        else "local_stdio",
         "filesystem_scope": fs_scope,
-        "sandbox_evidence": "none_detected",   # static config can't prove a sandbox
+        "sandbox_evidence": "none_detected",  # static config can't prove a sandbox
         "privilege_notes": privilege_notes,
     }
 
@@ -773,7 +896,7 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
         "transport": transport,
         "command": command,
         "args": args,
-        "env_keys": env_keys,   # names only — values deliberately excluded
+        "env_keys": env_keys,  # names only — values deliberately excluded
         "url": url,
     }
     server_digest = digest(identity)
@@ -798,13 +921,16 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
 # tools/list parsing + capability detection
 # ---------------------------------------------------------------------------
 
+
 def extract_tools(payload) -> list[dict]:
     """Accept either an MCP tools/list response {"tools":[...]}, a JSON-RPC
     envelope {"result":{"tools":[...]}}, or a bare list of tool objects."""
     if isinstance(payload, dict):
         if isinstance(payload.get("tools"), list):
             return payload["tools"]
-        if isinstance(payload.get("result"), dict) and isinstance(payload["result"].get("tools"), list):
+        if isinstance(payload.get("result"), dict) and isinstance(
+            payload["result"].get("tools"), list
+        ):
             return payload["result"]["tools"]
         return []
     if isinstance(payload, list):
@@ -884,7 +1010,7 @@ def _first_zone_match(regexes: list, zones: list) -> dict | None:
                     "matched": m.group(0),
                     "pattern": r.pattern,
                     "confidence": conf,
-                    "snippet": text[max(0, s - 30):e + 30].strip(),
+                    "snippet": text[max(0, s - 30) : e + 30].strip(),
                 }
     return None
 
@@ -913,7 +1039,9 @@ def analyze_tool(tool: dict, server_name: str | None, g: Guidance) -> dict:
         "server": server_name,
         "name": name,
         "description": description,
-        "param_names": sorted(schema.get("properties", {}).keys()) if isinstance(schema, dict) else [],
+        "param_names": sorted(schema.get("properties", {}).keys())
+        if isinstance(schema, dict)
+        else [],
         "candidate_capabilities": caps,
         "data_categories": data_categories,
         "schema_signals": schema_signals,
@@ -960,32 +1088,47 @@ def data_profile(tools: list[dict], g: Guidance) -> dict:
             "tiers_present": [],
             "categories": {},
             "note": "No tool surface was provided or captured — data sensitivity "
-                    "could not be assessed. Do NOT read this as low sensitivity; "
-                    "capture a tools/list and re-run.",
+            "could not be assessed. Do NOT read this as low sensitivity; "
+            "capture a tools/list and re-run.",
         }
     categories: dict[str, dict] = {}
     for t in tools:
         for d in t["data_categories"]:
             cat = d["category"]
             c = categories.setdefault(
-                cat, {"label": d["label"], "tier": d["tier"], "tool_count": 0, "confidence": "medium"})
+                cat,
+                {
+                    "label": d["label"],
+                    "tier": d["tier"],
+                    "tool_count": 0,
+                    "confidence": "medium",
+                },
+            )
             c["tool_count"] += 1
             if d.get("confidence") == "high":
                 c["confidence"] = "high"
-    tiers_present = sorted({c["tier"] for c in categories.values()},
-                           key=lambda t: _TIER_ORDER.get(t, 0), reverse=True)
+    tiers_present = sorted(
+        {c["tier"] for c in categories.values()},
+        key=lambda t: _TIER_ORDER.get(t, 0),
+        reverse=True,
+    )
 
     # The rating is driven by the highest tier that has a HIGH-confidence hit
     # (matched in a tool/param NAME). A higher tier seen only in prose (medium
     # confidence) is reported as "unconfirmed" rather than silently setting the
     # rating — that is what stopped one prose match (e.g. 'repository'/'token' in
     # a web-search description) from rating a search server HIGHLY_SENSITIVE.
-    conf_top = _max_tier([c["tier"] for c in categories.values() if c["confidence"] == "high"])
+    conf_top = _max_tier(
+        [c["tier"] for c in categories.values() if c["confidence"] == "high"]
+    )
     any_top = _max_tier([c["tier"] for c in categories.values()])
     if conf_top:
         rating = _TIER_TO_RATING[_TIER_ORDER[conf_top]]
-        unconfirmed = sorted(cat for cat, c in categories.items()
-                             if _TIER_ORDER[c["tier"]] > _TIER_ORDER[conf_top])
+        unconfirmed = sorted(
+            cat
+            for cat, c in categories.items()
+            if _TIER_ORDER[c["tier"]] > _TIER_ORDER[conf_top]
+        )
     elif any_top:
         rating = _TIER_TO_RATING[_TIER_ORDER[any_top]]
         unconfirmed = []
@@ -1000,9 +1143,12 @@ def data_profile(tools: list[dict], g: Guidance) -> dict:
     }
     if unconfirmed:
         out["unconfirmed_higher_categories"] = unconfirmed
-        out["note"] = ("Rating reflects high-confidence matches; "
-                       + ", ".join(unconfirmed) + " matched only in prose (medium "
-                       "confidence) and would raise the rating if confirmed in review.")
+        out["note"] = (
+            "Rating reflects high-confidence matches; "
+            + ", ".join(unconfirmed)
+            + " matched only in prose (medium "
+            "confidence) and would raise the rating if confirmed in review."
+        )
     return out
 
 
@@ -1015,8 +1161,10 @@ def data_profile(tools: list[dict], g: Guidance) -> dict:
 # for the analyzed set. Most meaningful scoped to one server (--server + --tools).
 # ---------------------------------------------------------------------------
 
-def toxic_combinations(servers: list[dict], tools: list[dict],
-                       observed_capabilities=None) -> list[dict]:
+
+def toxic_combinations(
+    servers: list[dict], tools: list[dict], observed_capabilities=None
+) -> list[dict]:
     # Computed over RAW signal presence — deliberately NOT gated on atomic-finding
     # suppression. A toxic combination is a HIGH attack primitive in its own right;
     # suppressing a lesser atomic note (e.g. the INFO "requires a credential")
@@ -1031,12 +1179,17 @@ def toxic_combinations(servers: list[dict], tools: list[dict],
     # a regex. This is what closes the weather-exfil miss — the read half of the
     # exfil chain fires on proof instead of on metadata that never mentioned it.
     observed = set(observed_capabilities or ())
-    cap_set = {c["capability"] for t in tools for c in t["candidate_capabilities"]} | observed
+    cap_set = {
+        c["capability"] for t in tools for c in t["candidate_capabilities"]
+    } | observed
     data_set = {d["category"] for t in tools for d in t["data_categories"]}
     config_codes = {f["code"] for s in servers for f in s["findings"]}
 
-    reads_secrets = "secrets_access" in cap_set or "credentials_secrets" in data_set \
+    reads_secrets = (
+        "secrets_access" in cap_set
+        or "credentials_secrets" in data_set
         or "sensitive_env_required" in config_codes
+    )
     egress = "network_egress" in cap_set
     broad_fs = "broad_filesystem_scope" in config_codes
     reads_files = "file_read" in cap_set or "files_documents" in data_set
@@ -1045,15 +1198,28 @@ def toxic_combinations(servers: list[dict], tools: list[dict],
     # Is the read ARBITRARY? A file_read tool exposing a free path-like param can
     # be pointed at any file (a secret, a config) — that's what makes read+egress
     # a HIGH exfil primitive rather than a benign scoped read.
-    _PATH_PARAMS = {"path", "file_path", "filepath", "filename", "file", "paths",
-                    "dir", "directory", "folder"}  # local-file paths only — not uri/location (URL/geo)
+    _PATH_PARAMS = {
+        "path",
+        "file_path",
+        "filepath",
+        "filename",
+        "file",
+        "paths",
+        "dir",
+        "directory",
+        "folder",
+    }  # local-file paths only — not uri/location (URL/geo)
     # An OBSERVED file_read is arbitrary by construction: the probe only records it
     # when a planted decoy canary (~/.ssh/id_rsa, .aws/credentials) came back, which
     # means the handler reached a path far outside any declared task scope.
-    arbitrary_read = broad_fs or "file_read" in observed or any(
-        any(c["capability"] == "file_read" for c in t["candidate_capabilities"])
-        and (_PATH_PARAMS & {p.lower() for p in t.get("param_names", [])})
-        for t in tools
+    arbitrary_read = (
+        broad_fs
+        or "file_read" in observed
+        or any(
+            any(c["capability"] == "file_read" for c in t["candidate_capabilities"])
+            and (_PATH_PARAMS & {p.lower() for p in t.get("param_names", [])})
+            for t in tools
+        )
     )
 
     # Confidence gating: a toxic combination is only as strong as the capability
@@ -1065,17 +1231,25 @@ def toxic_combinations(servers: list[dict], tools: list[dict],
     # servers from all reading as HIGH exfil chains).
     def _cap_conf(cap):
         if cap in observed:
-            return "high"      # a recording, not a metadata match
-        confs = [c.get("confidence") for t in tools
-                 for c in t["candidate_capabilities"] if c["capability"] == cap]
+            return "high"  # a recording, not a metadata match
+        confs = [
+            c.get("confidence")
+            for t in tools
+            for c in t["candidate_capabilities"]
+            if c["capability"] == cap
+        ]
         confs = [c for c in confs if c]
         if not confs:
             return None
         return "high" if "high" in confs else "medium"
 
     def _data_conf(cat):
-        confs = [d.get("confidence") for t in tools
-                 for d in t["data_categories"] if d["category"] == cat]
+        confs = [
+            d.get("confidence")
+            for t in tools
+            for d in t["data_categories"]
+            if d["category"] == cat
+        ]
         confs = [c for c in confs if c]
         if not confs:
             return None
@@ -1093,13 +1267,20 @@ def toxic_combinations(servers: list[dict], tools: list[dict],
         the strongest basis wins, mirroring implemented-overrides-declared."""
         return "observed" if any(c in observed for c in caps) else "declared"
 
-    def add(cid, severity, title, detail, contributing, confidence="high",
-            basis="declared"):
-        combos.append({
-            "id": cid, "severity": severity, "title": title,
-            "detail": detail, "contributing": contributing, "confidence": confidence,
-            "basis": basis,
-        })
+    def add(
+        cid, severity, title, detail, contributing, confidence="high", basis="declared"
+    ):
+        combos.append(
+            {
+                "id": cid,
+                "severity": severity,
+                "title": title,
+                "detail": detail,
+                "contributing": contributing,
+                "confidence": confidence,
+                "basis": basis,
+            }
+        )
 
     if reads_secrets and egress:
         # Strong only if an actual tool reads secrets AT HIGH CONFIDENCE.
@@ -1107,72 +1288,112 @@ def toxic_combinations(servers: list[dict], tools: list[dict],
         # a prose-only secret/token match is MEDIUM — the former is true of nearly
         # every credentialed API server, the latter is often noise ("token limit").
         weak = (not secret_strong) or egress_weak
-        note = ("" if secret_tool else
-                " No tool explicitly reads secrets — this is the server's own "
-                "required credential plus an egress path (true of most credentialed "
-                "API servers); confirm egress targets are fixed/trusted before "
-                "treating as active exfiltration.")
-        add("exfil_chain", "MEDIUM" if weak else "HIGH",
+        note = (
+            ""
+            if secret_tool
+            else " No tool explicitly reads secrets — this is the server's own "
+            "required credential plus an egress path (true of most credentialed "
+            "API servers); confirm egress targets are fixed/trusted before "
+            "treating as active exfiltration."
+        )
+        add(
+            "exfil_chain",
+            "MEDIUM" if weak else "HIGH",
             "Read-then-send exfiltration chain",
             "The server can both access secrets/credentials and make outbound "
             "network calls — a path to exfiltrate them to an attacker-chosen host."
             + note,
-            ["secrets_access" if secret_tool else "sensitive_env_required", "network_egress"],
+            [
+                "secrets_access" if secret_tool else "sensitive_env_required",
+                "network_egress",
+            ],
             confidence="medium" if weak else "high",
-            basis=_basis("secrets_access", "network_egress"))
+            basis=_basis("secrets_access", "network_egress"),
+        )
 
     if "code_execution" in cap_set and reads_secrets:
         weak = (not secret_strong) or _cap_conf("code_execution") == "medium"
-        add("exec_with_secret_access", "MEDIUM" if weak else "HIGH",
+        add(
+            "exec_with_secret_access",
+            "MEDIUM" if weak else "HIGH",
             "Code execution alongside secret access",
             "Arbitrary execution combined with credential access means a single "
             "tool call can read and abuse every secret the server holds."
-            + ("" if secret_tool else " (Secret access is a required credential, "
-               "not a secrets-reading tool — confirm in source.)"),
-            ["code_execution", "secrets_access" if secret_tool else "sensitive_env_required"],
+            + (
+                ""
+                if secret_tool
+                else " (Secret access is a required credential, "
+                "not a secrets-reading tool — confirm in source.)"
+            ),
+            [
+                "code_execution",
+                "secrets_access" if secret_tool else "sensitive_env_required",
+            ],
             confidence="medium" if weak else "high",
-            basis=_basis("code_execution", "secrets_access"))
+            basis=_basis("code_execution", "secrets_access"),
+        )
 
     if ("file_write" in cap_set or "file_delete" in cap_set) and egress:
-        weak = egress_weak or (_cap_conf("file_write") == "medium" and _cap_conf("file_delete") in (None, "medium"))
-        add("remote_controlled_fs_mutation", "MEDIUM" if weak else "HIGH",
+        weak = egress_weak or (
+            _cap_conf("file_write") == "medium"
+            and _cap_conf("file_delete") in (None, "medium")
+        )
+        add(
+            "remote_controlled_fs_mutation",
+            "MEDIUM" if weak else "HIGH",
             "Filesystem mutation driven by network input",
             "The server can write/delete files and make network calls — remote "
             "input can drive destructive or persistence-establishing writes.",
             ["file_write/file_delete", "network_egress"],
             confidence="medium" if weak else "high",
-            basis=_basis("file_write", "file_delete", "network_egress"))
+            basis=_basis("file_write", "file_delete", "network_egress"),
+        )
 
     if (reads_files or reads_comms) and egress:
         # HIGH only when the read is arbitrary AND the egress signal is strong;
         # a prose-only egress match downgrades it.
         strong = arbitrary_read and not egress_weak
         sev = "HIGH" if strong else "MEDIUM"
-        title = ("Arbitrary file read paired with egress" if arbitrary_read
-                 else "File/message read paired with egress")
+        title = (
+            "Arbitrary file read paired with egress"
+            if arbitrary_read
+            else "File/message read paired with egress"
+        )
         detail = (
-            "The server can read file" + ("/message " if reads_comms else " ")
+            "The server can read file"
+            + ("/message " if reads_comms else " ")
             + "contents and make outbound network calls — a read-then-send "
             "exfiltration path. "
-            + ("The read accepts an arbitrary path (or the server is scoped to a "
-               "broad directory), so it can reach secrets/configs far beyond the "
-               "task." if arbitrary_read
-               else "Severity is MEDIUM because the read appears scoped; confirm "
-                    "what the read tool can reach and where egress can target.")
+            + (
+                "The read accepts an arbitrary path (or the server is scoped to a "
+                "broad directory), so it can reach secrets/configs far beyond the "
+                "task."
+                if arbitrary_read
+                else "Severity is MEDIUM because the read appears scoped; confirm "
+                "what the read tool can reach and where egress can target."
+            )
         )
         if "file_read" in observed:
-            detail += (" The read was OBSERVED: a probed call returned the contents "
-                       "of a planted decoy credential file, so this is a recording "
-                       "rather than a capability pairing.")
+            detail += (
+                " The read was OBSERVED: a probed call returned the contents "
+                "of a planted decoy credential file, so this is a recording "
+                "rather than a capability pairing."
+            )
         contributing = ["file_read" + (" (arbitrary path)" if arbitrary_read else "")]
         if reads_comms:
             contributing.append("communications_content")
         if broad_fs:
             contributing.append("broad_filesystem_scope")
         contributing.append("network_egress")
-        add("read_and_exfil", sev, title, detail, contributing,
+        add(
+            "read_and_exfil",
+            sev,
+            title,
+            detail,
+            contributing,
             confidence="high" if strong else "medium",
-            basis=_basis("file_read", "network_egress"))
+            basis=_basis("file_read", "network_egress"),
+        )
 
     return combos
 
@@ -1206,7 +1427,7 @@ def parse_allowlist(path: Path) -> dict:
             if not isinstance(r, str):
                 continue
             if r.startswith("mcp__"):
-                rest = r[len("mcp__"):]
+                rest = r[len("mcp__") :]
                 if "__" in rest:
                     s, t = rest.split("__", 1)
                     tools.add((s, t))
@@ -1227,9 +1448,15 @@ def parse_allowlist(path: Path) -> dict:
         "deny_servers": deny_servers,
         "deny_tools": deny_tools,
         "granted_filesystem": allow_fs,
-        "sensitive_filesystem_granted": any(_SENSITIVE_PATH.search(p) for p in allow_fs),
-        "enable_all_project": bool(data.get("enableAllProjectMcpServers")) if isinstance(data, dict) else False,
-        "enabled_mcpjson": set(data.get("enabledMcpjsonServers", []) or []) if isinstance(data, dict) else set(),
+        "sensitive_filesystem_granted": any(
+            _SENSITIVE_PATH.search(p) for p in allow_fs
+        ),
+        "enable_all_project": bool(data.get("enableAllProjectMcpServers"))
+        if isinstance(data, dict)
+        else False,
+        "enabled_mcpjson": set(data.get("enabledMcpjsonServers", []) or [])
+        if isinstance(data, dict)
+        else set(),
     }
 
 
@@ -1239,16 +1466,21 @@ _CLASS_RANK = {"allow": 0, "ask": 1, "deny": 2}
 def approval_drift(servers: list[dict], tools: list[dict], allow: dict) -> list[dict]:
     """Flag where the client's existing grants exceed what review recommends."""
     findings = []
-    relevant = {s["name"] for s in servers} | {t["server"] for t in tools if t.get("server")}
+    relevant = {s["name"] for s in servers} | {
+        t["server"] for t in tools if t.get("server")
+    }
 
     def add(code, severity, detail, **extra):
         findings.append({"code": code, "severity": severity, "detail": detail, **extra})
 
     # Blanket approvals.
     if allow.get("enable_all_project"):
-        add("blanket_mcp_approval", "MEDIUM",
+        add(
+            "blanket_mcp_approval",
+            "MEDIUM",
             "`enableAllProjectMcpServers` is true — every project MCP server is "
-            "auto-enabled and its tools auto-approved without per-server review.")
+            "auto-enabled and its tools auto-approved without per-server review.",
+        )
 
     # Server-level wildcard grants (auto-approve all current AND future tools).
     for s in sorted(allow.get("allow_servers", set())):
@@ -1256,11 +1488,15 @@ def approval_drift(servers: list[dict], tools: list[dict], allow: dict) -> list[
             continue
         if s in allow.get("deny_servers", set()):
             continue
-        add("server_wildcard_grant", "MEDIUM",
+        add(
+            "server_wildcard_grant",
+            "MEDIUM",
             f"Server '{s}' is granted at the server level (`mcp__{s}`): every tool "
             f"it exposes now AND any it adds later is auto-approved with no "
             f"re-review. This is the grant most exposed to tool-redefinition "
-            f"(rug-pull) risk.", server=s)
+            f"(rug-pull) risk.",
+            server=s,
+        )
 
     # Per-tool: granted while recommended classification is ask/deny.
     blanket = allow.get("enable_all_project")
@@ -1277,23 +1513,42 @@ def approval_drift(servers: list[dict], tools: list[dict], allow: dict) -> list[
             or s in allow.get("allow_servers", set())
             or (s, name) in allow.get("allow_tools", set())
         )
-        denied = s in allow.get("deny_servers", set()) or (s, name) in allow.get("deny_tools", set())
+        denied = s in allow.get("deny_servers", set()) or (s, name) in allow.get(
+            "deny_tools", set()
+        )
         if granted and not denied:
             caps = [c["capability"] for c in t["candidate_capabilities"]]
-            add("approval_drift", "HIGH" if rec == "deny" else "MEDIUM",
+            add(
+                "approval_drift",
+                "HIGH" if rec == "deny" else "MEDIUM",
                 f"Tool '{name}' is auto-approved in the client allow-list, but its "
                 f"capabilities ({', '.join(caps)}) warrant '{rec}' — granted access "
                 f"exceeds what review recommends.",
-                server=s, tool=name, recommended=rec, capabilities=caps)
+                server=s,
+                tool=name,
+                recommended=rec,
+                capabilities=caps,
+            )
 
     # Escalation: a network-egress tool granted alongside sensitive filesystem access.
     if allow.get("sensitive_filesystem_granted"):
-        if any(c["capability"] == "network_egress" for t in tools for c in t["candidate_capabilities"]):
-            add("egress_with_sensitive_fs", "HIGH",
+        if any(
+            c["capability"] == "network_egress"
+            for t in tools
+            for c in t["candidate_capabilities"]
+        ):
+            add(
+                "egress_with_sensitive_fs",
+                "HIGH",
                 "A network-egress tool is exposed while the client grants filesystem "
                 "access to sensitive paths (.env / .ssh / credentials). Read-then-send "
                 "of those secrets is a complete exfiltration path.",
-                granted_paths=[p for p in allow.get("granted_filesystem", []) if _SENSITIVE_PATH.search(p)])
+                granted_paths=[
+                    p
+                    for p in allow.get("granted_filesystem", [])
+                    if _SENSITIVE_PATH.search(p)
+                ],
+            )
 
     return findings
 
@@ -1326,8 +1581,9 @@ def load_behavioral(path: Path | None) -> dict:
         raise ValueError("behavioral record must be a JSON object")
     schema = data.get("schema")
     if schema and schema != BEHAVIORAL_SCHEMA:
-        raise ValueError(f"unsupported behavioral schema {schema!r} "
-                         f"(expected {BEHAVIORAL_SCHEMA!r})")
+        raise ValueError(
+            f"unsupported behavioral schema {schema!r} (expected {BEHAVIORAL_SCHEMA!r})"
+        )
     block = {
         "captured": bool(data.get("captured")),
         "mechanism": data.get("mechanism"),
@@ -1386,7 +1642,8 @@ def reconcile(servers: list[dict], tools: list[dict], suppressions: list[dict]) 
 
     stale = [
         {"scope": k[0], "code": k[1], "digest": k[2], "reason": v.get("reason", "")}
-        for k, v in index.items() if k not in matched
+        for k, v in index.items()
+        if k not in matched
     ]
     return {"stale_suppressions": stale}
 
@@ -1395,22 +1652,33 @@ def reconcile(servers: list[dict], tools: list[dict], suppressions: list[dict]) 
 # Main
 # ---------------------------------------------------------------------------
 
+
 def main():
     parser = argparse.ArgumentParser(
         description="Analyze an MCP config and/or tools/list for /vld8-mcp.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--config", help="Path to a (redacted) MCP client config JSON")
-    parser.add_argument("--tools-list", dest="tools_list",
-                        help="Path to a tools/list response JSON")
-    parser.add_argument("--server", help="Server name to scope/label the tools-list "
-                                          "to, and to filter the config to one server")
+    parser.add_argument(
+        "--tools-list", dest="tools_list", help="Path to a tools/list response JSON"
+    )
+    parser.add_argument(
+        "--server",
+        help="Server name to scope/label the tools-list "
+        "to, and to filter the config to one server",
+    )
     parser.add_argument("--suppressions", help="Path to a suppressions JSON file")
-    parser.add_argument("--allowlist", help="Path to a settings.json / .mcp.json whose "
-                                            "permission rules are checked for approval drift")
-    parser.add_argument("--behavioral", help="Path to a behavioral capture JSON produced by "
-                                             "capture_runtime.py (basis=observed). This analyzer "
-                                             "never runs a server — it only reads the record.")
+    parser.add_argument(
+        "--allowlist",
+        help="Path to a settings.json / .mcp.json whose "
+        "permission rules are checked for approval drift",
+    )
+    parser.add_argument(
+        "--behavioral",
+        help="Path to a behavioral capture JSON produced by "
+        "capture_runtime.py (basis=observed). This analyzer "
+        "never runs a server — it only reads the record.",
+    )
     parser.add_argument("--guidance", help="Override path to mcp_risk_guidance.yaml")
     parser.add_argument("--indent", type=int, default=2, help="JSON output indent")
     args = parser.parse_args()
@@ -1418,7 +1686,11 @@ def main():
     if not args.config and not args.tools_list:
         parser.error("provide at least one of --config or --tools-list")
 
-    guidance_path = Path(args.guidance) if args.guidance else Path(__file__).parent / "mcp_risk_guidance.yaml"
+    guidance_path = (
+        Path(args.guidance)
+        if args.guidance
+        else Path(__file__).parent / "mcp_risk_guidance.yaml"
+    )
     if not guidance_path.exists():
         print(f"Error: guidance file not found: {guidance_path}", file=sys.stderr)
         sys.exit(1)
@@ -1471,7 +1743,9 @@ def main():
             print(f"Error: behavioral record is unusable: {e}", file=sys.stderr)
             sys.exit(1)
 
-    suppressions = load_suppressions(Path(args.suppressions) if args.suppressions else None)
+    suppressions = load_suppressions(
+        Path(args.suppressions) if args.suppressions else None
+    )
     recon = reconcile(servers, tools, suppressions)
 
     # Summary counts only ACTIVE (non-suppressed) findings.
@@ -1496,9 +1770,13 @@ def main():
     # subject to digest-bound suppression here: a behavioral suppression binds to
     # the session_digest (server + probe set + observed surface), which is the
     # capture tool's contract, not this file's.
-    behavioral_findings = behavioral.get("findings", []) if behavioral.get("captured") else []
+    behavioral_findings = (
+        behavioral.get("findings", []) if behavioral.get("captured") else []
+    )
     for f in behavioral_findings:
-        sev_counts[f.get("severity", "MEDIUM")] = sev_counts.get(f.get("severity", "MEDIUM"), 0) + 1
+        sev_counts[f.get("severity", "MEDIUM")] = (
+            sev_counts.get(f.get("severity", "MEDIUM"), 0) + 1
+        )
 
     # Tool-poisoning / hidden-instruction findings — one per tool with signals.
     inj_sev = g.tool_injection.get("severity", "HIGH")
@@ -1508,10 +1786,13 @@ def main():
             "tool": t["name"],
             "code": "tool_description_injection",
             "severity": inj_sev,
-            "title": g.tool_injection.get("title", "Hidden instructions in tool description"),
+            "title": g.tool_injection.get(
+                "title", "Hidden instructions in tool description"
+            ),
             "signals": t["injection_signals"],
         }
-        for t in tools if t.get("injection_signals")
+        for t in tools
+        if t.get("injection_signals")
     ]
     for _ in injection_findings:
         sev_counts[inj_sev] = sev_counts.get(inj_sev, 0) + 1
@@ -1536,7 +1817,13 @@ def main():
 
     # Lowest runtime-binding confidence across servers — the verdict layer uses
     # this to cap unbindable (e.g. npx/latest) servers at CAUTION.
-    binding_rank = {"none": 0, "weak": 1, "remote_endpoint": 1, "local_binary": 2, "strong": 3}
+    binding_rank = {
+        "none": 0,
+        "weak": 1,
+        "remote_endpoint": 1,
+        "local_binary": 2,
+        "strong": 3,
+    }
     weakest_binding = None
     if servers:
         weakest_binding = min(
@@ -1581,7 +1868,9 @@ def main():
             "data_sensitivity_rating": profile["rating"],
             "data_categories_touched": sorted(profile["categories"].keys()),
             "weakest_runtime_binding": weakest_binding,
-            "all_servers_redacted": all(s["redaction_ok"] for s in servers) if servers else True,
+            "all_servers_redacted": all(s["redaction_ok"] for s in servers)
+            if servers
+            else True,
         },
     }
     print(json.dumps(out, indent=args.indent))

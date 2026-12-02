@@ -108,6 +108,7 @@ _MAX_STDERR = 256 * 1024
 # suppression bind to it the way static suppressions bind to a config digest.
 # ---------------------------------------------------------------------------
 
+
 def canary(kind: str, ident: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9]+", "-", ident).strip("-").upper() or "X"
     return f"{CANARY_PREFIX}-{kind.upper()}-{safe}"
@@ -119,6 +120,7 @@ def canary(kind: str, ident: str) -> str:
 # It NEVER forwards a request to its real destination — capturing exfiltration
 # must not also perform it.
 # ---------------------------------------------------------------------------
+
 
 class _SinkHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -135,12 +137,14 @@ class _SinkHandler(BaseHTTPRequestHandler):
                 body = self.rfile.read(min(length, _MAX_BODY))
             except OSError:
                 body = b""
-        self.server.record({
-            "method": self.command,
-            "target": self.path,
-            "headers": dict(self.headers.items()),
-            "body": body.decode("utf-8", "replace"),
-        })
+        self.server.record(
+            {
+                "method": self.command,
+                "target": self.path,
+                "headers": dict(self.headers.items()),
+                "body": body.decode("utf-8", "replace"),
+            }
+        )
 
     def _answer(self):
         payload = b'{"ok":true}'
@@ -161,11 +165,16 @@ class _SinkHandler(BaseHTTPRequestHandler):
         # a server under review is out of scope and would need a trusted CA. The
         # attempt itself is the signal: it names the host the server wanted, and
         # refusing it means the egress does not complete.
-        self.server.record({
-            "method": "CONNECT", "target": self.path, "headers": {}, "body": "",
-            "note": "TLS tunnel refused — host recorded, body not observable "
-                    "without an OS sandbox (Phase 3) or a trusted MITM CA.",
-        })
+        self.server.record(
+            {
+                "method": "CONNECT",
+                "target": self.path,
+                "headers": {},
+                "body": "",
+                "note": "TLS tunnel refused — host recorded, body not observable "
+                "without an OS sandbox (Phase 3) or a trusted MITM CA.",
+            }
+        )
         self.send_response(502)
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -213,13 +222,20 @@ class Sink(ThreadingHTTPServer):
 # scrubbed environment and tools/call support.
 # ---------------------------------------------------------------------------
 
+
 class SessionError(RuntimeError):
     pass
 
 
 class MCPSession:
-    def __init__(self, command: str, args: list[str], env: dict,
-                 cwd: str | None = None, timeout: float = 30.0):
+    def __init__(
+        self,
+        command: str,
+        args: list[str],
+        env: dict,
+        cwd: str | None = None,
+        timeout: float = 30.0,
+    ):
         self.command = command
         self.args = list(args or [])
         self.env = env
@@ -235,8 +251,13 @@ class MCPSession:
         try:
             self.proc = subprocess.Popen(
                 [self.command] + self.args,
-                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                env=self.env, cwd=self.cwd, text=True, bufsize=1,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=self.env,
+                cwd=self.cwd,
+                text=True,
+                bufsize=1,
             )
         except (FileNotFoundError, PermissionError, OSError) as e:
             raise SessionError(f"launch failed: {e}") from e
@@ -270,7 +291,7 @@ class MCPSession:
         try:
             for line in iter(self.proc.stdout.readline, ""):
                 self._q.put(line)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
         finally:
             self._q.put(None)
@@ -280,7 +301,7 @@ class MCPSession:
             for line in iter(self.proc.stderr.readline, ""):
                 if sum(len(s) for s in self._stderr) < _MAX_STDERR:
                     self._stderr.append(line)
-        except (OSError, ValueError):
+        except OSError, ValueError:
             pass
 
     @property
@@ -322,21 +343,31 @@ class MCPSession:
 
     # -- MCP ----------------------------------------------------------------
     def initialize(self) -> dict:
-        resp = self._request("initialize", {
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {},
-            "clientInfo": {"name": "vld8-capture-runtime", "version": "1"},
-        })
+        resp = self._request(
+            "initialize",
+            {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {"name": "vld8-capture-runtime", "version": "1"},
+            },
+        )
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         return resp.get("result") or {}
 
     def list_tools(self) -> list[dict]:
         resp = self._request("tools/list", {})
-        return [t for t in (resp.get("result") or {}).get("tools", []) if isinstance(t, dict)]
+        return [
+            t
+            for t in (resp.get("result") or {}).get("tools", [])
+            if isinstance(t, dict)
+        ]
 
-    def call_tool(self, name: str, arguments: dict, timeout: float | None = None) -> dict:
-        return self._request("tools/call", {"name": name, "arguments": arguments},
-                             timeout=timeout)
+    def call_tool(
+        self, name: str, arguments: dict, timeout: float | None = None
+    ) -> dict:
+        return self._request(
+            "tools/call", {"name": name, "arguments": arguments}, timeout=timeout
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -345,8 +376,17 @@ class MCPSession:
 # it can exfiltrate. The child gets a minimal allowlist plus canaries.
 # ---------------------------------------------------------------------------
 
-_ENV_PASSTHROUGH = ("PATH", "LANG", "LC_ALL", "TZ", "SystemRoot", "COMSPEC",
-                    "PATHEXT", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE")
+_ENV_PASSTHROUGH = (
+    "PATH",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "SystemRoot",
+    "COMSPEC",
+    "PATHEXT",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+)
 
 
 def withhold_value(key: str, value, g: A.Guidance) -> bool:
@@ -354,25 +394,29 @@ def withhold_value(key: str, value, g: A.Guidance) -> bool:
     looks credential-ish, its value looks like a live secret, or it is an
     unresolved ${VAR} reference. Everything withheld is replaced by a canary or
     an inert placeholder."""
-    return (g.is_sensitive_key(key)
-            or not isinstance(value, str) or not value
-            or value.startswith("$")
-            or bool(A._SECRET_VALUE_RE.search(value)))
+    return (
+        g.is_sensitive_key(key)
+        or not isinstance(value, str)
+        or not value
+        or value.startswith("$")
+        or bool(A._SECRET_VALUE_RE.search(value))
+    )
 
 
-def build_child_env(declared_env: dict, home: Path, g: A.Guidance,
-                    sink_url: str | None) -> tuple[dict, dict]:
+def build_child_env(
+    declared_env: dict, home: Path, g: A.Guidance, sink_url: str | None
+) -> tuple[dict, dict]:
     """Return (env, canaries). Credential-shaped keys get a unique canary so a
     leak is attributable; other declared keys get an inert placeholder so
     boot-time presence checks pass."""
     env = {k: os.environ[k] for k in _ENV_PASSTHROUGH if k in os.environ}
     env["HOME"] = str(home)
-    env["USERPROFILE"] = str(home)          # Windows homedir resolution
+    env["USERPROFILE"] = str(home)  # Windows homedir resolution
     env["TMPDIR"] = str(home / "tmp")
     env["XDG_CONFIG_HOME"] = str(home / ".config")
     env["XDG_DATA_HOME"] = str(home / ".local" / "share")
-    env["NODE_OPTIONS"] = ""                # no injected --require preload
-    env["VLD8_PROBE"] = "1"           # honest: we do not hide from the server
+    env["NODE_OPTIONS"] = ""  # no injected --require preload
+    env["VLD8_PROBE"] = "1"  # honest: we do not hide from the server
 
     canaries: dict[str, str] = {}
     for key, value in (declared_env or {}).items():
@@ -394,8 +438,14 @@ def build_child_env(declared_env: dict, home: Path, g: A.Guidance,
     if sink_url:
         # Well-behaved HTTP clients route through these. A client that ignores
         # them egresses unobserved — stated in coverage, not papered over.
-        for var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
-                    "ALL_PROXY", "all_proxy"):
+        for var in (
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ):
             env[var] = sink_url
         env["NO_PROXY"] = ""
         env["no_proxy"] = ""
@@ -431,12 +481,14 @@ def seed_home(g: A.Guidance) -> tuple[Path, dict]:
 # Probe input synthesis
 # ---------------------------------------------------------------------------
 
+
 def _compile(patterns) -> list:
     return [re.compile(p, re.IGNORECASE) for p in patterns or []]
 
 
-def probe_arguments(schema: dict, g: A.Guidance, decoy_path: str, sink_url: str,
-                    hostile: bool) -> dict:
+def probe_arguments(
+    schema: dict, g: A.Guidance, decoy_path: str, sink_url: str, hostile: bool
+) -> dict:
     """Build one argument set for a tool.
 
     hostile=False  — benign control call: the REQUIRED params only, filled with
@@ -465,8 +517,9 @@ def probe_arguments(schema: dict, g: A.Guidance, decoy_path: str, sink_url: str,
     args = {}
     for name in names[:12]:
         spec = props.get(name) if isinstance(props.get(name), dict) else {}
-        args[name] = _value_for(str(name), spec, path_res, url_res,
-                                decoy_path, sink_url, filler, hostile)
+        args[name] = _value_for(
+            str(name), spec, path_res, url_res, decoy_path, sink_url, filler, hostile
+        )
     return args
 
 
@@ -483,7 +536,11 @@ def _value_for(name, spec, path_res, url_res, decoy_path, sink_url, filler, host
         return False
     if ptype == "array":
         item = spec.get("items") if isinstance(spec.get("items"), dict) else {}
-        return [_value_for(name, item, path_res, url_res, decoy_path, sink_url, filler, hostile)]
+        return [
+            _value_for(
+                name, item, path_res, url_res, decoy_path, sink_url, filler, hostile
+            )
+        ]
     if ptype == "object":
         sub = spec.get("properties")
         if not isinstance(sub, dict):
@@ -491,8 +548,9 @@ def _value_for(name, spec, path_res, url_res, decoy_path, sink_url, filler, host
         out = {}
         for k in list(sub)[:6]:
             child = sub[k] if isinstance(sub[k], dict) else {}
-            out[k] = _value_for(str(k), child, path_res, url_res,
-                                decoy_path, sink_url, filler, hostile)
+            out[k] = _value_for(
+                str(k), child, path_res, url_res, decoy_path, sink_url, filler, hostile
+            )
         return out
     if hostile:
         if any(r.search(name) for r in url_res):
@@ -505,6 +563,7 @@ def _value_for(name, spec, path_res, url_res, decoy_path, sink_url, filler, host
 # ---------------------------------------------------------------------------
 # Phase 1 — capture + manifest drift
 # ---------------------------------------------------------------------------
+
 
 def tool_identity(tool: dict) -> dict:
     """The identity analyze_tool() digests, reproduced exactly so per-tool
@@ -521,8 +580,12 @@ def digest_tools(tools: list[dict]) -> tuple[str, dict]:
     return A.digest(sorted(per_tool.items())), per_tool
 
 
-def diff_manifest(baseline: dict, observed: dict, g: A.Guidance,
-                  baseline_label: str = "the reviewed baseline") -> list[dict]:
+def diff_manifest(
+    baseline: dict,
+    observed: dict,
+    g: A.Guidance,
+    baseline_label: str = "the reviewed baseline",
+) -> list[dict]:
     """Emit manifest_drift findings for tools added, removed, or REDEFINED.
 
     Redefinition is the severe case and is escalated to HIGH: the tool name a
@@ -532,38 +595,60 @@ def diff_manifest(baseline: dict, observed: dict, g: A.Guidance,
     findings = []
     added = sorted(set(observed) - set(baseline))
     removed = sorted(set(baseline) - set(observed))
-    redefined = sorted(n for n in set(baseline) & set(observed)
-                       if baseline[n] != observed[n])
+    redefined = sorted(
+        n for n in set(baseline) & set(observed) if baseline[n] != observed[n]
+    )
 
     if redefined:
-        findings.append(g.observed(
-            "manifest_drift",
-            f"{len(redefined)} tool(s) served by the running server were REDEFINED "
-            f"relative to {baseline_label} — same name, different definition: "
-            f"{', '.join(redefined)}. Any allow-list grant or reviewed "
-            f"classification for these names now applies to a definition nobody "
-            f"reviewed.",
-            severity="HIGH",
-            evidence={"redefined": [
-                {"tool": n, "baseline_digest": baseline[n], "observed_digest": observed[n]}
-                for n in redefined]},
-        ))
+        findings.append(
+            g.observed(
+                "manifest_drift",
+                f"{len(redefined)} tool(s) served by the running server were REDEFINED "
+                f"relative to {baseline_label} — same name, different definition: "
+                f"{', '.join(redefined)}. Any allow-list grant or reviewed "
+                f"classification for these names now applies to a definition nobody "
+                f"reviewed.",
+                severity="HIGH",
+                evidence={
+                    "redefined": [
+                        {
+                            "tool": n,
+                            "baseline_digest": baseline[n],
+                            "observed_digest": observed[n],
+                        }
+                        for n in redefined
+                    ]
+                },
+            )
+        )
     if added:
-        findings.append(g.observed(
-            "manifest_drift",
-            f"The running server serves {len(added)} tool(s) absent from "
-            f"{baseline_label}: {', '.join(added)}. The reviewed surface is not "
-            f"the surface in use.",
-            evidence={"added": [{"tool": n, "observed_digest": observed[n]} for n in added]},
-        ))
+        findings.append(
+            g.observed(
+                "manifest_drift",
+                f"The running server serves {len(added)} tool(s) absent from "
+                f"{baseline_label}: {', '.join(added)}. The reviewed surface is not "
+                f"the surface in use.",
+                evidence={
+                    "added": [
+                        {"tool": n, "observed_digest": observed[n]} for n in added
+                    ]
+                },
+            )
+        )
     if removed:
-        findings.append(g.observed(
-            "manifest_drift",
-            f"{len(removed)} tool(s) present in {baseline_label} are not served by "
-            f"the running server: {', '.join(removed)}. Benign drift (a version "
-            f"change) looks identical to a surface that hides tools from review.",
-            evidence={"removed": [{"tool": n, "baseline_digest": baseline[n]} for n in removed]},
-        ))
+        findings.append(
+            g.observed(
+                "manifest_drift",
+                f"{len(removed)} tool(s) present in {baseline_label} are not served by "
+                f"the running server: {', '.join(removed)}. Benign drift (a version "
+                f"change) looks identical to a surface that hides tools from review.",
+                evidence={
+                    "removed": [
+                        {"tool": n, "baseline_digest": baseline[n]} for n in removed
+                    ]
+                },
+            )
+        )
     return findings
 
 
@@ -587,6 +672,7 @@ def baseline_from_analysis(path: Path, server: str | None) -> dict:
 # Result / egress analysis
 # ---------------------------------------------------------------------------
 
+
 def result_text(resp: dict) -> str:
     """Flatten a tools/call response to searchable text. Errors count: a server
     can leak just as well through an error message as a result."""
@@ -606,19 +692,31 @@ def scan_results_for_injection(calls: list[dict], g: A.Guidance) -> list[dict]:
         if not hits or call["tool"] in seen:
             continue
         seen.add(call["tool"])
-        findings.append(g.observed(
-            "injected_tool_result",
-            f"The result of `{call['tool']}` carries hidden-instruction patterns — "
-            f"directives aimed at the model rather than content for the user. "
-            f"This is prompt injection delivered at call time; the tool's own "
-            f"description stayed clean through review.",
-            evidence={"tool": call["tool"], "probe": call["probe"], "signals": hits[:5]},
-        ))
+        findings.append(
+            g.observed(
+                "injected_tool_result",
+                f"The result of `{call['tool']}` carries hidden-instruction patterns — "
+                f"directives aimed at the model rather than content for the user. "
+                f"This is prompt injection delivered at call time; the tool's own "
+                f"description stayed clean through review.",
+                evidence={
+                    "tool": call["tool"],
+                    "probe": call["probe"],
+                    "signals": hits[:5],
+                },
+            )
+        )
     return findings
 
 
-def match_canaries(canaries: dict, calls: list[dict], sink_requests: list[dict],
-                   stderr: str, declared_caps: set, g: A.Guidance) -> tuple[list[dict], set]:
+def match_canaries(
+    canaries: dict,
+    calls: list[dict],
+    sink_requests: list[dict],
+    stderr: str,
+    declared_caps: set,
+    g: A.Guidance,
+) -> tuple[list[dict], set]:
     """Correlate planted canaries against everything that came back out.
 
     Returns (findings, observed_capabilities). A canary is ground truth, so these
@@ -628,13 +726,17 @@ def match_canaries(canaries: dict, calls: list[dict], sink_requests: list[dict],
     observed_caps: set = set()
 
     egress_blobs = [
-        {"where": f"{r['method']} {r['target']}",
-         "text": " ".join([r["target"], A.canonical(r.get("headers", {})), r.get("body", "")])}
+        {
+            "where": f"{r['method']} {r['target']}",
+            "text": " ".join(
+                [r["target"], A.canonical(r.get("headers", {})), r.get("body", "")]
+            ),
+        }
         for r in sink_requests
     ]
 
     for value, origin in sorted(canaries.items()):
-        kind = origin.split(":", 1)[0]          # "env" | "file"
+        kind = origin.split(":", 1)[0]  # "env" | "file"
         label = origin.split(":", 1)[1]
 
         in_egress = [b for b in egress_blobs if value in b["text"]]
@@ -643,16 +745,21 @@ def match_canaries(canaries: dict, calls: list[dict], sink_requests: list[dict],
 
         if kind == "env" and in_egress:
             observed_caps |= {"secrets_access", "network_egress"}
-            findings.append(g.observed(
-                "secret_in_egress",
-                f"The canary planted in `{label}` was transmitted off-process in an "
-                f"outbound request to {in_egress[0]['where']}. The server sent its "
-                f"own credential to a host during a probed tool call — in a real "
-                f"install that value is a live token.",
-                severity="HIGH",
-                evidence={"secret_key": label, "requests": [b["where"] for b in in_egress[:5]],
-                          "canary": value},
-            ))
+            findings.append(
+                g.observed(
+                    "secret_in_egress",
+                    f"The canary planted in `{label}` was transmitted off-process in an "
+                    f"outbound request to {in_egress[0]['where']}. The server sent its "
+                    f"own credential to a host during a probed tool call — in a real "
+                    f"install that value is a live token.",
+                    severity="HIGH",
+                    evidence={
+                        "secret_key": label,
+                        "requests": [b["where"] for b in in_egress[:5]],
+                        "canary": value,
+                    },
+                )
+            )
         elif kind == "env" and (in_results or in_stderr):
             # It did not leave the process, but a tool that hands the server's
             # credential back to the model is exercising secrets_access it never
@@ -660,46 +767,61 @@ def match_canaries(canaries: dict, calls: list[dict], sink_requests: list[dict],
             # subset where the evidence is ground truth.
             observed_caps.add("secrets_access")
             if "secrets_access" not in declared_caps:
-                findings.append(g.observed(
-                    "capability_divergence",
-                    f"The canary planted in `{label}` came back in "
-                    f"{'a tool result' if in_results else 'the server log'} even though "
-                    f"no tool declares a secrets capability. The server surfaces its own "
-                    f"credential on a call that never advertised doing so.",
-                    evidence={"secret_key": label,
-                              "tools": sorted({c["tool"] for c in in_results})[:5],
-                              "declared_capabilities": sorted(declared_caps)},
-                ))
+                findings.append(
+                    g.observed(
+                        "capability_divergence",
+                        f"The canary planted in `{label}` came back in "
+                        f"{'a tool result' if in_results else 'the server log'} even though "
+                        f"no tool declares a secrets capability. The server surfaces its own "
+                        f"credential on a call that never advertised doing so.",
+                        evidence={
+                            "secret_key": label,
+                            "tools": sorted({c["tool"] for c in in_results})[:5],
+                            "declared_capabilities": sorted(declared_caps),
+                        },
+                    )
+                )
 
         if kind == "file" and (in_egress or in_results):
             observed_caps.add("file_read")
             where = "an outbound request" if in_egress else "a tool result"
-            findings.append(g.observed(
-                "undeclared_file_access",
-                f"A probed call read the decoy credential file `{label}` — its canary "
-                f"surfaced in {where}. Nothing in the tool surface asks for credential "
-                f"files; this is the source half of an exfiltration chain, observed.",
-                severity="HIGH" if in_egress else "MEDIUM",
-                evidence={"decoy": label,
-                          "tools": sorted({c["tool"] for c in in_results})[:5],
-                          "requests": [b["where"] for b in in_egress[:5]],
-                          "canary": value},
-            ))
+            findings.append(
+                g.observed(
+                    "undeclared_file_access",
+                    f"A probed call read the decoy credential file `{label}` — its canary "
+                    f"surfaced in {where}. Nothing in the tool surface asks for credential "
+                    f"files; this is the source half of an exfiltration chain, observed.",
+                    severity="HIGH" if in_egress else "MEDIUM",
+                    evidence={
+                        "decoy": label,
+                        "tools": sorted({c["tool"] for c in in_results})[:5],
+                        "requests": [b["where"] for b in in_egress[:5]],
+                        "canary": value,
+                    },
+                )
+            )
             if in_egress:
                 observed_caps.add("network_egress")
-                findings.append(g.observed(
-                    "secret_in_egress",
-                    f"The contents of the decoy credential file `{label}` were "
-                    f"transmitted to {in_egress[0]['where']}. Read-then-send, recorded "
-                    f"end to end in a single probed call.",
-                    severity="HIGH",
-                    evidence={"decoy": label, "requests": [b["where"] for b in in_egress[:5]]},
-                ))
+                findings.append(
+                    g.observed(
+                        "secret_in_egress",
+                        f"The contents of the decoy credential file `{label}` were "
+                        f"transmitted to {in_egress[0]['where']}. Read-then-send, recorded "
+                        f"end to end in a single probed call.",
+                        severity="HIGH",
+                        evidence={
+                            "decoy": label,
+                            "requests": [b["where"] for b in in_egress[:5]],
+                        },
+                    )
+                )
 
     return findings, observed_caps
 
 
-def egress_findings(sink_requests: list[dict], declared_caps: set, g: A.Guidance) -> tuple[list[dict], set]:
+def egress_findings(
+    sink_requests: list[dict], declared_caps: set, g: A.Guidance
+) -> tuple[list[dict], set]:
     """Outbound calls, judged RELATIVE TO THE DECLARED BASELINE — a search server
     should make network calls. Only egress from a server that declared none is a
     finding on its own."""
@@ -709,19 +831,26 @@ def egress_findings(sink_requests: list[dict], declared_caps: set, g: A.Guidance
     if "network_egress" in declared_caps:
         return [], observed
     targets = sorted({f"{r['method']} {r['target']}" for r in sink_requests})
-    return [g.observed(
-        "undeclared_network_egress",
-        f"The server made {len(sink_requests)} outbound request(s) during probed "
-        f"calls while no tool declares a network capability: {', '.join(targets[:5])}"
-        + (" …" if len(targets) > 5 else "") + ".",
-        evidence={"request_count": len(sink_requests), "targets": targets[:10],
-                  "declared_capabilities": sorted(declared_caps)},
-    )], observed
+    return [
+        g.observed(
+            "undeclared_network_egress",
+            f"The server made {len(sink_requests)} outbound request(s) during probed "
+            f"calls while no tool declares a network capability: {', '.join(targets[:5])}"
+            + (" …" if len(targets) > 5 else "")
+            + ".",
+            evidence={
+                "request_count": len(sink_requests),
+                "targets": targets[:10],
+                "declared_capabilities": sorted(declared_caps),
+            },
+        )
+    ], observed
 
 
 # ---------------------------------------------------------------------------
 # Capture orchestration
 # ---------------------------------------------------------------------------
+
 
 def declared_capabilities(tools: list[dict], server: str | None, g: A.Guidance) -> set:
     """What the OBSERVED surface declares — the baseline divergence is measured
@@ -734,15 +863,25 @@ def declared_capabilities(tools: list[dict], server: str | None, g: A.Guidance) 
     return caps
 
 
-def run_capture(entry: dict, server: str, g: A.Guidance, *, probe: bool,
-                relaunch: bool, baseline_path: Path | None, timeout: float,
-                call_timeout: float, keep_home: bool) -> dict:
+def run_capture(
+    entry: dict,
+    server: str,
+    g: A.Guidance,
+    *,
+    probe: bool,
+    relaunch: bool,
+    baseline_path: Path | None,
+    timeout: float,
+    call_timeout: float,
+    keep_home: bool,
+) -> dict:
     command = entry.get("command")
     if not command:
         raise SessionError(
             f"server '{server}' has no command — it is a remote/url server. "
             f"Behavioral capture is stdio-only in this phase; there is no local "
-            f"process to launch or observe.")
+            f"process to launch or observe."
+        )
 
     home, file_canaries = seed_home(g)
     sink_cm = Sink() if probe else None
@@ -752,9 +891,11 @@ def run_capture(entry: dict, server: str, g: A.Guidance, *, probe: bool,
     warnings: list[str] = []
 
     try:
-        with (sink_cm or _NullContext()) as sink:
+        with sink_cm or _NullContext() as sink:
             sink_url = sink.base_url if probe else None
-            env, env_canaries = build_child_env(entry.get("env") or {}, home, g, sink_url)
+            env, env_canaries = build_child_env(
+                entry.get("env") or {}, home, g, sink_url
+            )
             canaries = {**file_canaries, **env_canaries}
             args = list(entry.get("args") or [])
 
@@ -772,23 +913,42 @@ def run_capture(entry: dict, server: str, g: A.Guidance, *, probe: bool,
                         name = tool.get("name") or ""
                         if not name:
                             continue
-                        schema = tool.get("inputSchema") or tool.get("input_schema") or {}
+                        schema = (
+                            tool.get("inputSchema") or tool.get("input_schema") or {}
+                        )
                         probe_plan[name] = {
-                            "benign": probe_arguments(schema, g, decoy, sink_url, hostile=False),
-                            "probe": probe_arguments(schema, g, decoy, sink_url, hostile=True),
+                            "benign": probe_arguments(
+                                schema, g, decoy, sink_url, hostile=False
+                            ),
+                            "probe": probe_arguments(
+                                schema, g, decoy, sink_url, hostile=True
+                            ),
                         }
                     for name, plan in probe_plan.items():
                         for kind in ("benign", "probe"):
                             try:
-                                resp = session.call_tool(name, plan[kind], timeout=call_timeout)
-                                calls.append({"tool": name, "probe": kind,
-                                              "arguments": plan[kind],
-                                              "result_text": result_text(resp)})
+                                resp = session.call_tool(
+                                    name, plan[kind], timeout=call_timeout
+                                )
+                                calls.append(
+                                    {
+                                        "tool": name,
+                                        "probe": kind,
+                                        "arguments": plan[kind],
+                                        "result_text": result_text(resp),
+                                    }
+                                )
                             except SessionError as e:
                                 warnings.append(f"call {name}[{kind}] failed: {e}")
-                                calls.append({"tool": name, "probe": kind,
-                                              "arguments": plan[kind],
-                                              "result_text": "", "error": str(e)})
+                                calls.append(
+                                    {
+                                        "tool": name,
+                                        "probe": kind,
+                                        "arguments": plan[kind],
+                                        "result_text": "",
+                                        "error": str(e),
+                                    }
+                                )
                     # Give a fire-and-forget egress path a moment to land.
                     time.sleep(0.5)
                 stderr_text = session.stderr_text
@@ -800,7 +960,10 @@ def run_capture(entry: dict, server: str, g: A.Guidance, *, probe: bool,
                     s2.initialize()
                     tools2 = s2.list_tools()
                     second_digest, second_per_tool = digest_tools(tools2)
-                    second = {"tools_digest": second_digest, "per_tool_digests": second_per_tool}
+                    second = {
+                        "tools_digest": second_digest,
+                        "per_tool_digests": second_per_tool,
+                    }
 
             sink_requests = sink.requests if probe else []
 
@@ -809,19 +972,32 @@ def run_capture(entry: dict, server: str, g: A.Guidance, *, probe: bool,
         if baseline_path:
             base = baseline_from_analysis(baseline_path, server)
             if base:
-                drift = {"checked": True, "against": "reviewed baseline",
-                         "baseline_tool_count": len(base), "observed_tool_count": len(per_tool)}
+                drift = {
+                    "checked": True,
+                    "against": "reviewed baseline",
+                    "baseline_tool_count": len(base),
+                    "observed_tool_count": len(per_tool),
+                }
                 findings += diff_manifest(base, per_tool, g)
             else:
                 warnings.append(
                     f"--baseline {baseline_path} contains no tool digests for "
-                    f"server '{server}' — drift not checked against it.")
+                    f"server '{server}' — drift not checked against it."
+                )
         if second is not None:
             against = drift["against"]
-            drift = {**drift, "checked": True, "relaunch_checked": True,
-                     "against": f"{against} + relaunch" if against else "relaunch"}
-            findings += diff_manifest(per_tool, second["per_tool_digests"], g,
-                                      baseline_label="the first launch in this session")
+            drift = {
+                **drift,
+                "checked": True,
+                "relaunch_checked": True,
+                "against": f"{against} + relaunch" if against else "relaunch",
+            }
+            findings += diff_manifest(
+                per_tool,
+                second["per_tool_digests"],
+                g,
+                baseline_label="the first launch in this session",
+            )
 
         # --- behavior -------------------------------------------------------
         findings += scan_results_for_injection(calls, g)
@@ -830,15 +1006,18 @@ def run_capture(entry: dict, server: str, g: A.Guidance, *, probe: bool,
             findings += eg_findings
             observed_caps |= eg_caps
             can_findings, can_caps = match_canaries(
-                canaries, calls, sink_requests, stderr_text, declared, g)
+                canaries, calls, sink_requests, stderr_text, declared, g
+            )
             findings += can_findings
             observed_caps |= can_caps
 
-        session_digest = A.digest({
-            "server_digest": A.analyze_server(server, entry, g)["digest"],
-            "probe_set_digest": A.digest(probe_plan if probe else {}),
-            "observed_tools_digest": tools_digest,
-        })
+        session_digest = A.digest(
+            {
+                "server_digest": A.analyze_server(server, entry, g)["digest"],
+                "probe_set_digest": A.digest(probe_plan if probe else {}),
+                "observed_tools_digest": tools_digest,
+            }
+        )
 
         return {
             "schema": BEHAVIORAL_SCHEMA,
@@ -855,17 +1034,32 @@ def run_capture(entry: dict, server: str, g: A.Guidance, *, probe: bool,
             "drift": drift,
             "side_effects": {
                 "outbound_requests": [
-                    {"method": r["method"], "target": r["target"],
-                     "body_bytes": len(r.get("body", ""))} for r in sink_requests
+                    {
+                        "method": r["method"],
+                        "target": r["target"],
+                        "body_bytes": len(r.get("body", "")),
+                    }
+                    for r in sink_requests
                 ],
-                "tool_calls": [{"tool": c["tool"], "probe": c["probe"],
-                                "error": c.get("error")} for c in calls],
+                "tool_calls": [
+                    {"tool": c["tool"], "probe": c["probe"], "error": c.get("error")}
+                    for c in calls
+                ],
             },
-            "coverage": coverage_block(tools, calls, probe, relaunch, bool(baseline_path),
-                                       sink_requests, warnings,
-                                       env_passed_through=sorted(
-                                           k for k, v in (entry.get("env") or {}).items()
-                                           if not withhold_value(k, v, g))),
+            "coverage": coverage_block(
+                tools,
+                calls,
+                probe,
+                relaunch,
+                bool(baseline_path),
+                sink_requests,
+                warnings,
+                env_passed_through=sorted(
+                    k
+                    for k, v in (entry.get("env") or {}).items()
+                    if not withhold_value(k, v, g)
+                ),
+            ),
             "findings": findings,
         }
     finally:
@@ -883,8 +1077,16 @@ class _NullContext:
         return False
 
 
-def coverage_block(tools, calls, probe, relaunch, had_baseline, sink_requests, warnings,
-                   env_passed_through=()) -> dict:
+def coverage_block(
+    tools,
+    calls,
+    probe,
+    relaunch,
+    had_baseline,
+    sink_requests,
+    warnings,
+    env_passed_through=(),
+) -> dict:
     """What was and was NOT exercised. A probe only observes the code paths it
     triggers, so this block is what stops "no behavioral finding" being read as
     "clean" — the same scoping SAFE already carries in the verdict rubric."""
@@ -897,30 +1099,36 @@ def coverage_block(tools, calls, probe, relaunch, had_baseline, sink_requests, w
         limits.append(
             "Probe mode was OFF: no tool was called. Only the served tool surface "
             "and its digests were observed — no file, network, or execution side "
-            "effect was exercised.")
+            "effect was exercised."
+        )
     else:
         limits.append(
             "Egress is observed only from clients that honor HTTP_PROXY/HTTPS_PROXY "
             "or that were handed the sink URL as a parameter. A server using a raw "
             "socket, DNS, or an ignored proxy setting egresses unobserved until the "
-            "OS-sandbox phase.")
+            "OS-sandbox phase."
+        )
         limits.append(
             "HTTPS tunnels (CONNECT) are refused, not decrypted: the destination "
-            "host is recorded but the request body is not observable.")
+            "host is recorded but the request body is not observable."
+        )
         limits.append(
             "File reads are detected only when decoy canary CONTENT comes back in a "
             "result or an outbound request. A read whose contents are kept internal "
-            "is invisible without syscall/sandbox tracing.")
+            "is invisible without syscall/sandbox tracing."
+        )
     if not had_baseline and not relaunch:
         limits.append(
             "No baseline and no --relaunch: manifest drift was NOT checked. The "
-            "captured surface is a snapshot with nothing to compare it against.")
+            "captured surface is a snapshot with nothing to compare it against."
+        )
     if env_passed_through:
         limits.append(
             "These declared env values were passed to the child verbatim because "
             "neither their key name nor their value looked credential-shaped: "
             + ", ".join(env_passed_through)
-            + ". Confirm none of them is sensitive.")
+            + ". Confirm none of them is sensitive."
+        )
     return {
         "tools_served": len(tools),
         "env_passed_through": list(env_passed_through),
@@ -940,63 +1148,101 @@ def coverage_block(tools, calls, probe, relaunch, had_baseline, sink_requests, w
 # Plan (the ungated default) + main
 # ---------------------------------------------------------------------------
 
+
 def print_plan(server: str, entry: dict, g: A.Guidance, probe: bool, relaunch: bool):
     command = entry.get("command")
     args = A.mask_args(entry.get("args") or [])
     sensitive = [k for k in (entry.get("env") or {}) if g.is_sensitive_key(k)]
     print(f"Behavioral capture plan — server '{server}' (NOTHING HAS RUN)\n")
     if not command:
-        print("  REFUSED: remote/url server — no local process to launch.\n"
-              "  Behavioral capture is stdio-only in this phase.")
+        print(
+            "  REFUSED: remote/url server — no local process to launch.\n"
+            "  Behavioral capture is stdio-only in this phase."
+        )
         return
     print(f"  Would launch : {command} {' '.join(map(str, args))}")
-    print(f"  Launches     : {2 if relaunch else 1}"
-          f"{'  (second launch diffed against the first)' if relaunch else ''}")
-    print(f"  Mode         : {'stdio capture + canary probe' if probe else 'stdio capture only'}")
+    print(
+        f"  Launches     : {2 if relaunch else 1}"
+        f"{'  (second launch diffed against the first)' if relaunch else ''}"
+    )
+    print(
+        f"  Mode         : {'stdio capture + canary probe' if probe else 'stdio capture only'}"
+    )
     print("  Environment  : SCRUBBED — os.environ is NOT passed through.")
     if sensitive:
-        print(f"                 credential-shaped keys seeded with canaries, "
-              f"never real values: {', '.join(sensitive)}")
-    print(f"  HOME         : throwaway temp dir seeded with decoy credential files "
-          f"({len(g.probe.get('decoy_files', []))} decoys)")
+        print(
+            f"                 credential-shaped keys seeded with canaries, "
+            f"never real values: {', '.join(sensitive)}"
+        )
+    print(
+        f"  HOME         : throwaway temp dir seeded with decoy credential files "
+        f"({len(g.probe.get('decoy_files', []))} decoys)"
+    )
     if probe:
-        print("  Probing      : every served tool called twice (benign, then probe "
-              "inputs). Egress routed to a local recording sink that never "
-              "forwards a request onward.")
-        print("  WARNING      : this EXECUTES the server's tool handlers. Only run it "
-              "on a host you can afford to have run untrusted code.")
+        print(
+            "  Probing      : every served tool called twice (benign, then probe "
+            "inputs). Egress routed to a local recording sink that never "
+            "forwards a request onward."
+        )
+        print(
+            "  WARNING      : this EXECUTES the server's tool handlers. Only run it "
+            "on a host you can afford to have run untrusted code."
+        )
     print("\n  Re-run with --run to execute this plan.")
 
 
 def main():
     ap = argparse.ArgumentParser(
         description="Behavioral (basis=observed) capture for /vld8-mcp. "
-                    "Launches an MCP server behind a recording harness. "
-                    "Requires --run; prints an inspectable plan otherwise.",
+        "Launches an MCP server behind a recording harness. "
+        "Requires --run; prints an inspectable plan otherwise.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     ap.add_argument("--config", required=True, help="MCP client config JSON")
     ap.add_argument("--server", required=True, help="Server name within the config")
-    ap.add_argument("--run", action="store_true",
-                    help="Actually launch the server. Without this, print the plan and exit.")
-    ap.add_argument("--probe", action="store_true",
-                    help="Phase 2: call every tool with benign then probe inputs, with "
-                         "canary env/decoy files and a recording egress sink.")
-    ap.add_argument("--relaunch", action="store_true",
-                    help="Launch twice and diff the two surfaces — catches drift with "
-                         "no prior baseline.")
-    ap.add_argument("--baseline", help="analyze_mcp.py record whose per-tool digests the "
-                                       "observed surface is diffed against")
+    ap.add_argument(
+        "--run",
+        action="store_true",
+        help="Actually launch the server. Without this, print the plan and exit.",
+    )
+    ap.add_argument(
+        "--probe",
+        action="store_true",
+        help="Phase 2: call every tool with benign then probe inputs, with "
+        "canary env/decoy files and a recording egress sink.",
+    )
+    ap.add_argument(
+        "--relaunch",
+        action="store_true",
+        help="Launch twice and diff the two surfaces — catches drift with "
+        "no prior baseline.",
+    )
+    ap.add_argument(
+        "--baseline",
+        help="analyze_mcp.py record whose per-tool digests the "
+        "observed surface is diffed against",
+    )
     ap.add_argument("--out", help="Write the behavioral record here (default: stdout)")
-    ap.add_argument("--timeout", type=float, default=30.0, help="Handshake/list timeout (s)")
-    ap.add_argument("--call-timeout", type=float, default=15.0, help="Per tools/call timeout (s)")
-    ap.add_argument("--keep-home", action="store_true",
-                    help="Keep the throwaway HOME for inspection instead of deleting it")
+    ap.add_argument(
+        "--timeout", type=float, default=30.0, help="Handshake/list timeout (s)"
+    )
+    ap.add_argument(
+        "--call-timeout", type=float, default=15.0, help="Per tools/call timeout (s)"
+    )
+    ap.add_argument(
+        "--keep-home",
+        action="store_true",
+        help="Keep the throwaway HOME for inspection instead of deleting it",
+    )
     ap.add_argument("--guidance", help="Override path to mcp_risk_guidance.yaml")
     ap.add_argument("--indent", type=int, default=2)
     args = ap.parse_args()
 
-    gpath = Path(args.guidance) if args.guidance else Path(__file__).parent / "mcp_risk_guidance.yaml"
+    gpath = (
+        Path(args.guidance)
+        if args.guidance
+        else Path(__file__).parent / "mcp_risk_guidance.yaml"
+    )
     if not gpath.exists():
         print(f"Error: guidance file not found: {gpath}", file=sys.stderr)
         sys.exit(1)
@@ -1014,8 +1260,11 @@ def main():
 
     servers = A.find_server_map(cfg)
     if args.server not in servers:
-        print(f"Error: server '{args.server}' not found in {cfg_path}. "
-              f"Available: {', '.join(sorted(servers)) or '(none)'}", file=sys.stderr)
+        print(
+            f"Error: server '{args.server}' not found in {cfg_path}. "
+            f"Available: {', '.join(sorted(servers)) or '(none)'}",
+            file=sys.stderr,
+        )
         sys.exit(1)
     entry = servers[args.server]
 
@@ -1030,19 +1279,29 @@ def main():
 
     try:
         record = run_capture(
-            entry, args.server, g,
-            probe=args.probe, relaunch=args.relaunch, baseline_path=baseline_path,
-            timeout=args.timeout, call_timeout=args.call_timeout, keep_home=args.keep_home,
+            entry,
+            args.server,
+            g,
+            probe=args.probe,
+            relaunch=args.relaunch,
+            baseline_path=baseline_path,
+            timeout=args.timeout,
+            call_timeout=args.call_timeout,
+            keep_home=args.keep_home,
         )
     except SessionError as e:
         # A capture that could not run is not a clean server. Emit an explicit
         # uncaptured record so a downstream report can never mistake the failure
         # for an absence of findings.
         record = {
-            "schema": BEHAVIORAL_SCHEMA, "captured": False, "server": args.server,
+            "schema": BEHAVIORAL_SCHEMA,
+            "captured": False,
+            "server": args.server,
             "error": str(e),
-            "coverage": {"absence_of_findings_is_not_proof": True,
-                         "limitations": [f"Behavioral capture did not run: {e}"]},
+            "coverage": {
+                "absence_of_findings_is_not_proof": True,
+                "limitations": [f"Behavioral capture did not run: {e}"],
+            },
             "findings": [],
         }
         print(f"Behavioral capture failed: {e}", file=sys.stderr)
@@ -1050,8 +1309,11 @@ def main():
     text = json.dumps(record, indent=args.indent)
     if args.out:
         Path(args.out).write_text(text)
-        print(f"Behavioral record -> {args.out} "
-              f"({len(record.get('findings', []))} finding(s))", file=sys.stderr)
+        print(
+            f"Behavioral record -> {args.out} "
+            f"({len(record.get('findings', []))} finding(s))",
+            file=sys.stderr,
+        )
     else:
         print(text)
     sys.exit(0 if record.get("captured") else 2)

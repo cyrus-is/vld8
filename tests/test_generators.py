@@ -52,17 +52,38 @@ def make_repo(base: Path, name: str, files: dict[str, str], git: bool = True) ->
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
     subprocess.run(
-        ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t",
-         "commit", "-qm", "fixture"],
-        cwd=repo, check=True,
+        [
+            "git",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=t",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        cwd=repo,
+        check=True,
     )
     return repo
 
 
 SERVICE_MAP = {
     "components": [
-        {"id": "api", "name": "api", "type": "service", "path": "packages/api", "language": "typescript"},
-        {"id": "worker", "name": "worker", "type": "service", "path": "cmd/worker", "language": "go"},
+        {
+            "id": "api",
+            "name": "api",
+            "type": "service",
+            "path": "packages/api",
+            "language": "typescript",
+        },
+        {
+            "id": "worker",
+            "name": "worker",
+            "type": "service",
+            "path": "cmd/worker",
+            "language": "go",
+        },
     ],
     "connections": [
         {"source": "api", "target": "worker", "type": "queue"},
@@ -73,52 +94,84 @@ SERVICE_MAP = {
 
 def fixtures(base: Path) -> dict[str, tuple[Path, Path | None]]:
     """name → (repo, service map or None). Each targets a condition that once broke output."""
-    ts_only = make_repo(base, "ts-only", {
-        "packages/api/package.json": "{}\n",
-        "packages/api/src/index.ts": "export const f = (x: number): number => x;\n",
-        "packages/api/src/types.mts": "export type T = 1;\n",
-    })
-    go_only = make_repo(base, "go-only", {  # a memory-safe language: the FP-section note
-        "go.mod": "module example\n\ngo 1.22\n",
-        "main.go": "package main\n\nfunc main() {}\n",
-    })
-    polyglot = make_repo(base, "polyglot", {  # 2+ platforms, and a map with connections
-        "packages/api/package.json": "{}\n",
-        "packages/api/src/index.ts": "export const x = 1;\n",
-        "cmd/worker/main.go": "package main\n\nfunc main() {}\n",
-        "go.mod": "module example\n\ngo 1.22\n",
-        "Dockerfile": "FROM scratch\n",
-        "servicemap.json": json.dumps(SERVICE_MAP),
-    })
+    ts_only = make_repo(
+        base,
+        "ts-only",
+        {
+            "packages/api/package.json": "{}\n",
+            "packages/api/src/index.ts": "export const f = (x: number): number => x;\n",
+            "packages/api/src/types.mts": "export type T = 1;\n",
+        },
+    )
+    go_only = make_repo(
+        base,
+        "go-only",
+        {  # a memory-safe language: the FP-section note
+            "go.mod": "module example\n\ngo 1.22\n",
+            "main.go": "package main\n\nfunc main() {}\n",
+        },
+    )
+    polyglot = make_repo(
+        base,
+        "polyglot",
+        {  # 2+ platforms, and a map with connections
+            "packages/api/package.json": "{}\n",
+            "packages/api/src/index.ts": "export const x = 1;\n",
+            "cmd/worker/main.go": "package main\n\nfunc main() {}\n",
+            "go.mod": "module example\n\ngo 1.22\n",
+            "Dockerfile": "FROM scratch\n",
+            "servicemap.json": json.dumps(SERVICE_MAP),
+        },
+    )
     empty = make_repo(base, "empty", {"README.md": "nothing to detect\n"})
-    apple = make_repo(base, "apple", {  # content-gated blocks, single-level and Xcode layouts
-        "Package.swift": "// swift-tools-version:5.9\n",
-        "Sources/Store.swift": "import CloudKit\n",
-        "MyApp/SyncStore.swift": "import CloudKit\n",
-        "macOS/AppDelegate.swift": "import AppKit\n",
-        "iOS/App.entitlements": "<plist></plist>\n",
-    })
-    auth_docs = make_repo(base, "auth-docs", {  # auth named only in config and docs
-        "app.py": "print('hello')\n",
-        "docs/config.yml": "auth: uses oauth flow with jsonwebtoken and jose\n",
-        "package-lock.json": '{"packages": {"node_modules/jsonwebtoken": {}}}\n',
-    })
-    esm_jwt = make_repo(base, "esm-jwt", {  # auth in .mjs source, which content scans skipped
-        "src/auth.mjs": "export const check = (t) => jwt.verify(t, key);\n",
-    })
-    ignored = make_repo(base, "ignored", {  # gitignored build output must not detect anything
-        ".gitignore": "build/\n.open-next/\n",
-        "src/index.ts": "export const x = 1;\n",
-        "build/generated.py": "print('build output')\n",
-        ".open-next/server.go": "package main\n",
-    })
+    apple = make_repo(
+        base,
+        "apple",
+        {  # content-gated blocks, single-level and Xcode layouts
+            "Package.swift": "// swift-tools-version:5.9\n",
+            "Sources/Store.swift": "import CloudKit\n",
+            "MyApp/SyncStore.swift": "import CloudKit\n",
+            "macOS/AppDelegate.swift": "import AppKit\n",
+            "iOS/App.entitlements": "<plist></plist>\n",
+        },
+    )
+    auth_docs = make_repo(
+        base,
+        "auth-docs",
+        {  # auth named only in config and docs
+            "app.py": "print('hello')\n",
+            "docs/config.yml": "auth: uses oauth flow with jsonwebtoken and jose\n",
+            "package-lock.json": '{"packages": {"node_modules/jsonwebtoken": {}}}\n',
+        },
+    )
+    esm_jwt = make_repo(
+        base,
+        "esm-jwt",
+        {  # auth in .mjs source, which content scans skipped
+            "src/auth.mjs": "export const check = (t) => jwt.verify(t, key);\n",
+        },
+    )
+    ignored = make_repo(
+        base,
+        "ignored",
+        {  # gitignored build output must not detect anything
+            ".gitignore": "build/\n.open-next/\n",
+            "src/index.ts": "export const x = 1;\n",
+            "build/generated.py": "print('build output')\n",
+            ".open-next/server.go": "package main\n",
+        },
+    )
     not_git = make_repo(base, "not-git", {"main.go": "package main\n"}, git=False)
-    infra = make_repo(base, "infra", {  # current Compose and workflow names; a logo named mongo
-        "compose.yaml": "services: {}\n",
-        ".github/workflows/ci.yaml": "on: push\n",
-        "assets/logos/mongodb.png": "not an image\n",
-        "web/App.tsx": "export const App = () => null;\n",
-    })
+    infra = make_repo(
+        base,
+        "infra",
+        {  # current Compose and workflow names; a logo named mongo
+            "compose.yaml": "services: {}\n",
+            ".github/workflows/ci.yaml": "on: push\n",
+            "assets/logos/mongodb.png": "not an image\n",
+            "web/App.tsx": "export const App = () => null;\n",
+        },
+    )
     return {
         "ignored": (ignored, None),
         "not-git": (not_git, None),
@@ -133,8 +186,13 @@ def fixtures(base: Path) -> dict[str, tuple[Path, Path | None]]:
     }
 
 
-def generate(generator: Path, repo: Path, service_map: Path | None,
-             guidance: Path | None = None, previews: tuple[str, ...] = ()) -> str:
+def generate(
+    generator: Path,
+    repo: Path,
+    service_map: Path | None,
+    guidance: Path | None = None,
+    previews: tuple[str, ...] = (),
+) -> str:
     cmd = [sys.executable, str(generator), str(repo), "--output", "out.md", "--force"]
     if guidance:
         cmd += ["--guidance", str(guidance)]
@@ -143,7 +201,9 @@ def generate(generator: Path, repo: Path, service_map: Path | None,
     cmd += ["--service-map", str(service_map)] if service_map else ["--no-service-map"]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise RuntimeError(f"{generator.parent.name} failed on {repo.name}:\n{proc.stderr}")
+        raise RuntimeError(
+            f"{generator.parent.name} failed on {repo.name}:\n{proc.stderr}"
+        )
     return (repo / "out.md").read_text()
 
 
@@ -167,23 +227,33 @@ def check_rendering(label: str, text: str) -> None:
     bad_headings = [
         n for n, line in lines_outside_fences(text) if re.match(r"^ +#{1,6} ", line)
     ]
-    check(f"{label}: every heading starts at column 0 {bad_headings[:3]}", not bad_headings)
+    check(
+        f"{label}: every heading starts at column 0 {bad_headings[:3]}",
+        not bad_headings,
+    )
     deep = [
         n
         for n, line in lines_outside_fences(text)
         if line.strip() and len(line) - len(line.lstrip(" ")) > 4
     ]
-    check(f"{label}: nothing outside a fence is indented more than 4 spaces {deep[:3]}", not deep)
+    check(
+        f"{label}: nothing outside a fence is indented more than 4 spaces {deep[:3]}",
+        not deep,
+    )
     check(f"{label}: code fences are balanced", text.count("```") % 2 == 0)
     sublabels = [
         n for n, line in lines_outside_fences(text) if re.match(r"^\d+[a-z]\. ", line)
     ]
-    check(f"{label}: no '2b.'-style list markers, which Markdown doesn't number {sublabels[:3]}",
-          not sublabels)
+    check(
+        f"{label}: no '2b.'-style list markers, which Markdown doesn't number {sublabels[:3]}",
+        not sublabels,
+    )
 
 
 def load_generator(path: Path):
-    spec = importlib.util.spec_from_file_location(f"gen_{path.parent.name.replace('-', '_')}", path)
+    spec = importlib.util.spec_from_file_location(
+        f"gen_{path.parent.name.replace('-', '_')}", path
+    )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -191,13 +261,23 @@ def load_generator(path: Path):
 
 def detection_line(text: str, platform: str) -> str:
     """The Process step-3 line naming where a platform was found ('' if absent)."""
-    return next((line for line in text.splitlines() if line.endswith(f"→ **{platform}**")), "")
+    return next(
+        (line for line in text.splitlines() if line.endswith(f"→ **{platform}**")), ""
+    )
 
 
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(
-        ["git", "-c", "user.email=t@example.invalid", "-c", "user.name=t",
-         "-c", "commit.gpgsign=false", *args],
+        [
+            "git",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            *args,
+        ],
         cwd=repo,
         check=True,
         stdout=subprocess.DEVNULL,
@@ -218,115 +298,167 @@ def check_git_index_regressions() -> None:
         base = Path(tmp)
 
         # #95: untracked build/venv directories without .gitignore never drive detection.
-        untracked = make_repo(base, "untracked-skip", {
-            "main.go": "package main\n\nfunc main() {}\n",
-        })
-        _write_files(untracked, {
-            "venv/lib/python3.14/site-packages/pkg/app.js": "console.log(1)\n",
-            "venv/Dockerfile": "FROM scratch\n",
-            "venv/lib/jwt_auth.py": "import jwt\n# oauth\n",
-            ".venv/helper.py": "print('venv')\n",
-            "build/generated.py": "print('build')\n",
-            "dist/bundle.ts": "export const x = 1;\n",
-            "target/debug/app.rs": "fn main() {}\n",
-            ".terraform/main.tf": "terraform {}\n",
-            "bower_components/lib.js": "export const y = 1;\n",
-        })
+        untracked = make_repo(
+            base,
+            "untracked-skip",
+            {
+                "main.go": "package main\n\nfunc main() {}\n",
+            },
+        )
+        _write_files(
+            untracked,
+            {
+                "venv/lib/python3.14/site-packages/pkg/app.js": "console.log(1)\n",
+                "venv/Dockerfile": "FROM scratch\n",
+                "venv/lib/jwt_auth.py": "import jwt\n# oauth\n",
+                ".venv/helper.py": "print('venv')\n",
+                "build/generated.py": "print('build')\n",
+                "dist/bundle.ts": "export const x = 1;\n",
+                "target/debug/app.rs": "fn main() {}\n",
+                ".terraform/main.tf": "terraform {}\n",
+                "bower_components/lib.js": "export const y = 1;\n",
+            },
+        )
         for g, path in GENERATORS.items():
             text = generate(path, untracked, None)
-            check(f"{g}/untracked-skip: detects Go and ignores untracked venv/build/dist/target/.terraform",
-                  bool(detection_line(text, "Go"))
-                  and not detection_line(text, "Python")
-                  and not detection_line(text, "Docker")
-                  and not detection_line(text, "Node.js / JavaScript / TypeScript")
-                  and not detection_line(text, "Rust")
-                  and not detection_line(text, "Terraform")
-                  and not detection_line(text, "JWT Authentication")
-                  and "venv" not in text)
+            check(
+                f"{g}/untracked-skip: detects Go and ignores untracked venv/build/dist/target/.terraform",
+                bool(detection_line(text, "Go"))
+                and not detection_line(text, "Python")
+                and not detection_line(text, "Docker")
+                and not detection_line(text, "Node.js / JavaScript / TypeScript")
+                and not detection_line(text, "Rust")
+                and not detection_line(text, "Terraform")
+                and not detection_line(text, "JWT Authentication")
+                and "venv" not in text,
+            )
 
-        tracked_mix = make_repo(base, "tracked-vs-untracked", {
-            "main.go": "package main\n",
-            "build/kept.py": "print('committed build helper')\n",
-        })
-        _write_files(tracked_mix, {
-            "src/new.py": "print('real new source')\n",
-            "build/noise.go": "package main\n",
-            "venv/noise.py": "print('ignored venv')\n",
-        })
+        tracked_mix = make_repo(
+            base,
+            "tracked-vs-untracked",
+            {
+                "main.go": "package main\n",
+                "build/kept.py": "print('committed build helper')\n",
+            },
+        )
+        _write_files(
+            tracked_mix,
+            {
+                "src/new.py": "print('real new source')\n",
+                "build/noise.go": "package main\n",
+                "venv/noise.py": "print('ignored venv')\n",
+            },
+        )
 
         # #96: enclosing repo whose .gitignore hides a non-repo target falls back to walk.
         dotfiles = base / "home-dotfiles"
-        _write_files(dotfiles, {
-            ".gitignore": "*\n!*/\n!README.md\n",
-            "README.md": "dotfiles\n",
-        })
+        _write_files(
+            dotfiles,
+            {
+                ".gitignore": "*\n!*/\n!README.md\n",
+                "README.md": "dotfiles\n",
+            },
+        )
         _git(dotfiles, "init", "-q", "-b", "main")
         _git(dotfiles, "add", "-f", ".gitignore", "README.md")
         _git(dotfiles, "commit", "-qm", "dotfiles")
         nested_go = dotfiles / "projects" / "go-app"
-        _write_files(nested_go, {
-            "main.go": "package main\n\nfunc main() {}\n",
-            "README.md": "app\n",
-            "venv/ignored.py": "print('noise')\n",
-        })
+        _write_files(
+            nested_go,
+            {
+                "main.go": "package main\n\nfunc main() {}\n",
+                "README.md": "app\n",
+                "venv/ignored.py": "print('noise')\n",
+            },
+        )
         for g, path in GENERATORS.items():
             mod = load_generator(path)
             nested_rels = set(mod.RepoAnalyzer(str(nested_go)).relative_paths())
-            check(f"{g}: RepoAnalyzer walks untracked nested target under !README.md ignore",
-                  nested_rels == {"main.go", "README.md"})
+            check(
+                f"{g}: RepoAnalyzer walks untracked nested target under !README.md ignore",
+                nested_rels == {"main.go", "README.md"},
+            )
         for g, path in GENERATORS.items():
             text = generate(path, nested_go, None)
-            check(f"{g}/enclosing-ignore: falls back to walk when outer repo ignores target",
-                  bool(detection_line(text, "Go")) and not detection_line(text, "Python"))
+            check(
+                f"{g}/enclosing-ignore: falls back to walk when outer repo ignores target",
+                bool(detection_line(text, "Go")) and not detection_line(text, "Python"),
+            )
 
         ext_ignored = base / "ext-ignored"
-        _write_files(ext_ignored, {
-            ".gitignore": "*.go\n",
-            "README.md": "outer\n",
-        })
+        _write_files(
+            ext_ignored,
+            {
+                ".gitignore": "*.go\n",
+                "README.md": "outer\n",
+            },
+        )
         _git(ext_ignored, "init", "-q", "-b", "main")
         _git(ext_ignored, "add", "-A")
         _git(ext_ignored, "commit", "-qm", "outer")
-        _write_files(ext_ignored / "projects" / "only-go", {
-            "main.go": "package main\n",
-            "README.md": "keep\n",
-        })
+        _write_files(
+            ext_ignored / "projects" / "only-go",
+            {
+                "main.go": "package main\n",
+                "README.md": "keep\n",
+            },
+        )
 
         tracked_sub = base / "outer-tracked"
-        _write_files(tracked_sub, {
-            ".gitignore": "build/\n",
-            "services/api/main.go": "package main\n",
-        })
+        _write_files(
+            tracked_sub,
+            {
+                ".gitignore": "build/\n",
+                "services/api/main.go": "package main\n",
+            },
+        )
         _git(tracked_sub, "init", "-q", "-b", "main")
         _git(tracked_sub, "add", "-A")
         _git(tracked_sub, "commit", "-qm", "outer")
-        _write_files(tracked_sub / "services" / "api" / "build", {
-            "gen.py": "print('ignored')\n",
-        })
+        _write_files(
+            tracked_sub / "services" / "api" / "build",
+            {
+                "gen.py": "print('ignored')\n",
+            },
+        )
 
         root_all_ignored = base / "FreshRepo"
-        _write_files(root_all_ignored, {
-            ".gitignore": "*\n",
-            "main.go": "package main\n",
-        })
+        _write_files(
+            root_all_ignored,
+            {
+                ".gitignore": "*\n",
+                "main.go": "package main\n",
+            },
+        )
         _git(root_all_ignored, "init", "-q", "-b", "main")
 
-        vendor_file = make_repo(base, "vendor-file", {
-            "vendor": "root file named vendor\n",
-            "pkg/vendor/kept.py": "x = 2\n",
-        })
-        vendor_dir = make_repo(base, "vendor-dir", {
-            "vendor/dep.py": "x = 1\n",
-            "pkg/vendor/kept.py": "x = 2\n",
-        })
+        vendor_file = make_repo(
+            base,
+            "vendor-file",
+            {
+                "vendor": "root file named vendor\n",
+                "pkg/vendor/kept.py": "x = 2\n",
+            },
+        )
+        vendor_dir = make_repo(
+            base,
+            "vendor-dir",
+            {
+                "vendor/dep.py": "x = 1\n",
+                "pkg/vendor/kept.py": "x = 2\n",
+            },
+        )
 
         # #97: submodule contents are scanned while respecting TRACKED_SKIP_DIRS.
         rust_sub = base / "rust-sub"
-        _write_files(rust_sub, {
-            "Cargo.toml": '[package]\nname = "sub"\nversion = "0.1.0"\n',
-            "src/main.rs": "fn main() {}\n",
-            "node_modules/ignored.js": "console.log(1)\n",
-        })
+        _write_files(
+            rust_sub,
+            {
+                "Cargo.toml": '[package]\nname = "sub"\nversion = "0.1.0"\n',
+                "src/main.rs": "fn main() {}\n",
+                "node_modules/ignored.js": "console.log(1)\n",
+            },
+        )
         _git(rust_sub, "init", "-q", "-b", "main")
         _git(rust_sub, "add", "-A")
         _git(rust_sub, "commit", "-qm", "rust sub")
@@ -336,15 +468,25 @@ def check_git_index_regressions() -> None:
         _git(parent_sub, "init", "-q", "-b", "main")
         _git(parent_sub, "add", "-A")
         _git(parent_sub, "commit", "-qm", "parent")
-        _git(parent_sub, "-c", "protocol.file.allow=always",
-             "submodule", "-q", "add", str(rust_sub), "crates/rustmod")
+        _git(
+            parent_sub,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "-q",
+            "add",
+            str(rust_sub),
+            "crates/rustmod",
+        )
         _git(parent_sub, "commit", "-qm", "add submodule")
 
         for g, path in GENERATORS.items():
             text = generate(path, parent_sub, None)
-            check(f"{g}/submodule: detects Rust in submodule and excludes submodule node_modules",
-                  "`crates/rustmod` → **Rust**" in text
-                  and not detection_line(text, "Node.js / JavaScript / TypeScript"))
+            check(
+                f"{g}/submodule: detects Rust in submodule and excludes submodule node_modules",
+                "`crates/rustmod` → **Rust**" in text
+                and not detection_line(text, "Node.js / JavaScript / TypeScript"),
+            )
 
         uninit_clone = base / "uninit-clone"
         _git(base, "clone", "-q", str(parent_sub), str(uninit_clone))
@@ -352,35 +494,61 @@ def check_git_index_regressions() -> None:
         for g, path in GENERATORS.items():
             mod = load_generator(path)
             mix_rels = set(mod.RepoAnalyzer(str(tracked_mix)).relative_paths())
-            check(f"{g}: RepoAnalyzer keeps tracked build/ and untracked src/, skips untracked build/ and venv/",
-                  "src/new.py" in mix_rels
-                  and "build/kept.py" in mix_rels
-                  and "build/noise.go" not in mix_rels
-                  and "venv/noise.py" not in mix_rels)
-            ext_rels = set(mod.RepoAnalyzer(str(ext_ignored / "projects" / "only-go")).relative_paths())
-            check(f"{g}: RepoAnalyzer walks untracked nested target when pattern ignores sources",
-                  ext_rels == {"main.go", "README.md"})
-            sub_rels = set(mod.RepoAnalyzer(str(tracked_sub / "services" / "api")).relative_paths())
-            check(f"{g}: RepoAnalyzer keeps git index for tracked sub-project and honors .gitignore",
-                  sub_rels == {"main.go"})
+            check(
+                f"{g}: RepoAnalyzer keeps tracked build/ and untracked src/, skips untracked build/ and venv/",
+                "src/new.py" in mix_rels
+                and "build/kept.py" in mix_rels
+                and "build/noise.go" not in mix_rels
+                and "venv/noise.py" not in mix_rels,
+            )
+            ext_rels = set(
+                mod.RepoAnalyzer(
+                    str(ext_ignored / "projects" / "only-go")
+                ).relative_paths()
+            )
+            check(
+                f"{g}: RepoAnalyzer walks untracked nested target when pattern ignores sources",
+                ext_rels == {"main.go", "README.md"},
+            )
+            sub_rels = set(
+                mod.RepoAnalyzer(str(tracked_sub / "services" / "api")).relative_paths()
+            )
+            check(
+                f"{g}: RepoAnalyzer keeps git index for tracked sub-project and honors .gitignore",
+                sub_rels == {"main.go"},
+            )
             root_rels = set(mod.RepoAnalyzer(str(root_all_ignored)).relative_paths())
             root_lower = base / "freshrepo"
             if root_lower.is_dir():
                 root_rels |= set(mod.RepoAnalyzer(str(root_lower)).relative_paths())
-            check(f"{g}: RepoAnalyzer honors own root .gitignore on unborn HEAD and mixed case",
-                  root_rels == set())
+            check(
+                f"{g}: RepoAnalyzer honors own root .gitignore on unborn HEAD and mixed case",
+                root_rels == set(),
+            )
             vendor_file_rels = set(mod.RepoAnalyzer(str(vendor_file)).relative_paths())
             vendor_dir_rels = set(mod.RepoAnalyzer(str(vendor_dir)).relative_paths())
-            check(f"{g}: RepoAnalyzer keeps root file 'vendor' and nested vendor/, skips top-level vendor/",
-                  vendor_file_rels == {"vendor", "pkg/vendor/kept.py"}
-                  and vendor_dir_rels == {"pkg/vendor/kept.py"})
+            check(
+                f"{g}: RepoAnalyzer keeps root file 'vendor' and nested vendor/, skips top-level vendor/",
+                vendor_file_rels == {"vendor", "pkg/vendor/kept.py"}
+                and vendor_dir_rels == {"pkg/vendor/kept.py"},
+            )
             parent_rels = set(mod.RepoAnalyzer(str(parent_sub)).relative_paths())
-            check(f"{g}: RepoAnalyzer includes submodule sources and excludes submodule node_modules",
-                  {"README.md", ".gitmodules", "crates/rustmod/Cargo.toml", "crates/rustmod/src/main.rs"} <= parent_rels
-                  and "crates/rustmod/node_modules/ignored.js" not in parent_rels)
+            check(
+                f"{g}: RepoAnalyzer includes submodule sources and excludes submodule node_modules",
+                {
+                    "README.md",
+                    ".gitmodules",
+                    "crates/rustmod/Cargo.toml",
+                    "crates/rustmod/src/main.rs",
+                }
+                <= parent_rels
+                and "crates/rustmod/node_modules/ignored.js" not in parent_rels,
+            )
             uninit_rels = set(mod.RepoAnalyzer(str(uninit_clone)).relative_paths())
-            check(f"{g}: RepoAnalyzer handles uninitialized submodule without crashing",
-                  "README.md" in uninit_rels and "crates/rustmod" not in uninit_rels)
+            check(
+                f"{g}: RepoAnalyzer handles uninitialized submodule without crashing",
+                "README.md" in uninit_rels and "crates/rustmod" not in uninit_rels,
+            )
 
 
 def check_detection_coverage_regressions() -> None:
@@ -389,36 +557,66 @@ def check_detection_coverage_regressions() -> None:
         base = Path(tmp)
 
         # #98: C/C++/Vue/Svelte sources are scanned for JWT, OAuth, and MongoDB.
-        c_jwt = make_repo(base, "c-jwt", {
-            "src/token.c": "int verify_tok(const char *t) { return jwt.verify(t, key); }\n",
-        }, git=False)
-        upper_c_jwt = make_repo(base, "upper-c-jwt", {
-            "src/legacy.C": "void sign_tok(void) { jwt.sign(payload, key); }\n",
-        }, git=False)
-        c_oauth = make_repo(base, "c-oauth", {
-            "include/auth.h": 'static const char *redirect_uri = "/oauth/callback";\n',
-        }, git=False)
-        cpp_mongo = make_repo(base, "cpp-mongo", {
-            "src/db.hpp": 'MongoClient client("mongodb://localhost:27017");\n',
-        }, git=False)
-        vue_all = make_repo(base, "vue-all", {
-            "src/Auth.vue": (
-                "<script setup>\n"
-                "const u = redirect_uri;\n"
-                "const c = new MongoClient(uri);\n"
-                "const ok = jwt.verify(tok, key);\n"
-                "</script>\n"
-            ),
-        }, git=False)
-        svelte_all = make_repo(base, "svelte-all", {
-            "src/Login.svelte": (
-                "<script>\n"
-                "const s = client_secret;\n"
-                'const uri = "mongodb+srv://db.example.com";\n'
-                "const tok = jwt.sign(payload, key);\n"
-                "</script>\n"
-            ),
-        }, git=False)
+        c_jwt = make_repo(
+            base,
+            "c-jwt",
+            {
+                "src/token.c": "int verify_tok(const char *t) { return jwt.verify(t, key); }\n",
+            },
+            git=False,
+        )
+        upper_c_jwt = make_repo(
+            base,
+            "upper-c-jwt",
+            {
+                "src/legacy.C": "void sign_tok(void) { jwt.sign(payload, key); }\n",
+            },
+            git=False,
+        )
+        c_oauth = make_repo(
+            base,
+            "c-oauth",
+            {
+                "include/auth.h": 'static const char *redirect_uri = "/oauth/callback";\n',
+            },
+            git=False,
+        )
+        cpp_mongo = make_repo(
+            base,
+            "cpp-mongo",
+            {
+                "src/db.hpp": 'MongoClient client("mongodb://localhost:27017");\n',
+            },
+            git=False,
+        )
+        vue_all = make_repo(
+            base,
+            "vue-all",
+            {
+                "src/Auth.vue": (
+                    "<script setup>\n"
+                    "const u = redirect_uri;\n"
+                    "const c = new MongoClient(uri);\n"
+                    "const ok = jwt.verify(tok, key);\n"
+                    "</script>\n"
+                ),
+            },
+            git=False,
+        )
+        svelte_all = make_repo(
+            base,
+            "svelte-all",
+            {
+                "src/Login.svelte": (
+                    "<script>\n"
+                    "const s = client_secret;\n"
+                    'const uri = "mongodb+srv://db.example.com";\n'
+                    "const tok = jwt.sign(payload, key);\n"
+                    "</script>\n"
+                ),
+            },
+            git=False,
+        )
 
         for label, repo_dir, needle, path_str in (
             ("c-jwt", c_jwt, "JWT Authentication", "src/token.c"),
@@ -428,8 +626,10 @@ def check_detection_coverage_regressions() -> None:
         ):
             out = generate(GENERATORS["security"], repo_dir, None)
             line = detection_line(out, needle)
-            check(f"security/{label}: detects {needle} and names {path_str}",
-                  line and path_str in line and "(content detection)" not in line)
+            check(
+                f"security/{label}: detects {needle} and names {path_str}",
+                line and path_str in line and "(content detection)" not in line,
+            )
 
         for label, repo_dir, path_str in (
             ("vue-all", vue_all, "src/Auth.vue"),
@@ -438,144 +638,254 @@ def check_detection_coverage_regressions() -> None:
             out = generate(GENERATORS["security"], repo_dir, None)
             for needle in ("JWT Authentication", "OAuth 2.0", "MongoDB"):
                 line = detection_line(out, needle)
-                check(f"security/{label}: detects {needle} and names {path_str}",
-                      line and path_str in line and "(content detection)" not in line)
+                check(
+                    f"security/{label}: detects {needle} and names {path_str}",
+                    line and path_str in line and "(content detection)" not in line,
+                )
 
         # #100: union matches across glob sets and content detection; no false fallback.
-        ck_multi = make_repo(base, "ck-multi", {
-            "Package.swift": "// swift-tools-version:5.9\n",
-            "Sources/Store.swift": "import CloudKit\n",
-            "MyApp/Store.swift": "import CloudKit\n",
-            "MyApp/Plain.swift": "import Foundation\n",
-        }, git=False)
-        mac_mixed = make_repo(base, "mac-mixed", {
-            "Package.swift": "// swift-tools-version:5.9\n",
-            "macOS/Window.swift": "import SwiftUI\n",
-            "macOS/App.entitlements": "<plist></plist>\n",
-            "MyAppMac/AppDelegate.swift": "import AppKit\n",
-            "iOS/App.entitlements": "<plist></plist>\n",
-        }, git=False)
-        mac_no_dir = make_repo(base, "mac-no-dir", {
-            "Package.swift": "// swift-tools-version:5.9\n",
-            "MyAppMac/AppDelegate.swift": "import AppKit\n",
-            "iOS/App.entitlements": "<plist></plist>\n",
-        }, git=False)
-        swiftui_multi = make_repo(base, "swiftui-multi", {
-            "Package.swift": "// swift-tools-version:5.9\n",
-            "Sources/App/HomeView.swift": "import SwiftUI\n",
-            "MyApp/Modal.swift": "import SwiftUI\n",
-        }, git=False)
-        dedup_rank = make_repo(base, "dedup-rank", {
-            "Package.swift": "// swift-tools-version:5.9\n",
-            "App/AView.swift": "import SwiftUI\n",
-            "Zeta/Mod/B.swift": "import SwiftUI\n",
-            "Zeta/Mod/C.swift": "import SwiftUI\n",
-        }, git=False)
+        ck_multi = make_repo(
+            base,
+            "ck-multi",
+            {
+                "Package.swift": "// swift-tools-version:5.9\n",
+                "Sources/Store.swift": "import CloudKit\n",
+                "MyApp/Store.swift": "import CloudKit\n",
+                "MyApp/Plain.swift": "import Foundation\n",
+            },
+            git=False,
+        )
+        mac_mixed = make_repo(
+            base,
+            "mac-mixed",
+            {
+                "Package.swift": "// swift-tools-version:5.9\n",
+                "macOS/Window.swift": "import SwiftUI\n",
+                "macOS/App.entitlements": "<plist></plist>\n",
+                "MyAppMac/AppDelegate.swift": "import AppKit\n",
+                "iOS/App.entitlements": "<plist></plist>\n",
+            },
+            git=False,
+        )
+        mac_no_dir = make_repo(
+            base,
+            "mac-no-dir",
+            {
+                "Package.swift": "// swift-tools-version:5.9\n",
+                "MyAppMac/AppDelegate.swift": "import AppKit\n",
+                "iOS/App.entitlements": "<plist></plist>\n",
+            },
+            git=False,
+        )
+        swiftui_multi = make_repo(
+            base,
+            "swiftui-multi",
+            {
+                "Package.swift": "// swift-tools-version:5.9\n",
+                "Sources/App/HomeView.swift": "import SwiftUI\n",
+                "MyApp/Modal.swift": "import SwiftUI\n",
+            },
+            git=False,
+        )
+        dedup_rank = make_repo(
+            base,
+            "dedup-rank",
+            {
+                "Package.swift": "// swift-tools-version:5.9\n",
+                "App/AView.swift": "import SwiftUI\n",
+                "Zeta/Mod/B.swift": "import SwiftUI\n",
+                "Zeta/Mod/C.swift": "import SwiftUI\n",
+            },
+            git=False,
+        )
 
         for g, path in GENERATORS.items():
             ck_line = detection_line(generate(path, ck_multi, None), "CloudKit sync")
-            check(f"{g}/ck-multi: names Sources and MyApp Store, excludes Plain [{ck_line.strip()}]",
-                  ck_line and "(content detection)" not in ck_line
-                  and "Sources/Store.swift" in ck_line
-                  and "MyApp/Store.swift" in ck_line
-                  and "MyApp/Plain.swift" not in ck_line)
+            check(
+                f"{g}/ck-multi: names Sources and MyApp Store, excludes Plain [{ck_line.strip()}]",
+                ck_line
+                and "(content detection)" not in ck_line
+                and "Sources/Store.swift" in ck_line
+                and "MyApp/Store.swift" in ck_line
+                and "MyApp/Plain.swift" not in ck_line,
+            )
 
             mm_line = detection_line(generate(path, mac_mixed, None), "macOS app")
-            check(f"{g}/mac-mixed: names macOS/Window, App.entitlements, and MyAppMac/AppDelegate, excludes iOS/ [{mm_line.strip()}]",
-                  mm_line and "(content detection)" not in mm_line
-                  and "macOS/Window.swift" in mm_line
-                  and "macOS/App.entitlements" in mm_line
-                  and "MyAppMac/AppDelegate.swift" in mm_line
-                  and "iOS/" not in mm_line)
+            check(
+                f"{g}/mac-mixed: names macOS/Window, App.entitlements, and MyAppMac/AppDelegate, excludes iOS/ [{mm_line.strip()}]",
+                mm_line
+                and "(content detection)" not in mm_line
+                and "macOS/Window.swift" in mm_line
+                and "macOS/App.entitlements" in mm_line
+                and "MyAppMac/AppDelegate.swift" in mm_line
+                and "iOS/" not in mm_line,
+            )
 
             mnd_line = detection_line(generate(path, mac_no_dir, None), "macOS app")
-            check(f"{g}/mac-no-dir: names MyAppMac/AppDelegate, not '(content detection)' [{mnd_line.strip()}]",
-                  mnd_line and "(content detection)" not in mnd_line
-                  and "MyAppMac/AppDelegate.swift" in mnd_line
-                  and "iOS/" not in mnd_line)
+            check(
+                f"{g}/mac-no-dir: names MyAppMac/AppDelegate, not '(content detection)' [{mnd_line.strip()}]",
+                mnd_line
+                and "(content detection)" not in mnd_line
+                and "MyAppMac/AppDelegate.swift" in mnd_line
+                and "iOS/" not in mnd_line,
+            )
 
             sui_line = detection_line(generate(path, swiftui_multi, None), "SwiftUI")
-            check(f"{g}/swiftui-multi: names Sources/App and MyApp/Modal [{sui_line.strip()}]",
-                  sui_line and "(content detection)" not in sui_line
-                  and "Sources/App" in sui_line
-                  and "MyApp/Modal.swift" in sui_line)
+            check(
+                f"{g}/swiftui-multi: names Sources/App and MyApp/Modal [{sui_line.strip()}]",
+                sui_line
+                and "(content detection)" not in sui_line
+                and "Sources/App" in sui_line
+                and "MyApp/Modal.swift" in sui_line,
+            )
 
         # #104: PyJWT usage in FastAPI/Python repos is detected; unrelated helpers stay negative.
         for label, rel, content in (
             ("pyjwt-import", "api/a.py", "import jwt\n"),
-            ("pyjwt-from", "api/b.py", "from jwt.exceptions import InvalidTokenError\n"),
+            (
+                "pyjwt-from",
+                "api/b.py",
+                "from jwt.exceptions import InvalidTokenError\n",
+            ),
             ("pyjwt-from-top", "api/g.py", "from jwt import decode\n"),
             ("pyjwt-alias", "api/h.py", "    import jwt as pyjwt\n"),
-            ("pyjwt-encode", "api/c.py", "def issue(p, k):\n    return jwt.encode(p, k, algorithm='HS256')\n"),
-            ("pyjwt-decode", "api/d.py", "def read_tok(t, k):\n    return jwt.decode(t, k, algorithms=['HS256'])\n"),
+            (
+                "pyjwt-encode",
+                "api/c.py",
+                "def issue(p, k):\n    return jwt.encode(p, k, algorithm='HS256')\n",
+            ),
+            (
+                "pyjwt-decode",
+                "api/d.py",
+                "def read_tok(t, k):\n    return jwt.decode(t, k, algorithms=['HS256'])\n",
+            ),
             ("pyjwt-cls", "api/i.py", "tok = PyJWT().encode(p, k)\n"),
             ("pyjwt-jwk", "api/j.py", "key = PyJWK.from_dict(data)\n"),
-            ("pyjwt-jwks", "api/e.py", "client = PyJWKClient('https://example.invalid/jwks.json')\n"),
+            (
+                "pyjwt-jwks",
+                "api/e.py",
+                "client = PyJWKClient('https://example.invalid/jwks.json')\n",
+            ),
         ):
             repo_dir = make_repo(base, label, {rel: content}, git=False)
-            line = detection_line(generate(GENERATORS["security"], repo_dir, None), "JWT Authentication")
-            check(f"security/{label}: detects PyJWT and names {rel}",
-                  line and rel in line and "(content detection)" not in line)
+            line = detection_line(
+                generate(GENERATORS["security"], repo_dir, None), "JWT Authentication"
+            )
+            check(
+                f"security/{label}: detects PyJWT and names {rel}",
+                line and rel in line and "(content detection)" not in line,
+            )
 
-        pyjwt_neg = make_repo(base, "pyjwt-neg", {
-            "api/f.py": (
-                "import jwt_helper\n"
-                "# mentions jwt and PyJWTError in a comment only\n"
-                "s = '''\nimport\njwt\nfrom\njwt\nimport decode\n'''\n"
-                "def encode(x):\n    return x\n"
-                "def decode(y):\n    return y\n"
+        pyjwt_neg = make_repo(
+            base,
+            "pyjwt-neg",
+            {
+                "api/f.py": (
+                    "import jwt_helper\n"
+                    "# mentions jwt and PyJWTError in a comment only\n"
+                    "s = '''\nimport\njwt\nfrom\njwt\nimport decode\n'''\n"
+                    "def encode(x):\n    return x\n"
+                    "def decode(y):\n    return y\n"
+                ),
+            },
+            git=False,
+        )
+        check(
+            "security/pyjwt-neg: unrelated helpers and newline-split lookalikes do not trigger JWT Authentication",
+            not detection_line(
+                generate(GENERATORS["security"], pyjwt_neg, None), "JWT Authentication"
             ),
-        }, git=False)
-        check("security/pyjwt-neg: unrelated helpers and newline-split lookalikes do not trigger JWT Authentication",
-              not detection_line(generate(GENERATORS["security"], pyjwt_neg, None), "JWT Authentication"))
+        )
 
         # In-process unit checks covering deduplicated ranking, default-ext fallback, ReDoS guard, and mode isolation.
         import yaml
-        guidance_peer = yaml.safe_load((ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text())
-        guidance_sec = yaml.safe_load((ROOT / "generate-security-review" / "security_guidance.yaml").read_text())
-        jwt_regexes = [re.compile(p, re.MULTILINE) for p in guidance_sec["auth"]["jwt"]["detect_content"]]
+
+        guidance_peer = yaml.safe_load(
+            (ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text()
+        )
+        guidance_sec = yaml.safe_load(
+            (ROOT / "generate-security-review" / "security_guidance.yaml").read_text()
+        )
+        jwt_regexes = [
+            re.compile(p, re.MULTILINE)
+            for p in guidance_sec["auth"]["jwt"]["detect_content"]
+        ]
         ws_blob = "\n" * 50_000 + " " * 50_000 + "x = 1\n"
         t0 = time.monotonic()
         ws_matched = any(rx.search(ws_blob) for rx in jwt_regexes)
         ws_elapsed = time.monotonic() - t0
-        check(f"security/jwt: detect_content stays linear on whitespace-heavy input ({ws_elapsed:.3f}s)",
-              not ws_matched and ws_elapsed < 1.0)
+        check(
+            f"security/jwt: detect_content stays linear on whitespace-heavy input ({ws_elapsed:.3f}s)",
+            not ws_matched and ws_elapsed < 1.0,
+        )
 
-        swift_only = make_repo(base, "swift-only", {
-            "Package.swift": "// swift-tools-version:5.9\n",
-            "Sources/Helper.swift": "module Foo\npackage func bar() {}\n",
-        }, git=False)
+        swift_only = make_repo(
+            base,
+            "swift-only",
+            {
+                "Package.swift": "// swift-tools-version:5.9\n",
+                "Sources/Helper.swift": "module Foo\npackage func bar() {}\n",
+            },
+            git=False,
+        )
         for g, path in GENERATORS.items():
             mod = load_generator(path)
             upper_an = mod.RepoAnalyzer(str(upper_c_jwt))
             rx_sign = [re.compile(r"jwt\.sign", re.MULTILINE)]
-            check(f"{g}: file_contains_any and _file_matches_any match extensions case-insensitively",
-                  upper_an.file_contains_any([r"jwt\.sign"], extensions=[".C"])
-                  and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=[".C"])
-                  and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=frozenset({".C"}))
-                  and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=None)
-                  and not upper_an._file_matches_any("src/legacy.C", rx_sign, exts=[".py"]))
-            upper_sec_detected = upper_an.detect_platforms(
-                {k: v for k, v in guidance_sec.items() if k not in ("cross_cutting", "verification")}
+            check(
+                f"{g}: file_contains_any and _file_matches_any match extensions case-insensitively",
+                upper_an.file_contains_any([r"jwt\.sign"], extensions=[".C"])
+                and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=[".C"])
+                and upper_an._file_matches_any(
+                    "src/legacy.C", rx_sign, exts=frozenset({".C"})
+                )
+                and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=None)
+                and not upper_an._file_matches_any(
+                    "src/legacy.C", rx_sign, exts=[".py"]
+                ),
             )
-            check(f"{g}: map_component_paths maps content-only blocks to source files",
-                  upper_an.map_component_paths(upper_sec_detected).get("jwt") == ["src/legacy.C"])
+            upper_sec_detected = upper_an.detect_platforms(
+                {
+                    k: v
+                    for k, v in guidance_sec.items()
+                    if k not in ("cross_cutting", "verification")
+                }
+            )
+            check(
+                f"{g}: map_component_paths maps content-only blocks to source files",
+                upper_an.map_component_paths(upper_sec_detected).get("jwt")
+                == ["src/legacy.C"],
+            )
 
             rank_an = mod.RepoAnalyzer(str(dedup_rank))
             rank_detected = rank_an.detect_platforms(
-                {k: v for k, v in guidance_peer.items() if k not in ("cross_cutting", "verification")}
+                {
+                    k: v
+                    for k, v in guidance_peer.items()
+                    if k not in ("cross_cutting", "verification")
+                }
             )
             rank_paths = rank_an.map_component_paths(rank_detected)
-            check(f"{g}: map_component_paths deduplicates files across globs before ranking",
-                  rank_paths.get("swiftui") == ["Zeta/Mod", "App/AView.swift"])
+            check(
+                f"{g}: map_component_paths deduplicates files across globs before ranking",
+                rank_paths.get("swiftui") == ["Zeta/Mod", "App/AView.swift"],
+            )
 
             swift_an = mod.RepoAnalyzer(str(swift_only))
-            non_matching = swift_an.map_component_paths({
-                "go": guidance_peer["backend"]["go"],
-                "empty_all": {"detect_mode": "all", "detect_files": ["**/*.swift"], "detect_content": []},
-            })
-            check(f"{g}: map_component_paths keeps detect_mode='files' away from content and returns [] for empty 'all'",
-                  non_matching.get("go") == [] and non_matching.get("empty_all") == [])
+            non_matching = swift_an.map_component_paths(
+                {
+                    "go": guidance_peer["backend"]["go"],
+                    "empty_all": {
+                        "detect_mode": "all",
+                        "detect_files": ["**/*.swift"],
+                        "detect_content": [],
+                    },
+                }
+            )
+            check(
+                f"{g}: map_component_paths keeps detect_mode='files' away from content and returns [] for empty 'all'",
+                non_matching.get("go") == [] and non_matching.get("empty_all") == [],
+            )
 
 
 def main() -> int:
@@ -589,44 +899,81 @@ def main() -> int:
         # A guidance file without `verification:` gets no Phase 0, so it must
         # get no pointer to one either.
         import yaml
-        guidance = yaml.safe_load((ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text())
+
+        guidance = yaml.safe_load(
+            (ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text()
+        )
         guidance.pop("verification", None)
         custom = Path(tmp) / "no-verification.yaml"
         custom.write_text(yaml.safe_dump(guidance))
-        no_phase0 = generate(GENERATORS["peer"], repos["go-only"][0], None, guidance=custom)
+        no_phase0 = generate(
+            GENERATORS["peer"], repos["go-only"][0], None, guidance=custom
+        )
 
         # #81: a guidance entry gated on a preview milestone appears only under its
         # flag, and an entry it replaces appears only without it.
-        gated = yaml.safe_load((ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text())
+        gated = yaml.safe_load(
+            (ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text()
+        )
         areas = gated["cross_cutting"]["universal"]["focus_areas"]
         replaced_area = areas[0]["area"]
         areas[0]["replaced_in"] = "2.1"
-        areas.append({"area": "Preview probe area", "description": "Only under --preview 2.1.",
-                      "lens": "correctness", "why": "Proves the gate.", "preview": "2.1"})
+        areas.append(
+            {
+                "area": "Preview probe area",
+                "description": "Only under --preview 2.1.",
+                "lens": "correctness",
+                "why": "Proves the gate.",
+                "preview": "2.1",
+            }
+        )
         gated_path = Path(tmp) / "gated.yaml"
         gated_path.write_text(yaml.safe_dump(gated))
         go_repo = repos["go-only"][0]
         preview_off = generate(GENERATORS["peer"], go_repo, None, guidance=gated_path)
-        preview_on = generate(GENERATORS["peer"], go_repo, None, guidance=gated_path, previews=("2.1",))
-        sec_gated = yaml.safe_load((ROOT / "generate-security-review" / "security_guidance.yaml").read_text())
+        preview_on = generate(
+            GENERATORS["peer"], go_repo, None, guidance=gated_path, previews=("2.1",)
+        )
+        sec_gated = yaml.safe_load(
+            (ROOT / "generate-security-review" / "security_guidance.yaml").read_text()
+        )
         go_checks = sec_gated["backend"]["go"]["checklist"]
         replaced_check = go_checks[0]["title"]
         go_checks[0]["replaced_in"] = "2.1"
-        go_checks.append({"id": "preview-probe", "title": "Preview probe check",
-                          "pattern": "x", "secure_alternative": "y", "owasp": "z",
-                          "severity_if_found": "LOW", "preview": "2.1"})
+        go_checks.append(
+            {
+                "id": "preview-probe",
+                "title": "Preview probe check",
+                "pattern": "x",
+                "secure_alternative": "y",
+                "owasp": "z",
+                "severity_if_found": "LOW",
+                "preview": "2.1",
+            }
+        )
         sec_gated_path = Path(tmp) / "sec-gated.yaml"
         sec_gated_path.write_text(yaml.safe_dump(sec_gated))
-        sec_off = generate(GENERATORS["security"], go_repo, None, guidance=sec_gated_path)
-        sec_on = generate(GENERATORS["security"], go_repo, None, guidance=sec_gated_path,
-                          previews=("2.1",))
+        sec_off = generate(
+            GENERATORS["security"], go_repo, None, guidance=sec_gated_path
+        )
+        sec_on = generate(
+            GENERATORS["security"],
+            go_repo,
+            None,
+            guidance=sec_gated_path,
+            previews=("2.1",),
+        )
         # A custom ladder whose linter entry lists rules but no config note still renders.
-        no_config = yaml.safe_load((ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text())
+        no_config = yaml.safe_load(
+            (ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text()
+        )
         for entry in no_config["verification"]["platforms"]["python"]["proves"]:
             entry.pop("config", None)
         no_config_path = Path(tmp) / "no-config.yaml"
         no_config_path.write_text(yaml.safe_dump(no_config))
-        rules_no_config = generate(GENERATORS["peer"], repos["auth-docs"][0], None, guidance=no_config_path)
+        rules_no_config = generate(
+            GENERATORS["peer"], repos["auth-docs"][0], None, guidance=no_config_path
+        )
 
     for (g, name), text in outputs.items():
         check_rendering(f"{g}/{name}", text)
@@ -634,97 +981,158 @@ def main() -> int:
     # TypeScript is detected, and mapped to where the TypeScript is.
     for g in GENERATORS:
         text = outputs[(g, "ts-only")]
-        check(f"{g}/ts-only: TypeScript detected as Node/TS platform",
-              "`packages/api` → **Node.js / JavaScript / TypeScript**" in text)
+        check(
+            f"{g}/ts-only: TypeScript detected as Node/TS platform",
+            "`packages/api` → **Node.js / JavaScript / TypeScript**" in text,
+        )
 
     # Mode 2 fetches the PR description.
     for g in GENERATORS:
         text = outputs[(g, "empty")]
-        check(f"{g}: Mode 2 fetches the PR body",
-              re.search(r"gh pr view 123 --json [a-zA-Z,]*\bbody\b", text))
-        check(f"{g}: mode count matches the four modes listed",
-              "supports four modes" in text and "### Mode 4" in text)
+        check(
+            f"{g}: Mode 2 fetches the PR body",
+            re.search(r"gh pr view 123 --json [a-zA-Z,]*\bbody\b", text),
+        )
+        check(
+            f"{g}: mode count matches the four modes listed",
+            "supports four modes" in text and "### Mode 4" in text,
+        )
 
     # The clean-review template no longer contradicts "always include Check Performance".
     peer = outputs[("peer", "empty")]
-    check("peer: clean template points at Check Performance",
-          "Follow it with the Check Performance section" in peer and "That's it." not in peer)
+    check(
+        "peer: clean template points at Check Performance",
+        "Follow it with the Check Performance section" in peer
+        and "That's it." not in peer,
+    )
 
     # The security exclusion list no longer discards prompt injection that reaches tools or data.
     sec = outputs[("security", "go-only")]
-    check("security: prompt-injection exclusion is narrowed",
-          "Prompt injection that reaches nothing" in sec
-          and "is not a vulnerability in this context" not in sec)
+    check(
+        "security: prompt-injection exclusion is narrowed",
+        "Prompt injection that reaches nothing" in sec
+        and "is not a vulnerability in this context" not in sec,
+    )
 
     # The polyglot repo exercises the multi-line interpolations (detection block, flow hints).
     poly = outputs[("peer", "polyglot")]
-    check("peer/polyglot: most-connected components rendered",
-          "**Most-connected components (start here):**" in poly)
+    check(
+        "peer/polyglot: most-connected components rendered",
+        "**Most-connected components (start here):**" in poly,
+    )
 
-    check("peer: no Phase 0 pointer when the guidance defines no verification",
-          "see Phase 0" not in no_phase0 and "## Phase 0" not in no_phase0)
+    check(
+        "peer: no Phase 0 pointer when the guidance defines no verification",
+        "see Phase 0" not in no_phase0 and "## Phase 0" not in no_phase0,
+    )
     check_rendering("peer/no-verification", no_phase0)
 
     # The index is what git would commit: gitignored output detects nothing.
     for g in GENERATORS:
         text = outputs[(g, "ignored")]
-        check(f"{g}/ignored: gitignored build/ and .open-next/ files detect nothing",
-              not detection_line(text, "Python") and not detection_line(text, "Go")
-              and "build/" not in text.split("## Phase 1")[0])
-        check(f"{g}/not-git: a directory outside git still gets detection",
-              detection_line(outputs[(g, "not-git")], "Go"))
+        check(
+            f"{g}/ignored: gitignored build/ and .open-next/ files detect nothing",
+            not detection_line(text, "Python")
+            and not detection_line(text, "Go")
+            and "build/" not in text.split("## Phase 1")[0],
+        )
+        check(
+            f"{g}/not-git: a directory outside git still gets detection",
+            detection_line(outputs[(g, "not-git")], "Go"),
+        )
         infra = outputs[(g, "infra")]
-        check(f"{g}/infra: compose.yaml detects Docker", detection_line(infra, "Docker"))
-        check(f"{g}/infra: .github/workflows/*.yaml detects GitHub Actions",
-              detection_line(infra, "GitHub Actions"))
-        check(f"{g}/empty: Mode 4 says there is no service map rather than '0 components'",
-              "No service map was available" in outputs[(g, "empty")]
-              and "Repo has 0 reviewable components" not in outputs[(g, "empty")])
+        check(
+            f"{g}/infra: compose.yaml detects Docker", detection_line(infra, "Docker")
+        )
+        check(
+            f"{g}/infra: .github/workflows/*.yaml detects GitHub Actions",
+            detection_line(infra, "GitHub Actions"),
+        )
+        check(
+            f"{g}/empty: Mode 4 says there is no service map rather than '0 components'",
+            "No service map was available" in outputs[(g, "empty")]
+            and "Repo has 0 reviewable components" not in outputs[(g, "empty")],
+        )
     sec_infra = outputs[("security", "infra")]
-    check("security/infra: a file named mongodb.png does not detect MongoDB",
-          not detection_line(sec_infra, "MongoDB"))
-    check("security/infra: the browser-code auth note carves out server code",
-          "missing auth there IS reportable" in sec_infra)
+    check(
+        "security/infra: a file named mongodb.png does not detect MongoDB",
+        not detection_line(sec_infra, "MongoDB"),
+    )
+    check(
+        "security/infra: the browser-code auth note carves out server code",
+        "missing auth there IS reportable" in sec_infra,
+    )
 
     # Content detection reads source, not config or docs, and reaches .mjs.
     for name, want in (("auth-docs", False), ("esm-jwt", True)):
         text = outputs[("security", name)]
-        check(f"security/{name}: JWT checklist {'present' if want else 'absent'}",
-              bool(detection_line(text, "JWT Authentication")) == want)
-    check("security/auth-docs: OAuth checklist absent",
-          not detection_line(outputs[("security", "auth-docs")], "OAuth 2.0"))
+        check(
+            f"security/{name}: JWT checklist {'present' if want else 'absent'}",
+            bool(detection_line(text, "JWT Authentication")) == want,
+        )
+    check(
+        "security/auth-docs: OAuth checklist absent",
+        not detection_line(outputs[("security", "auth-docs")], "OAuth 2.0"),
+    )
 
     # Content-gated Apple blocks name all real matching directories, never just the first glob set.
     for g in GENERATORS:
         text = outputs[(g, "apple")]
         ck = detection_line(text, "CloudKit sync")
-        check(f"{g}/apple: CloudKit names all matching directories, not '(content detection)' [{ck.strip()}]",
-              ck and "(content detection)" not in ck
-              and "Sources/Store.swift" in ck and "MyApp/SyncStore.swift" in ck)
+        check(
+            f"{g}/apple: CloudKit names all matching directories, not '(content detection)' [{ck.strip()}]",
+            ck
+            and "(content detection)" not in ck
+            and "Sources/Store.swift" in ck
+            and "MyApp/SyncStore.swift" in ck,
+        )
         mac = detection_line(text, "macOS app")
-        check(f"{g}/apple: macOS paths exclude the iOS entitlements [{mac.strip()}]",
-              mac and "iOS/" not in mac)
+        check(
+            f"{g}/apple: macOS paths exclude the iOS entitlements [{mac.strip()}]",
+            mac and "iOS/" not in mac,
+        )
 
     # Phase 0 commands that contain backticks render as one code span.
-    swift_cmd = next((line for line in outputs[("peer", "apple")].splitlines()
-                      if "swiftlint lint --strict" in line), "")
-    check("peer/apple: swiftlint command rendered with a double-backtick span",
-          swift_cmd.startswith("- `` swiftlint"))
+    swift_cmd = next(
+        (
+            line
+            for line in outputs[("peer", "apple")].splitlines()
+            if "swiftlint lint --strict" in line
+        ),
+        "",
+    )
+    check(
+        "peer/apple: swiftlint command rendered with a double-backtick span",
+        swift_cmd.startswith("- `` swiftlint"),
+    )
 
     # #81: the preview gate.
-    check("preview off: gated entry absent, the entry it replaces present",
-          "Preview probe area" not in preview_off and replaced_area in preview_off)
-    check("preview on: gated entry present, the entry it replaces gone",
-          "Preview probe area" in preview_on and replaced_area not in preview_on)
-    check("security: the gate applies to its guidance too",
-          "Preview probe check" not in sec_off and replaced_check in sec_off
-          and "Preview probe check" in sec_on and replaced_check not in sec_on)
+    check(
+        "preview off: gated entry absent, the entry it replaces present",
+        "Preview probe area" not in preview_off and replaced_area in preview_off,
+    )
+    check(
+        "preview on: gated entry present, the entry it replaces gone",
+        "Preview probe area" in preview_on and replaced_area not in preview_on,
+    )
+    check(
+        "security: the gate applies to its guidance too",
+        "Preview probe check" not in sec_off
+        and replaced_check in sec_off
+        and "Preview probe check" in sec_on
+        and replaced_check not in sec_on,
+    )
     marker = f"<!-- vld8 preview output: generated by vld8 {vld8.__version__} with `--preview 2.1`"
-    check("preview on: the skill ends by saying it holds preview output and how to undo it",
-          marker in preview_on.rstrip().splitlines()[-1] and marker in sec_on.rstrip().splitlines()[-1]
-          and not preview_on.startswith("<!--"))
-    check("the generators' marker is the one the installer looks for",
-          marker.startswith(paths.PREVIEW_MARKER))
+    check(
+        "preview on: the skill ends by saying it holds preview output and how to undo it",
+        marker in preview_on.rstrip().splitlines()[-1]
+        and marker in sec_on.rstrip().splitlines()[-1]
+        and not preview_on.startswith("<!--"),
+    )
+    check(
+        "the generators' marker is the one the installer looks for",
+        marker.startswith(paths.PREVIEW_MARKER),
+    )
 
     # Graduation safety: every gate names a live milestone, in YAML and in code.
     def gates(node):
@@ -736,139 +1144,222 @@ def main() -> int:
         elif isinstance(node, list):
             for v in node:
                 yield from gates(v)
-    for name in ("generate-peer-review/peer_review_guidance.yaml",
-                 "generate-security-review/security_guidance.yaml"):
-        bad = [v for v in gates(yaml.safe_load((ROOT / name).read_text()))
-               if not (isinstance(v, str) and v in paths.PREVIEW_MILESTONES)]
+
+    for name in (
+        "generate-peer-review/peer_review_guidance.yaml",
+        "generate-security-review/security_guidance.yaml",
+    ):
+        bad = [
+            v
+            for v in gates(yaml.safe_load((ROOT / name).read_text()))
+            if not (isinstance(v, str) and v in paths.PREVIEW_MILESTONES)
+        ]
         check(f"{name}: every preview gate names a live milestone {bad}", not bad)
     for g, path in GENERATORS.items():
         src = path.read_text()
         used = set(re.findall(r"preview_on\(\s*[\"'](\d+\.\d+)[\"']", src))
-        check(f"{g}: every preview_on() names a live milestone {sorted(used - set(paths.PREVIEW_MILESTONES))}",
-              used <= set(paths.PREVIEW_MILESTONES))
-        check(f"{g}: code gates go through preview_on(), not a bare membership test",
-              src.count("in self.previews") == 1)
-    check("preview off: no marker, and the gate keys never reach the output",
-          "vld8 preview output" not in preview_off and "replaced_in" not in preview_off
-          and "replaced_in" not in preview_on)
+        check(
+            f"{g}: every preview_on() names a live milestone {sorted(used - set(paths.PREVIEW_MILESTONES))}",
+            used <= set(paths.PREVIEW_MILESTONES),
+        )
+        check(
+            f"{g}: code gates go through preview_on(), not a bare membership test",
+            src.count("in self.previews") == 1,
+        )
+    check(
+        "preview off: no marker, and the gate keys never reach the output",
+        "vld8 preview output" not in preview_off
+        and "replaced_in" not in preview_off
+        and "replaced_in" not in preview_on,
+    )
     check_rendering("peer/preview-on", preview_on)
     check_rendering("security/preview-on", sec_on)
     # #92: a linter's exclusions cover only the rules its config enables.
     py = outputs[("peer", "auth-docs")]
-    check("peer/python: ruff exclusion defers to the config's rules",
-          "| `ruff check` | the exact pattern of each rule the repo's config enables, in the files it checked; not the wider class of bug a rule is named for, and nothing the config leaves off." in py)
-    check("peer/python: B006 is listed as opt-in, not excluded outright",
-          "| mutable default arguments | `B006` | no (opt-in) |" in py
-          and "every other lint-visible pattern" not in py)
-    check("peer: a rules entry without a config note renders instead of crashing",
-          "covers only what its config enables.** Read it first.\n" in rules_no_config)
+    check(
+        "peer/python: ruff exclusion defers to the config's rules",
+        "| `ruff check` | the exact pattern of each rule the repo's config enables, in the files it checked; not the wider class of bug a rule is named for, and nothing the config leaves off."
+        in py,
+    )
+    check(
+        "peer/python: B006 is listed as opt-in, not excluded outright",
+        "| mutable default arguments | `B006` | no (opt-in) |" in py
+        and "every other lint-visible pattern" not in py,
+    )
+    check(
+        "peer: a rules entry without a config note renders instead of crashing",
+        "covers only what its config enables.** Read it first.\n" in rules_no_config,
+    )
     sw = outputs[("peer", "apple")]
-    check("peer/apple: force_unwrapping is listed as opt-in",
-          "| force unwrap (`!`) | `force_unwrapping` | no (opt-in) |" in sw)
-    check("peer/apple: swiftlint rule table names where the config lives",
-          "covers only what its config enables.** Read it first: `.swiftlint.yml`" in sw)
+    check(
+        "peer/apple: force_unwrapping is listed as opt-in",
+        "| force unwrap (`!`) | `force_unwrapping` | no (opt-in) |" in sw,
+    )
+    check(
+        "peer/apple: swiftlint rule table names where the config lives",
+        "covers only what its config enables.** Read it first: `.swiftlint.yml`" in sw,
+    )
 
     # #93: Phase 0 runs on the PR's head, in a worktree, and not on a fork's code unasked.
-    check("peer: Mode 2 checks the PR out in a worktree for Phase 0",
-          "`git fetch origin pull/123/head`" in py
-          and "`git fetch upstream pull/123/head`" in py
-          and 'git fetch "$(gh repo view --json url -q .url)" pull/123/head' in py
-          and "`--json sshUrl -q .sshUrl`" in py
-          and "git worktree add --detach <wt> <headRefOid>" in py
-          and "5. Review the diff." in py and "6. Post findings" in py)
+    check(
+        "peer: Mode 2 checks the PR out in a worktree for Phase 0",
+        "`git fetch origin pull/123/head`" in py
+        and "`git fetch upstream pull/123/head`" in py
+        and 'git fetch "$(gh repo view --json url -q .url)" pull/123/head' in py
+        and "`--json sshUrl -q .sshUrl`" in py
+        and "git worktree add --detach <wt> <headRefOid>" in py
+        and "5. Review the diff." in py
+        and "6. Post findings" in py,
+    )
     flat = " ".join(py.split())
-    check("peer: Phase 0 runs nothing on a fork's code, linters included, without a go-ahead",
-          "isCrossRepository: true" in flat
-          and "run nothing in its worktree without the user's go-ahead" in flat
-          and "not the linters either" in flat and "are safe to run" not in flat)
-    check("peer: a failure the fresh worktree causes is a stage not run, not a finding",
-          "A failure the environment causes is a stage not run" in flat)
-    check("peer: Mode 2 verifies the worktree's head and keeps it until findings are posted",
-          "`git rev-parse FETCH_HEAD` isn't `headRefOid`" in flat
-          and "then post as a PR comment via `gh pr comment`, then `git worktree remove --force <wt>`" in flat)
-    check("peer: inline suppressions are not covered by a green linter run",
-          "# noqa: E722" in flat and "# ruff: noqa" in flat and "# ruff: disable[E722]" in flat
-          and "swiftlint:disable force_cast" in flat and "`linter.rules.enabled`" in flat)
-    check("peer: a linter rule proves its exact pattern, not the class of bug it is named for",
-          "not the class of bug it is named for: ruff's S608 flags a SQL literal formatted or concatenated in place" in flat
-          and "(`QUERY % uid`)" in flat and "passes SQL built by concatenation" not in flat)
-    check("peer: a failed or mismatched PR checkout skips Phase 0 rather than halting",
-          "run no Phase 0 stage, review the diff" in flat
-          and "including when it stops early" in flat
-          and "In Mode 2, confirm with the user if the PR `url`'s repository differs from `origin`, post the failure, and then remove the worktree." in flat)
-    check("peer: without a worktree, Phases 1-3 read the PR's head, not the checkout",
-          "contents/<path>?ref=<headRefOid>" in flat
-          and "`git cat-file -e <headRefOid>`" in flat
-          and "`git grep <pattern> <headRefOid>`" in flat
-          and "the caller search was limited" in flat)
-    check("peer: a bot's same-repo PR is treated as a fork, and the author field is fetched",
-          "body,url,author,headRefName" in flat
-          and "One is a bot's PR (`author.is_bot`, which `gh` reports for app accounts" in flat
-          and "a bot runs on a personal token" in flat
-          and "Same-repository PR not treated as a fork" in flat)
-    check("peer: Mode 2 says how to point gh at the wrong repo and clears saved default",
-          "Ask the user which repository the PR is in" in flat
-          and "may be resolving to the wrong repository (`gh repo view --json nameWithOwner` shows which)" in flat
-          and "resolving to your fork" not in flat
-          and "`gh repo set-default -u <owner>/<repo>` clears the saved default (it does not restore an earlier one)" in flat
-          and "names your fork, point it at" not in flat
-          and "Name the PR by its `url` in the report" in flat)
-    check("peer: Mode 2 reads the PR's commits and sizes the PR's diff, not the checkout's",
-          "Mode 2: `gh pr view <number> --json commits`" in flat
-          and "In Mode 2, measure the PR, not your checkout" in flat
-          and "--json changedFiles,additions,deletions,commits" in flat
-          and 'gh api --paginate "repos/{owner}/{repo}/pulls/<number>/files?per_page=100"' in flat
-          and "origin/<baseRefName>" not in flat
-          and "**Outside Mode 2, check the base is what you think it is.**" in flat
-          and "GitHub lists at most 3,000 files; `changedFiles` is the true count — when `changedFiles` exceeds 3,000, the per-directory breakdown above is partial, so say so in the report." in flat)
-    check("peer: no worktree step when there is no Phase 0",
-          "git worktree add" not in no_phase0 and "worktree" not in no_phase0
-          and "Read surrounding code at the PR's head, never in your checkout" in no_phase0
-          and "`git fetch origin pull/123/head`" in no_phase0
-          and "`git fetch upstream pull/123/head`" in no_phase0
-          and 'gh repo view --json url -q .url' in no_phase0
-          and "`--json sshUrl -q .sshUrl`" in no_phase0
-          and "`git cat-file -e <headRefOid>`" in no_phase0
-          and "`git show <headRefOid>:<path>`" in no_phase0
-          and "`git grep <pattern> <headRefOid>`" in no_phase0
-          and "contents/<path>?ref=<headRefOid>" in no_phase0
-          and "the caller search was limited" in no_phase0
-          and "4. Review the diff." in no_phase0 and "5. Post findings" in no_phase0)
+    check(
+        "peer: Phase 0 runs nothing on a fork's code, linters included, without a go-ahead",
+        "isCrossRepository: true" in flat
+        and "run nothing in its worktree without the user's go-ahead" in flat
+        and "not the linters either" in flat
+        and "are safe to run" not in flat,
+    )
+    check(
+        "peer: a failure the fresh worktree causes is a stage not run, not a finding",
+        "A failure the environment causes is a stage not run" in flat,
+    )
+    check(
+        "peer: Mode 2 verifies the worktree's head and keeps it until findings are posted",
+        "`git rev-parse FETCH_HEAD` isn't `headRefOid`" in flat
+        and "then post as a PR comment via `gh pr comment`, then `git worktree remove --force <wt>`"
+        in flat,
+    )
+    check(
+        "peer: inline suppressions are not covered by a green linter run",
+        "# noqa: E722" in flat
+        and "# ruff: noqa" in flat
+        and "# ruff: disable[E722]" in flat
+        and "swiftlint:disable force_cast" in flat
+        and "`linter.rules.enabled`" in flat,
+    )
+    check(
+        "peer: a linter rule proves its exact pattern, not the class of bug it is named for",
+        "not the class of bug it is named for: ruff's S608 flags a SQL literal formatted or concatenated in place"
+        in flat
+        and "(`QUERY % uid`)" in flat
+        and "passes SQL built by concatenation" not in flat,
+    )
+    check(
+        "peer: a failed or mismatched PR checkout skips Phase 0 rather than halting",
+        "run no Phase 0 stage, review the diff" in flat
+        and "including when it stops early" in flat
+        and "In Mode 2, confirm with the user if the PR `url`'s repository differs from `origin`, post the failure, and then remove the worktree."
+        in flat,
+    )
+    check(
+        "peer: without a worktree, Phases 1-3 read the PR's head, not the checkout",
+        "contents/<path>?ref=<headRefOid>" in flat
+        and "`git cat-file -e <headRefOid>`" in flat
+        and "`git grep <pattern> <headRefOid>`" in flat
+        and "the caller search was limited" in flat,
+    )
+    check(
+        "peer: a bot's same-repo PR is treated as a fork, and the author field is fetched",
+        "body,url,author,headRefName" in flat
+        and "One is a bot's PR (`author.is_bot`, which `gh` reports for app accounts"
+        in flat
+        and "a bot runs on a personal token" in flat
+        and "Same-repository PR not treated as a fork" in flat,
+    )
+    check(
+        "peer: Mode 2 says how to point gh at the wrong repo and clears saved default",
+        "Ask the user which repository the PR is in" in flat
+        and "may be resolving to the wrong repository (`gh repo view --json nameWithOwner` shows which)"
+        in flat
+        and "resolving to your fork" not in flat
+        and "`gh repo set-default -u <owner>/<repo>` clears the saved default (it does not restore an earlier one)"
+        in flat
+        and "names your fork, point it at" not in flat
+        and "Name the PR by its `url` in the report" in flat,
+    )
+    check(
+        "peer: Mode 2 reads the PR's commits and sizes the PR's diff, not the checkout's",
+        "Mode 2: `gh pr view <number> --json commits`" in flat
+        and "In Mode 2, measure the PR, not your checkout" in flat
+        and "--json changedFiles,additions,deletions,commits" in flat
+        and 'gh api --paginate "repos/{owner}/{repo}/pulls/<number>/files?per_page=100"'
+        in flat
+        and "origin/<baseRefName>" not in flat
+        and "**Outside Mode 2, check the base is what you think it is.**" in flat
+        and "GitHub lists at most 3,000 files; `changedFiles` is the true count — when `changedFiles` exceeds 3,000, the per-directory breakdown above is partial, so say so in the report."
+        in flat,
+    )
+    check(
+        "peer: no worktree step when there is no Phase 0",
+        "git worktree add" not in no_phase0
+        and "worktree" not in no_phase0
+        and "Read surrounding code at the PR's head, never in your checkout"
+        in no_phase0
+        and "`git fetch origin pull/123/head`" in no_phase0
+        and "`git fetch upstream pull/123/head`" in no_phase0
+        and "gh repo view --json url -q .url" in no_phase0
+        and "`--json sshUrl -q .sshUrl`" in no_phase0
+        and "`git cat-file -e <headRefOid>`" in no_phase0
+        and "`git show <headRefOid>:<path>`" in no_phase0
+        and "`git grep <pattern> <headRefOid>`" in no_phase0
+        and "contents/<path>?ref=<headRefOid>" in no_phase0
+        and "the caller search was limited" in no_phase0
+        and "4. Review the diff." in no_phase0
+        and "5. Post findings" in no_phase0,
+    )
 
     # #101: Swift xcodebuild Phase 0 step picks a scheme-supported destination and degrades gracefully.
-    check("peer/apple: xcodebuild uses scheme-supported destination, not hardcoded macOS",
-          "-destination '<supported destination>' build" in sw
-          and "-destination 'platform=macOS' build" not in sw
-          and "-showdestinations" in sw
-          and "not run (cannot verify), not a red build" in sw)
+    check(
+        "peer/apple: xcodebuild uses scheme-supported destination, not hardcoded macOS",
+        "-destination '<supported destination>' build" in sw
+        and "-destination 'platform=macOS' build" not in sw
+        and "-showdestinations" in sw
+        and "not run (cannot verify), not a red build" in sw,
+    )
 
     # #110: Diff Triage drops Phase 0 instruction when the guidance defines no Phase 0.
-    check("peer: Diff Triage omits Phase 0 carry sentence without verification guidance",
-          "Phase 0" not in no_phase0
-          and "Carry Phase 0" not in no_phase0
-          and "Carry Phase 0's results into every partition" in py)
+    check(
+        "peer: Diff Triage omits Phase 0 carry sentence without verification guidance",
+        "Phase 0" not in no_phase0
+        and "Carry Phase 0" not in no_phase0
+        and "Carry Phase 0's results into every partition" in py,
+    )
 
     # #111: PR <url> in both templates, confirm target repo before posting, and fetch wording.
-    check("peer: output templates carry PR url and Mode 2 confirms target repo before posting",
-          py.count("**PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)") == 2
-          and flat.count("if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), confirm the target repository with the user first") == 2
-          and "confirm the target repository first if the PR `url` differs from `origin`" in flat
-          and "none of the fetches brought the PR's commit" in flat
-          and "neither fetch" not in flat)
+    check(
+        "peer: output templates carry PR url and Mode 2 confirms target repo before posting",
+        py.count("**PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)") == 2
+        and flat.count(
+            "if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), confirm the target repository with the user first"
+        )
+        == 2
+        and "confirm the target repository first if the PR `url` differs from `origin`"
+        in flat
+        and "none of the fetches brought the PR's commit" in flat
+        and "neither fetch" not in flat,
+    )
 
     # #94: the PR body is context, never grounds to accept a finding.
     sec = outputs[("security", "empty")]
-    check("security: Mode 2 no longer trusts the body's account of what is deliberate",
-          "tells you which behaviour is deliberate" not in sec
-          and "Read the body as context, not evidence" in sec)
-    check("security: precedent rule says the description never clears a finding",
-          "The PR description is the author's claim, not evidence." in sec
-          and "Does dismissing it rest only on the PR description?" in sec)
-    check("security: code comments that excuse a change are author claims too",
-          "# nosec" in sec and "intentionally unauthenticated" in sec)
-    check("peer: Phase 1 treats the description as a claim, not evidence",
-          "the description is the author's claim, not evidence"
-          in " ".join(outputs[("peer", "empty")].split()))
+    check(
+        "security: Mode 2 no longer trusts the body's account of what is deliberate",
+        "tells you which behaviour is deliberate" not in sec
+        and "Read the body as context, not evidence" in sec,
+    )
+    check(
+        "security: precedent rule says the description never clears a finding",
+        "The PR description is the author's claim, not evidence." in sec
+        and "Does dismissing it rest only on the PR description?" in sec,
+    )
+    check(
+        "security: code comments that excuse a change are author claims too",
+        "# nosec" in sec and "intentionally unauthenticated" in sec,
+    )
+    check(
+        "peer: Phase 1 treats the description as a claim, not evidence",
+        "the description is the author's claim, not evidence"
+        in " ".join(outputs[("peer", "empty")].split()),
+    )
 
     # Unit checks on the helpers both generators share.
     for g, path in GENERATORS.items():
@@ -885,44 +1376,79 @@ def main() -> int:
         ]
         bad = [(r, pat) for r, pat, want in cases if mod.glob_match(r, pat) != want]
         check(f"{g}: glob_match treats **/ as zero or more directories {bad}", not bad)
-    sample = {"items": [{"a": 1}, {"b": 2, "preview": "2.1"}, {"c": 3, "replaced_in": "2.1"}, "plain"],
-              "gated": {"preview": "2.2", "x": 1}}
+    sample = {
+        "items": [
+            {"a": 1},
+            {"b": 2, "preview": "2.1"},
+            {"c": 3, "replaced_in": "2.1"},
+            "plain",
+        ],
+        "gated": {"preview": "2.2", "x": 1},
+    }
     for g, path in GENERATORS.items():
         mod = load_generator(path)
-        check(f"{g}: apply_previews with no previews keeps defaults and drops gated entries",
-              mod.apply_previews(sample, frozenset())
-              == {"items": [{"a": 1}, {"c": 3}, "plain"]})
-        check(f"{g}: apply_previews under 2.1 swaps in its entries and strips the keys",
-              mod.apply_previews(sample, frozenset({"2.1"}))
-              == {"items": [{"a": 1}, {"b": 2}, "plain"]})
+        check(
+            f"{g}: apply_previews with no previews keeps defaults and drops gated entries",
+            mod.apply_previews(sample, frozenset())
+            == {"items": [{"a": 1}, {"c": 3}, "plain"]},
+        )
+        check(
+            f"{g}: apply_previews under 2.1 swaps in its entries and strips the keys",
+            mod.apply_previews(sample, frozenset({"2.1"}))
+            == {"items": [{"a": 1}, {"b": 2}, "plain"]},
+        )
         for bad_gate in (2.1, ["2.1"], True, "", "v2.1", None):
             try:
-                mod.apply_previews({"items": [{"x": 1, "preview": bad_gate}]}, frozenset())
+                mod.apply_previews(
+                    {"items": [{"x": 1, "preview": bad_gate}]}, frozenset()
+                )
                 raised = False
             except ValueError:
                 raised = True
             check(f"{g}: apply_previews rejects gate value {bad_gate!r}", raised)
         try:
-            mod.apply_previews({"items": [{"x": 1, "preview": "2.1", "replaced_in": "2.1"}]}, frozenset())
+            mod.apply_previews(
+                {"items": [{"x": 1, "preview": "2.1", "replaced_in": "2.1"}]},
+                frozenset(),
+            )
             raised = False
         except ValueError:
             raised = True
-        check(f"{g}: apply_previews rejects an entry gated on and off by the same milestone", raised)
+        check(
+            f"{g}: apply_previews rejects an entry gated on and off by the same milestone",
+            raised,
+        )
 
         # #112 point 2: nested parent/child contradictions and top-level gate validation.
         nested_cases = [
-            ("parent preview / child replaced_in",
-             {"items": [{"preview": "2.1", "sub": {"replaced_in": "2.1", "x": 1}}]}),
-            ("parent replaced_in / child preview",
-             {"items": [{"replaced_in": "2.1", "sub": {"preview": "2.1", "x": 1}}]}),
-            ("deeply nested list contradiction",
-             {"items": [{"preview": "2.1", "nested": [{"inner": {"replaced_in": "2.1"}}]}]}),
-            ("invalid gate inside inactive branch",
-             {"items": [{"preview": "2.2", "sub": {"preview": 2.1}}]}),
-            ("top-level invalid gate",
-             {"preview": 2.1, "items": []}),
-            ("top-level conflicting gates",
-             {"preview": "2.1", "replaced_in": "2.1", "items": []}),
+            (
+                "parent preview / child replaced_in",
+                {"items": [{"preview": "2.1", "sub": {"replaced_in": "2.1", "x": 1}}]},
+            ),
+            (
+                "parent replaced_in / child preview",
+                {"items": [{"replaced_in": "2.1", "sub": {"preview": "2.1", "x": 1}}]},
+            ),
+            (
+                "deeply nested list contradiction",
+                {
+                    "items": [
+                        {
+                            "preview": "2.1",
+                            "nested": [{"inner": {"replaced_in": "2.1"}}],
+                        }
+                    ]
+                },
+            ),
+            (
+                "invalid gate inside inactive branch",
+                {"items": [{"preview": "2.2", "sub": {"preview": 2.1}}]},
+            ),
+            ("top-level invalid gate", {"preview": 2.1, "items": []}),
+            (
+                "top-level conflicting gates",
+                {"preview": "2.1", "replaced_in": "2.1", "items": []},
+            ),
         ]
         for label, bad_tree in nested_cases:
             for enabled in (frozenset(), frozenset({"2.1"})):
@@ -931,34 +1457,64 @@ def main() -> int:
                     bad_raised = False
                 except ValueError:
                     bad_raised = True
-                check(f"{g}: apply_previews rejects {label} under {sorted(enabled)}", bad_raised)
+                check(
+                    f"{g}: apply_previews rejects {label} under {sorted(enabled)}",
+                    bad_raised,
+                )
 
         top_gated = {"preview": "2.1", "items": [{"x": 1}]}
-        check(f"{g}: apply_previews handles valid top-level gate",
-              mod.apply_previews(top_gated, frozenset()) == {}
-              and mod.apply_previews(top_gated, frozenset({"2.1"})) == {"items": [{"x": 1}]})
-        same_dir = {"items": [{"preview": "2.1", "a": {"preview": "2.1", "x": 1},
-                               "b": {"preview": "2.2", "y": 2}}]}
-        check(f"{g}: apply_previews allows same-direction nested preview gates",
-              mod.apply_previews(same_dir, frozenset({"2.1"})) == {"items": [{"a": {"x": 1}}]}
-              and mod.apply_previews(same_dir, frozenset()) == {"items": []})
+        check(
+            f"{g}: apply_previews handles valid top-level gate",
+            mod.apply_previews(top_gated, frozenset()) == {}
+            and mod.apply_previews(top_gated, frozenset({"2.1"}))
+            == {"items": [{"x": 1}]},
+        )
+        same_dir = {
+            "items": [
+                {
+                    "preview": "2.1",
+                    "a": {"preview": "2.1", "x": 1},
+                    "b": {"preview": "2.2", "y": 2},
+                }
+            ]
+        }
+        check(
+            f"{g}: apply_previews allows same-direction nested preview gates",
+            mod.apply_previews(same_dir, frozenset({"2.1"}))
+            == {"items": [{"a": {"x": 1}}]}
+            and mod.apply_previews(same_dir, frozenset()) == {"items": []},
+        )
     peer_mod = load_generator(GENERATORS["peer"])
-    check("peer: code_span survives inner backticks",
-          peer_mod.code_span("a `b` c") == "`` a `b` c ``" and peer_mod.code_span("ls") == "`ls`")
+    check(
+        "peer: code_span survives inner backticks",
+        peer_mod.code_span("a `b` c") == "`` a `b` c ``"
+        and peer_mod.code_span("ls") == "`ls`",
+    )
     gen_peer_obj = peer_mod.SkillGenerator()
     with tempfile.TemporaryDirectory(prefix="vld8-gen-unit-") as unit_tmp:
         unit_base = Path(unit_tmp)
-        unit_an = peer_mod.RepoAnalyzer(str(make_repo(unit_base, "u", {"main.py": "x = 1\n"}, git=False)))
-        unit_g = yaml.safe_load((ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text())
+        unit_an = peer_mod.RepoAnalyzer(
+            str(make_repo(unit_base, "u", {"main.py": "x = 1\n"}, git=False))
+        )
+        unit_g = yaml.safe_load(
+            (ROOT / "generate-peer-review" / "peer_review_guidance.yaml").read_text()
+        )
         unit_ver = unit_g.pop("verification")
         unit_g.pop("cross_cutting", None)
         unit_det = unit_an.detect_platforms(unit_g)
         unit_paths = unit_an.map_component_paths(unit_det)
-        s_with = gen_peer_obj.generate(unit_det, unit_paths, ["python"], verification=unit_ver)
-        s_without = gen_peer_obj.generate(unit_det, unit_paths, ["python"], verification=None)
-        check("peer: in-process SkillGenerator gates Phase 0 and Diff Triage consistently",
-              "Carry Phase 0's results" in s_with and "Phase 0" not in s_without
-              and "`git cat-file -e <headRefOid>`" in s_without)
+        s_with = gen_peer_obj.generate(
+            unit_det, unit_paths, ["python"], verification=unit_ver
+        )
+        s_without = gen_peer_obj.generate(
+            unit_det, unit_paths, ["python"], verification=None
+        )
+        check(
+            "peer: in-process SkillGenerator gates Phase 0 and Diff Triage consistently",
+            "Carry Phase 0's results" in s_with
+            and "Phase 0" not in s_without
+            and "`git cat-file -e <headRefOid>`" in s_without,
+        )
     check_git_index_regressions()
     check_detection_coverage_regressions()
 

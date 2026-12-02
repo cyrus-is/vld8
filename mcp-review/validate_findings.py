@@ -34,6 +34,7 @@ Usage:
   # 3. apply a triage produced elsewhere
   python validate_findings.py --analysis analysis.json --triage triage.json --out validated.json
 """
+
 import argparse
 import json
 import subprocess
@@ -46,42 +47,63 @@ from pathlib import Path
 # not heuristic inferences, so they are NOT submitted for FP review.
 # ---------------------------------------------------------------------------
 
+
 def extract_claims(analysis: dict) -> list[dict]:
     claims = []
     for t in analysis.get("tools", []):
         tname = t.get("name", "")
-        ctx = {"tool": tname, "description": (t.get("description", "") or "")[:300],
-               "params": t.get("param_names", [])}
+        ctx = {
+            "tool": tname,
+            "description": (t.get("description", "") or "")[:300],
+            "params": t.get("param_names", []),
+        }
         for c in t.get("candidate_capabilities", []):
-            claims.append({
-                "id": f"cap::{tname}::{c['capability']}",
-                "kind": "capability", "subject": c["capability"],
-                "severity": c.get("severity"), "confidence": c.get("confidence"),
-                "evidence": c.get("evidence", {}), "context": ctx,
-            })
+            claims.append(
+                {
+                    "id": f"cap::{tname}::{c['capability']}",
+                    "kind": "capability",
+                    "subject": c["capability"],
+                    "severity": c.get("severity"),
+                    "confidence": c.get("confidence"),
+                    "evidence": c.get("evidence", {}),
+                    "context": ctx,
+                }
+            )
         for d in t.get("data_categories", []):
-            claims.append({
-                "id": f"data::{tname}::{d['category']}",
-                "kind": "data_category", "subject": d["category"],
-                "tier": d.get("tier"), "confidence": d.get("confidence"),
-                "evidence": d.get("evidence", {}), "context": ctx,
-            })
+            claims.append(
+                {
+                    "id": f"data::{tname}::{d['category']}",
+                    "kind": "data_category",
+                    "subject": d["category"],
+                    "tier": d.get("tier"),
+                    "confidence": d.get("confidence"),
+                    "evidence": d.get("evidence", {}),
+                    "context": ctx,
+                }
+            )
     for x in analysis.get("injection_findings", []):
-        claims.append({
-            "id": f"injection::{x.get('tool')}",
-            "kind": "injection", "subject": x.get("tool"),
-            "severity": x.get("severity"),
-            "evidence": {"signals": x.get("signals", [])},
-            "context": {"tool": x.get("tool")},
-        })
+        claims.append(
+            {
+                "id": f"injection::{x.get('tool')}",
+                "kind": "injection",
+                "subject": x.get("tool"),
+                "severity": x.get("severity"),
+                "evidence": {"signals": x.get("signals", [])},
+                "context": {"tool": x.get("tool")},
+            }
+        )
     for c in analysis.get("toxic_combinations", []):
-        claims.append({
-            "id": f"combo::{c['id']}",
-            "kind": "toxic_combination", "subject": c["id"],
-            "severity": c.get("severity"), "confidence": c.get("confidence"),
-            "evidence": {"contributing": c.get("contributing", [])},
-            "context": {"detail": c.get("detail", "")[:200]},
-        })
+        claims.append(
+            {
+                "id": f"combo::{c['id']}",
+                "kind": "toxic_combination",
+                "subject": c["id"],
+                "severity": c.get("severity"),
+                "confidence": c.get("confidence"),
+                "evidence": {"contributing": c.get("contributing", [])},
+                "context": {"detail": c.get("detail", "")[:200]},
+            }
+        )
     return claims
 
 
@@ -123,11 +145,14 @@ def build_prompt(claims: list[dict]) -> str:
 # Agentic invocation (optional; the only non-deterministic part)
 # ---------------------------------------------------------------------------
 
+
 def run_claude(prompt: str, model: str = "haiku") -> dict:
     """Shell to `claude -p` and parse the first JSON object from stdout."""
     proc = subprocess.run(
         ["claude", "-p", prompt, "--model", model],
-        capture_output=True, text=True, timeout=300,
+        capture_output=True,
+        text=True,
+        timeout=300,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"claude -p failed: {proc.stderr.strip()[:300]}")
@@ -136,12 +161,13 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
     end = out.rfind("}")
     if start < 0 or end < 0:
         raise RuntimeError(f"no JSON in model output: {out[:200]}")
-    return json.loads(out[start:end + 1])
+    return json.loads(out[start : end + 1])
 
 
 # ---------------------------------------------------------------------------
 # Apply a triage back onto the analysis (suppress/downgrade only)
 # ---------------------------------------------------------------------------
+
 
 def apply_triage(analysis: dict, triage: dict) -> dict:
     """Mark false-positive claims validated_out (with reason) and attach a
@@ -178,19 +204,27 @@ def apply_triage(analysis: dict, triage: dict) -> dict:
         "counts": counts,
         "validated_out": [
             {"id": d["id"], "reason": d.get("rationale", "")}
-            for d in triage.get("triage", []) if d.get("judgment") == "false_positive"
+            for d in triage.get("triage", [])
+            if d.get("judgment") == "false_positive"
         ],
     }
     return analysis
 
 
 def main():
-    ap = argparse.ArgumentParser(description=__doc__,
-                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     ap.add_argument("--analysis", required=True, help="analyze_mcp.py output JSON")
-    ap.add_argument("--emit-prompt", action="store_true", help="print the validation prompt and exit")
+    ap.add_argument(
+        "--emit-prompt",
+        action="store_true",
+        help="print the validation prompt and exit",
+    )
     ap.add_argument("--triage", help="apply a triage JSON produced elsewhere")
-    ap.add_argument("--run", action="store_true", help="run the agentic sweep via `claude -p`")
+    ap.add_argument(
+        "--run", action="store_true", help="run the agentic sweep via `claude -p`"
+    )
     ap.add_argument("--model", default="haiku", help="model for --run (default: haiku)")
     ap.add_argument("--out", help="write the validated analysis here (default: stdout)")
     args = ap.parse_args()

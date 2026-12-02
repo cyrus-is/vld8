@@ -14,6 +14,7 @@ far enough to answer tools/list (which does not require real auth).
 Usage:
   python3 capture_tools.py --config top/config.json --server github --out top/tools/github.json
 """
+
 import argparse
 import json
 import os
@@ -83,14 +84,21 @@ def main():
     # Inject placeholders for declared-but-unset env so boot-time checks pass.
     for k, v in (entry.get("env") or {}).items():
         if not os.environ.get(k):
-            env[k] = "placeholder-not-a-real-credential" if not v or v.startswith("$") else v
+            env[k] = (
+                "placeholder-not-a-real-credential" if not v or v.startswith("$") else v
+            )
 
     full = [command] + cmd_args
     sys.stderr.write(f"[{args.server}] launching: {' '.join(full)}\n")
     try:
         proc = subprocess.Popen(
-            full, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, env=env, text=True, bufsize=1,
+            full,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            text=True,
+            bufsize=1,
         )
     except FileNotFoundError as e:
         _fail(args, f"launch failed: {e}")
@@ -101,14 +109,19 @@ def main():
     deadline = time.time() + args.timeout
 
     try:
-        _send(proc, {
-            "jsonrpc": "2.0", "id": 1, "method": "initialize",
-            "params": {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "vld8-corpus-capture", "version": "0"},
+        _send(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "vld8-corpus-capture", "version": "0"},
+                },
             },
-        })
+        )
         init, err = _await(q, 1, deadline)
         if err:
             _fail(args, f"initialize: {err}")
