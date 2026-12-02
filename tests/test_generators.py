@@ -16,6 +16,7 @@ must hold for every repo.
 """
 
 import contextlib
+import copy
 import importlib.util
 import io
 import json
@@ -1451,37 +1452,47 @@ def check_generator_matching() -> None:
 
 
 def check_generator_input_shapes() -> None:
-    """#155: a service map or guidance of the wrong shape is a one-line error."""
+    """#155: a service map or guidance of the wrong shape is a one-line error.
+
+    Each generator guards only the map fields it reads: the peer one reads
+    connections, the security one metadata, and odd values each can render or
+    skip don't stop it.
+    """
     with tempfile.TemporaryDirectory(prefix="vld8-gen-shapes-") as tmp:
         base = Path(tmp)
         repo = make_repo(base, "shapes", {"main.go": "package main\n"}, git=False)
+        # name -> (text, the generators that must refuse it)
         maps = {
-            "list": "[]",
-            "empty-component": '{"components": [{}]}',
-            "components-number": '{"components": 5}',
-            "bad-connection": '{"connections": [1]}',
-            "metadata-list": '{"metadata": []}',
-            "endpoint-string": '{"metadata": {"unauthenticated_public_endpoints": ["x"]}}',
-            "datastores-object": '{"metadata": {"shared_datastores": {}}}',
-            "deep": "[" * 100_000 + "]" * 100_000,
+            "list": ("[]", {"peer", "security"}),
+            "empty-component": ('{"components": [{}]}', {"peer", "security"}),
+            "components-number": ('{"components": 5}', {"peer", "security"}),
+            "bad-connection": ('{"connections": [1]}', {"peer"}),
+            "metadata-list": ('{"metadata": []}', {"security"}),
+            "endpoint-string": (
+                '{"metadata": {"unauthenticated_public_endpoints": ["x"]}}',
+                set(),
+            ),
+            "datastores-object": ('{"metadata": {"shared_datastores": {}}}', set()),
+            "deep": ("[" * 100_000 + "]" * 100_000, {"peer", "security"}),
         }
         guidances = {"list": "- a\n- b\n", "empty": "", "deep": "[" * 100_000}
-        for name, text in maps.items():
+        for name, (text, _) in maps.items():
             (base / f"map-{name}.json").write_text(text)
         for name, text in guidances.items():
             (base / f"guidance-{name}.yaml").write_text(text)
         for g, path in GENERATORS.items():
             mod = load_generator(path)
             bad = []
-            for name in maps:
+            for name, (_, refusers) in maps.items():
                 status, err = run_main(
                     mod, str(repo), "-s", str(base / f"map-{name}.json"), "-n"
                 )
-                if not (
+                refused = (
                     status == 1
                     and err.startswith("Error: cannot load service map")
                     and err.count("\n") == 1
-                ):
+                )
+                if refused != (g in refusers) or status not in (0, 1):
                     bad.append(f"map {name}: {status} {err[-120:]!r}")
             for name in guidances:
                 status, err = run_main(
@@ -1502,6 +1513,59 @@ def check_generator_input_shapes() -> None:
                 f"{g}: a service map or guidance of the wrong shape is a one-line error {bad}",
                 not bad,
             )
+
+
+def check_validator_accepted_maps() -> None:
+    """#155: a service map `vld8 map validate` accepts loads in both generators."""
+    fixture = ROOT / "tests" / "snapshots" / "fixtures" / "servicemap-app"
+    base_map = json.loads((fixture / "servicemap.json").read_text(encoding="utf-8"))
+    validator = ROOT / "generate-servicemap" / "validate_servicemap.py"
+    variants = {
+        "endpoints-strings": lambda m: m["metadata"].update(
+            unauthenticated_public_endpoints=["svc-gateway GET /health"]
+        ),
+        "endpoints-null": lambda m: m["metadata"].update(
+            unauthenticated_public_endpoints=None
+        ),
+        "endpoints-number": lambda m: m["metadata"].update(
+            unauthenticated_public_endpoints=5
+        ),
+        "datastores-null": lambda m: m["metadata"].update(shared_datastores=None),
+        "datastores-string": lambda m: m["metadata"].update(shared_datastores="x"),
+        "name-null": lambda m: m["components"][0].update(name=None),
+        "name-number": lambda m: m["components"][0].update(name=7),
+        "name-list": lambda m: m["components"][0].update(name=["a"]),
+    }
+    mods = {g: load_generator(path) for g, path in GENERATORS.items()}
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-valid-maps-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
+        for name, change in variants.items():
+            variant = copy.deepcopy(base_map)
+            change(variant)
+            map_path = base / f"{name}.json"
+            map_path.write_text(json.dumps(variant), encoding="utf-8")
+            validated = subprocess.run(
+                [sys.executable, str(validator), str(map_path)],
+                capture_output=True,
+                env=isolated_env(),
+            ).returncode
+            statuses = {
+                g: run_main(
+                    mod, str(repo), "-s", str(map_path), "-f", "-o", f"{g}-{name}.md"
+                )[0]
+                for g, mod in mods.items()
+            }
+            check(
+                f"a map the validator accepts ({name}) loads in both generators [validator {validated}, {statuses}]",
+                validated == 0 and set(statuses.values()) == {0},
+            )
+        rendered = repo / "security-endpoints-strings.md"
+        check(
+            "security: endpoints listed as strings are rendered, not dropped",
+            rendered.is_file()
+            and "- `svc-gateway GET /health`" in rendered.read_text(encoding="utf-8"),
+        )
 
 
 def check_generator_write() -> None:
@@ -2277,6 +2341,7 @@ def main() -> int:
     check_generator_path_hardening()
     check_generator_matching()
     check_generator_input_shapes()
+    check_validator_accepted_maps()
     check_generator_write()
     check_generator_read_text()
 

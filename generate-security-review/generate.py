@@ -774,39 +774,28 @@ def format_paths(paths: list[str], limit: int = 6) -> str:
 
 
 def _check_service_map(data) -> None:
-    """Raise ValueError unless a service map has the shape the skill sections read."""
+    """Raise ValueError where this generator would crash on the map, and only there.
+
+    `vld8 map validate` judges a service map. This guards just the fields this
+    generator reads, as far as reading them needs, so every map the validator
+    accepts passes.
+    """
     if not isinstance(data, dict):
         raise ValueError("the top level must be a JSON object")
     components = data.get("components", [])
     if not isinstance(components, list) or not all(
         isinstance(c, dict)
-        and all(isinstance(c.get(k), str) for k in ("id", "name", "type"))
+        and "id" in c
+        and not isinstance(c["id"], (list, dict))
+        and "name" in c
+        and "type" in c
         for c in components
     ):
         raise ValueError(
-            "components must be a list of objects with string id, name and type"
+            "components must be a list of objects with an id, name and type"
         )
-    connections = data.get("connections", [])
-    if not isinstance(connections, list) or not all(
-        isinstance(c, dict)
-        and all(isinstance(c.get(k), str) for k in ("source", "target"))
-        for c in connections
-    ):
-        raise ValueError(
-            "connections must be a list of objects with string source and target"
-        )
-    metadata = data.get("metadata", {})
-    if not isinstance(metadata, dict):
+    if not isinstance(data.get("metadata", {}), dict):
         raise ValueError("metadata must be an object")
-    endpoints = metadata.get("unauthenticated_public_endpoints", [])
-    if not isinstance(endpoints, list) or not all(
-        isinstance(e, dict) for e in endpoints
-    ):
-        raise ValueError(
-            "metadata.unauthenticated_public_endpoints must be a list of objects"
-        )
-    if not isinstance(metadata.get("shared_datastores", []), list):
-        raise ValueError("metadata.shared_datastores must be a list")
 
 
 class ServiceMapLoader:
@@ -829,13 +818,19 @@ class ServiceMapLoader:
             if c["type"] in ("service", "app") and c.get("path") and not c.get("stub")
         ]
 
-    def get_unauthenticated_endpoints(self) -> list[dict]:
-        """Endpoints flagged as public with no auth — useful for the universal checklist."""
-        return self.data.get("metadata", {}).get("unauthenticated_public_endpoints", [])
+    def get_unauthenticated_endpoints(self) -> list:
+        """Endpoints flagged as public with no auth — useful for the universal checklist.
 
-    def get_shared_datastores(self) -> list[str]:
-        """Datastore IDs flagged as shared — multi-tenant risk signal."""
-        return self.data.get("metadata", {}).get("shared_datastores", [])
+        The validator leaves this list's value unchecked, so anything but a list
+        reads as none.
+        """
+        found = self.data.get("metadata", {}).get("unauthenticated_public_endpoints")
+        return found if isinstance(found, list) else []
+
+    def get_shared_datastores(self) -> list:
+        """Datastore IDs flagged as shared — multi-tenant risk signal; [] unless a list."""
+        found = self.data.get("metadata", {}).get("shared_datastores")
+        return found if isinstance(found, list) else []
 
 
 # ---------------------------------------------------------------------------
@@ -1111,6 +1106,8 @@ class SkillGenerator:
                 for ep in unauth:
                     lines.append(
                         f"- `{ep.get('component', '')}`: `{ep.get('endpoint', '')}`"
+                        if isinstance(ep, dict)
+                        else f"- `{ep}`"
                     )
                 lines.append("")
 
