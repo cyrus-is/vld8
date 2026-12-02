@@ -910,16 +910,17 @@ def check_detection_coverage_regressions() -> None:
             )
 
 
-def run_main(mod, *argv: str) -> tuple[int, str]:
+def run_main(mod, *argv: str, stdout: io.StringIO | None = None) -> tuple[int, str]:
     """Run a generator's main() in-process; returns (exit status, stderr).
 
     An uncaught exception, which a user would see as a traceback, comes back
-    as status -1 with the exception in place of stderr.
+    as status -1 with the exception in place of stderr. Pass stdout to keep
+    what main() prints.
     """
     err = io.StringIO()
     with (
         mock.patch.object(sys, "argv", ["generate.py", *argv]),
-        contextlib.redirect_stdout(io.StringIO()),
+        contextlib.redirect_stdout(stdout or io.StringIO()),
         contextlib.redirect_stderr(err),
     ):
         try:
@@ -1704,6 +1705,47 @@ def check_gated_guidance() -> None:
                 and not detection_line(outputs["off"][1], "LLM")
                 and detection_line(outputs["on"][1], "LLM")
                 and detection_line(outputs["on"][1], "Gated Go"),
+            )
+
+
+def check_discovered_map_shown() -> None:
+    """#155: the repo's own map is shown by its own path, never its link target's.
+
+    The target is the repo's to choose, so it may hold terminal escapes.
+    """
+    target = "map\x1b]0;owned\x07.json"
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-shown-") as tmp:
+        base = Path(tmp)
+        cases = {}
+        for name in ("valid", "fifo", "unreadable"):
+            repo = make_repo(base, name, {"main.go": "package main\n"}, git=False)
+            (repo / "docs").mkdir()
+            if name == "fifo":
+                os.mkfifo(repo / "docs" / target)
+            else:
+                (repo / "docs" / target).write_text(json.dumps(SERVICE_MAP))
+            if name == "unreadable":
+                (repo / "docs" / target).chmod(0)
+            (repo / "servicemap.json").symlink_to(Path("docs") / target)
+            cases[name] = repo
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            results = {}
+            for name, repo in cases.items():
+                out = io.StringIO()
+                status, err = run_main(mod, str(repo), "-n", stdout=out)
+                results[name] = (status, out.getvalue() + err)
+            expected = {
+                "valid": 0,
+                "fifo": 1,
+                "unreadable": 0 if os.geteuid() == 0 else 1,
+            }
+            check(
+                f"{g}: a discovered map's link target never reaches the terminal",
+                all(results[n][0] == want for n, want in expected.items())
+                and all("\x1b" not in text for _, text in results.values())
+                and f"Loading service map from: {cases['valid'].resolve() / 'servicemap.json'}"
+                in results["valid"][1],
             )
 
 
@@ -2523,6 +2565,7 @@ def main() -> int:
     check_generator_input_shapes()
     check_validator_accepted_maps()
     check_named_pipes()
+    check_discovered_map_shown()
     check_gated_guidance()
     check_generator_write()
     check_generator_read_text()

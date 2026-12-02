@@ -116,20 +116,21 @@ def _read_capped(
     read, and the read stops at max_bytes + 1. O_NONBLOCK keeps a FIFO from
     hanging the open. allow_fifo, for a path the user named such as
     `-s <(cat map.json)`, reads a FIFO too and opens without O_NONBLOCK, so a
-    writer that starts late is waited for. Raises OSError or ValueError.
+    writer that starts late is waited for. Raises OSError or ValueError; a
+    ValueError's message leaves the path for the caller to name.
     """
     flags = os.O_RDONLY | (0 if allow_fifo else getattr(os, "O_NONBLOCK", 0))
     if not follow_symlinks:
         if path.is_symlink():
-            raise ValueError(f"{path} is a symlink")
+            raise ValueError("it is a symlink")
         flags |= getattr(os, "O_NOFOLLOW", 0)
     with open(os.open(path, flags), "rb") as f:
         mode = os.fstat(f.fileno()).st_mode
         if not (stat.S_ISREG(mode) or (allow_fifo and stat.S_ISFIFO(mode))):
-            raise ValueError(f"{path} is not a regular file")
+            raise ValueError("it is not a regular file")
         data = f.read(max_bytes + 1)
     if len(data) > max_bytes:
-        raise ValueError(f"{path} is larger than {max_bytes} bytes")
+        raise ValueError(f"it is larger than {max_bytes} bytes")
     return data
 
 
@@ -1979,30 +1980,35 @@ def main():
     # Resolve service map: explicit --service-map, else auto-discover at repo root,
     # unless --no-service-map opts out. Silent degradation (running without a map
     # the user forgot to point at) is the worst failure mode here.
-    sm_path = None
+    sm_path = sm_shown = None
     if args.service_map:
         # A map the user named is theirs to choose, wherever it is or points.
-        sm_path = repo_path / args.service_map
+        sm_path = sm_shown = repo_path / args.service_map
     elif not args.no_service_map:
         candidate = repo_path / "servicemap.json"
         if candidate.exists():
             print(f"Auto-detected service map at: {candidate}")
             # The repo's own map is the repo's to plant, so it must resolve
-            # inside the repo; a link to another file in the repo is fine.
-            sm_path = candidate.resolve()
+            # inside the repo; a link to another file in the repo is fine. The
+            # link's target is the repo's choice too, so it is never printed.
+            sm_path, sm_shown = candidate.resolve(), candidate
             if not sm_path.is_relative_to(repo_path):
                 _exit_error(f"{candidate} leads outside the repository {repo_path}")
 
     service_map = None
     if sm_path is not None:
         if sm_path.exists():
-            print(f"Loading service map from: {sm_path}")
+            print(f"Loading service map from: {sm_shown}")
             try:
                 service_map = ServiceMapLoader(
                     str(sm_path), named=bool(args.service_map)
                 )
-            except (OSError, ValueError) as exc:
-                _exit_error(f"cannot load service map {sm_path}: {exc}")
+            except OSError as exc:
+                _exit_error(
+                    f"cannot load service map {sm_shown}: {exc.strerror or exc}"
+                )
+            except ValueError as exc:
+                _exit_error(f"cannot load service map {sm_shown}: {exc}")
             reviewable = service_map.get_reviewable_components()
             unauth = service_map.get_unauthenticated_endpoints()
             shared = service_map.get_shared_datastores()
