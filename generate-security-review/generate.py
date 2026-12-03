@@ -167,13 +167,40 @@ def _write_text(path: Path, text: str) -> None:
         raise
 
 
+def _in_repo_tree(path: Path, root: Path) -> bool:
+    """True if the resolved path lies inside root but not in its .git/.
+
+    The .git/ test ignores case, as a case-insensitive filesystem does. This
+    is vld8's checks.in_repo_tree, which a standalone generator can't import.
+    """
+    if not path.is_relative_to(root):
+        return False
+    parts = path.relative_to(root).parts
+    return not (parts and parts[0].casefold() == ".git")
+
+
+def _resolve(path: Path) -> Path:
+    """path with every symlink resolved; OSError when one can't be.
+
+    Path.resolve() stops at the first lstat error, such as a name longer than
+    the system allows, and keeps the rest as plain text without following its
+    links. A repo could build a chain of links that reads as inside the repo
+    while the system follows it out. A missing part is still allowed: a
+    dangling link resolves to the path it names.
+    """
+    return Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+
+
 def _output_path(raw: str, repo: Path) -> Path:
-    """Where --output writes: a relative path may not climb out of the repo.
+    """Where --output writes: a relative path may not lead out of the repo.
 
     `..` is collapsed before the check, and the collapsed path is the one
-    written, so the check covers the write. Symlinked directories on the way
-    are followed, as for the static skills `vld8 install` copies; _write_text
-    refuses a symlink at the file itself. An absolute path is the user's choice.
+    written, so the check covers the write. `git clone` recreates a tracked
+    symlink, so a symlinked directory on the way may come with the repo. Each
+    one is followed only while it resolves inside the repo and outside .git/,
+    as `vld8 install` does; a dangling one counts as leading where it names.
+    _write_text refuses a symlink at the file itself. An absolute path is the
+    user's choice, links and all.
     """
     path = Path(raw)
     if path.is_absolute():
@@ -181,6 +208,25 @@ def _output_path(raw: str, repo: Path) -> Path:
     candidate = Path(os.path.normpath(repo / path))
     if not candidate.is_relative_to(repo):
         raise ValueError(f"--output {raw} leads outside the repository {repo}")
+    # Each directory on the way, from the root down, so the first link out is
+    # the one named. It is named by its path in the repo, never by where it
+    # leads: that is the repo's choice and may hold terminal escapes.
+    for hop in reversed(candidate.relative_to(repo).parents[:-1]):
+        if not (repo / hop).is_symlink():
+            continue
+        try:
+            dest = _resolve(repo / hop)
+        except OSError:
+            raise ValueError(
+                f"--output {raw}: {hop} is a symlink that can't be resolved"
+            ) from None
+        if not _in_repo_tree(dest, repo):
+            if dest.is_relative_to(repo):
+                raise ValueError(f"--output {raw}: {hop} is a symlink into .git/")
+            raise ValueError(
+                f"--output {raw}: {hop} is a symlink out of the repository {repo}; "
+                "to write through a link you made yourself, pass an absolute --output"
+            )
     return candidate
 
 
@@ -493,8 +539,8 @@ class RepoAnalyzer:
         would read, and name in the skill, a file that isn't the repo's.
         """
         try:
-            real = f.resolve()
-        except OSError, RuntimeError:
+            real = _resolve(f)
+        except OSError:
             return None
         return real if real.is_relative_to(self.repo_path) else None
 
@@ -2009,8 +2055,10 @@ def main():
         "--output",
         "-o",
         default=".claude/commands/vld8-security.md",
-        help="Output path. A relative path must stay inside the repo; symlinked "
-        "directories are followed, but the file itself can't be a symlink "
+        help="Output path. A relative path must stay inside the repo: a symlinked "
+        "directory on the way is followed only to elsewhere in the repo, outside "
+        ".git/, and the file itself can't be a symlink. An absolute path is used "
+        "as given, so pass one to write through a link you made yourself "
         "(default: .claude/commands/vld8-security.md)",
     )
     sm_group = parser.add_mutually_exclusive_group()
@@ -2019,7 +2067,8 @@ def main():
         "-s",
         default=None,
         help="Path to servicemap.json for richer context, read wherever it points. "
-        "If omitted, <repo>/servicemap.json is used when it resolves inside the repo.",
+        "If omitted, <repo>/servicemap.json is used when it resolves inside the repo, "
+        "outside .git/.",
     )
     sm_group.add_argument(
         "--no-service-map",
@@ -2099,11 +2148,20 @@ def main():
         if candidate.exists():
             print(f"Auto-detected service map at: {candidate}")
             # The repo's own map is the repo's to plant, so it must resolve
-            # inside the repo; a link to another file in the repo is fine. The
-            # link's target is the repo's choice too, so it is never printed.
-            sm_path, sm_shown = candidate.resolve(), candidate
-            if not sm_path.is_relative_to(repo_path):
-                _exit_error(f"{candidate} leads outside the repository {repo_path}")
+            # inside the repo, outside .git/, as `vld8 install` requires; a link
+            # to another file in the repo is fine. The link's target is the
+            # repo's choice too, so it is never printed.
+            try:
+                sm_path, sm_shown = _resolve(candidate), candidate
+            except OSError:
+                _exit_error(f"{candidate} is a symlink that can't be resolved")
+            if not _in_repo_tree(sm_path, repo_path):
+                where = (
+                    "into .git/"
+                    if sm_path.is_relative_to(repo_path)
+                    else f"outside the repository {repo_path}"
+                )
+                _exit_error(f"{candidate} leads {where}")
 
     service_map = None
     if sm_path is not None:
@@ -2126,7 +2184,9 @@ def main():
             print(f"  {len(unauth)} known unauthenticated endpoints")
             print(f"  {len(shared)} shared datastores")
         else:
-            print(f"Warning: service map not found at {sm_path}, proceeding without it")
+            print(
+                f"Warning: service map not found at {sm_shown}, proceeding without it"
+            )
 
     # Analyze repo
     print(f"Analyzing repository: {repo_path}")

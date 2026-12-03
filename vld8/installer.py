@@ -107,7 +107,10 @@ def _claude_dir_problem(root: Path, *, follow_link: bool) -> str | None:
         if mode is None or not stat.S_ISLNK(mode):
             parent = path
             continue
-        dest = path.resolve()
+        try:
+            dest = checks.resolve_links(path)
+        except OSError:
+            return f"{shown} is a symlink that can't be resolved"
         if not checks.in_repo_tree(dest, root):
             link = f"{shown} is a symlink to {checks.safe_error_text(str(dest))}"
             if dest.is_relative_to(root):
@@ -307,6 +310,7 @@ def _run_generator(
     *,
     force: bool,
     previews: list[str],
+    follow_link: bool,
     log,
 ) -> str:
     # Refuse or skip an existing skill the way _copy_skill does, rather than
@@ -321,7 +325,12 @@ def _run_generator(
     if exists and not force:
         log(f"  skip {name} (exists; pass --force to regenerate)")
         return "skipped"
-    cmd = [sys.executable, str(generator), str(target), "--output", output_rel]
+    # A relative --output makes the generator check the links on the way
+    # itself. With --follow-claude-link, _claude_dir_problem has already
+    # accepted a link out of the repo, so the generator gets the absolute
+    # path, which it takes as the user's choice.
+    output = str(target / output_rel) if follow_link else output_rel
+    cmd = [sys.executable, str(generator), str(target), "--output", output]
     for milestone in previews:
         cmd += ["--preview", milestone]
     if sm.path is not None:
@@ -350,11 +359,12 @@ _PREVIEW_FLAGS_RE = re.compile(
 def _preview_marker_line(path: Path, root: Path) -> str | None:
     """Return the trailing preview marker line if present on disk, else None.
 
-    The file is read by the rule the generators write it by: ``path`` may not
-    climb out of ``root`` with ``..``, symlinked directories on the way are
-    followed (a ``.claude/`` kept in a dotfiles repo), and the file itself must
-    be a regular file, not a symlink, of at most ``MAX_SKILL_FILE_BYTES``.
-    Anything else reads as no marker.
+    ``path`` may not climb out of ``root`` with ``..``. Symlinked directories
+    on the way are followed: by now :func:`_claude_dir_problem` has accepted
+    them, a link out of the repo only with ``--follow-claude-link`` (a
+    ``.claude/`` kept in a dotfiles repo). The file itself must be a regular
+    file, not a symlink, of at most ``MAX_SKILL_FILE_BYTES``. Anything else
+    reads as no marker.
     """
     normalized = Path(os.path.abspath(path))
     if not normalized.is_relative_to(os.path.abspath(root)):
@@ -503,6 +513,7 @@ def install(
             sm,
             force=force,
             previews=result.previews,
+            follow_link=follow_claude_link,
             log=log,
         )
         if outcome == "installed":

@@ -55,8 +55,15 @@ def _existing_map(target: Path) -> Path | None:
         return None
     root = target.resolve()
     label = f"{SERVICEMAP_FILE} in {root}"
-    # Non-strict: a loop or a missing file resolves without raising.
-    resolved = candidate.resolve()
+    # A missing file resolves without raising; a loop or a chain that can't be
+    # followed raises.
+    try:
+        resolved = checks.resolve_links(candidate)
+    except OSError:
+        raise ValueError(
+            f"{label} is a symlink that can't be resolved; pass --service-map with "
+            "the map's path to use one, or --no-service-map to go without a map"
+        ) from None
     if not checks.in_repo_tree(resolved, root):
         where = (
             "into .git/" if resolved.is_relative_to(root) else "outside the repository"

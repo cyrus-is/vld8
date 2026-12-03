@@ -83,6 +83,33 @@ def _git(repo: Path, *args: str) -> None:
     )
 
 
+def plant_long_link(repo: Path, name: str, target: str) -> None:
+    """Make repo/name a chain of short links whose resolved path passes PATH_MAX.
+
+    Each link names the next one a directory deeper, and the deepest names
+    ``target``, relative to the repo's parent. The system follows the chain a
+    link at a time, but the path Path.resolve() builds is too long to look up,
+    so it stops there and reports a path inside the repo. git checks such a
+    tree out the same way, with relative calls.
+    """
+    comp = "a" * min(os.pathconf(repo, "PC_NAME_MAX"), 250)
+    depth = os.pathconf(repo, "PC_PATH_MAX") // (len(comp) + 1) + 1
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    fds = [os.open(repo, flags)]
+    try:
+        os.mkdir("d", dir_fd=fds[0])
+        fds.append(os.open("d", flags, dir_fd=fds[0]))
+        for _ in range(depth):
+            os.symlink(f"{comp}/n", "n", dir_fd=fds[-1])
+            os.mkdir(comp, dir_fd=fds[-1])
+            fds.append(os.open(comp, flags, dir_fd=fds[-1]))
+        os.symlink("../" * (depth + 2) + target, "n", dir_fd=fds[-1])
+        os.symlink("d/n", name, dir_fd=fds[0])
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
 def check(name: str, cond) -> None:
     _results.append((name, bool(cond)))
 
@@ -1463,6 +1490,41 @@ def main() -> int:
             installer._claude_dir_problem(nested, follow_link=True) is None,
         )
 
+        # A chain of links too long for Path.resolve() to follow reads as
+        # inside the repo to it, while the system follows the chain out.
+        long_dir = dir_repo("long-dir")
+        plant_long_link(long_dir, ".claude", "user-claude")
+        check(
+            "a .claude link chain that can't be resolved is refused, even with the opt-in",
+            installer._claude_dir_problem(long_dir, follow_link=False)
+            == installer._claude_dir_problem(long_dir, follow_link=True)
+            == ".claude is a symlink that can't be resolved",
+        )
+        long_state = user_state()
+        rc, _out, err = run_cli_inproc("install", str(long_dir), "--force")
+        check(
+            "install refuses a long .claude link chain and writes nothing",
+            rc == 1
+            and f"ERROR: not installing into {long_dir}: .claude is a symlink that "
+            "can't be resolved"
+            in err
+            and user_state() == long_state,
+        )
+        long_map = dir_repo("long-map")
+        (base / "elsewhere.json").write_text("{}")
+        plant_long_link(long_map, "servicemap.json", "elsewhere.json")
+        try:
+            servicemap._existing_map(long_map)
+            raised = ""
+        except ValueError as exc:
+            raised = str(exc)
+        check(
+            "a discovered servicemap.json behind a long link chain is refused",
+            raised.startswith(
+                f"servicemap.json in {long_map} is a symlink that can't be resolved;"
+            ),
+        )
+
         # Clones that bring links out of the repo in ways a name check misses:
         # a link inside a submodule, a tracked .claude/commands beside a
         # .CLAUDE/x that collides with it, and case variants. All need the opt-in.
@@ -1651,12 +1713,48 @@ def main() -> int:
         (mine / ".claude").symlink_to(dotfiles)
         rc, _out, _err = run_cli_inproc("install", str(mine), "--follow-claude-link")
         check(
-            "vld8 install --follow-claude-link writes through the user's .claude link",
+            "vld8 install --follow-claude-link writes through the user's .claude link, "
+            "both review skills included",
             rc == 0
             and all(
                 (dotfiles / "commands" / f).is_file()
-                for f in (paths.SERVICEMAP_COMMAND, paths.PEER_COMMAND)
+                for f in (
+                    paths.SERVICEMAP_COMMAND,
+                    paths.PEER_COMMAND,
+                    paths.SECURITY_COMMAND,
+                )
             ),
+        )
+
+        # Without the opt-in the generator gets the relative path, so it checks
+        # the links again itself; with it, the absolute path it takes as given.
+        # _run_generator is called directly, past install's own check.
+        guarded = dir_repo("guarded")
+        (guarded / ".claude").symlink_to(Path("..") / "user-claude")
+        no_map = servicemap.ServiceMapResult(path=None, method="disabled", note="")
+
+        def run_peer(follow_link: bool) -> str:
+            return installer._run_generator(
+                paths.PEER_GENERATOR,
+                guarded,
+                f".claude/commands/{paths.PEER_COMMAND}",
+                no_map,
+                force=False,
+                previews=[],
+                follow_link=follow_link,
+                log=lambda *_: None,
+            )
+
+        refused = run_peer(False)
+        untouched = user_state() == state_before
+        followed = run_peer(True)
+        check(
+            "install's generator refuses a link out itself unless --follow-claude-link "
+            "accepted it",
+            refused == "failed"
+            and untouched
+            and followed == "installed"
+            and (user_claude / "commands" / paths.PEER_COMMAND).is_file(),
         )
 
     with tempfile.TemporaryDirectory(prefix="vld8-cli-readdir-") as tmp:
