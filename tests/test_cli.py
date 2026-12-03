@@ -33,6 +33,54 @@ from vld8 import cli, installer, paths, servicemap  # noqa: E402
 
 _results: list[tuple[str, bool]] = []
 
+# Git here must not see the host's config, hooks or repository variables, as in
+# tests/test_generators.py: a global core.hooksPath, commit.gpgsign or excludes
+# file, or a GIT_DIR exported by a hook running this suite, would change the
+# fixtures. installer.install runs git and the generators as children of this
+# process, so the suite's own environment is isolated too, not only _git's.
+_GIT_SANDBOX = tempfile.TemporaryDirectory(prefix="vld8-cli-git-")
+_GIT_HOOKS = Path(_GIT_SANDBOX.name) / "hooks"
+_GIT_HOOKS.mkdir()
+
+
+def isolated_env() -> dict[str, str]:
+    """os.environ without GIT_* variables and without global or system git config."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        # The default excludes and attributes files live under here.
+        XDG_CONFIG_HOME=_GIT_SANDBOX.name,
+    )
+    return env
+
+
+_ISOLATED = isolated_env()
+os.environ.clear()
+os.environ.update(_ISOLATED)
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            f"core.hooksPath={_GIT_HOOKS}",
+            *args,
+        ],
+        cwd=repo,
+        env=isolated_env(),
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
 
 def check(name: str, cond) -> None:
     _results.append((name, bool(cond)))
@@ -173,7 +221,7 @@ def main() -> int:
         target = Path(tmp) / "repo"
         target.mkdir()
         (target / "index.ts").write_text("export const x = 1;\n")
-        subprocess.run(["git", "init", "-q"], cwd=target, check=True)
+        _git(target, "init", "-q", "-b", "main")
         result = installer.install(target, log=lambda *_: None)
         cmd_dir = target / ".claude" / "commands"
         expected = {
@@ -480,7 +528,7 @@ def main() -> int:
                 }
             )
         )
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=target, check=True)
+        _git(target, "init", "-q", "-b", "main")
         cmd_dir = target / ".claude" / "commands"
 
         installer.install(target, force=True, log=lambda *_: None)
@@ -554,7 +602,7 @@ def main() -> int:
         repo1 = base / "repo1"
         repo1.mkdir()
         (repo1 / "index.ts").write_text("export const a = 1;\n")
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo1, check=True)
+        _git(repo1, "init", "-q", "-b", "main")
         with mock.patch.object(paths, "PEER_GENERATOR", fail_gen):
             rc, out, err = run_cli_inproc("install", str(repo1))
         check(
@@ -570,7 +618,7 @@ def main() -> int:
         cmd1b = repo1b / ".claude" / "commands"
         cmd1b.mkdir(parents=True)
         (repo1b / "index.ts").write_text("export const a = 1;\n")
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo1b, check=True)
+        _git(repo1b, "init", "-q", "-b", "main")
         for static_cmd in (
             paths.SERVICEMAP_COMMAND,
             paths.MCP_COMMAND,
@@ -594,7 +642,7 @@ def main() -> int:
         repo2 = base / "repo2"
         repo2.mkdir()
         (repo2 / "index.ts").write_text("export const b = 2;\n")
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo2, check=True)
+        _git(repo2, "init", "-q", "-b", "main")
         with mock.patch.object(paths, "PEER_GENERATOR", fail_gen):
             res_fail = installer.install(repo2, previews=["2.1"], log=lambda *_: None)
             rc2, _out2, err2 = run_cli_inproc("install", str(repo2), "--preview", "2.1")
@@ -692,7 +740,7 @@ def main() -> int:
         cmd_dir = target / ".claude" / "commands"
         cmd_dir.mkdir(parents=True)
         (target / "index.ts").write_text("export const x = 1;\n")
-        subprocess.run(["git", "init", "-q"], cwd=target, check=True)
+        _git(target, "init", "-q", "-b", "main")
         (cmd_dir / "scrutineer-mcp.md").write_text(
             "---\nname: scrutineer-mcp\n---\nold\n"
         )
@@ -757,7 +805,7 @@ def main() -> int:
         cmd = repo / ".claude" / "commands"
         cmd.mkdir(parents=True)
         (repo / "index.ts").write_text("export const x = 1;\n")
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        _git(repo, "init", "-q", "-b", "main")
         outside = base / "outside.md"
         before = pinned(outside, "keep me\n")
         absent = base / "absent.md"
@@ -841,7 +889,7 @@ def main() -> int:
         repo = base / "repo"
         repo.mkdir()
         (repo / "index.ts").write_text("export const x = 1;\n")
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo, check=True)
+        _git(repo, "init", "-q", "-b", "main")
         (repo / ".claude").symlink_to(dot)
         result = installer.install(repo, log=lambda *_: None)
         check(
@@ -1026,7 +1074,7 @@ def main() -> int:
         target = base / "repo"
         (target / "services" / "billing").mkdir(parents=True)
         (target / "services" / "billing" / "app.py").write_text("print('ok')\n")
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=target, check=True)
+        _git(target, "init", "-q", "-b", "main")
         cmd = target / ".claude" / "commands"
         map_text = json.dumps(
             {
