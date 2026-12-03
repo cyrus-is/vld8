@@ -19,6 +19,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -294,7 +295,7 @@ def main() -> int:
         )
 
         mcp_actions = set(paths.MCP_SCRIPTS)
-        servicemap_actions = {"validate", "schema", "skill"}
+        servicemap_actions = {"validate", "schema", "skill", "check-path"}
         for f in sorted(expected):
             text = (cmd_dir / f).read_text()
             check(f"{f}: no clone-only venv path", ".venv/bin/python" not in text)
@@ -303,7 +304,7 @@ def main() -> int:
                 f"{f}: every `vld8 mcp X` is a real subcommand {sorted(used_mcp - mcp_actions)}",
                 used_mcp <= mcp_actions,
             )
-            used_sm = set(re.findall(r"vld8 map (\w+)", text))
+            used_sm = set(re.findall(r"vld8 map ([\w-]+)", text))
             check(
                 f"{f}: every `vld8 map X` is a real subcommand {sorted(used_sm - servicemap_actions)}",
                 used_sm <= servicemap_actions,
@@ -1358,7 +1359,9 @@ def main() -> int:
         repo.mkdir()
         made_map = repo / paths.SERVICEMAP_FILE
         body = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)
-        expected = f"{body[1].rstrip()}\n\nARGUMENTS: --path servicemap.json\n"
+        # Each `vld8 …` command in it names the vld8 running the crawl.
+        expected = body[1].replace("`vld8 ", f"`{servicemap._vld8_command()} ")
+        expected = f"{expected.rstrip()}\n\nARGUMENTS: --path servicemap.json\n"
         calls: list[tuple[list[str], dict]] = []
 
         def fake_claude(argv, **kwargs):
@@ -1488,6 +1491,15 @@ def main() -> int:
         "anything under `.claude/skills/`, or a vld8 checkout inside the target: a file "
         "there may have come with the repo, or changed since vld8 last installed it;"
         in step2,
+    )
+    check(
+        "/vld8-setup follows vld8's map skill itself, never by name",
+        "Don't run `/vld8-map` or invoke a `vld8-map` skill by name: in the target, "
+        "that name can load the repo's own copy" in step2,
+    )
+    check(
+        "/vld8-setup compares a clone with the target directory when it isn't in git",
+        "or the target directory when it isn't a git repository" in setup_md,
     )
     check(
         "/vld8-setup stops when vld8's own map skill can't be found",
@@ -1882,6 +1894,126 @@ def main() -> int:
             "skipped_crawl",
             "copy_failed",
         ],
+    )
+
+    # `vld8 map check-path` applies install's map rule to the path /vld8-map
+    # is about to read and write.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-mappath-") as tmp:
+        base = Path(tmp).resolve()
+        repo = base / "repo"
+        (repo / "docs").mkdir(parents=True)
+        (repo / ".git").mkdir()
+        (repo / "map.json").write_text("{}")
+        (base / "outside").mkdir()
+        (repo / "out").symlink_to(base / "outside")
+        (repo / "gitdir").symlink_to(".GIT")
+        (repo / "link.json").symlink_to("map.json")
+        (repo / "dangling.json").symlink_to("nowhere.json")
+        plant_long_link(repo, "long", "outside")
+
+        def where(raw: str, at: Path = repo) -> str:
+            try:
+                return str(servicemap.check_map_path(raw, at))
+            except ValueError as exc:
+                return f"refused: {exc}"
+
+        cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            relative = {
+                raw: where(raw)
+                for raw in (
+                    "servicemap.json",
+                    "map.json",
+                    "docs/new/servicemap.json",
+                    "link.json",
+                    "dangling.json",
+                    "docs",
+                    "out/servicemap.json",
+                    "gitdir/servicemap.json",
+                    ".git/servicemap.json",
+                    "missing/../../outside/servicemap.json",
+                    "long/servicemap.json",
+                )
+            }
+            rc, out, err = run_cli_inproc("map", "check-path", "out/servicemap.json")
+            ok_rc, ok_out, _ = run_cli_inproc("map", "check-path", "docs/x.json")
+        finally:
+            os.chdir(cwd)
+        check(
+            "check-path accepts a new or regular map inside the repo and prints where",
+            relative["servicemap.json"] == str(repo / "servicemap.json")
+            and relative["map.json"] == str(repo / "map.json")
+            and relative["docs/new/servicemap.json"]
+            == str(repo / "docs" / "new" / "servicemap.json")
+            and (ok_rc, ok_out.strip()) == (0, str(repo / "docs" / "x.json")),
+        )
+        refused = {raw: r for raw, r in relative.items() if r.startswith("refused: ")}
+        check(
+            f"check-path refuses links, non-files, and paths out of the repo or into "
+            f".git/ {sorted(set(relative) - set(refused))}",
+            set(refused)
+            == {
+                "link.json",
+                "dangling.json",
+                "docs",
+                "out/servicemap.json",
+                "gitdir/servicemap.json",
+                ".git/servicemap.json",
+                "missing/../../outside/servicemap.json",
+                "long/servicemap.json",
+            }
+            and "is a symlink" in refused["dangling.json"]
+            and "outside the repository" in refused["out/servicemap.json"]
+            and "into .git/" in refused["gitdir/servicemap.json"]
+            and "can't be resolved" in refused["long/servicemap.json"],
+        )
+        check(
+            "`vld8 map check-path` refuses with exit 1 and one error line",
+            rc == 1
+            and out == ""
+            and err.startswith(
+                "ERROR: out/servicemap.json leads outside the repository"
+            ),
+        )
+        typed_alias = f"{repo}/out/servicemap.json"
+        check(
+            "an absolute path inside the repo is held to the rule; one outside is "
+            "the user's, shown where it resolves",
+            where(typed_alias).startswith("refused: ")
+            and where(str(base / "outside" / "m.json"))
+            == str(base / "outside" / "m.json")
+            and where(str(base / "elsewhere" / "m.json"), repo)
+            == str(base / "elsewhere" / "m.json"),
+        )
+        plain = base / "plain"
+        plain.mkdir()
+        check(
+            "check-path works in a directory that isn't a git repository",
+            where(str(plain / "servicemap.json"), plain)
+            == str(plain / "servicemap.json"),
+        )
+
+    # The crawl's prompt names the vld8 running it, which `python -m vld8` from a
+    # clone doesn't put on PATH, and that command runs.
+    prompt = servicemap._crawl_prompt()
+    command = servicemap._vld8_command()
+    env_part, *argv = shlex.split(command)
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-crawlcmd-") as tmp:
+        proc = subprocess.run(
+            [*argv, "map", "check-path", "servicemap.json"],
+            cwd=tmp,
+            env={**os.environ, env_part.split("=", 1)[0]: env_part.split("=", 1)[1]},
+            capture_output=True,
+            text=True,
+        )
+    check(
+        "the crawl prompt runs vld8 by the command that launched it",
+        "`vld8 " not in prompt
+        and f"`{command} map check-path <path>`" in prompt
+        and f"`{command} map schema`" in prompt
+        and proc.returncode == 0
+        and proc.stdout.strip().endswith("servicemap.json"),
     )
 
     # The parser accepts what the skills use, so the regex above checks real choices.

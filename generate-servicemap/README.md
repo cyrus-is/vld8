@@ -28,8 +28,9 @@ From Claude Code in your repo:
 /vld8-map --path tools/servicemap.json
 ```
 
-A relative `--path` must stay inside the repo, outside `.git/`. The skill won't read or write a
-`--path` that is a symlink; replace the link with a regular file or pass another `--path`.
+The skill checks `--path` with `vld8 map check-path` before it reads or writes the map. A relative
+`--path`, or an absolute one inside the repo, must stay inside the repo, outside `.git/`. A `--path`
+that is a symlink is refused; replace the link with a regular file or pass another `--path`.
 
 ## What it produces
 
