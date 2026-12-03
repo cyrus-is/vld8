@@ -1,6 +1,6 @@
 # vld8 roadmap: from 2.0 to the original pipeline
 
-**Status:** approved 2026-11-23; revised 2026-11-24 for the code-first conversion (`docs/plans/2026-11-24-code-first-engine.md`). Approving the revision counts as the design review, per `ENGINEERING.md`. Progress updated 2026-11-26.
+**Status:** approved 2026-11-23; revised 2026-11-24 for the code-first conversion (`docs/plans/2026-11-24-code-first-engine.md`), approved when #122 merged on 2026-11-25; that approval was the design review, per `ENGINEERING.md`. Progress updated 2026-11-26.
 
 **Design:**
 - The restructure plan, `docs/plans/2026-11-23-restructure.md` (landed in PR #45), holds the reasoning, the alternatives and the risks.
@@ -19,7 +19,7 @@
   It waits on three things:
   - Cyrus's go-ahead;
   - deciding and recording D12 (a self-contained map) and D16 (the dependency policy), #174;
-  - Cyrus's call on whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #170, #172) block it. #170 is the one a 2.0.2 user can reach: to check quotes, `prompt.md` has the runner check out the reviewed tree, which for a fork's PR writes untrusted files to disk.
+  - Cyrus's call on whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #170, #172) block it. #170 is the one a 2.0.2 user can reach: `report` checks quotes against the files on disk, so `prompt.md` tells the runner to check out the reviewed tree; for a fork's PR, that writes untrusted files to disk.
 - **Built, not yet in use:** 2.1's verbs are on `staging`:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
@@ -151,7 +151,7 @@ Every item below traces to one of these:
 
 | Item | State | Source |
 |---|---|---|
-| **The eval set and the held-out harness** (#83, #57). They come first, because every later gate is measured with them | Open. It will be built and kept outside this repo, because the eval data is private (see the gate's *Where the data lives*) | Gate support |
+| **The eval set and the held-out harness** (#83, #57). They come first, because every later gate is measured with them | Open. The real-PR set is private, so it's kept outside this repo (see the gate's *Where the data lives*) | Gate support |
 | **Findings contract v1** (#58): file, lines, lens, `checkId`, claim, evidence, severity, basis; plus `class` (rule, `sites[]`, `fixSite`, "closes N of N"), `source` (code, model, both), `proof`, `blocking`, `disposition`, and fingerprints per site and per class. Written alongside today's Markdown at first | **Built** (#144). Follow-ups: control characters (#154); fingerprints a model can compute (#169) | CR-1, design §9 |
 | **Choose JSON key casing on purpose.** `ENGINEERING.md` says camelCase, but the MCP output and the service map use snake_case. Convert, or record the deviation | **Decided** (#144): new contracts use camelCase; the service map and MCP output stay snake_case, recorded as deviations | CR-1 |
 | **`vld8 review report`** (#126): <br>• checks the accounting (every candidate ruled on), the citations (file, line and quote exist) and the rubric form; <br>• sets the verdict from ISSUEs only (#51); the lens table cites findings only (#55); <br>• renders md, json and SARIF; exits 0 clean, 1 blocking, 2 incomplete or invalid | **Built** (#152). Follow-ups: checking citations against the reviewed tree's objects (#170); symlink and size hardening (#161, #164, #165) | SP-2, SP-6, design §9 |
