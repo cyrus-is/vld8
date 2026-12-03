@@ -183,7 +183,7 @@ The regenerated commands end with a comment naming the `vld8` version and previe
 
 ### From Claude Code
 
-`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. Re-run it whenever you want a fresh map and regenerated reviews. It takes `--no-servicemap`, `--force`, and `--preview MILESTONE` too.
+`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it whenever you want a fresh map and regenerated reviews. It takes `--no-servicemap`, `--force`, and `--preview MILESTONE` too.
 
 ### Commands the skills use
 

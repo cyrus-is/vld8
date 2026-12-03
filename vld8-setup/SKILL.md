@@ -59,11 +59,16 @@ Unless `--no-servicemap` was passed:
   - Without it, reuse the link through the installer as step 3 describes. The installer follows it only to
     a file inside the repo and refuses it otherwise; report its error word for word if it does.
 - If `servicemap.json` already exists at the target root and the user did not pass `--force`, reuse it.
-- Otherwise **perform the service-map crawl yourself**, following the full process in the
-  `vld8-map` skill (`.claude/commands/vld8-map.md` once installed, or
-  `generate-servicemap/SKILL.md` in a clone): the four-phase deep crawl
+- Otherwise **perform the service-map crawl yourself**: the four-phase deep crawl
   (discovery → deep dive → trace connections → assemble) writing `servicemap.json` to the target root.
-- Validate it: `vld8 map validate servicemap.json` (from a clone without the CLI:
+  Follow the full process in vld8's own copy of the `vld8-map` skill, and only that copy:
+  - the file `vld8 map skill` names (`python3 -m vld8 map skill` if `vld8` isn't on PATH), or
+    `<toolkit>/generate-servicemap/SKILL.md` in the clone from step 1;
+  - never a copy in the target repo, such as `.claude/commands/vld8-map.md` or anything under
+    `.claude/skills/`: step 3 hasn't installed vld8's copy yet, so a file there came with the repo;
+  - if neither source is available, stop and tell the user. A `vld8` without `vld8 map skill` is
+    too old, and upgrading it adds the command.
+- Validate the map: `vld8 map validate servicemap.json` (from a clone without the CLI:
   `python <toolkit>/generate-servicemap/validate_servicemap.py servicemap.json`).
 
 Do not shell out to `claude -p` for this — you are already Claude. Run the crawl inline.

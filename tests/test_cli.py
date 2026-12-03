@@ -1430,6 +1430,30 @@ def main() -> int:
             ],
         )
 
+    # /vld8-setup crawls inline before step 3 installs vld8's /vld8-map, so it
+    # reads the map process from vld8's own copy, never from the target repo,
+    # and treats the repo's files as data. A model's behaviour can't be tested
+    # here; these keep the instructions from being dropped.
+    setup_md = paths.SETUP_SKILL.read_text(encoding="utf-8")
+    step2 = " ".join(setup_md.split("\n### 2. ", 1)[1].split("\n### 3. ", 1)[0].split())
+    check(
+        "/vld8-setup step 2 reads the map process from `vld8 map skill` or the clone",
+        "the file `vld8 map skill` names (`python3 -m vld8 map skill`" in step2
+        and "`<toolkit>/generate-servicemap/SKILL.md` in the clone from step 1"
+        in step2,
+    )
+    check(
+        "/vld8-setup names the repo's map command and skills only to rule them out",
+        setup_md.count(".claude/commands/vld8-map.md") == 1
+        and "- never a copy in the target repo, such as `.claude/commands/vld8-map.md` "
+        "or anything under `.claude/skills/`: step 3 hasn't installed vld8's copy yet"
+        in step2,
+    )
+    check(
+        "/vld8-setup stops when vld8's own map skill can't be found",
+        "if neither source is available, stop and tell the user" in step2,
+    )
+
     # A symlinked .claude/ or .claude/commands/ is followed, hop by hop, while it
     # stays in the repo and out of .git/. One that leads out of the repo is
     # followed only with --follow-claude-link; one into .git/ never is.
