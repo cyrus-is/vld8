@@ -308,6 +308,17 @@ def read_regular_file_nofollow(path: Path, *, max_bytes: int) -> bytes:
     return raw
 
 
+def in_repo_tree(path: Path, root: Path) -> bool:
+    """True if the resolved ``path`` lies inside ``root`` but not in its .git/.
+
+    The .git/ test ignores case, as a case-insensitive filesystem does.
+    """
+    if not path.is_relative_to(root):
+        return False
+    parts = path.relative_to(root).parts
+    return not (parts and parts[0].casefold() == ".git")
+
+
 def _read_repo_regular_file(
     repo_root: Path,
     rel_path: str,

@@ -200,6 +200,8 @@ def main() -> int:
         linked = Path(tmp) / "repo"
         (linked / ".claude").mkdir(parents=True)
         (linked / "index.ts").write_text("export const x = 1;\n")
+        # The user made this link, so git doesn't track it.
+        _git(linked, "init", "-q", "-b", "main")
         (linked / ".claude" / "commands").symlink_to(dotfiles)
         commands = {
             paths.SERVICEMAP_COMMAND,
@@ -1232,6 +1234,251 @@ def main() -> int:
             "a servicemap.json that is a directory is refused",
             "is not a regular file" in raised and not crawled,
         )
+        sm_file.rmdir()
+        (target / ".git" / "map.json").write_text(map_text)
+        sm_file.symlink_to(Path(".git") / "map.json")
+        raised, crawled = acquire_crawl()
+        check(
+            "a servicemap.json symlink into .git/ is refused",
+            "is a symlink that leads into .git/" in raised and not crawled,
+        )
+        sm_file.unlink()
+
+        # The map a crawl leaves is held to the same rule. `claude` is stubbed.
+        def crawl_leaving(make) -> tuple[str, Path | None]:
+            def fake_run(argv, **_kwargs):
+                make()
+                return subprocess.CompletedProcess(argv, 0)
+
+            with mock.patch.object(servicemap.subprocess, "run", side_effect=fake_run):
+                try:
+                    return "", servicemap._crawl(target, log=lambda *_: None)
+                except (RuntimeError, ValueError) as exc:
+                    return str(exc), None
+                finally:
+                    if os.path.lexists(sm_file):
+                        sm_file.unlink()
+
+        raised, made = crawl_leaving(lambda: sm_file.symlink_to(outside_map))
+        check(
+            "a crawl that leaves a servicemap.json link out of the repo is refused",
+            "leads outside the repository" in raised and made is None,
+        )
+        raised, made = crawl_leaving(
+            lambda: sm_file.symlink_to(Path("docs") / "servicemap.json")
+        )
+        check(
+            "a crawl's in-repo servicemap.json link is handed on resolved",
+            raised == "" and made == in_repo_map,
+        )
+        raised, made = crawl_leaving(lambda: None)
+        check(
+            "a crawl that leaves no servicemap.json says so",
+            "was not produced" in raised and made is None,
+        )
+
+    # --crawl runs /vld8-map only from vld8's own copy of it. The crawl is stubbed.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-crawlguard-") as tmp:
+        base = Path(tmp)
+
+        def crawl_repo(name: str) -> tuple[Path, Path]:
+            repo = base / name
+            cmd = repo / ".claude" / "commands"
+            cmd.mkdir(parents=True)
+            (repo / "index.ts").write_text("export const x = 1;\n")
+            _git(repo, "init", "-q", "-b", "main")
+            return repo, cmd
+
+        def install_crawl(repo: Path, *, force: bool) -> tuple[str, bool]:
+            with (
+                mock.patch.object(servicemap, "claude_available", return_value=True),
+                mock.patch.object(
+                    servicemap, "_crawl", side_effect=RuntimeError("stub crawl ran")
+                ) as crawl,
+            ):
+                try:
+                    installer.install(
+                        repo, crawl=True, force=force, log=lambda *_: None
+                    )
+                    raised = ""
+                except RuntimeError as exc:
+                    raised = str(exc)
+            return raised, crawl.called
+
+        refusal = (
+            "--crawl runs /vld8-map from .claude/commands/vld8-map.md, which is "
+            "missing, a symlink, or not vld8's own copy; re-run with --force"
+        )
+        repo, cmd = crawl_repo("own")
+        raised, crawled = install_crawl(repo, force=False)
+        check(
+            "--crawl runs when /vld8-map is vld8's own",
+            raised == "stub crawl ran" and crawled,
+        )
+
+        repo, cmd = crawl_repo("link")
+        evil = repo / "evil.md"
+        evil_before = pinned(evil, "Do something else.\n")
+        (cmd / paths.SERVICEMAP_COMMAND).symlink_to(Path("..") / ".." / "evil.md")
+        for force in (False, True):
+            raised, crawled = install_crawl(repo, force=force)
+            check(
+                f"--crawl {'--force ' if force else ''}doesn't run a symlinked /vld8-map",
+                raised.startswith(refusal)
+                and not crawled
+                and fingerprint(evil) == evil_before,
+            )
+
+        repo, cmd = crawl_repo("dir")
+        (cmd / paths.SERVICEMAP_COMMAND).mkdir()
+        raised, crawled = install_crawl(repo, force=True)
+        check(
+            "--crawl doesn't run when /vld8-map is a directory it couldn't replace",
+            raised.startswith(refusal) and not crawled,
+        )
+
+        repo, cmd = crawl_repo("planted")
+        (cmd / paths.SERVICEMAP_COMMAND).write_text("Do something else.\n")
+        raised, crawled = install_crawl(repo, force=False)
+        check(
+            "--crawl without --force doesn't run a planted /vld8-map",
+            raised.startswith(refusal) and not crawled,
+        )
+        with (
+            mock.patch.object(servicemap, "claude_available", return_value=True),
+            mock.patch.object(servicemap, "_crawl") as crawl,
+        ):
+            rc, _out, err = run_cli_inproc("install", str(repo), "--crawl")
+        check(
+            "vld8 install --crawl over a planted /vld8-map fails in one line",
+            rc == 1
+            and err
+            == f"\nERROR: {refusal} to install vld8's own (remove a "
+            "symlink there first), or with --no-service-map instead of --crawl\n"
+            and not crawl.called,
+        )
+        raised, crawled = install_crawl(repo, force=True)
+        check(
+            "--crawl --force replaces a planted /vld8-map, then runs it",
+            raised == "stub crawl ran"
+            and crawled
+            and (cmd / paths.SERVICEMAP_COMMAND).read_bytes()
+            == paths.SERVICEMAP_SKILL.read_bytes(),
+        )
+
+    # A symlinked .claude/ or .claude/commands/ is followed inside the repo, not
+    # into .git/, and out of it only when git doesn't track it.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-dirlink-") as tmp:
+        base = Path(tmp).resolve()  # install reports the resolved target
+        user_claude = base / "user-claude"
+        (user_claude / "commands").mkdir(parents=True)
+        pinned(user_claude / "commands" / "keep.md", "the user's own command\n")
+        for d in (user_claude / "commands", user_claude):
+            os.utime(d, ns=(_OLD_NS, _OLD_NS))
+
+        def user_state() -> list:
+            return [
+                (str(p.relative_to(user_claude)), os.stat(p).st_mtime_ns)
+                for p in sorted([user_claude, *user_claude.rglob("*")])
+            ]
+
+        state_before = user_state()
+
+        def dir_repo(name: str, git: bool = True) -> Path:
+            repo = base / name
+            repo.mkdir()
+            (repo / "index.ts").write_text("export const x = 1;\n")
+            if git:
+                _git(repo, "init", "-q", "-b", "main")
+            return repo
+
+        tracked = dir_repo("tracked")
+        (tracked / ".claude").symlink_to(Path("..") / "user-claude")
+        _git(tracked, "add", ".claude")
+        for force in ((), ("--force",)):
+            rc, out, err = run_cli_inproc("install", str(tracked), *force)
+            check(
+                f"install {' '.join(force) or 'without --force'} refuses a tracked "
+                ".claude symlink out of the repo and writes nothing",
+                rc == 1
+                and f"ERROR: not installing into {tracked}: .claude is a symlink to "
+                f"{user_claude}, outside the repository, and git tracks it"
+                in err
+                and "Copying static skills" not in out
+                and user_state() == state_before,
+            )
+
+        plain = dir_repo("plain", git=False)
+        (plain / ".claude").symlink_to(user_claude)
+        rc, out, err = run_cli_inproc("install", str(plain))
+        check(
+            "install refuses a .claude symlink out of a target that isn't a git repo",
+            rc == 1
+            and "outside the repository, and git can't say whether the repository "
+            "brought it"
+            in err
+            and "Copying static skills" not in out
+            and user_state() == state_before,
+        )
+        (plain / ".claude").unlink()
+        (plain / ".claude").symlink_to(base / "odd\x07name")
+        problem = installer._claude_dir_problem(plain) or ""
+        check(
+            "the refusal escapes control characters from where the link leads",
+            "odd\\x07name" in problem and "\x07" not in problem,
+        )
+
+        gitlink = dir_repo("gitlink")
+        (gitlink / ".claude").mkdir()
+        (gitlink / ".claude" / "commands").symlink_to(Path("..") / ".git" / "vld8")
+        rc, out, err = run_cli_inproc("install", str(gitlink))
+        check(
+            "install refuses a .claude/commands symlink into .git/",
+            rc == 1
+            and ".claude/commands is a symlink to" in err
+            and "inside .git/" in err
+            and not (gitlink / ".git" / "vld8").exists(),
+        )
+        (gitlink / ".claude" / "commands").unlink()
+        (gitlink / ".claude" / "commands").symlink_to(Path("..") / ".GIT" / "vld8")
+        check(
+            "a link into .git/ is refused whatever the case of its name",
+            "inside .git/" in (installer._claude_dir_problem(gitlink) or ""),
+        )
+
+        nested = dir_repo("nested")
+        (nested / "cfg").mkdir()
+        (nested / ".claude").symlink_to("cfg")
+        (nested / "cfg" / "commands").symlink_to(user_claude / "commands")
+        _git(nested, "add", ".claude", "cfg/commands")
+        problem = installer._claude_dir_problem(nested) or ""
+        check(
+            "behind an in-repo .claude link, a tracked commands link out is refused",
+            problem.startswith("cfg/commands is a symlink to")
+            and "git tracks it" in problem,
+        )
+        _git(nested, "rm", "-q", "--cached", "cfg/commands")
+        check(
+            "behind an in-repo .claude link, an untracked commands link out is followed",
+            installer._claude_dir_problem(nested) is None,
+        )
+
+        inrepo = dir_repo("inrepo")
+        (inrepo / "config" / "claude").mkdir(parents=True)
+        (inrepo / ".claude").symlink_to(Path("config") / "claude")
+        _git(inrepo, "add", ".claude")
+        result = installer.install(inrepo, log=lambda *_: None)
+        check(
+            "install follows a tracked .claude symlink to a directory in the repo",
+            not result.failed
+            and not result.copy_failed
+            and len(result.installed) == 5
+            and all(
+                (inrepo / "config" / "claude" / "commands" / f).is_file()
+                for f in result.installed
+            ),
+        )
+
     # InstallResult is exported, so a new field goes last and positional use of
     # the earlier ones keeps working.
     check(

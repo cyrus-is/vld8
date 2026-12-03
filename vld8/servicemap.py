@@ -24,7 +24,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from .checks import safe_error_text
+from . import checks, paths
 from .paths import SERVICEMAP_FILE
 
 
@@ -44,10 +44,10 @@ def _existing_map(target: Path) -> Path | None:
     """The map at the target root, resolved, or None when there is none.
 
     The map comes with a repo that may not be trusted, so a symlink there is
-    followed only to a file inside the repo. One that leads out of the repo is
-    refused with ValueError, even when it names nothing, since a crawl would
-    write through it. A map the user names with ``--service-map`` is the
-    user's choice and isn't held to this.
+    followed only to a file inside the repo, outside ``.git/``. One that leads
+    elsewhere is refused with ValueError, even when it names nothing, since a
+    crawl would write through it. A map the user names with ``--service-map``
+    is the user's choice and isn't held to this.
     """
     candidate = target / SERVICEMAP_FILE
     if not os.path.lexists(candidate):
@@ -56,11 +56,14 @@ def _existing_map(target: Path) -> Path | None:
     label = f"{SERVICEMAP_FILE} in {root}"
     # Non-strict: a loop or a missing file resolves without raising.
     resolved = candidate.resolve()
-    if not resolved.is_relative_to(root):
+    if not checks.in_repo_tree(resolved, root):
+        where = (
+            "into .git/" if resolved.is_relative_to(root) else "outside the repository"
+        )
         # The link's text comes from the repo, so it is escaped for the terminal.
         raise ValueError(
-            f"{label} is a symlink that leads outside the repository, to "
-            f"{safe_error_text(str(resolved))}; pass --service-map with that "
+            f"{label} is a symlink that leads {where}, to "
+            f"{checks.safe_error_text(str(resolved))}; pass --service-map with that "
             "path to use it, or --no-service-map to go without a map"
         )
     if not resolved.exists():
@@ -131,17 +134,43 @@ def acquire(
             "Install Claude Code, omit --crawl to skip the map, or pass --service-map."
         )
 
+    problem = _map_skill_problem(target)
+    if problem is not None:
+        raise RuntimeError(
+            f"--crawl runs /vld8-map from {problem}; re-run with --force to "
+            "install vld8's own (remove a symlink there first), or with "
+            "--no-service-map instead of --crawl"
+        )
+
     produced = _crawl(target, log=log)
     return ServiceMapResult(
         produced, "crawl", f"crawled service map via `claude -p` -> {produced}"
     )
 
 
+def _map_skill_problem(target: Path) -> str | None:
+    """Why the crawl must not run the target's ``/vld8-map``, or None.
+
+    ``claude -p '/vld8-map'`` runs whatever command file the repo holds under
+    that name, so the crawl runs only when it is a regular file, not a
+    symlink, holding exactly the skill vld8 ships.
+    """
+    rel = f".claude/commands/{paths.SERVICEMAP_COMMAND}"
+    bundled = paths.SERVICEMAP_SKILL.read_bytes()
+    try:
+        raw = checks.read_regular_file_nofollow(target / rel, max_bytes=len(bundled))
+    except OSError, ValueError:
+        raw = None
+    if raw != bundled:
+        return f"{rel}, which is missing, a symlink, or not vld8's own copy"
+    return None
+
+
 def _crawl(target: Path, *, log=print) -> Path:
     """Run ``/vld8-map`` headlessly via ``claude -p`` in ``target``.
 
-    Assumes the servicemap skill has already been copied into the target repo
-    (the installer copies the static skills before acquiring the map).
+    The caller has checked that the servicemap skill there is vld8's own. The
+    map the crawl leaves is held to :func:`_existing_map`'s rule.
     """
     out = target / SERVICEMAP_FILE
     prompt = f"/vld8-map --path {SERVICEMAP_FILE}"
@@ -157,9 +186,10 @@ def _crawl(target: Path, *, log=print) -> Path:
             f"`claude -p` crawl failed (exit {exc.returncode})."
         ) from exc
 
-    if not out.is_file():
+    produced = _existing_map(target)
+    if produced is None:
         raise RuntimeError(
             f"crawl finished but {out} was not produced. "
             "Run /vld8-map manually in Claude Code, then re-run with --service-map."
         )
-    return out
+    return produced

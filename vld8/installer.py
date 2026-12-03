@@ -87,13 +87,103 @@ def _lstat_mode(path: Path) -> int | None:
         return None
 
 
+# Every git call on the target starts so, as the generators' do: a repo's own
+# .git/config can name a core.fsmonitor command that ls-files would run.
+# --literal-pathspecs keeps a path from the repo from being read as pathspec magic.
+_GIT_ARGV = ("git", "--literal-pathspecs", "-c", "core.fsmonitor=false")
+
+# The variables the generators drop: what `git rev-parse --local-env-vars`
+# lists, which would aim git at another repository, and the pathspec switches.
+_GIT_DROPPED_ENV = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+    }
+)
+
+
+def _git_tracks_symlink(root: Path, rel: Path) -> bool | None:
+    """Whether git tracks ``rel`` under ``root`` as a symlink.
+
+    None when git can't answer: the directory isn't a git work tree, or git
+    isn't installed.
+    """
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_DROPPED_ENV}
+    name = rel.as_posix()
+    argv = [*_GIT_ARGV, "-C", str(root), "ls-files", "-s", "-z", "--", name]
+    try:
+        out = checks._run_command(argv, cwd=root, env=env)
+    except checks.ChecksError:
+        return None
+    for entry in out.split(b"\0"):
+        meta, _, path = entry.partition(b"\t")
+        if path == os.fsencode(name) and meta.startswith(b"120000 "):
+            return True
+    return False
+
+
+def _claude_dir_problem(root: Path) -> str | None:
+    """Why install must not write under ``root/.claude/commands``, or None.
+
+    ``git clone`` recreates a tracked symlink, so a symlinked ``.claude/`` or
+    ``.claude/commands/`` may come with the repo. One that resolves inside the
+    repo, outside ``.git/``, is followed. One that leads out of the repo is
+    followed only when git says it doesn't track it: a link the user made, such
+    as into a dotfiles repo, below which everything is the user's own.
+    """
+    parent = root
+    for name in (".claude", "commands"):
+        path = parent / name
+        mode = _lstat_mode(path)
+        if mode is None or not stat.S_ISLNK(mode):
+            parent = path
+            continue
+        dest = path.resolve()
+        if checks.in_repo_tree(dest, root):
+            parent = dest
+            continue
+        rel = path.relative_to(root)
+        link = (
+            f"{checks.safe_error_text(rel.as_posix())} is a symlink to "
+            f"{checks.safe_error_text(str(dest))}"
+        )
+        if dest.is_relative_to(root):
+            return f"{link}, inside .git/"
+        tracked = _git_tracks_symlink(root, rel)
+        if tracked is None:
+            return (
+                f"{link}, outside the repository, and git can't say whether the "
+                "repository brought it (not a git work tree, or no git)"
+            )
+        if tracked:
+            return f"{link}, outside the repository, and git tracks it"
+        return None
+    return None
+
+
 def _command_file_mode(dest: Path) -> int | None:
     """The mode of the command file at ``dest``, None if there is none.
 
     ``.claude/`` comes with the repo, so a symlink or anything but a regular
-    file there is refused with ValueError. Symlinked directories on the way to
-    it are followed (a ``.claude/`` kept in a dotfiles repo), as the generators
-    follow them for ``--output``.
+    file there is refused with ValueError. The directories on the way have
+    passed :func:`_claude_dir_problem` by the time this runs.
     """
     mode = _lstat_mode(dest)
     if mode is None:
@@ -400,6 +490,12 @@ def install(
             f"no preview for milestone {', '.join(unknown)}; "
             f"available: {', '.join(sorted(paths.PREVIEW_MILESTONES)) or 'none'}"
         )
+
+    # Every write below goes under .claude/, so its directories are checked
+    # before anything is written.
+    problem = _claude_dir_problem(target)
+    if problem is not None:
+        raise ValueError(f"not installing into {target}: {problem}")
 
     result = InstallResult(target=target, previews=sorted(set(previews)))
     cmd_dir = _commands_dir(target)
