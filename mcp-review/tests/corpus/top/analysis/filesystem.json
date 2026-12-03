@@ -8,7 +8,7 @@
       "args": [
         "-y",
         "@modelcontextprotocol/server-filesystem",
-        "/Users/clawrus/Projects"
+        "/Users/example/Projects"
       ],
       "env_keys": [],
       "sensitive_env_keys": [],
@@ -35,7 +35,7 @@
           "non-interactive install (-y)"
         ]
       },
-      "digest": "sha256:b5551b07fc5594538b46fe3c14eddfb90c44440d2a5b087abf3c0052c04d47f3",
+      "digest": "sha256:7aac0ff44f0910dbb7c59aef61b685e0495e754fd094746cee8272370dec69b7",
       "findings": [
         {
           "code": "package_runner_install",
@@ -72,11 +72,11 @@
           "severity": "MEDIUM",
           "category": "scope",
           "title": "Broad filesystem path granted to the server",
-          "detail": "Server 'filesystem' is pointed at broad path(s): /Users/clawrus/Projects.",
+          "detail": "Server 'filesystem' is pointed at broad path(s): /Users/example/Projects.",
           "recommendation": "Scope filesystem servers to the narrowest directory that works. Avoid home, root, and system paths.",
           "evidence": {
             "paths": [
-              "/Users/clawrus/Projects"
+              "/Users/example/Projects"
             ]
           },
           "suppressed": false
