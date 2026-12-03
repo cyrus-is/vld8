@@ -99,7 +99,9 @@ def _claude_dir_problem(root: Path, *, follow_link: bool) -> str | None:
     ``--follow-claude-link`` (``follow_link``). One into ``.git/`` never is.
     """
     parent = root
-    for name in (".claude", "commands"):
+    # Each hop is named as the user knows it, since after a followed hop the
+    # path no longer lies under root.
+    for name, shown in ((".claude", ".claude"), ("commands", ".claude/commands")):
         path = parent / name
         mode = _lstat_mode(path)
         if mode is None or not stat.S_ISLNK(mode):
@@ -107,10 +109,7 @@ def _claude_dir_problem(root: Path, *, follow_link: bool) -> str | None:
             continue
         dest = path.resolve()
         if not checks.in_repo_tree(dest, root):
-            link = (
-                f"{checks.safe_error_text(path.relative_to(root).as_posix())} is a "
-                f"symlink to {checks.safe_error_text(str(dest))}"
-            )
+            link = f"{shown} is a symlink to {checks.safe_error_text(str(dest))}"
             if dest.is_relative_to(root):
                 return f"{link}, inside .git/"
             if not follow_link:

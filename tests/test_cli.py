@@ -1451,7 +1451,8 @@ def main() -> int:
         problem = installer._claude_dir_problem(nested, follow_link=False) or ""
         check(
             "an in-repo .claude link whose commands link leads out is refused",
-            problem.startswith("cfg/commands is a symlink to") and opt_in in problem,
+            problem.startswith(".claude/commands is a symlink to")
+            and opt_in in problem,
         )
         check(
             "with the opt-in, the in-repo hop's outside commands link is followed",
@@ -1582,6 +1583,35 @@ def main() -> int:
                 (inrepo / "config" / "claude" / "commands" / f).is_file()
                 for f in result.installed
             ),
+        )
+
+        # With the opt-in, a second hop out of the outside .claude is followed
+        # too, and one back into this repo's .git/ is still refused.
+        shared = base / "shared-claude"
+        shared.mkdir()
+        shared_commands = base / "shared-commands"
+        shared_commands.mkdir()
+        (shared / "commands").symlink_to(shared_commands)
+        two_hops = dir_repo("two-hops")
+        (two_hops / ".claude").symlink_to(shared)
+        rc, _out, err = run_cli_inproc("install", str(two_hops), "--follow-claude-link")
+        check(
+            "install --follow-claude-link follows an outside .claude's own commands link",
+            rc == 0 and (shared_commands / paths.SERVICEMAP_COMMAND).is_file(),
+        )
+        shared_git = base / "shared-git"
+        shared_git.mkdir()
+        git_hop = dir_repo("git-hop")
+        (shared_git / "commands").symlink_to(git_hop / ".git" / "x")
+        (git_hop / ".claude").symlink_to(shared_git)
+        rc, _out, err = run_cli_inproc("install", str(git_hop), "--follow-claude-link")
+        check(
+            "install --follow-claude-link refuses an outside .claude whose commands "
+            "link leads into .git/",
+            rc == 1
+            and f".claude/commands is a symlink to {git_hop / '.git' / 'x'}, inside .git/"
+            in err
+            and not (git_hop / ".git" / "x").exists(),
         )
 
         dotfiles = base / "dotfiles" / "claude"
