@@ -1259,8 +1259,19 @@ def check_generator_path_hardening() -> None:
         (sm_dir / "link.json").symlink_to(sm_outside)
         sm_fifo = make_repo(base, "sm-fifo", {"main.go": "package main\n"}, git=False)
         os.mkfifo(sm_fifo / "servicemap.json")
+        sm_git = make_repo(base, "sm-git", {"main.go": "package main\n"}, git=False)
+        (sm_git / ".git").mkdir()
+        (sm_git / ".git" / "map.json").write_text(json.dumps(SERVICE_MAP))
+        (sm_git / "servicemap.json").symlink_to(Path(".git") / "map.json")
         for g, path in GENERATORS.items():
             mod = load_generator(path)
+            git_status, git_err = run_main(mod, str(sm_git), "-n")
+            check(
+                f"{g}: the repo's own service map may not lead into .git/",
+                git_status == 1
+                and git_err.strip()
+                == f"Error: {sm_git.resolve() / 'servicemap.json'} leads into .git/",
+            )
             out_status, out_err = run_main(mod, str(sm_out), "-n")
             in_status, _ = run_main(mod, str(sm_in), "-n")
             fifo_status, fifo_err = run_main(mod, str(sm_fifo), "-n")

@@ -356,11 +356,12 @@ _PREVIEW_FLAGS_RE = re.compile(
 def _preview_marker_line(path: Path, root: Path) -> str | None:
     """Return the trailing preview marker line if present on disk, else None.
 
-    The file is read by the rule the generators write it by: ``path`` may not
-    climb out of ``root`` with ``..``, symlinked directories on the way are
-    followed (a ``.claude/`` kept in a dotfiles repo), and the file itself must
-    be a regular file, not a symlink, of at most ``MAX_SKILL_FILE_BYTES``.
-    Anything else reads as no marker.
+    ``path`` may not climb out of ``root`` with ``..``. Symlinked directories
+    on the way are followed: by now :func:`_claude_dir_problem` has accepted
+    them, a link out of the repo only with ``--follow-claude-link`` (a
+    ``.claude/`` kept in a dotfiles repo). The file itself must be a regular
+    file, not a symlink, of at most ``MAX_SKILL_FILE_BYTES``. Anything else
+    reads as no marker.
     """
     normalized = Path(os.path.abspath(path))
     if not normalized.is_relative_to(os.path.abspath(root)):

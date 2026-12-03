@@ -2460,11 +2460,17 @@ def main():
         if candidate.exists():
             print(f"Auto-detected service map at: {candidate}")
             # The repo's own map is the repo's to plant, so it must resolve
-            # inside the repo; a link to another file in the repo is fine. The
-            # link's target is the repo's choice too, so it is never printed.
+            # inside the repo, outside .git/, as `vld8 install` requires; a link
+            # to another file in the repo is fine. The link's target is the
+            # repo's choice too, so it is never printed.
             sm_path, sm_shown = candidate.resolve(), candidate
-            if not sm_path.is_relative_to(repo_path):
-                _exit_error(f"{candidate} leads outside the repository {repo_path}")
+            if not _in_repo_tree(sm_path, repo_path):
+                where = (
+                    "into .git/"
+                    if sm_path.is_relative_to(repo_path)
+                    else f"outside the repository {repo_path}"
+                )
+                _exit_error(f"{candidate} leads {where}")
 
     service_map = None
     if sm_path is not None:
