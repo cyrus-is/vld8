@@ -177,6 +177,31 @@ def main() -> int:
         "`vld8 map schema` prints an existing path",
         proc.returncode == 0 and Path(proc.stdout.strip()).is_file(),
     )
+    proc = run_cli("map", "skill")
+    printed = Path(proc.stdout.strip())
+    check(
+        "`vld8 map skill` prints the path of vld8's own map skill, and only that",
+        proc.returncode == 0
+        and proc.stderr == ""
+        and printed == paths.SERVICEMAP_SKILL
+        and printed.is_file()
+        and "\nname: vld8-map\n" in printed.read_text(encoding="utf-8"),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        for action, attr, label in (
+            ("skill", "SERVICEMAP_SKILL", "map skill"),
+            ("schema", "SERVICEMAP_SCHEMA", "schema"),
+        ):
+            gone = Path(tmp) / f"missing-{action}"
+            with mock.patch.object(paths, attr, gone):
+                try:
+                    rc, out, err = run_cli_inproc("map", action)
+                except SystemExit as exc:  # argparse rejected the action
+                    rc, out, err = exc.code, "", ""
+            check(
+                f"`vld8 map {action}` with its file missing exits 1 and names it",
+                rc == 1 and out == "" and err == f"ERROR: {label} is missing: {gone}\n",
+            )
     proc = run_cli("map", "validate", "--help")
     check(
         "`vld8 map validate --help` reaches the validator, not the wrapper",
@@ -269,7 +294,7 @@ def main() -> int:
         )
 
         mcp_actions = set(paths.MCP_SCRIPTS)
-        servicemap_actions = {"validate", "schema"}
+        servicemap_actions = {"validate", "schema", "skill"}
         for f in sorted(expected):
             text = (cmd_dir / f).read_text()
             check(f"{f}: no clone-only venv path", ".venv/bin/python" not in text)
