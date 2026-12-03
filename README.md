@@ -168,7 +168,7 @@ A repo you install into may come from someone else, and `git clone` recreates th
 
 - A `.claude/` or `.claude/commands/` that is a symlinked directory is followed when it leads somewhere inside the repo other than `.git/`, at each step of the way. One that leads out of the repo, say into your dotfiles, stops the install before it writes anything, and the error says where the link leads. If you made that link yourself, re-run with `--follow-claude-link` to write through it. A link into `.git/` is refused even then.
 - A command file that is a symlink is reported and left alone, and the install exits non-zero.
-- A `servicemap.json` at the root may be a symlink to a file elsewhere in the repo, but one that leads out of the repo or into `.git/` stops the install before the review skills are generated. A map you name with `--service-map` is used wherever it is.
+- A `servicemap.json` at the root may be a symlink to a file elsewhere in the repo, but one that leads out of the repo or into `.git/` stops the install before it writes anything. So does one that names nothing when you pass `--crawl`, since the crawl would write the map where it points. A map you name with `--service-map` is used wherever it is.
 - `--crawl` hands `claude -p` the text of vld8's own map skill, not a `/vld8-map` command the repo could supply as a command or project skill, and runs it with the repo's project settings (hooks, permissions), skills, commands and MCP servers turned off. Tool permissions come from your user settings.
 
 ### Preview output

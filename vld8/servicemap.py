@@ -128,7 +128,17 @@ def acquire(
             "(run /vld8-map then re-run to add cross-service awareness)",
         )
 
-    # --crawl was requested but there is no map: run the headless crawl.
+    # --crawl was requested but there is no map: run the headless crawl. The
+    # crawl writes servicemap.json, so a symlink there that names nothing would
+    # send the map wherever it points, even onto another file in the repo.
+    candidate = target / SERVICEMAP_FILE
+    if os.path.islink(candidate):
+        raise ValueError(
+            f"{SERVICEMAP_FILE} in {target.resolve()} is a symlink to "
+            f"{checks.safe_error_text(str(candidate.resolve()))}, which doesn't "
+            "exist, and --crawl would write the map there; remove the link, or "
+            "pass --no-service-map instead of --crawl"
+        )
     if not claude_available():
         raise RuntimeError(
             "--crawl needs the `claude` CLI on PATH, which was not found. "

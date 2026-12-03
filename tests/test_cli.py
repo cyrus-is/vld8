@@ -1184,6 +1184,16 @@ def main() -> int:
             and not os.path.lexists(cmd / paths.SECURITY_COMMAND)
             and fingerprint(outside_map) == map_before,
         )
+        fresh = base / "fresh"
+        fresh.mkdir()
+        (fresh / paths.SERVICEMAP_FILE).symlink_to(outside_map)
+        rc, _out, err = run_cli_inproc("install", str(fresh))
+        check(
+            "a refused servicemap.json stops the install before anything is written",
+            rc == 1
+            and "leads outside the repository" in err
+            and sorted(os.listdir(fresh)) == [paths.SERVICEMAP_FILE],
+        )
         for named in (outside_map, sm_file):
             res = servicemap.acquire(target, crawl=False, service_map=named)
             check(
@@ -1224,10 +1234,15 @@ def main() -> int:
         )
         sm_file.unlink()
         sm_file.symlink_to(Path("docs") / "absent-map.json")
+        res = servicemap.acquire(target, crawl=False)
         raised, crawled = acquire_crawl()
         check(
-            "a servicemap.json symlink to a missing file in the repo reads as no map",
-            raised == "" and crawled,
+            "a servicemap.json symlink to nothing in the repo reads as no map, but "
+            "--crawl refuses to write through it",
+            res.method == "skip"
+            and "which doesn't exist, and --crawl would write the map there" in raised
+            and not crawled
+            and not (target / "docs" / "absent-map.json").exists(),
         )
         sm_file.unlink()
         sm_file.mkdir()

@@ -2,9 +2,10 @@
 
 Given a target repo, this:
 
-1. copies the static skills (servicemap, mcp, setup) into ``.claude/commands/``
+1. obtains a service map (see :mod:`vld8.servicemap`), first, so that a map
+   it refuses stops the install before anything is written,
+2. copies the static skills (servicemap, mcp, setup) into ``.claude/commands/``
    with their correct ``vld8-*`` names,
-2. obtains a service map (see :mod:`vld8.servicemap`),
 3. runs the peer-review and security-review generators against the repo,
    wiring in the service map when one is available,
 4. moves the ``scrutineer-*`` command files that releases before the rename
@@ -449,7 +450,22 @@ def install(
     result = InstallResult(target=target, previews=sorted(set(previews)))
     cmd_dir = _commands_dir(target)
 
-    # 1. Copy the static skills.
+    # 1. Resolve a service map (existing / crawl / disabled / skip) before any
+    #    write, so a map it refuses leaves the repo untouched. The crawl runs
+    #    vld8's bundled map skill, not the copy step 2 installs.
+    log("Resolving service map…")
+    sm = servicemap.acquire(
+        target,
+        crawl=crawl,
+        service_map=Path(service_map) if service_map is not None else None,
+        no_service_map=no_service_map,
+        log=log,
+    )
+    result.service_map_note = sm.note
+    result.skipped_crawl = sm.method == "skip"
+    log(f"  {sm.note}")
+
+    # 2. Copy the static skills.
     log("Copying static skills…")
     # The setup skill too, so a pip-only install can later re-crawl the map and
     # regenerate the review skills with /vld8-setup.
@@ -463,19 +479,6 @@ def install(
             result.installed.append(cmd_name)
         elif outcome == "failed":
             result.copy_failed.append(cmd_name)
-
-    # 2. Resolve a service map (existing / crawl / disabled / skip).
-    log("Resolving service map…")
-    sm = servicemap.acquire(
-        target,
-        crawl=crawl,
-        service_map=Path(service_map) if service_map is not None else None,
-        no_service_map=no_service_map,
-        log=log,
-    )
-    result.service_map_note = sm.note
-    result.skipped_crawl = sm.method == "skip"
-    log(f"  {sm.note}")
 
     # 3. Run the two generators against the repo, wiring in the map when present.
     review = [paths.PEER_COMMAND, paths.SECURITY_COMMAND]
