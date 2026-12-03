@@ -1450,6 +1450,17 @@ def test_file_loading() -> None:
         except ValueError:
             check("rejects validate='yes'", True)
 
+        bidi = "".join(
+            chr(c)
+            for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200E, 0x200F)
+        )
+        bidi_out = findings._safe_label(f"x{bidi}y", max_len=240)
+        check(
+            "_safe_label escapes bidi embeddings, overrides, isolates and marks",
+            bidi_out == "x" + "".join(f"\\u{ord(ch):04x}" for ch in bidi) + "y"
+            and not any(ch in bidi_out for ch in bidi),
+        )
+
         safe_out = findings._safe_label("a\ud800b\udfffc\u2028d\u2029e")
         safe_out.encode("utf-8")
         check(

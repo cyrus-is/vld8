@@ -180,7 +180,15 @@ def _safe_label(value: Any, *, max_len: int = 64) -> str:
         code = ord(ch)
         if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
             cleaned.append(f"\\x{code:02x}")
-        elif 0xD800 <= code <= 0xDFFF or code in (0x2028, 0x2029):
+        elif (
+            0xD800 <= code <= 0xDFFF
+            or code in (0x2028, 0x2029)
+            # Bidi embeddings, overrides and isolates, and the directional marks,
+            # can make the text read differently from what it says.
+            or 0x202A <= code <= 0x202E
+            or 0x2066 <= code <= 0x2069
+            or code in (0x200E, 0x200F)
+        ):
             cleaned.append(f"\\u{code:04x}")
         else:
             cleaned.append(ch)
