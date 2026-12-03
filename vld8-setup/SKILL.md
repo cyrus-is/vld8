@@ -84,8 +84,8 @@ python -m vld8 install <target> --service-map servicemap.json --force
 Pass `--force` when step 2 crawled a fresh map or the user passed `--force`. Without it the installer
 keeps every command file that already exists, so the review skills would never pick up the new map.
 `--force` overwrites only the five `vld8-*` command files, with vld8's copied and generated skills, and
-the installer still refuses one that is a symlink. Leave `--force` out only when you reused an existing
-map and the user didn't pass it.
+the installer still refuses one that is a symlink. Leave `--force` out when you reused an existing map
+and the user didn't pass it. With `--no-servicemap`, pass `--force` only if the user did.
 
 If the installer refuses because `.claude` or `.claude/commands` is a symlink that leads outside the
 repo, tell the user where it points, word for word from the error. Ask whether they made that link
