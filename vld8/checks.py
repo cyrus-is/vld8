@@ -220,7 +220,8 @@ def _run_command(
     """Run a subprocess with list argv only, bounded output, and safe errors.
 
     ``stdin`` is written to the command's standard input; without it the
-    command inherits vld8's.
+    command reads an empty one, so a config file naming /dev/stdin can't stall
+    it. git and ssh ask for credentials on the terminal, not on stdin.
     """
     if (
         not isinstance(argv, list)
@@ -236,7 +237,9 @@ def _run_command(
             argv,
             cwd=str(cwd),
             env=env,
-            input=stdin,
+            **(
+                {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
+            ),
             capture_output=True,
             timeout=timeout,
             check=False,
@@ -422,6 +425,7 @@ def _git_lazy_fetch_is_safe() -> bool:
         out = subprocess.run(
             ["git", "version"],
             env=_scrubbed_git_env(),
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=MAX_COMMAND_TIMEOUT_S,
             check=False,
@@ -497,8 +501,9 @@ def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
     singles: dict[str, list[tuple[bool, str]]] = {}
     names_uploadpack = partial_clone = conditional_include = lfs_commands = False
     # Each entry is "<scope>\0<key>\n<value>\0", or "<scope>\0<key>\0" without
-    # a value; the output's final "\0" leaves one token over.
-    tokens = raw.decode("utf-8", "surrogateescape").split("\0")
+    # a value; the output's final "\0" leaves one token over. Decoded as
+    # subprocess encodes the environment, so an override names the same bytes.
+    tokens = os.fsdecode(raw).split("\0")
     for scope, entry in zip(tokens[0::2], tokens[1::2], strict=False):
         key, _, value = entry.partition("\n")
         repo_set = scope in _GIT_REPO_SCOPES
@@ -579,12 +584,18 @@ def git_command(
     worktree, whose submodules are cloned fresh.
     """
     git_env = _scrubbed_git_env(env)
+    # refs/replace/* in the repo would otherwise swap the objects vld8 reads.
+    git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
     lazy_fetch_safe = _git_lazy_fetch_is_safe()
-    git_env["GIT_ALLOW_PROTOCOL"] = (
+    allowed = (
         _GIT_PROTOCOLS
         if lazy_fetch_safe and args[0] != "submodule"
         else _GIT_REMOTE_PROTOCOLS
-    )
+    ).split(":")
+    if (caller_allowed := git_env.get("GIT_ALLOW_PROTOCOL")) is not None:
+        # A caller's stricter list still holds.
+        allowed = [name for name in allowed if name in caller_allowed.split(":")]
+    git_env["GIT_ALLOW_PROTOCOL"] = ":".join(allowed)
     # vld8's own checkouts leave LFS files as pointers and download nothing.
     git_env["GIT_LFS_SKIP_SMUDGE"] = "1"
     # Every command, since any that reads an object may start a fetch for it.

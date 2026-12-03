@@ -140,6 +140,7 @@ def _run_git_quietly(repo: Path, *args: str) -> None:
         subprocess.run(
             argv,
             env=env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,
             timeout=checks.MAX_COMMAND_TIMEOUT_S,

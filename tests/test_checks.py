@@ -1901,6 +1901,73 @@ def test_git_command_isolation() -> None:
             checks.checkout_config_args(repo) is None,
         )
 
+        many = Path(tmp) / "many-hooks"
+        _init_git_repo(many)
+        # A caller's GIT_ALLOW_PROTOCOL can narrow vld8's list, never widen it.
+        narrowed = [
+            checks.git_command(
+                many, "fetch", "origin", env=dict(os.environ, GIT_ALLOW_PROTOCOL=value)
+            )[1]["GIT_ALLOW_PROTOCOL"]
+            for value in ("https:ext", "")
+        ]
+        check(
+            "a caller's stricter GIT_ALLOW_PROTOCOL still holds",
+            narrowed == ["https", ""],
+        )
+        check(
+            "replace refs never swap the objects vld8 reads",
+            checks.git_command(many, "rev-parse", "HEAD")[1]["GIT_NO_REPLACE_OBJECTS"]
+            == "1",
+        )
+
+        # Config read as subprocess encodes the environment: os.fsdecode.
+        # Under a Latin-1 locale (simulated), UTF-8 bytes in a name decode
+        # byte by byte, and the override must name those same bytes.
+        _git(many, "config", "hook.\u00e9.command", "repo-hook")
+        latin1 = "hook.\u00e9.enabled".encode().decode("latin-1")
+        with mock.patch(
+            "vld8.checks.os.fsdecode", side_effect=lambda raw: raw.decode("latin-1")
+        ):
+            keys = [
+                key
+                for key, _ in checks._scan_git_config(
+                    many, checks._scrubbed_git_env()
+                ).overrides
+            ]
+        check(
+            "config names are decoded the way subprocess encodes the environment",
+            latin1 in keys and "hook.\u00e9.enabled" not in keys,
+        )
+
+        # git reads an include named /dev/stdin from stdin; vld8's gives it none.
+        stalled = Path(tmp) / "stdin-include"
+        _init_git_repo(stalled)
+        _git(stalled, "config", "include.path", "/dev/stdin")
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from pathlib import Path; from vld8 import checks; "
+                "checks.git_command(Path(sys.argv[1]), 'diff', 'HEAD')",
+                str(stalled),
+            ],
+            cwd=ROOT,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            # vld8 would wait out its 60-second git timeout on an open stdin.
+            finished = child.wait(timeout=20) == 0
+        except subprocess.TimeoutExpired:
+            child.kill()
+            finished = False
+        finally:
+            assert child.stdin is not None
+            child.stdin.close()
+            child.wait()
+        check("git commands never read vld8's stdin", finished)
+
     for text, want in [
         ("git version 2.54.0 (Apple Git-157)", True),
         ("git version 2.45.1.windows.1", True),

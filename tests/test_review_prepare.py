@@ -2248,6 +2248,26 @@ def _check_hostile_repo(root: Path, cmd: Any, ran: Any) -> None:
         (labels := ran()) == ["user-cred"],
         json.dumps(labels),
     )
+    # refs/replace/* that pass HEAD off as the base commit.
+    _git(
+        repo,
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "hook.vh.enabled=false",
+        "replace",
+        head_oid,
+        base_oid,
+    )
+    ran()
+    replaced = attempt(checks.size_review, diff_range=f"{base_oid}..HEAD", repo=repo)
+    check(
+        "a replace ref in the repo doesn't change what vld8 diffs or names",
+        replaced == want_range
+        and trust.compute_tree_id(repo, head_oid)
+        == _git(work, "rev-parse", f"{head_oid}^{{tree}}"),
+        str(replaced)[:200],
+    )
 
 
 def test_git_ignores_the_repos_own_config() -> None:

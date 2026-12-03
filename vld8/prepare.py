@@ -353,6 +353,7 @@ def _has_merge_base(
         proc = subprocess.run(
             argv,
             env=git_env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=checks.MAX_COMMAND_TIMEOUT_S,
             check=False,
