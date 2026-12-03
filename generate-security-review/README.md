@@ -65,20 +65,31 @@ the block that owns the surface each describes.
 ## Customizing
 
 Edit `security_guidance.yaml` to add new platforms or checklist items. Each entry needs:
-- `detect_files`: glob patterns to identify the platform
-- `detect_content`: regex patterns to confirm (for content-only detection like JWT)
+- `detect_files`: glob patterns to identify the platform. Matching ignores case, `*` matches `/`,
+  and each `**/` matches zero or more directories; a glob may hold at most 8 `**/`, which is
+  checked for every glob when the guidance loads
+- `detect_content`: regex patterns to confirm (for content-only detection like JWT). Each must be a
+  regex, and all are compiled when the guidance loads, gated-off blocks included
 - `checklist`: specific, actionable security items — not generic advice
 
 ## Options
 
 ```
 --output, -o        Output path (default: .claude/commands/vld8-security.md)
---service-map, -s   Path to servicemap.json for richer context
+                    A relative path must stay inside the repo; symlinked directories are
+                    followed, but the file itself can't be a symlink
+--service-map, -s   Path to servicemap.json for richer context, read wherever it points
+                    Without it, <repo>/servicemap.json is used only if it resolves inside the repo
 --guidance, -g      Custom guidance YAML path
 --dry-run, -n       Preview without writing
 --force, -f         Overwrite without prompting
 --preview MILESTONE Include output behind a milestone's preview flag (e.g. 2.1); repeatable
 ```
+
+Two limits apply to large repos. The file index holds at most 300,000 files, not counting
+skipped directories such as `node_modules/`; a repo with more stops with an error and exit 1.
+For a platform detected by file content, naming the directories that hold it reads at most
+5,000 files, so in a larger repo some of those directories can go unnamed.
 
 Guidance entries can be gated on a milestone: `preview: "2.1"` keeps an entry only under
 `--preview 2.1`, and `replaced_in: "2.1"` keeps it only without that flag.

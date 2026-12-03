@@ -16,6 +16,7 @@ call :func:`install`. The skill passes ``service_map=`` after doing its own
 agentic crawl; the CLI lets :mod:`vld8.servicemap` resolve one.
 """
 
+import os
 import re
 import shutil
 import subprocess
@@ -23,7 +24,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import paths, servicemap
+from . import checks, paths, servicemap
 
 
 def _default_log(msg: str = "") -> None:
@@ -165,6 +166,10 @@ def _run_generator(
     return "installed"
 
 
+# A generated review skill is under 100 KB. The cap bounds what the installer
+# reads from a target repo it doesn't trust.
+MAX_SKILL_FILE_BYTES = checks.MAX_CONTENT_FILE_BYTES
+
 _PREVIEW_LINE_RE = re.compile(
     r"^<!-- vld8 preview output: generated "
     r"(?:by vld8 (?P<version>[^\s`]+) )?with `(?P<flags>[^`]+)`\..*-->$"
@@ -174,23 +179,40 @@ _PREVIEW_FLAGS_RE = re.compile(
 )
 
 
-def _preview_marker_line(path: Path) -> str | None:
-    """Return the trailing preview marker line if present on disk, else None."""
+def _preview_marker_line(path: Path, root: Path) -> str | None:
+    """Return the trailing preview marker line if present on disk, else None.
+
+    The file is read by the rule the generators write it by: ``path`` may not
+    climb out of ``root`` with ``..``, symlinked directories on the way are
+    followed (a ``.claude/`` kept in a dotfiles repo), and the file itself must
+    be a regular file, not a symlink, of at most ``MAX_SKILL_FILE_BYTES``.
+    Anything else reads as no marker.
+    """
+    normalized = os.path.abspath(path)
+    if not Path(normalized).is_relative_to(os.path.abspath(root)):
+        return None
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        fd = os.open(
+            normalized,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
     except OSError:
         return None
+    raw = checks._read_fd_bounded(fd, max_bytes=MAX_SKILL_FILE_BYTES)
+    if raw is None:
+        return None
+    text = raw.decode("utf-8", errors="replace")
     last = next((ln for ln in reversed(text.splitlines()) if ln.strip()), "")
     return last if last.startswith(paths.PREVIEW_MARKER) else None
 
 
-def _has_preview(path: Path) -> bool:
-    return _preview_marker_line(path) is not None
+def _has_preview(path: Path, root: Path) -> bool:
+    return _preview_marker_line(path, root) is not None
 
 
-def _preview_info(path: Path) -> tuple[str | None, set[str]]:
+def _preview_info(path: Path, root: Path) -> tuple[str | None, set[str]]:
     """Return (version_or_None, milestones) parsed from the trailing preview marker."""
-    line = _preview_marker_line(path)
+    line = _preview_marker_line(path, root)
     if line is None:
         return None, set()
     match = _PREVIEW_LINE_RE.match(line)
@@ -295,7 +317,7 @@ def install(
 
     # 3. Run the two generators against the repo, wiring in the map when present.
     review = [paths.PEER_COMMAND, paths.SECURITY_COMMAND]
-    had_preview = {f for f in review if _has_preview(cmd_dir / f)}
+    had_preview = {f for f in review if _has_preview(cmd_dir / f, target)}
     log("Generating review skills…")
     for generator, cmd_name in (
         (paths.PEER_GENERATOR, paths.PEER_COMMAND),
@@ -326,7 +348,7 @@ def install(
                 result.preview_missing.append(f)
                 result.preview_missing_reasons[f] = "generation failed (see above)"
                 continue
-            marker_ver, marker_milestones = _preview_info(cmd_dir / f)
+            marker_ver, marker_milestones = _preview_info(cmd_dir / f, target)
             if f in result.installed:
                 if marker_ver is None or marker_milestones != wanted:
                     result.preview_missing.append(f)
@@ -346,7 +368,7 @@ def install(
         for f in review:
             if f not in had_preview:
                 continue
-            if _has_preview(cmd_dir / f):
+            if _has_preview(cmd_dir / f, target):
                 result.preview_kept.append(f)
                 result.preview_kept_reasons[f] = (
                     "Regeneration failed (see above)."

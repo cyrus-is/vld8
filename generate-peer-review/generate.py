@@ -26,13 +26,166 @@ import itertools
 import json
 import os
 import re
+import signal
+import stat
 import subprocess
 import sys
 import textwrap
+import threading
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
+from typing import NoReturn
 
 import yaml
+
+# The repo under analysis may be hostile, so what is read from it is bounded.
+# The caps match vld8's own (vld8/checks.py), except the per-file text cap,
+# which keeps the generators' earlier 2 MB, and the service-map cap, which is
+# the MAX_MAP_BYTES of `vld8 map validate`, so a map it accepts is never refused.
+MAX_TEXT_BYTES = 2_000_000
+MAX_TEXT_CACHE_BYTES = 64 * 1024 * 1024
+MAX_TEXT_CACHE_ENTRIES = 10_000
+MAX_SERVICEMAP_BYTES = 50 * 1024 * 1024
+MAX_GUIDANCE_BYTES = 10 * 1024 * 1024
+# Files the index may hold, in git and non-git repos alike: three times the
+# Linux kernel's tracked tree. An indexed file costs about 0.9 KB, so the
+# index stays near 270 MB at the cap. Skipped directories don't count.
+MAX_INDEXED_FILES = 300_000
+# PATH_MAX is 4096 on Linux and 1024 on macOS; anything longer isn't a path.
+MAX_GIT_PATH_BYTES = 64 * 1024
+GIT_TIMEOUT_S = 120
+MAX_GLOB_STARS = 8
+
+# Every git command run against the analysed repo starts with this. A hostile
+# repo writes its own .git/config, and `git ls-files` runs the command its
+# core.fsmonitor names, in submodules too. Command-line config outranks every
+# config file and git passes it down to submodules.
+GIT_ARGV = ("git", "-c", "core.fsmonitor=false")
+
+# What `git rev-parse --local-env-vars` lists: variables from the calling
+# process that point git at a repository, index or object store other than
+# the one under -C.
+GIT_LOCAL_ENV_VARS = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
+
+# Variables that change how git reads a pathspec: GIT_LITERAL_PATHSPECS would
+# turn the :(exclude) pathspecs _git_index passes into names that match nothing.
+GIT_PATHSPEC_ENV_VARS = frozenset(
+    {
+        "GIT_GLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+    }
+)
+
+
+def _git_env() -> dict[str, str]:
+    """The environment minus variables that aim git elsewhere or reread pathspecs."""
+    dropped = GIT_LOCAL_ENV_VARS | GIT_PATHSPEC_ENV_VARS
+    return {k: v for k, v in os.environ.items() if k not in dropped}
+
+
+def _read_capped(
+    path: Path,
+    max_bytes: int,
+    *,
+    follow_symlinks: bool = True,
+    allow_fifo: bool = False,
+) -> bytes:
+    """A regular file's bytes, refusing one larger than max_bytes.
+
+    The type check runs on the open descriptor, so it covers the file actually
+    read, and the read stops at max_bytes + 1. O_NONBLOCK keeps a FIFO from
+    hanging the open. allow_fifo, for a path the user named such as
+    `-s <(cat map.json)`, reads a FIFO too and opens without O_NONBLOCK, so a
+    writer that starts late is waited for. Raises OSError or ValueError; a
+    ValueError's message leaves the path for the caller to name.
+    """
+    flags = os.O_RDONLY | (0 if allow_fifo else getattr(os, "O_NONBLOCK", 0))
+    if not follow_symlinks:
+        if path.is_symlink():
+            raise ValueError("it is a symlink")
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    with open(os.open(path, flags), "rb") as f:
+        mode = os.fstat(f.fileno()).st_mode
+        if not (stat.S_ISREG(mode) or (allow_fifo and stat.S_ISFIFO(mode))):
+            raise ValueError("it is not a regular file")
+        data = f.read(max_bytes + 1)
+    if len(data) > max_bytes:
+        raise ValueError(f"it is larger than {max_bytes} bytes")
+    return data
+
+
+def _write_text(path: Path, text: str) -> None:
+    """Write text as UTF-8 to path atomically; path must not be a symlink or non-file.
+
+    The text is encoded before anything touches disk, then written to a new
+    file beside path and renamed over it, so a failure leaves any old file
+    whole. A symlink planted at path would otherwise send the write onto any
+    file it names. Symlinked directories on the way to path are followed.
+    """
+    data = text.encode("utf-8")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"{path} is a symlink")
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"{path} is not a regular file")
+    tmp = path.with_name(f".{path.name}.{os.urandom(8).hex()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o666)
+    try:
+        with open(fd, "wb") as f:
+            if st is not None:
+                os.fchmod(f.fileno(), stat.S_IMODE(st.st_mode))
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _output_path(raw: str, repo: Path) -> Path:
+    """Where --output writes: a relative path may not climb out of the repo.
+
+    `..` is collapsed before the check, and the collapsed path is the one
+    written, so the check covers the write. Symlinked directories on the way
+    are followed, as for the static skills `vld8 install` copies; _write_text
+    refuses a symlink at the file itself. An absolute path is the user's choice.
+    """
+    path = Path(raw)
+    if path.is_absolute():
+        return path
+    candidate = Path(os.path.normpath(repo / path))
+    if not candidate.is_relative_to(repo):
+        raise ValueError(f"--output {raw} leads outside the repository {repo}")
+    return candidate
+
+
+def _exit_error(message: str) -> NoReturn:
+    print(f"Error: {message}", file=sys.stderr)
+    sys.exit(1)
 
 
 def _vld8_version() -> str:
@@ -73,6 +226,11 @@ def _render(template: str, **values) -> str:
 @functools.cache
 def _glob_regex(pattern: str) -> re.Pattern[str]:
     parts = pattern.split("**/")
+    # Each `**/` doubles the alternatives, so a long chain is refused.
+    if len(parts) - 1 > MAX_GLOB_STARS:
+        raise ValueError(
+            f"glob {pattern!r} has more than {MAX_GLOB_STARS} '**/' segments"
+        )
     candidates = {
         parts[0]
         + "".join(
@@ -82,7 +240,8 @@ def _glob_regex(pattern: str) -> re.Pattern[str]:
         for keeps in itertools.product((True, False), repeat=len(parts) - 1)
     }
     return re.compile(
-        "|".join(f"(?:{fnmatch.translate(c)})" for c in sorted(candidates))
+        "|".join(f"(?:{fnmatch.translate(c)})" for c in sorted(candidates)),
+        re.IGNORECASE,
     )
 
 
@@ -94,6 +253,10 @@ def glob_match(rel: str, pattern: str) -> bool:
     `**/*.swift` never matched a root-level file, which is why the guidance lists
     both forms of so many globs. Allowing each `**/` to be dropped gives the usual
     zero-or-more-directories meaning without changing what `*` matches.
+
+    Matching ignores case, as extension matching does and as `vld8 checks`
+    does, so `Main.SWIFT` routes the same on every filesystem. A pattern with
+    more than MAX_GLOB_STARS `**/` raises ValueError.
     """
     return _glob_regex(pattern).match(rel) is not None
 
@@ -159,7 +322,11 @@ class RepoAnalyzer:
         if not self.repo_path.is_dir():
             raise ValueError(f"Not a directory: {self.repo_path}")
         self._file_index: list[Path] | None = None
-        self._text_cache: dict[str, str | None] = {}
+        # str(path) -> path with symlinks resolved, for each file the index kept.
+        self._real: dict[str, Path] = {}
+        # path -> (text or None, bytes read); oldest entries go first when full.
+        self._text_cache: dict[str, tuple[str | None, int]] = {}
+        self._text_cache_bytes = 0
 
     # Third-party trees that are sometimes committed. Skipped even in the git
     # index; everything else that git tracks is the repo's own code.
@@ -183,64 +350,145 @@ class RepoAnalyzer:
         the way. What git would commit is what the review is about. A
         top-level `vendor/` (Go, PHP, Ruby) is third-party by convention; a
         nested one is often first-party, so only the top level is skipped.
+
+        git's listing is read as a stream and skipped paths are dropped as they
+        arrive, so a large skipped directory costs time, not memory. Raises
+        ValueError past MAX_INDEXED_FILES kept files, or for a listed path
+        longer than MAX_GIT_PATH_BYTES.
         """
 
-        def run_git(*args: str) -> bytes:
-            return subprocess.run(
-                ["git", "-C", str(self.repo_path), *args],
+        def run_git(args: list[str], on_entry: Callable[[str], None]) -> int:
+            """Pass each NUL-separated entry git prints to on_entry; return how many."""
+            count = 0
+            with subprocess.Popen(
+                [*GIT_ARGV, "-C", str(self.repo_path), *args],
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
-                check=True,
-                timeout=120,
-            ).stdout
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=_git_env(),
+                process_group=0,
+            ) as proc:
 
-        try:
-            prefix = (
-                run_git("rev-parse", "--show-prefix")
-                .decode("utf-8", "surrogateescape")
-                .rstrip("\r\n")
-            )
-            tracked_out = run_git("ls-files", "-z", "--cached", "--recurse-submodules")
-            others_out = run_git("ls-files", "-z", "--others", "--exclude-standard")
-        except OSError, subprocess.SubprocessError:
-            return None
+                def kill() -> None:
+                    # The whole group: a `git` on PATH may be a wrapper script
+                    # that runs git without exec, and that git holds the pipe.
+                    if proc.returncode is not None:
+                        return
+                    try:
+                        if hasattr(os, "killpg"):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except ProcessLookupError:
+                        pass
 
-        tracked_rels = {
-            p for p in tracked_out.decode("utf-8", "surrogateescape").split("\0") if p
-        }
-        if prefix and not tracked_rels:
-            return None
-
-        other_rels = {
-            p for p in others_out.decode("utf-8", "surrogateescape").split("\0") if p
-        }
+                # A hung git is killed, which ends the read with a failed exit.
+                timer = threading.Timer(GIT_TIMEOUT_S, kill)
+                timer.start()
+                try:
+                    pending = b""
+                    while chunk := proc.stdout.read1(65536):
+                        *entries, pending = (pending + chunk).split(b"\0")
+                        if len(pending) > MAX_GIT_PATH_BYTES:
+                            raise ValueError(
+                                f"`git {args[0]}` listed a path longer than "
+                                f"{MAX_GIT_PATH_BYTES} bytes in {self.repo_path}"
+                            )
+                        for raw in entries:
+                            if raw:
+                                count += 1
+                                on_entry(raw.decode("utf-8", "surrogateescape"))
+                    if pending:
+                        count += 1
+                        on_entry(pending.decode("utf-8", "surrogateescape"))
+                    returncode = proc.wait()
+                except BaseException:
+                    kill()
+                    raise
+                finally:
+                    timer.cancel()
+            if returncode:
+                raise subprocess.CalledProcessError(returncode, args)
+            return count
 
         untracked_skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
         kept: set[str] = set()
-        for rel in tracked_rels:
-            parts = Path(rel).parts
-            if (len(parts) > 1 and parts[0] == "vendor") or any(
-                p in self.TRACKED_SKIP_DIRS for p in parts[:-1]
-            ):
-                continue
-            kept.add(rel)
-        for rel in other_rels:
-            parts = Path(rel).parts
-            if any(p in untracked_skip for p in parts[:-1]):
-                continue
-            kept.add(rel)
 
-        return [f for rel in sorted(kept) if (f := self.repo_path / rel).is_file()]
+        def keep(rel: str, skipped: set[str], top_vendor: bool) -> None:
+            parts = Path(rel).parts
+            if (top_vendor and len(parts) > 1 and parts[0] == "vendor") or any(
+                p in skipped for p in parts[:-1]
+            ):
+                return
+            kept.add(rel)
+            if len(kept) > MAX_INDEXED_FILES:
+                raise self._too_many_files()
+
+        prefix = ""
+
+        def set_prefix(entry: str) -> None:
+            nonlocal prefix
+            prefix = entry.rstrip("\r\n")
+
+        # An untracked file under a skipped directory isn't even listed: the
+        # :(exclude) pathspecs prune git's walk, so an un-ignored node_modules/
+        # costs nothing. The filter in keep() still decides.
+        excludes = [f":(exclude,glob)**/{d}/**" for d in sorted(untracked_skip)]
+        try:
+            run_git(["rev-parse", "--show-prefix"], set_prefix)
+            tracked = run_git(
+                ["ls-files", "-z", "--cached", "--recurse-submodules"],
+                lambda rel: keep(rel, self.TRACKED_SKIP_DIRS, True),
+            )
+            if prefix and not tracked:
+                return None
+            run_git(
+                ["ls-files", "-z", "--others", "--exclude-standard", "--", *excludes],
+                lambda rel: keep(rel, untracked_skip, False),
+            )
+        except OSError, subprocess.SubprocessError:
+            return None
+
+        files = []
+        for rel in sorted(kept):
+            f = self.repo_path / rel
+            real = self._repo_file(f)
+            if real is not None and real.is_file():
+                self._real[str(f)] = real
+                files.append(f)
+        return files
 
     def _walk_index(self) -> list[Path]:
         # Outside git, fall back to a walk with a name denylist. Sorted so the
         # order is deterministic across filesystems.
+        skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
         files = []
         for root, dirs, names in os.walk(self.repo_path):
-            dirs[:] = sorted(d for d in dirs if d not in self.SKIP_DIRS)
-            for f in sorted(names):
-                files.append(Path(root) / f)
+            dirs[:] = sorted(d for d in dirs if d not in skip)
+            for name in sorted(names):
+                if real := self._repo_file(f := Path(root) / name):
+                    self._real[str(f)] = real
+                    files.append(f)
+                    if len(files) > MAX_INDEXED_FILES:
+                        raise self._too_many_files()
         return files
+
+    def _too_many_files(self) -> ValueError:
+        return ValueError(
+            f"{self.repo_path} has more than {MAX_INDEXED_FILES} files to index"
+        )
+
+    def _repo_file(self, f: Path) -> Path | None:
+        """f with every symlink resolved, or None when that leads out of the repo.
+
+        A symlink in the analysed repo may point anywhere. Following one out
+        would read, and name in the skill, a file that isn't the repo's.
+        """
+        try:
+            real = f.resolve()
+        except OSError, RuntimeError:
+            return None
+        return real if real.is_relative_to(self.repo_path) else None
 
     def relative_paths(self) -> list[str]:
         return [str(f.relative_to(self.repo_path)) for f in self.file_index]
@@ -302,18 +550,34 @@ class RepoAnalyzer:
         ".kts",
     }
 
-    def _read_text(self, f: Path, max_bytes: int = 2_000_000) -> str | None:
-        """A file's text, read at most once per run; None if unreadable or oversized."""
+    def _read_text(self, f: Path, max_bytes: int = MAX_TEXT_BYTES) -> str | None:
+        """A file's text, cached; None if unreadable, oversized or outside the repo.
+
+        Only a regular file is read, and only when it is inside the repo with
+        every symlink resolved; a file the index kept was resolved when it was
+        indexed and isn't resolved again. The cache holds at most MAX_TEXT_CACHE_ENTRIES
+        files and MAX_TEXT_CACHE_BYTES bytes, dropping the oldest first.
+        """
         key = str(f)
-        if key not in self._text_cache:
+        if key in self._text_cache:
+            return self._text_cache[key][0]
+        text, size = None, 0
+        if real := self._real.get(key) or self._repo_file(f):
             try:
-                too_big = f.stat().st_size > max_bytes
-                self._text_cache[key] = (
-                    None if too_big else f.read_text(errors="ignore")
-                )
-            except OSError, UnicodeDecodeError:
-                self._text_cache[key] = None
-        return self._text_cache[key]
+                raw = _read_capped(real, max_bytes, follow_symlinks=False)
+            except OSError, ValueError:
+                pass
+            else:
+                text, size = raw.decode("utf-8", errors="ignore"), len(raw)
+        while self._text_cache and (
+            len(self._text_cache) >= MAX_TEXT_CACHE_ENTRIES
+            or self._text_cache_bytes + size > MAX_TEXT_CACHE_BYTES
+        ):
+            oldest = next(iter(self._text_cache))
+            self._text_cache_bytes -= self._text_cache.pop(oldest)[1]
+        self._text_cache[key] = (text, size)
+        self._text_cache_bytes += size
+        return text
 
     def file_contains_any(
         self,
@@ -333,7 +597,8 @@ class RepoAnalyzer:
         # returned False because the walk never reached `Sources/`. Detection
         # that depends on walk order is not detection.
         regexes = [re.compile(p, re.MULTILINE) for p in patterns]
-        exts = {e.lower() for e in extensions} if extensions else None
+        # None means every file; an explicit empty collection means none.
+        exts = None if extensions is None else {e.lower() for e in extensions}
         count = 0
         for f in self.file_index:
             if exts is not None and f.suffix.lower() not in exts:
@@ -375,7 +640,7 @@ class RepoAnalyzer:
         rel_paths = self.relative_paths()
         for category_name, platforms in guidance.items():
             for platform_key, platform_data in platforms.items():
-                globs = platform_data.get("detect_files", [])
+                globs = platform_data.get("detect_files") or []
                 contents = platform_data.get("detect_content", [])
                 mode = platform_data.get("detect_mode", "files")
 
@@ -433,7 +698,9 @@ class RepoAnalyzer:
         text = self._read_text(f)
         return bool(text) and any(r.search(text) for r in regexes)
 
-    def map_component_paths(self, detected: dict[str, dict]) -> dict[str, list[str]]:
+    def map_component_paths(
+        self, detected: dict[str, dict], max_files: int = 5000
+    ) -> dict[str, list[str]]:
         # Ordered by how much code each path actually contributes, NOT
         # alphabetically. Callers truncate this list to name a few directories in
         # the generated skill, and an alphabetical sort meant the truncation kept
@@ -446,6 +713,8 @@ class RepoAnalyzer:
         # - "any": glob match OR content match (e.g. macOS app outside `macOS/`)
         # - "files" (default): glob match when globs exist, else content match
         # Each matched file is counted once regardless of how many globs matched it.
+        # As in file_contains_any, a block reads the content of at most
+        # `max_files` files.
         component_paths = {}
         rel_paths = self.relative_paths()
         for pk, pd in detected.items():
@@ -481,20 +750,21 @@ class RepoAnalyzer:
             )
 
             matched_rels: set[str] = set()
+            reads = 0
             for rel in rel_paths:
                 glob_hit = any(glob_match(rel, pattern) for pattern in globs)
-                if scoped:
-                    if glob_hit and self._file_matches_any(
-                        rel, regexes, scope_exts, _normalized=True
-                    ):
-                        matched_rels.add(rel)
-                elif include_content:
-                    if glob_hit or self._file_matches_any(
-                        rel, regexes, scope_exts, _normalized=True
-                    ):
-                        matched_rels.add(rel)
-                elif glob_hit:
+                if glob_hit and not scoped:
                     matched_rels.add(rel)
+                elif (
+                    (glob_hit if scoped else include_content)
+                    and reads < max_files
+                    and Path(rel).suffix.lower() in scope_exts
+                ):
+                    reads += 1
+                    if self._file_matches_any(
+                        rel, regexes, scope_exts, _normalized=True
+                    ):
+                        matched_rels.add(rel)
 
             for rel in matched_rels:
                 parts = Path(rel).parts
@@ -523,10 +793,49 @@ def format_paths(paths: list[str], limit: int = 6) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _check_service_map(data) -> None:
+    """Raise ValueError where this generator would crash on the map, and only there.
+
+    `vld8 map validate` judges a service map. This guards just the fields this
+    generator reads, as far as reading them needs, so every map the validator
+    accepts passes.
+    """
+    if not isinstance(data, dict):
+        raise ValueError("the top level must be a JSON object")
+    components = data.get("components", [])
+    if not isinstance(components, list) or not all(
+        isinstance(c, dict)
+        and "id" in c
+        and not isinstance(c["id"], (list, dict))
+        and "name" in c
+        and "type" in c
+        for c in components
+    ):
+        raise ValueError(
+            "components must be a list of objects with an id, name and type"
+        )
+    connections = data.get("connections", [])
+    if not isinstance(connections, list) or not all(
+        isinstance(c, dict)
+        and all(
+            k in c and not isinstance(c[k], (list, dict)) for k in ("source", "target")
+        )
+        for c in connections
+    ):
+        raise ValueError(
+            "connections must be a list of objects with a source and target"
+        )
+
+
 class ServiceMapLoader:
-    def __init__(self, path: str):
-        with open(path) as f:
-            self.data = json.load(f)
+    def __init__(self, path: str, *, named: bool = False):
+        # A map the user named may be a pipe; one found in the repo may not.
+        raw = _read_capped(Path(path), MAX_SERVICEMAP_BYTES, allow_fifo=named)
+        try:
+            self.data = json.loads(raw.decode("utf-8"))
+        except RecursionError:
+            raise ValueError("the JSON is nested too deeply") from None
+        _check_service_map(self.data)
         self.components = {c["id"]: c for c in self.data.get("components", [])}
 
     def get_reviewable_components(self) -> list[dict]:
@@ -823,7 +1132,7 @@ class SkillGenerator:
         if not verification:
             return ""
 
-        gates = verification.get("gate_candidates", [])
+        gates = verification.get("gate_candidates") or []
         ladders = verification.get("platforms", {})
         applicable = [(k, ladders[k]) for k in detected if k in ladders]
 
@@ -1338,9 +1647,9 @@ class SkillGenerator:
         # Collect all change type signals from detected platforms
         all_signals: dict[str, list[str]] = {}
         for _key, data in detected.items():
-            for signal in data.get("change_type_signals", []):
-                ct = signal["type"]
-                all_signals.setdefault(ct, []).extend(signal["patterns"])
+            for change in data.get("change_type_signals") or []:
+                ct = change["type"]
+                all_signals.setdefault(ct, []).extend(change["patterns"])
 
         # Deduplicate
         for ct in all_signals:
@@ -1770,8 +2079,65 @@ class SkillGenerator:
 
 
 def load_guidance(path: Path) -> dict:
-    with open(path) as f:
-        return yaml.safe_load(f)
+    # Guidance is always named by the user or bundled, so it may be a pipe.
+    raw = _read_capped(path, MAX_GUIDANCE_BYTES, allow_fifo=True)
+    try:
+        guidance = yaml.safe_load(raw.decode("utf-8"))
+    except RecursionError:
+        raise ValueError("the YAML is nested too deeply") from None
+    except yaml.YAMLError as exc:
+        # PyYAML's own message spans several lines, with an excerpt and a caret.
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        problem = getattr(exc, "problem", None) or "invalid YAML"
+        raise ValueError(f"{problem}{where}") from None
+    if not isinstance(guidance, dict):
+        raise ValueError("the top level must be a mapping")
+    return guidance
+
+
+def check_guidance_patterns(guidance: dict) -> None:
+    """Compile every platform's globs and content regexes once, before any scan.
+
+    A bad one is then a one-line error rather than a traceback mid-scan, and
+    matching stops at the first glob that hits, so one checked only on use
+    could sit behind it and never be checked at all. This runs before
+    apply_previews, so it passes over the `preview` and `replaced_in` gate keys
+    and checks gated-off entries too.
+    """
+    gate_keys = ("preview", "replaced_in")
+    for category, platforms in guidance.items():
+        if category in ("cross_cutting", "verification", *gate_keys):
+            continue
+        if not isinstance(platforms, dict):
+            raise ValueError(f"{category} must map platform names to mappings")
+        entries = {k: v for k, v in platforms.items() if k not in gate_keys}
+        if not all(isinstance(data, dict) for data in entries.values()):
+            raise ValueError(f"{category} must map platform names to mappings")
+        for key, data in entries.items():
+            for field in ("detect_files", "component_globs"):
+                globs = data.get(field) or []
+                if not isinstance(globs, list) or not all(
+                    isinstance(pattern, str) for pattern in globs
+                ):
+                    raise ValueError(f"{category}.{key}.{field} must list strings")
+                for pattern in globs:
+                    try:
+                        _glob_regex(pattern)
+                    except ValueError as exc:
+                        raise ValueError(f"{category}.{key}.{field}: {exc}") from None
+            regexes = data.get("detect_content") or []
+            if not isinstance(regexes, list) or not all(
+                isinstance(pattern, str) for pattern in regexes
+            ):
+                raise ValueError(f"{category}.{key}.detect_content must list strings")
+            for pattern in regexes:
+                try:
+                    re.compile(pattern, re.MULTILINE)
+                except re.error as exc:
+                    raise ValueError(
+                        f"{category}.{key}.detect_content: bad regex {pattern!r}: {exc}"
+                    ) from None
 
 
 def get_all_platform_keys(guidance: dict) -> list[str]:
@@ -1783,7 +2149,7 @@ def get_all_platform_keys(guidance: dict) -> list[str]:
 
 def _milestone_arg(value: str) -> str:
     """argparse type for --preview: a milestone such as 2.1, nothing else."""
-    if not re.fullmatch(r"\d+\.\d+", value):
+    if not re.fullmatch(r"\d+\.\d+", value, re.ASCII):
         raise argparse.ArgumentTypeError(f"{value!r} is not a milestone such as 2.1")
     return value
 
@@ -1880,15 +2246,17 @@ def main():
         "--output",
         "-o",
         default=".claude/commands/vld8-review.md",
-        help="Output path relative to repo root (default: .claude/commands/vld8-review.md)",
+        help="Output path. A relative path must stay inside the repo; symlinked "
+        "directories are followed, but the file itself can't be a symlink "
+        "(default: .claude/commands/vld8-review.md)",
     )
     sm_group = parser.add_mutually_exclusive_group()
     sm_group.add_argument(
         "--service-map",
         "-s",
         default=None,
-        help="Path to servicemap.json for richer context. "
-        "If omitted, auto-discovered at <repo>/servicemap.json.",
+        help="Path to servicemap.json for richer context, read wherever it points. "
+        "If omitted, <repo>/servicemap.json is used when it resolves inside the repo.",
     )
     sm_group.add_argument(
         "--no-service-map",
@@ -1921,6 +2289,12 @@ def main():
     )
 
     args = parser.parse_args()
+    repo_path = Path(args.repo_path).resolve()
+    # Checked before any work, so --dry-run refuses a bad --output as well.
+    try:
+        output_path = _output_path(args.output, repo_path)
+    except ValueError as exc:
+        _exit_error(str(exc))
 
     # Load guidance
     guidance_path = (
@@ -1933,7 +2307,11 @@ def main():
         sys.exit(1)
 
     print(f"Loading guidance from: {guidance_path}")
-    guidance = load_guidance(guidance_path)
+    try:
+        guidance = load_guidance(guidance_path)
+        check_guidance_patterns(guidance)
+    except (OSError, ValueError) as exc:
+        _exit_error(f"cannot load guidance {guidance_path}: {exc}")
     previews = frozenset(args.preview)
     if previews:
         print(f"Preview output on: {', '.join(sorted(previews))}")
@@ -1946,30 +2324,47 @@ def main():
     # Resolve service map: explicit --service-map, else auto-discover at repo root,
     # unless --no-service-map opts out. Silent degradation (running without a map
     # the user forgot to point at) is the worst failure mode here.
-    if not args.service_map and not args.no_service_map:
-        candidate = Path(args.repo_path).resolve() / "servicemap.json"
+    sm_path = sm_shown = None
+    if args.service_map:
+        # A map the user named is theirs to choose, wherever it is or points.
+        sm_path = sm_shown = repo_path / args.service_map
+    elif not args.no_service_map:
+        candidate = repo_path / "servicemap.json"
         if candidate.exists():
-            args.service_map = str(candidate)
             print(f"Auto-detected service map at: {candidate}")
+            # The repo's own map is the repo's to plant, so it must resolve
+            # inside the repo; a link to another file in the repo is fine. The
+            # link's target is the repo's choice too, so it is never printed.
+            sm_path, sm_shown = candidate.resolve(), candidate
+            if not sm_path.is_relative_to(repo_path):
+                _exit_error(f"{candidate} leads outside the repository {repo_path}")
 
     service_map = None
-    if args.service_map:
-        sm_path = Path(args.service_map)
-        if not sm_path.is_absolute():
-            sm_path = Path(args.repo_path).resolve() / sm_path
+    if sm_path is not None:
         if sm_path.exists():
-            print(f"Loading service map from: {sm_path}")
-            service_map = ServiceMapLoader(str(sm_path))
+            print(f"Loading service map from: {sm_shown}")
+            try:
+                service_map = ServiceMapLoader(
+                    str(sm_path), named=bool(args.service_map)
+                )
+            except OSError as exc:
+                _exit_error(
+                    f"cannot load service map {sm_shown}: {exc.strerror or exc}"
+                )
+            except ValueError as exc:
+                _exit_error(f"cannot load service map {sm_shown}: {exc}")
             reviewable = service_map.get_reviewable_components()
             print(f"  {len(reviewable)} reviewable components found")
         else:
             print(f"Warning: service map not found at {sm_path}, proceeding without it")
 
     # Analyze repo
-    repo_path = Path(args.repo_path).resolve()
     print(f"Analyzing repository: {repo_path}")
-    analyzer = RepoAnalyzer(str(repo_path))
-    print(f"Indexed {len(analyzer.file_index)} files")
+    try:
+        analyzer = RepoAnalyzer(str(repo_path))
+        print(f"Indexed {len(analyzer.file_index)} files")
+    except ValueError as exc:
+        _exit_error(str(exc))
 
     # Extract cross-cutting focus areas (not platform-specific)
     cross_cutting = guidance.pop("cross_cutting", None)
@@ -1982,11 +2377,12 @@ def main():
             else cross_cutting.values()
         )
         cc_count = sum(
-            len(g.get("focus_areas", [])) for g in groups if isinstance(g, dict)
+            len(g.get("focus_areas") or []) for g in groups if isinstance(g, dict)
         )
         print(f"  {cc_count} cross-cutting focus areas loaded")
 
     detected = analyzer.detect_platforms(guidance)
+    component_paths = analyzer.map_component_paths(detected)
     if not detected:
         print(
             "\nNo known platforms detected. The generated skill will only include universal lenses."
@@ -1994,13 +2390,12 @@ def main():
     else:
         print(f"\nDetected {len(detected)} platform(s):")
         for _key, data in detected.items():
-            checks = len(data.get("preflight_checks", []))
-            areas = len(data.get("focus_areas", []))
+            checks = len(data.get("preflight_checks") or [])
+            areas = len(data.get("focus_areas") or [])
             print(
                 f"  ✓ {data['name']:30s} ({checks} pre-flight checks, {areas} focus areas)"
             )
 
-    component_paths = analyzer.map_component_paths(detected)
     all_known = get_all_platform_keys(guidance)
 
     # Generate
@@ -2017,7 +2412,6 @@ def main():
         return
 
     # Write
-    output_path = repo_path / args.output
     if output_path.exists() and not args.force:
         # Detect non-interactive callers (CI, agents, pipes). input() would raise
         # EOFError with a stack trace; surface a clear error instead.
@@ -2036,11 +2430,14 @@ def main():
             print("Aborted.")
             sys.exit(0)
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(skill_content)
+    try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_text(output_path, skill_content)
+    except (OSError, ValueError) as exc:
+        _exit_error(f"cannot write {output_path}: {exc}")
 
-    check_count = sum(len(d.get("preflight_checks", [])) for d in detected.values())
-    area_count = sum(len(d.get("focus_areas", [])) for d in detected.values())
+    check_count = sum(len(d.get("preflight_checks") or []) for d in detected.values())
+    area_count = sum(len(d.get("focus_areas") or []) for d in detected.values())
     print(f"\n✓ Generated peer review skill at: {output_path}")
     print(f"  Platforms: {len(detected)}")
     print(f"  Pre-flight checks: {check_count}")

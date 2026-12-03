@@ -99,9 +99,12 @@ promoting them to a fallback detects Go and Java in a pure Swift repo.
 
 Two matching gotchas worth knowing before adding a block:
 
-- **Matching is `fnmatch`, not globstar.** `*` matches `/`, and `**/x` compiles to `.*/x` — "x
-  preceded by at least one slash". A root-level `Package.swift` therefore never matches
-  `**/Package.swift`. **Pair every `**/foo` with a bare `foo`.**
+- **Matching is `fnmatch` plus `**/`, and ignores case.** `*` matches `/`, and each `**/` matches
+  zero or more directories, so `**/Package.swift` matches a root-level `Package.swift` as well as
+  a nested one. Case doesn't matter: `**/*.swift` matches `App/Main.SWIFT`. A glob may hold at most
+  8 `**/`. When the guidance loads, every `detect_files` and `component_globs` entry is checked,
+  and every `detect_content` entry must be a regex and is compiled, gated-off blocks included; a
+  bad entry is an error.
 - **`component_globs`** (optional) sets which paths get named in the generated skill, for blocks
   whose `detect_files` include single manifest files rather than review surfaces. Paths are ranked
   by how much code each contributes, so the ones the skill names are the ones that matter.
@@ -145,12 +148,20 @@ Generate a service map first: see `../generate-servicemap/`.
 
 ```
 --output, -o        Output path (default: .claude/commands/vld8-review.md)
---service-map, -s   Path to servicemap.json for richer context
+                    A relative path must stay inside the repo; symlinked directories are
+                    followed, but the file itself can't be a symlink
+--service-map, -s   Path to servicemap.json for richer context, read wherever it points
+                    Without it, <repo>/servicemap.json is used only if it resolves inside the repo
 --guidance, -g      Custom guidance YAML path
 --dry-run, -n       Preview without writing
 --force, -f         Overwrite without prompting
 --preview MILESTONE Include output behind a milestone's preview flag (e.g. 2.1); repeatable
 ```
+
+Two limits apply to large repos. The file index holds at most 300,000 files, not counting
+skipped directories such as `node_modules/`; a repo with more stops with an error and exit 1.
+For a platform detected by file content, naming the directories that hold it reads at most
+5,000 files, so in a larger repo some of those directories can go unnamed.
 
 Guidance entries can be gated on a milestone: `preview: "2.1"` keeps an entry only under
 `--preview 2.1`, and `replaced_in: "2.1"` keeps it only without that flag.

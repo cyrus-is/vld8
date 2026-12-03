@@ -15,14 +15,24 @@ repos, built to trigger those conditions, and assert properties of the output th
 must hold for every repo.
 """
 
+import contextlib
+import copy
 import importlib.util
+import io
 import json
+import os
 import re
+import shlex
+import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -41,6 +51,50 @@ def check(name: str, cond) -> None:
     _results.append((name, bool(cond)))
 
 
+# Git here must not see the host's config, hooks or repository variables. A
+# global core.hooksPath, commit.gpgsign or excludes file on the machine, or a
+# GIT_DIR exported by a hook that runs this suite, would change or break the
+# fixtures. Every git call, and every generator run, gets isolated_env(); _git
+# also sets an identity and turns hooks and signing off.
+_GIT_SANDBOX = tempfile.TemporaryDirectory(prefix="vld8-gen-git-")
+_GIT_HOOKS = Path(_GIT_SANDBOX.name) / "hooks"
+_GIT_HOOKS.mkdir()
+
+
+def isolated_env() -> dict[str, str]:
+    """os.environ without GIT_* variables and without global or system git config."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        # The default excludes and attributes files live under here.
+        XDG_CONFIG_HOME=_GIT_SANDBOX.name,
+    )
+    return env
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            f"core.hooksPath={_GIT_HOOKS}",
+            *args,
+        ],
+        cwd=repo,
+        env=isolated_env(),
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
 def make_repo(base: Path, name: str, files: dict[str, str], git: bool = True) -> Path:
     repo = base / name
     for rel, text in files.items():
@@ -49,22 +103,9 @@ def make_repo(base: Path, name: str, files: dict[str, str], git: bool = True) ->
         p.write_text(text)
     if not git:
         return repo
-    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.email=t@example.invalid",
-            "-c",
-            "user.name=t",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        cwd=repo,
-        check=True,
-    )
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "fixture")
     return repo
 
 
@@ -199,7 +240,7 @@ def generate(
     for milestone in previews:
         cmd += ["--preview", milestone]
     cmd += ["--service-map", str(service_map)] if service_map else ["--no-service-map"]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=isolated_env())
     if proc.returncode != 0:
         raise RuntimeError(
             f"{generator.parent.name} failed on {repo.name}:\n{proc.stderr}"
@@ -263,25 +304,6 @@ def detection_line(text: str, platform: str) -> str:
     """The Process step-3 line naming where a platform was found ('' if absent)."""
     return next(
         (line for line in text.splitlines() if line.endswith(f"→ **{platform}**")), ""
-    )
-
-
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.email=t@example.invalid",
-            "-c",
-            "user.name=t",
-            "-c",
-            "commit.gpgsign=false",
-            *args,
-        ],
-        cwd=repo,
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
     )
 
 
@@ -888,7 +910,1124 @@ def check_detection_coverage_regressions() -> None:
             )
 
 
+def run_main(mod, *argv: str, stdout: io.StringIO | None = None) -> tuple[int, str]:
+    """Run a generator's main() in-process; returns (exit status, stderr).
+
+    An uncaught exception, which a user would see as a traceback, comes back
+    as status -1 with the exception in place of stderr. Pass stdout to keep
+    what main() prints.
+    """
+    err = io.StringIO()
+    with (
+        mock.patch.object(sys, "argv", ["generate.py", *argv]),
+        contextlib.redirect_stdout(stdout or io.StringIO()),
+        contextlib.redirect_stderr(err),
+    ):
+        try:
+            mod.main()
+            status = 0
+        except SystemExit as exc:
+            status = exc.code if isinstance(exc.code, int) else 1
+        except Exception as exc:
+            return -1, f"{type(exc).__name__}: {exc}"
+    return status, err.getvalue()
+
+
+def check_generator_git_hardening() -> None:
+    """#155: the analysed repo and the caller's environment can't steer git."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-git-hard-") as tmp:
+        base = Path(tmp)
+
+        # The repo's own config, and its submodule's, name a core.fsmonitor
+        # command, which `git ls-files` runs unless it is pinned off.
+        sub = make_repo(
+            base,
+            "fsmon-sub",
+            {"Cargo.toml": '[package]\nname = "s"\n', "src/main.rs": "fn main() {}\n"},
+        )
+        hostile = make_repo(base, "fsmon", {"main.go": "package main\n"})
+        _git(
+            hostile,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "-q",
+            "add",
+            str(sub),
+            "crates/sub",
+        )
+        _git(hostile, "commit", "-qm", "add submodule")
+        fsmonitor_ran = base / "fsmonitor-ran"
+        for repo_dir in (hostile, hostile / "crates" / "sub"):
+            _git(
+                repo_dir,
+                "config",
+                "core.fsmonitor",
+                f"touch {shlex.quote(str(fsmonitor_ran))}; false",
+            )
+        for g, path in GENERATORS.items():
+            text = generate(path, hostile, None)
+            rels = set(load_generator(path).RepoAnalyzer(str(hostile)).relative_paths())
+            check(
+                f"{g}: the repo's core.fsmonitor never runs, and analysis still works",
+                not fsmonitor_ran.exists()
+                and detection_line(text, "Go")
+                and "crates/sub/src/main.rs" in rels,
+            )
+
+        # Variables the caller exported must not point git at another repo, or
+        # turn the untracked listing's :(exclude) pathspecs into literal names.
+        decoy = make_repo(base, "decoy", {"decoy.py": "print(1)\n"})
+        target = make_repo(base, "target", {"main.go": "package main\n"})
+        (target / "new.py").write_text("print(2)\n")
+        saved = dict(os.environ)
+        os.environ.update(
+            GIT_DIR=str(decoy / ".git"),
+            GIT_WORK_TREE=str(decoy),
+            GIT_INDEX_FILE=str(decoy / ".git" / "index"),
+            GIT_LITERAL_PATHSPECS="1",
+        )
+        try:
+            indexed = {
+                g: set(load_generator(path).RepoAnalyzer(str(target)).relative_paths())
+                for g, path in GENERATORS.items()
+            }
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        for g, rels in indexed.items():
+            check(
+                f"{g}: GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and GIT_LITERAL_PATHSPECS don't change the index",
+                rels == {"main.go", "new.py"},
+            )
+
+        # The index cap counts files kept, not paths git lists: skipped
+        # directories, tracked or not, cost nothing against it.
+        junk = make_repo(
+            base,
+            "junk",
+            {"main.go": "package main\n"}
+            | {f"node_modules/dep{i}/index.js": "x\n" for i in range(20)},
+        )
+        _write_files(
+            junk,
+            {f"node_modules/new{i}/index.js": "x\n" for i in range(50)}
+            | {f"Pods/Lib{i}/Lib.swift": "x\n" for i in range(20)},
+        )
+        over = make_repo(base, "over", {f"src/f{i}.py": "x = 1\n" for i in range(11)})
+        over_walk = make_repo(
+            base, "over-walk", {f"src/f{i}.py": "x = 1\n" for i in range(11)}, git=False
+        )
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            mod.MAX_INDEXED_FILES = 10
+            junk_rels = mod.RepoAnalyzer(str(junk)).relative_paths()
+            errors = []
+            for repo_dir in (over, over_walk):
+                try:
+                    _ = mod.RepoAnalyzer(str(repo_dir)).file_index
+                except ValueError as exc:
+                    errors.append(str(exc))
+            status, err = run_main(mod, str(over), "--no-service-map", "-n")
+            check(
+                f"{g}: the index caps kept files the same way with and without git",
+                junk_rels == ["main.go"]
+                and errors
+                == [
+                    f"{over.resolve()} has more than 10 files to index",
+                    f"{over_walk.resolve()} has more than 10 files to index",
+                ]
+                and status == 1
+                and err == f"Error: {over.resolve()} has more than 10 files to index\n",
+            )
+
+        # A git that lists without end is read as a stream and killed at the
+        # cap, so the fake never finishes; so is one printing a path with no end.
+        fake_bin = base / "fake-bin"
+        fake_bin.mkdir()
+        finished = base / "fake-git-finished"
+        fifo = base / "fake-git-fifo"
+        os.mkfifo(fifo)
+        fake_git = fake_bin / "git"
+        fake_git.write_text(
+            "#!/bin/sh\n"
+            'case "$FAKE_GIT" in\n'
+            '  many) case "$*" in *rev-parse*) echo; exit 0 ;; esac\n'
+            "    seq 1 2000000 | tr '\\n' '\\000' ;;\n"
+            "  long) dd if=/dev/zero bs=65536 count=256 2>/dev/null | tr '\\000' a ;;\n"
+            f"  hang) exec cat {shlex.quote(str(fifo))} ;;\n"
+            "esac\n"
+            f"touch {shlex.quote(str(finished))}\n"
+        )
+        fake_git.chmod(0o755)
+        ignored = make_repo(
+            base, "ignored-log", {".gitignore": "*.log\n", "main.go": "package main\n"}
+        )
+        (ignored / "debug.log").write_text("noise\n")
+        os.environ["PATH"] = f"{fake_bin}{os.pathsep}{saved.get('PATH', '')}"
+        try:
+            for g, path in GENERATORS.items():
+                mod = load_generator(path)
+                mod.MAX_INDEXED_FILES = 1000
+                outcomes = {}
+                for mode in ("many", "long"):
+                    os.environ["FAKE_GIT"] = mode
+                    try:
+                        _ = mod.RepoAnalyzer(str(target)).file_index
+                        outcomes[mode] = "indexed"
+                    except ValueError as exc:
+                        outcomes[mode] = str(exc)
+                check(
+                    f"{g}: git's listing is streamed and cut off at the cap, unread",
+                    outcomes["many"].endswith("has more than 1000 files to index")
+                    and "listed a path longer than 65536 bytes" in outcomes["long"]
+                    and not finished.exists(),
+                )
+                # A git that hangs is killed at the timeout, and the index
+                # falls back to a walk, which doesn't read .gitignore.
+                os.environ["FAKE_GIT"] = "hang"
+                mod.GIT_TIMEOUT_S = 0.05
+                hung_rels = set(mod.RepoAnalyzer(str(ignored)).relative_paths())
+                check(
+                    f"{g}: a hung git is killed at the timeout and the index walks instead",
+                    hung_rels == {".gitignore", "debug.log", "main.go"}
+                    and not finished.exists(),
+                )
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+def check_git_timeout_kills_group() -> None:
+    """#155: the git timeout ends the read even when `git` is a wrapper that doesn't exec.
+
+    The repo's config includes a FIFO, so the real git blocks reading it. Each
+    run is a child process with its own timeout, so a regression fails here
+    instead of hanging the suite.
+    """
+    real_git = shutil.which("git")
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-git-group-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"})
+        fifo = base / "config-fifo"
+        os.mkfifo(fifo)
+        with open(repo / ".git" / "config", "a", encoding="utf-8") as config:
+            config.write(f"[include]\n\tpath = {fifo}\n")
+        wrapper = base / "wrapper" / "git"
+        wrapper.parent.mkdir()
+        wrapper.write_text(f'#!/bin/sh\n{shlex.quote(real_git)} "$@"\n')
+        wrapper.chmod(0o755)
+        env = isolated_env()
+        env["PATH"] = f"{wrapper.parent}{os.pathsep}{env.get('PATH', '')}"
+        code = (
+            "import importlib.util, json, sys\n"
+            "spec = importlib.util.spec_from_file_location('gen', sys.argv[1])\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "mod.GIT_TIMEOUT_S = 0.5\n"
+            "print(json.dumps(mod.RepoAnalyzer(sys.argv[2]).relative_paths()))\n"
+        )
+        try:
+            for g, path in GENERATORS.items():
+                child = subprocess.Popen(
+                    [sys.executable, "-c", code, str(path), str(repo)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    env=env,
+                    start_new_session=True,
+                )
+                try:
+                    out, _ = child.communicate(timeout=30)
+                    walked = json.loads(out or "null")
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.communicate()
+                    walked = "timed out"
+                check(
+                    f"{g}: a hung git behind a wrapper script is killed and the index walks [{walked}]",
+                    walked == ["main.go"],
+                )
+        finally:
+            # Unblock any git a regression left waiting to open the FIFO.
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+
+
+def check_generator_path_hardening() -> None:
+    """#155: symlinks, sizes and encodings of what the generators read and write."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-paths-") as tmp:
+        base = Path(tmp)
+        outside = base / "outside"
+        outside.mkdir()
+        (outside / "secret.py").write_text("import jwt\n")
+        sm_outside = outside / "servicemap.json"
+        sm_outside.write_text(json.dumps(SERVICE_MAP))
+
+        # A symlink in the repo that leads out of it is neither indexed nor read;
+        # one that stays inside is kept.
+        repos = {}
+        for kind in ("git", "walk"):
+            repo_dir = make_repo(
+                base,
+                f"links-{kind}",
+                {
+                    "main.go": "package main\n",
+                    "src/real.py": "x = 1\n",
+                    "bower_components/lib/index.js": "export const y = 1;\n",
+                    "Carthage/Checkouts/Dep/Dep.swift": "import Foundation\n",
+                },
+                git=False,
+            )
+            (repo_dir / "leak.py").symlink_to(outside / "secret.py")
+            (repo_dir / "alias.py").symlink_to(Path("src") / "real.py")
+            if kind == "git":
+                _git(repo_dir, "init", "-q", "-b", "main")
+                _git(repo_dir, "add", "-A")
+                _git(repo_dir, "commit", "-qm", "links")
+            repos[kind] = repo_dir
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            for kind, repo_dir in repos.items():
+                an = mod.RepoAnalyzer(str(repo_dir))
+                rels = set(an.relative_paths())
+                check(
+                    f"{g}/{kind}: a symlink out of the repo is not indexed or read [{sorted(rels)}]",
+                    "leak.py" not in rels
+                    and {"alias.py", "main.go", "src/real.py"} <= rels
+                    and an._read_text(repo_dir / "leak.py") is None
+                    and an._read_text(repo_dir / "alias.py") == "x = 1\n",
+                )
+            walk_rels = set(mod.RepoAnalyzer(str(repos["walk"])).relative_paths())
+            check(
+                f"{g}/walk: bower_components/ and Carthage/ are skipped like node_modules/",
+                not any(
+                    r.startswith(("bower_components/", "Carthage/")) for r in walk_rels
+                ),
+            )
+        sec_text = generate(GENERATORS["security"], repos["git"], None)
+        check(
+            "security: a symlinked file outside the repo can't trigger detection",
+            not detection_line(sec_text, "JWT Authentication"),
+        )
+
+        # The text cache is bounded by entries and by bytes.
+        cache_repo = make_repo(
+            base, "cache", {f"{n}.py": "x = 1\n" for n in "abcd"}, git=False
+        )
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            mod.MAX_TEXT_CACHE_ENTRIES = 2
+            an = mod.RepoAnalyzer(str(cache_repo))
+            texts = [an._read_text(cache_repo / f"{n}.py") for n in "abcd"]
+            by_entries = len(an._text_cache) == 2 and texts == ["x = 1\n"] * 4
+            mod.MAX_TEXT_CACHE_ENTRIES = 10_000
+            mod.MAX_TEXT_CACHE_BYTES = 12
+            an = mod.RepoAnalyzer(str(cache_repo))
+            for n in "abcd":
+                an._read_text(cache_repo / f"{n}.py")
+            check(
+                f"{g}: the text cache drops old entries past its entry and byte caps",
+                by_entries and len(an._text_cache) == 2 and an._text_cache_bytes == 12,
+            )
+            fifo = base / f"{g}.fifo"
+            os.mkfifo(fifo)
+            try:
+                mod._read_capped(fifo, 10)
+                refused = False
+            except ValueError:
+                refused = True
+            check(f"{g}: a FIFO is refused without blocking the open", refused)
+
+        # The service map. One the user names is read wherever it is or points;
+        # the repo's own servicemap.json must resolve inside the repo, so a link
+        # to another file in the repo works and one out of it is refused.
+        sm_out = make_repo(base, "sm-out", {"main.go": "package main\n"}, git=False)
+        (sm_out / "servicemap.json").symlink_to(sm_outside)
+        sm_in = make_repo(
+            base,
+            "sm-in",
+            {"main.go": "package main\n", "docs/map.json": json.dumps(SERVICE_MAP)},
+            git=False,
+        )
+        (sm_in / "servicemap.json").symlink_to(Path("docs") / "map.json")
+        sm_dir = make_repo(base, "sm-dir", {"main.go": "package main\n"}, git=False)
+        (sm_dir / "maps").symlink_to(outside)
+        (sm_dir / "link.json").symlink_to(sm_outside)
+        sm_fifo = make_repo(base, "sm-fifo", {"main.go": "package main\n"}, git=False)
+        os.mkfifo(sm_fifo / "servicemap.json")
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            out_status, out_err = run_main(mod, str(sm_out), "-n")
+            in_status, _ = run_main(mod, str(sm_in), "-n")
+            fifo_status, fifo_err = run_main(mod, str(sm_fifo), "-n")
+            named = [
+                run_main(mod, str(sm_dir), "-s", arg, "-n")[0]
+                for arg in (
+                    "maps/servicemap.json",
+                    "link.json",
+                    f"../{outside.name}/servicemap.json",
+                    str(sm_outside),
+                )
+            ]
+            check(
+                f"{g}: a named service map is read wherever it points; the repo's own must resolve inside",
+                out_status == 1
+                and "leads outside the repository" in out_err
+                and in_status == 0
+                and fifo_status == 1
+                and "is not a regular file" in fifo_err
+                and named == [0, 0, 0, 0],
+            )
+            mod.MAX_SERVICEMAP_BYTES = 8
+            try:
+                mod.ServiceMapLoader(str(sm_outside))
+                sm_capped = False
+            except ValueError:
+                sm_capped = True
+            mod.MAX_GUIDANCE_BYTES = 8
+            g_status, g_err = run_main(mod, str(sm_dir), "--no-service-map", "-n")
+            check(
+                f"{g}: service map and guidance reads are size-capped",
+                sm_capped
+                and g_status == 1
+                and "cannot load guidance" in g_err
+                and "larger than 8 bytes" in g_err,
+            )
+
+        # The output: a relative path can't climb out of the repo with `..`,
+        # symlinked directories on the way are followed (a dotfiles .claude/),
+        # and the file itself is never a symlink or a non-file.
+        out_repo = make_repo(
+            base,
+            "out-link",
+            {"main.go": "package main\n", "target.md": "keep\n"},
+            git=False,
+        )
+        (out_repo / ".claude").symlink_to(outside)
+        (out_repo / "out.md").symlink_to("target.md")
+        (out_repo / "a-dir").mkdir()
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            command = "vld8-review.md" if g == "peer" else "vld8-security.md"
+            default_status, _ = run_main(mod, str(out_repo), "--no-service-map", "-f")
+            up_status, up_err = run_main(
+                mod, str(out_repo), "--no-service-map", "-f", "-o", "../escape.md"
+            )
+            # `..` is collapsed before writing, so it can't climb out of the
+            # symlinked .claude/ either.
+            dotdot_status, _ = run_main(
+                mod,
+                str(out_repo),
+                "--no-service-map",
+                "-f",
+                "-o",
+                f".claude/../{g}-dotdot.md",
+            )
+            link_status, link_err = run_main(
+                mod, str(out_repo), "--no-service-map", "-f", "-o", "out.md"
+            )
+            dir_status, dir_err = run_main(
+                mod, str(out_repo), "--no-service-map", "-f", "-o", "a-dir"
+            )
+            dry_status, dry_err = run_main(
+                mod, str(out_repo), "--no-service-map", "-n", "-o", "../escape.md"
+            )
+            abs_out = outside / f"{g}-explicit.md"
+            abs_status, _ = run_main(
+                mod, str(out_repo), "--no-service-map", "-f", "-o", str(abs_out)
+            )
+            check(
+                f"{g}: --output follows a symlinked .claude/, but refuses '..' out of the repo and a symlink or non-file target",
+                default_status == 0
+                and "review" in (outside / "commands" / command).read_text()
+                and up_status == 1
+                and "leads outside the repository" in up_err
+                and not (base / "escape.md").exists()
+                and dry_status == 1
+                and "leads outside the repository" in dry_err
+                and dotdot_status == 0
+                and (out_repo / f"{g}-dotdot.md").is_file()
+                and not (base / f"{g}-dotdot.md").exists()
+                and link_status == 1
+                and "is a symlink" in link_err
+                and (out_repo / "target.md").read_text() == "keep\n"
+                and dir_status == 1
+                and "is not a regular file" in dir_err
+                and abs_status == 0
+                and "review" in abs_out.read_text(encoding="utf-8"),
+            )
+
+        # Every text read and write names its encoding: -X warn_default_encoding
+        # turns one that doesn't into an error.
+        enc_repo = make_repo(
+            base,
+            "enc",
+            {"app.py": "print('héllo')\n", "servicemap.json": json.dumps(SERVICE_MAP)},
+        )
+        for g, path in GENERATORS.items():
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-X",
+                    "warn_default_encoding",
+                    "-W",
+                    "error::EncodingWarning",
+                    str(path),
+                    str(enc_repo),
+                    "-o",
+                    "out.md",
+                    "-f",
+                ],
+                capture_output=True,
+                text=True,
+                env=isolated_env(),
+            )
+            check(
+                f"{g}: guidance, service map, source and output use explicit UTF-8 [{proc.stderr.strip()[-200:]}]",
+                proc.returncode == 0 and (enc_repo / "out.md").stat().st_size > 0,
+            )
+
+
+def check_generator_matching() -> None:
+    """#155: glob case and size limits, empty extension sets, content-read caps."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-match-") as tmp:
+        base = Path(tmp)
+        too_deep = "**/" * 9 + "x"
+        evil_guidance = base / "evil.yaml"
+        evil_guidance.write_text(
+            json.dumps(
+                {"backend": {"evil": {"name": "Evil", "detect_files": [too_deep]}}}
+            )
+        )
+        jwt_repo = make_repo(
+            base,
+            "jwt",
+            {f"m{i}/a.py": "import jwt\n" for i in range(3)},
+            git=False,
+        )
+        # Globs matching would never reach: one behind a glob that already hit,
+        # one in component_globs of a block that isn't detected. A category
+        # that isn't a mapping is refused up front too.
+        unreached = {
+            "behind-a-hit": {
+                "backend": {"py": {"name": "Py", "detect_files": ["**/*.py", too_deep]}}
+            },
+            "undetected-block": {
+                "backend": {
+                    "rb": {
+                        "name": "Rb",
+                        "detect_files": ["**/*.rb"],
+                        "component_globs": [too_deep],
+                    }
+                }
+            },
+            "bad-category": {"backend": ["not", "a", "mapping"]},
+            "bad-regex": {
+                "backend": {"py": {"name": "Py", "detect_content": ["^import ("]}}
+            },
+            "gated-off-category": {
+                "ai": {
+                    "preview": "2.1",
+                    "llm": {"name": "LLM", "detect_files": [too_deep]},
+                }
+            },
+        }
+        for name, tree in unreached.items():
+            (base / f"{name}.yaml").write_text(json.dumps(tree))
+        content_only = {
+            "jwt": {"detect_content": ["^import jwt"], "detect_content_exts": [".py"]}
+        }
+        scoped = {
+            "jwt": {
+                "detect_mode": "all",
+                "detect_files": ["**/*.py"],
+                "detect_content": ["^import jwt"],
+            }
+        }
+        all_dirs = ["m0/a.py", "m1/a.py", "m2/a.py"]
+        hostile_path = "a/" * 3000 + "b"
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            check(
+                f"{g}: glob_match ignores case, as extension matching does",
+                mod.glob_match("Src/Main.SWIFT", "**/*.swift")
+                and mod.glob_match("dockerfile", "**/Dockerfile*")
+                and not mod.glob_match("Src/Main.swiftx", "**/*.swift"),
+            )
+            try:
+                mod.glob_match("x", too_deep)
+                refused = False
+            except ValueError:
+                refused = True
+            pattern = "/".join(["**/a"] * mod.MAX_GLOB_STARS) + "/c"
+            t0 = time.monotonic()
+            hostile_hit = mod.glob_match(hostile_path, pattern)
+            elapsed = time.monotonic() - t0
+            status, err = run_main(
+                mod, str(jwt_repo), "-g", str(evil_guidance), "--no-service-map", "-n"
+            )
+            check(
+                f"{g}: a glob past {mod.MAX_GLOB_STARS} '**/' is refused, and the cap stays fast on a hostile path ({elapsed:.3f}s)",
+                refused
+                and not hostile_hit
+                and elapsed < 1.0
+                and status == 1
+                and "'**/' segments" in err,
+            )
+            results = {
+                name: run_main(
+                    mod,
+                    str(jwt_repo),
+                    "-g",
+                    str(base / f"{name}.yaml"),
+                    "--no-service-map",
+                    "-n",
+                )
+                for name in unreached
+            }
+            check(
+                f"{g}: every guidance glob and content regex is checked on load, even ones matching never reaches",
+                all(
+                    status == 1
+                    and err.startswith("Error: cannot load guidance")
+                    and err.count("\n") == 1
+                    for status, err in results.values()
+                )
+                and "backend.py.detect_files: glob" in results["behind-a-hit"][1]
+                and "backend.rb.component_globs: glob" in results["undetected-block"][1]
+                and "backend.py.detect_content: bad regex '^import ('"
+                in results["bad-regex"][1],
+            )
+
+            an = mod.RepoAnalyzer(str(jwt_repo))
+            check(
+                f"{g}: file_contains_any with an explicit empty extension set matches nothing",
+                an.file_contains_any([r"jwt"], extensions=[]) is False
+                and an.file_contains_any([r"jwt"], extensions=set()) is False
+                and an.file_contains_any([r"jwt"]) is True,
+            )
+            check(
+                f"{g}: map_component_paths reads at most max_files files' content per block",
+                an.map_component_paths(content_only)["jwt"] == all_dirs
+                and an.map_component_paths(content_only, max_files=1)["jwt"]
+                == ["m0/a.py"]
+                and an.map_component_paths(scoped)["jwt"] == all_dirs
+                and an.map_component_paths(scoped, max_files=2)["jwt"] == all_dirs[:2],
+            )
+            try:
+                mod._milestone_arg("٢.١")
+                non_ascii = False
+            except mod.argparse.ArgumentTypeError:
+                non_ascii = True
+            check(
+                f"{g}: --preview accepts only ASCII digits",
+                non_ascii and mod._milestone_arg("2.1") == "2.1",
+            )
+
+
+def check_generator_input_shapes() -> None:
+    """#155: a service map or guidance of the wrong shape is a one-line error.
+
+    Each generator guards only the map fields it reads: the peer one reads
+    connections, the security one metadata, and odd values each can render or
+    skip don't stop it.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-shapes-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "shapes", {"main.go": "package main\n"}, git=False)
+        # name -> (text, the generators that must refuse it)
+        maps = {
+            "list": ("[]", {"peer", "security"}),
+            "empty-component": ('{"components": [{}]}', {"peer", "security"}),
+            "components-number": ('{"components": 5}', {"peer", "security"}),
+            "bad-connection": ('{"connections": [1]}', {"peer"}),
+            "metadata-list": ('{"metadata": []}', {"security"}),
+            "endpoint-string": (
+                '{"metadata": {"unauthenticated_public_endpoints": ["x"]}}',
+                set(),
+            ),
+            "datastores-object": ('{"metadata": {"shared_datastores": {}}}', set()),
+            # 3.14 parses 100k nested arrays; 1M (2 MB, under the cap) recurses.
+            "deep": (
+                '{"components": ' + "[" * 1_000_000 + "]" * 1_000_000 + "}",
+                {"peer", "security"},
+            ),
+        }
+        guidances = {
+            "list": "- a\n- b\n",
+            "empty": "",
+            "deep": "[" * 100_000,
+            "syntax": "a: b: c\n",
+        }
+        for name, (text, _) in maps.items():
+            (base / f"map-{name}.json").write_text(text)
+        for name, text in guidances.items():
+            (base / f"guidance-{name}.yaml").write_text(text)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            bad = []
+            for name, (_, refusers) in maps.items():
+                status, err = run_main(
+                    mod, str(repo), "-s", str(base / f"map-{name}.json"), "-n"
+                )
+                refused = (
+                    status == 1
+                    and err.startswith("Error: cannot load service map")
+                    and err.count("\n") == 1
+                )
+                if refused != (g in refusers) or status not in (0, 1):
+                    bad.append(f"map {name}: {status} {err[-120:]!r}")
+                elif name == "deep" and not err.endswith(
+                    ": the JSON is nested too deeply\n"
+                ):
+                    bad.append(f"map deep: {err[-120:]!r}")
+            for name in guidances:
+                status, err = run_main(
+                    mod,
+                    str(repo),
+                    "-g",
+                    str(base / f"guidance-{name}.yaml"),
+                    "--no-service-map",
+                    "-n",
+                )
+                if not (
+                    status == 1
+                    and err.startswith("Error: cannot load guidance")
+                    and err.count("\n") == 1
+                ):
+                    bad.append(f"guidance {name}: {status} {err[-120:]!r}")
+                elif name == "syntax" and not err.endswith(
+                    ": mapping values are not allowed here at line 1, column 5\n"
+                ):
+                    bad.append(f"guidance syntax: {err[-120:]!r}")
+                elif name == "deep" and not err.endswith(
+                    ": the YAML is nested too deeply\n"
+                ):
+                    bad.append(f"guidance deep: {err[-120:]!r}")
+            check(
+                f"{g}: a service map or guidance of the wrong shape is a one-line error {bad}",
+                not bad,
+            )
+
+
+def check_validator_accepted_maps() -> None:
+    """#155: a service map `vld8 map validate` accepts loads in both generators."""
+    fixture = ROOT / "tests" / "snapshots" / "fixtures" / "servicemap-app"
+    base_map = json.loads((fixture / "servicemap.json").read_text(encoding="utf-8"))
+    validator = ROOT / "generate-servicemap" / "validate_servicemap.py"
+    variants = {
+        "endpoints-strings": lambda m: m["metadata"].update(
+            unauthenticated_public_endpoints=["svc-gateway GET /health"]
+        ),
+        "endpoints-null": lambda m: m["metadata"].update(
+            unauthenticated_public_endpoints=None
+        ),
+        "endpoints-number": lambda m: m["metadata"].update(
+            unauthenticated_public_endpoints=5
+        ),
+        "datastores-null": lambda m: m["metadata"].update(shared_datastores=None),
+        "datastores-string": lambda m: m["metadata"].update(shared_datastores="x"),
+        "name-null": lambda m: m["components"][0].update(name=None),
+        "name-number": lambda m: m["components"][0].update(name=7),
+        "name-list": lambda m: m["components"][0].update(name=["a"]),
+    }
+    mods = {g: load_generator(path) for g, path in GENERATORS.items()}
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-valid-maps-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
+        for name, change in variants.items():
+            variant = copy.deepcopy(base_map)
+            change(variant)
+            map_path = base / f"{name}.json"
+            map_path.write_text(json.dumps(variant), encoding="utf-8")
+            validated = subprocess.run(
+                [sys.executable, str(validator), str(map_path)],
+                capture_output=True,
+                env=isolated_env(),
+            ).returncode
+            statuses = {
+                g: run_main(
+                    mod, str(repo), "-s", str(map_path), "-f", "-o", f"{g}-{name}.md"
+                )[0]
+                for g, mod in mods.items()
+            }
+            check(
+                f"a map the validator accepts ({name}) loads in both generators [validator {validated}, {statuses}]",
+                validated == 0 and set(statuses.values()) == {0},
+            )
+        # A map past the 10 MiB vld8's own commands allow, but under the
+        # validator's MAX_MAP_BYTES, which the generators' cap matches.
+        spec = importlib.util.spec_from_file_location("validate_servicemap", validator)
+        validator_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = validator_mod  # its dataclasses look themselves up
+        spec.loader.exec_module(validator_mod)
+        big = copy.deepcopy(base_map)
+        big["components"][0]["discovery_method"] = "x" * (11 * 1024 * 1024)
+        big_path = base / "big.json"
+        big_path.write_text(json.dumps(big), encoding="utf-8")
+        big_validated = subprocess.run(
+            [sys.executable, str(validator), str(big_path)],
+            capture_output=True,
+            env=isolated_env(),
+        ).returncode
+        for g, mod in mods.items():
+            status, err = run_main(mod, str(repo), "-s", str(big_path), "-n")
+            check(
+                f"{g}: an 11 MiB map the validator accepts loads [{status} {err[-80:]!r}]",
+                big_validated == 0
+                and status == 0
+                and mod.MAX_SERVICEMAP_BYTES == validator_mod.MAX_MAP_BYTES,
+            )
+        rendered = repo / "security-endpoints-strings.md"
+        check(
+            "security: endpoints listed as strings are rendered, not dropped",
+            rendered.is_file()
+            and "- `svc-gateway GET /health`" in rendered.read_text(encoding="utf-8"),
+        )
+
+
+def check_gated_guidance() -> None:
+    """#155: guidance gated at the top, on a category or on a platform still loads."""
+    gated = {
+        "preview": "2.1",
+        "replaced_in": "2.2",
+        "ai": {"preview": "2.1", "llm": {"name": "LLM", "detect_files": ["**/*.go"]}},
+        "backend": {
+            "gated_go": {
+                "name": "Gated Go",
+                "preview": "2.1",
+                "detect_files": ["**/*.go"],
+            }
+        },
+    }
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-gated-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
+        guidance_path = base / "gated.yaml"
+        guidance_path.write_text(json.dumps(gated))
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            outputs = {}
+            for label, extra in (("off", ()), ("on", ("--preview", "2.1"))):
+                status, _ = run_main(
+                    mod,
+                    str(repo),
+                    "-g",
+                    str(guidance_path),
+                    "--no-service-map",
+                    "-f",
+                    "-o",
+                    f"{g}-{label}.md",
+                    *extra,
+                )
+                out = repo / f"{g}-{label}.md"
+                outputs[label] = (status, out.read_text() if out.is_file() else "")
+            check(
+                f"{g}: gated guidance loads, and --preview 2.1 detects its gated platforms",
+                outputs["off"][0] == 0
+                and outputs["on"][0] == 0
+                and not detection_line(outputs["off"][1], "LLM")
+                and detection_line(outputs["on"][1], "LLM")
+                and detection_line(outputs["on"][1], "Gated Go"),
+            )
+
+
+def check_discovered_map_shown() -> None:
+    """#155: the repo's own map is shown by its own path, never its link target's.
+
+    The target is the repo's to choose, so it may hold terminal escapes.
+    """
+    target = "map\x1b]0;owned\x07.json"
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-shown-") as tmp:
+        base = Path(tmp)
+        cases = {}
+        for name in ("valid", "fifo", "unreadable"):
+            repo = make_repo(base, name, {"main.go": "package main\n"}, git=False)
+            (repo / "docs").mkdir()
+            if name == "fifo":
+                os.mkfifo(repo / "docs" / target)
+            else:
+                (repo / "docs" / target).write_text(json.dumps(SERVICE_MAP))
+            if name == "unreadable":
+                (repo / "docs" / target).chmod(0)
+            (repo / "servicemap.json").symlink_to(Path("docs") / target)
+            cases[name] = repo
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            results = {}
+            for name, repo in cases.items():
+                out = io.StringIO()
+                status, err = run_main(mod, str(repo), "-n", stdout=out)
+                results[name] = (status, out.getvalue() + err)
+            expected = {
+                "valid": 0,
+                "fifo": 1,
+                "unreadable": 0 if os.geteuid() == 0 else 1,
+            }
+            check(
+                f"{g}: a discovered map's link target never reaches the terminal",
+                all(results[n][0] == want for n, want in expected.items())
+                and all("\x1b" not in text for _, text in results.values())
+                and f"Loading service map from: {cases['valid'].resolve() / 'servicemap.json'}"
+                in results["valid"][1],
+            )
+
+
+def check_null_guidance_lists() -> None:
+    """#155: a null list field in guidance reads as empty, not a traceback."""
+    platforms = {
+        "backend": {
+            "nul": {"name": "Nul", "detect_files": None},
+            "go": {
+                "name": "Go",
+                "detect_files": ["**/*.go"],
+                "preflight_checks": None,
+                "focus_areas": None,
+                "change_type_signals": None,
+                "checklist": None,
+            },
+        }
+    }
+    peer_only = {
+        "cross_cutting": {"universal": {"focus_areas": None}},
+        "verification": {"gate_candidates": None, "platforms": {}},
+    }
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-null-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
+        for g, path in GENERATORS.items():
+            guidance = base / f"{g}.yaml"
+            tree = platforms | (peer_only if g == "peer" else {})
+            guidance.write_text(json.dumps(tree))
+            status, err = run_main(
+                load_generator(path),
+                str(repo),
+                "-g",
+                str(guidance),
+                "--no-service-map",
+                "-f",
+                "-o",
+                f"{g}.md",
+            )
+            check(
+                f"{g}: null list fields in guidance read as empty [{status} {err[-120:]!r}]",
+                status == 0 and detection_line((repo / f"{g}.md").read_text(), "Go"),
+            )
+
+
+def check_named_pipes() -> None:
+    """#155: a service map or guidance the user names may be a pipe, as `<(cat x)` gives.
+
+    A pipe's writer may start after the open, so a path the user named opens
+    without O_NONBLOCK and waits for it; the repo's own map keeps O_NONBLOCK so
+    a FIFO planted there can't hang the run. The flags are checked on the open
+    itself, and a writer thread checks the read works.
+    """
+    guidance = {"backend": {"go": {"name": "Go", "detect_files": ["**/*.go"]}}}
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-pipes-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
+        found = make_repo(
+            base,
+            "found",
+            {"main.go": "package main\n", "servicemap.json": json.dumps(SERVICE_MAP)},
+            git=False,
+        )
+        found_map = (found / "servicemap.json").resolve()
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            statuses, named_flags = [], []
+            for flags, text in (
+                (["-s"], json.dumps(SERVICE_MAP)),
+                (["--no-service-map", "-g"], json.dumps(guidance)),
+            ):
+                fifo = base / f"{g}-{len(statuses)}.fifo"
+                os.mkfifo(fifo)
+
+                def write(fifo: Path = fifo, text: str = text) -> None:
+                    # Blocks until the generator opens the pipe to read it. A
+                    # reader that gives up early breaks the pipe; that's a FAIL
+                    # below, not a thread traceback.
+                    with (
+                        contextlib.suppress(BrokenPipeError),
+                        open(fifo, "w", encoding="utf-8") as pipe,
+                    ):
+                        pipe.write(text)
+
+                writer = threading.Thread(target=write, daemon=True)
+                writer.start()
+                with mock.patch.object(mod.os, "open", wraps=os.open) as opened:
+                    statuses.append(run_main(mod, str(repo), *flags, str(fifo), "-n"))
+                named_flags += [
+                    c.args[1] for c in opened.call_args_list if Path(c.args[0]) == fifo
+                ]
+                writer.join(timeout=5)
+                if writer.is_alive():
+                    # The generator didn't read the pipe: release the writer.
+                    release = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+                    writer.join()
+                    os.close(release)
+            with mock.patch.object(mod.os, "open", wraps=os.open) as opened:
+                found_status, _ = run_main(mod, str(found), "-n")
+            found_flags = [
+                c.args[1] for c in opened.call_args_list if Path(c.args[0]) == found_map
+            ]
+            check(
+                f"{g}: a named -s or -g opens blocking and reads a pipe; the repo's own map doesn't [{statuses}]",
+                [status for status, _ in statuses] == [0, 0]
+                and len(named_flags) == 2
+                and not any(flag & nonblock for flag in named_flags)
+                and found_status == 0
+                and len(found_flags) == 1
+                and found_flags[0] & nonblock,
+            )
+
+
+def check_generator_write() -> None:
+    """#155: the skill is encoded before it is written, then written atomically."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-write-") as tmp:
+        base = Path(tmp)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            out_dir = base / g
+            out_dir.mkdir()
+            out = out_dir / "skill.md"
+            out.write_text("old\n", encoding="utf-8")
+            out.chmod(0o640)
+            # A lone surrogate, as a non-UTF-8 file name decodes to.
+            try:
+                mod._write_text(out, "bad \udcff\n")
+                refused = False
+            except UnicodeEncodeError:
+                refused = True
+            unencodable_ok = refused and out.read_text(encoding="utf-8") == "old\n"
+            mod._write_text(out, "new \u00e9\n")
+            replaced_ok = (
+                out.read_bytes() == "new \u00e9\n".encode()
+                and stat.S_IMODE(out.stat().st_mode) == 0o640
+            )
+            with mock.patch.object(mod.os, "replace", side_effect=OSError("boom")):
+                try:
+                    mod._write_text(out, "lost\n")
+                    failed = False
+                except OSError:
+                    failed = True
+            fresh = out_dir / "fresh.md"
+            mod._write_text(fresh, "x\n")
+            umask = os.umask(0)
+            os.umask(umask)
+            fresh_mode_ok = stat.S_IMODE(fresh.stat().st_mode) == 0o666 & ~umask
+            fresh.unlink()
+            check(
+                f"{g}: _write_text encodes first, keeps the mode, and leaves no temp file on failure",
+                unencodable_ok
+                and replaced_ok
+                and fresh_mode_ok
+                and failed
+                and out.read_text(encoding="utf-8") == "new \u00e9\n"
+                and sorted(p.name for p in out_dir.iterdir()) == ["skill.md"],
+            )
+
+
+def check_generator_read_text() -> None:
+    """#155: _read_text reuses the index's resolved paths and refuses what it can't read."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-read-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(
+            base,
+            "read",
+            {
+                "a/b.py": "w = 1\n",
+                "big.py": "y" * 64 + "\n",
+                "locked.py": "z = 1\n",
+                "small.py": "x = 1\n",
+            },
+            git=False,
+        )
+        (repo / "locked.py").chmod(0)
+        os.mkfifo(repo / "pipe.py")
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            an = mod.RepoAnalyzer(str(repo))
+            _ = an.file_index
+            with mock.patch.object(an, "_repo_file", wraps=an._repo_file) as resolve:
+                found = an.file_contains_any([r"^x = 1"], extensions=[".py"])
+            check(
+                f"{g}: reading indexed files reuses the paths indexing resolved",
+                found and resolve.call_count == 0,
+            )
+            fresh = mod.RepoAnalyzer(str(repo))
+            check(
+                f"{g}: _read_text gives None for an oversized, unreadable, FIFO or directory path",
+                fresh._read_text(repo / "big.py", max_bytes=8) is None
+                and fresh._read_text(repo / "small.py", max_bytes=8) == "x = 1\n"
+                and (fresh._read_text(repo / "locked.py") is None or os.geteuid() == 0)
+                and fresh._read_text(repo / "pipe.py") is None
+                and fresh._read_text(repo / "a") is None,
+            )
+
+
+def check_git_isolation() -> None:
+    """#160: fixtures build the same whatever the host's git config and variables."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-iso-") as tmp:
+        base = Path(tmp)
+        hooks = base / "host-hooks"
+        hooks.mkdir()
+        hook_ran = base / "host-hook-ran"
+        hook = hooks / "pre-commit"
+        hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(hook_ran))}\nexit 1\n")
+        hook.chmod(0o755)
+        host_config = base / "host.gitconfig"
+        host_config.write_text(
+            f"[core]\n\thooksPath = {hooks}\n"
+            "[commit]\n\tgpgsign = true\n"
+            "[gpg]\n\tprogram = false\n"
+        )
+        decoy = make_repo(base, "decoy", {"decoy.txt": "decoy\n"})
+        repo = base / "isolated"
+        saved = dict(os.environ)
+        os.environ.update(
+            GIT_CONFIG_GLOBAL=str(host_config),
+            GIT_DIR=str(decoy / ".git"),
+            GIT_INDEX_FILE=str(base / "host-index"),
+        )
+        try:
+            make_repo(base, repo.name, {"main.go": "package main\n"})
+            built = True
+        except subprocess.CalledProcessError:
+            built = False
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+        def git_out(cwd: Path, *args: str) -> str:
+            return subprocess.run(
+                ["git", "-C", str(cwd), *args],
+                env=isolated_env(),
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        check(
+            "#160: make_repo ignores the host's GIT_DIR, hooks and commit signing",
+            built
+            and git_out(repo, "ls-files") == "main.go"
+            and git_out(repo, "rev-list", "--count", "HEAD") == "1"
+            and git_out(decoy, "rev-list", "--count", "HEAD") == "1"
+            and not hook_ran.exists(),
+        )
+
+
 def main() -> int:
+    # In-process RepoAnalyzer calls run git with this process's environment.
+    env = isolated_env()
+    os.environ.clear()
+    os.environ.update(env)
+    check_git_isolation()
     with tempfile.TemporaryDirectory(prefix="vld8-gen-test-") as tmp:
         repos = fixtures(Path(tmp))
         outputs = {
@@ -1517,6 +2656,18 @@ def main() -> int:
         )
     check_git_index_regressions()
     check_detection_coverage_regressions()
+    check_generator_git_hardening()
+    check_git_timeout_kills_group()
+    check_generator_path_hardening()
+    check_generator_matching()
+    check_generator_input_shapes()
+    check_validator_accepted_maps()
+    check_named_pipes()
+    check_discovered_map_shown()
+    check_null_guidance_lists()
+    check_gated_guidance()
+    check_generator_write()
+    check_generator_read_text()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)
