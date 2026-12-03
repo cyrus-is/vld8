@@ -540,8 +540,7 @@ def install(
     result = InstallResult(target=target, previews=sorted(set(previews)))
     cmd_dir = _commands_dir(target)
 
-    # 1. Copy the static skills first — the servicemap skill must be present
-    #    before a headless crawl can invoke /vld8-map.
+    # 1. Copy the static skills.
     log("Copying static skills…")
     # The setup skill too, so a pip-only install can later re-crawl the map and
     # regenerate the review skills with /vld8-setup.

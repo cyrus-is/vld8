@@ -5,9 +5,10 @@ its own: building it is an agentic crawl that only Claude can run. This module
 resolves a map by the best method available to the caller:
 
 * ``reuse``    — an existing ``servicemap.json`` at the target root is used as-is.
-* ``crawl``    — shell out to ``claude -p '/vld8-map ...'`` to run the
-                 crawl headlessly. Requires the ``claude`` CLI on PATH and the
-                 servicemap skill already installed in the target repo.
+* ``crawl``    — run the crawl headlessly with ``claude -p``, handing it the
+                 text of vld8's own servicemap skill rather than a slash
+                 command, with the target's project settings, skills and
+                 commands turned off. Requires the ``claude`` CLI on PATH.
 * ``disabled`` — ``--no-service-map`` was passed; ignore any existing map and
                  run the generators with ``--no-service-map``.
 * ``skip``     — no map found and crawl not requested; generators run with
@@ -134,50 +135,62 @@ def acquire(
             "Install Claude Code, omit --crawl to skip the map, or pass --service-map."
         )
 
-    problem = _map_skill_problem(target)
-    if problem is not None:
-        raise RuntimeError(
-            f"--crawl runs /vld8-map from {problem}; re-run with --force to "
-            "install vld8's own (remove a symlink there first), or with "
-            "--no-service-map instead of --crawl"
-        )
-
     produced = _crawl(target, log=log)
     return ServiceMapResult(
         produced, "crawl", f"crawled service map via `claude -p` -> {produced}"
     )
 
 
-def _map_skill_problem(target: Path) -> str | None:
-    """Why the crawl must not run the target's ``/vld8-map``, or None.
+# How the crawl runs claude. A slash command would run whatever the target
+# repo holds under that name, as a command or as a project skill, which takes
+# precedence; and project settings can add hooks and grant tool permissions.
+# So the skill's text goes in on stdin, project and local settings aren't
+# loaded, no skill or command can be invoked, and only MCP servers named on
+# the command line (none) start. Tool permissions come from user settings.
+CRAWL_ARGV = (
+    "claude",
+    "-p",
+    "--setting-sources",
+    "user",
+    "--disable-slash-commands",
+    "--strict-mcp-config",
+)
 
-    ``claude -p '/vld8-map'`` runs whatever command file the repo holds under
-    that name, so the crawl runs only when it is a regular file, not a
-    symlink, holding exactly the skill vld8 ships.
+
+def _crawl_prompt() -> str:
+    """vld8's own ``/vld8-map`` skill as one prompt, with the crawl's arguments.
+
+    The frontmatter goes, and the arguments are filled in as Claude Code fills
+    them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
+    no such placeholder.
     """
-    rel = f".claude/commands/{paths.SERVICEMAP_COMMAND}"
-    bundled = paths.SERVICEMAP_SKILL.read_bytes()
-    try:
-        raw = checks.read_regular_file_nofollow(target / rel, max_bytes=len(bundled))
-    except OSError, ValueError:
-        raw = None
-    if raw != bundled:
-        return f"{rel}, which is missing, a symlink, or not vld8's own copy"
-    return None
+    text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            text = text[end + len("\n---\n") :]
+    args = f"--path {SERVICEMAP_FILE}"
+    if "$ARGUMENTS" in text:
+        return text.replace("$ARGUMENTS", args)
+    return f"{text.rstrip()}\n\nARGUMENTS: {args}\n"
 
 
 def _crawl(target: Path, *, log=print) -> Path:
-    """Run ``/vld8-map`` headlessly via ``claude -p`` in ``target``.
+    """Run vld8's servicemap skill headlessly with ``claude -p`` in ``target``.
 
-    The caller has checked that the servicemap skill there is vld8's own. The
-    map the crawl leaves is held to :func:`_existing_map`'s rule.
+    No slash command is used, and the target's project settings, skills and
+    commands aren't loaded (see :data:`CRAWL_ARGV`). The map the crawl leaves
+    is held to :func:`_existing_map`'s rule.
     """
     out = target / SERVICEMAP_FILE
-    prompt = f"/vld8-map --path {SERVICEMAP_FILE}"
-    log(f"  running headless crawl: claude -p {prompt!r} (this can take a while)…")
+    log(
+        f"  running headless crawl: {' '.join(CRAWL_ARGV)} with vld8's map skill "
+        f"(--path {SERVICEMAP_FILE}; this can take a while)…"
+    )
     try:
         subprocess.run(
-            ["claude", "-p", prompt],
+            list(CRAWL_ARGV),
+            input=_crawl_prompt().encode("utf-8"),
             cwd=str(target),
             check=True,
         )

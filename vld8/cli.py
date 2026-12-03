@@ -99,8 +99,9 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         "--crawl",
         action="store_true",
         help=(
-            "If no servicemap.json exists, run a headless `claude -p` crawl to "
-            "create one."
+            "If no servicemap.json exists, create one with a headless `claude -p` "
+            "crawl that runs vld8's own map skill, with the repo's project "
+            "settings, skills and commands turned off."
         ),
     )
     sm.add_argument(
