@@ -177,15 +177,33 @@ CRAWL_ARGV = (
 )
 
 
-def check_map_path(raw: str, repo: Path) -> Path:
+def _names_root(typed: Path, root: Path) -> bool:
+    """True if ``typed``, or a directory above it as typed, is the directory ``root``.
+
+    Compared by file identity, so any spelling of the root counts: one through
+    a symlinked parent directory, or in another case.
+    """
+    for candidate in (typed, *typed.parents):
+        try:
+            if os.path.samefile(candidate, root):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def check_map_path(raw: str, repo: Path) -> tuple[Path, bool]:
     """Where a map at ``raw`` would be read and written; ValueError to refuse it.
 
     The rule `vld8 install` holds the repo's own servicemap.json to, for a
     path /vld8-map is about to use. ``raw`` may not be a symlink, dangling or
     not, nor anything but a regular file. A relative path, and an absolute one
     inside ``repo``, must resolve inside ``repo`` and outside its .git/. An
-    absolute path outside ``repo`` is the user's choice; where it resolves to
-    is returned, so the skill can show it when it differs from what was typed.
+    absolute path outside ``repo`` is the user's choice.
+
+    Returns the resolved location, and whether it is an outside path that a
+    symlink sends somewhere other than what was typed, which the skill then
+    confirms with the user.
     """
     shown = checks.safe_error_text(raw)
     try:
@@ -217,16 +235,12 @@ def check_map_path(raw: str, repo: Path) -> Path:
         raise ValueError(f"{shown} is not a regular file")
     try:
         resolved = checks.resolve_links(path)
-    except OSError:
+    except OSError as exc:
         raise ValueError(
-            f"{shown} leads through a symlink that can't be resolved"
+            f"{shown} can't be resolved: {checks.safe_error_text(exc.strerror or exc)}"
         ) from None
     typed = Path(os.path.abspath(path))
-    inside = (
-        not path.is_absolute()
-        or typed.is_relative_to(os.path.abspath(repo))
-        or typed.is_relative_to(root)
-    )
+    inside = not path.is_absolute() or _names_root(typed, root)
     if inside and not checks.in_repo_tree(resolved, root):
         where = (
             "into .git/" if resolved.is_relative_to(root) else "outside the repository"
@@ -234,7 +248,7 @@ def check_map_path(raw: str, repo: Path) -> Path:
         raise ValueError(
             f"{shown} leads {where}, to {checks.safe_error_text(str(resolved))}"
         )
-    return resolved
+    return resolved, not inside and resolved != typed
 
 
 def _vld8_command() -> str:
@@ -250,7 +264,7 @@ def _crawl_prompt() -> str:
 
     The frontmatter goes, and the arguments are filled in as Claude Code fills
     them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
-    no such placeholder. Each `vld8 …` command names the vld8 running the
+    no such placeholder. Each `vld8 map …` command names the vld8 running the
     crawl, which a clone run with ``python -m vld8`` doesn't put on PATH.
     """
     text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
@@ -258,7 +272,7 @@ def _crawl_prompt() -> str:
         end = text.find("\n---\n", 4)
         if end != -1:
             text = text[end + len("\n---\n") :]
-    text = text.replace("`vld8 ", f"`{_vld8_command()} ")
+    text = text.replace("`vld8 map ", f"`{_vld8_command()} map ")
     args = f"--path {SERVICEMAP_FILE}"
     if "$ARGUMENTS" in text:
         return text.replace("$ARGUMENTS", args)

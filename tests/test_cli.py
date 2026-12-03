@@ -1360,7 +1360,7 @@ def main() -> int:
         made_map = repo / paths.SERVICEMAP_FILE
         body = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)
         # Each `vld8 …` command in it names the vld8 running the crawl.
-        expected = body[1].replace("`vld8 ", f"`{servicemap._vld8_command()} ")
+        expected = body[1].replace("`vld8 map ", f"`{servicemap._vld8_command()} map ")
         expected = f"{expected.rstrip()}\n\nARGUMENTS: --path servicemap.json\n"
         calls: list[tuple[list[str], dict]] = []
 
@@ -1496,6 +1496,11 @@ def main() -> int:
         "/vld8-setup follows vld8's map skill itself, never by name",
         "Don't run `/vld8-map` or invoke a `vld8-map` skill by name: in the target, "
         "that name can load the repo's own copy" in step2,
+    )
+    check(
+        "/vld8-setup runs the map skill's vld8 commands from a clone when there's no CLI",
+        "run that skill's `vld8 map …` commands as "
+        "`PYTHONPATH=<toolkit> python3 -P -m vld8 map …`" in step2,
     )
     check(
         "/vld8-setup compares a clone with the target directory when it isn't in git",
@@ -1913,7 +1918,7 @@ def main() -> int:
 
         def where(raw: str, at: Path = repo) -> str:
             try:
-                return str(servicemap.check_map_path(raw, at))
+                return str(servicemap.check_map_path(raw, at)[0])
             except ValueError as exc:
                 return f"refused: {exc}"
 
@@ -1938,6 +1943,8 @@ def main() -> int:
             }
             rc, out, err = run_cli_inproc("map", "check-path", "out/servicemap.json")
             ok_rc, ok_out, _ = run_cli_inproc("map", "check-path", "docs/x.json")
+            dash_rc, dash_out, _ = run_cli_inproc("map", "check-path", "--", "-h")
+            notdir = where("map.json/x")
         finally:
             os.chdir(cwd)
         check(
@@ -1969,6 +1976,24 @@ def main() -> int:
             and "can't be resolved" in refused["long/servicemap.json"],
         )
         check(
+            "check-path takes a path after --, even one that looks like an option",
+            (dash_rc, dash_out.strip()) == (0, str(repo / "-h")),
+        )
+        check(
+            "check-path says why a path can't be resolved",
+            notdir == "refused: map.json/x can't be resolved: Not a directory",
+        )
+        (base / "not-a-dir").write_text("")
+        check(
+            "check-path refuses a repository that is missing or not a directory",
+            where("x.json", base / "missing").endswith("is not a directory")
+            and where("x.json", base / "not-a-dir").endswith("is not a directory"),
+        )
+        check(
+            "check-path refuses a path it can't inspect",
+            where("a" * 400 + "/x.json").startswith("refused: cannot check "),
+        )
+        check(
             "`vld8 map check-path` refuses with exit 1 and one error line",
             rc == 1
             and out == ""
@@ -1977,14 +2002,40 @@ def main() -> int:
             ),
         )
         typed_alias = f"{repo}/out/servicemap.json"
+        (base / "alias").symlink_to("repo")
         check(
-            "an absolute path inside the repo is held to the rule; one outside is "
-            "the user's, shown where it resolves",
+            "an absolute path inside the repo is held to the rule, however the root "
+            "is spelled; one outside is the user's, shown where it resolves",
             where(typed_alias).startswith("refused: ")
+            and where(str(base / "alias" / "out" / "servicemap.json")).startswith(
+                "refused: "
+            )
             and where(str(base / "outside" / "m.json"))
             == str(base / "outside" / "m.json")
             and where(str(base / "elsewhere" / "m.json"), repo)
             == str(base / "elsewhere" / "m.json"),
+        )
+        (base / "outlink").symlink_to("outside")
+        sent_rc, sent_out, _ = run_cli_inproc(
+            "map", "check-path", "--repo", str(repo), str(base / "outlink" / "m.json")
+        )
+        plain_rc, plain_out, _ = run_cli_inproc(
+            "map", "check-path", "--repo", str(repo), str(base / "outside" / "m.json")
+        )
+        check(
+            "check-path notes an outside path a symlink sends elsewhere, and only then",
+            sent_rc == 0
+            and sent_out.splitlines()[0] == str(base / "outside" / "m.json")
+            and sent_out.splitlines()[1].startswith("note: this path is outside")
+            and (plain_rc, plain_out.strip()) == (0, str(base / "outside" / "m.json"))
+            and servicemap.check_map_path(str(repo / "map.json"), repo)[1] is False,
+        )
+        esc_rc, esc_out, _ = run_cli_inproc(
+            "map", "check-path", "--repo", str(repo), str(base / "e\x07x" / "m.json")
+        )
+        check(
+            "check-path prints a resolved path with control characters escaped",
+            esc_rc == 0 and "\x07" not in esc_out and "e\\x07x" in esc_out,
         )
         plain = base / "plain"
         plain.mkdir()
@@ -2009,8 +2060,9 @@ def main() -> int:
         )
     check(
         "the crawl prompt runs vld8 by the command that launched it",
-        "`vld8 " not in prompt
-        and f"`{command} map check-path <path>`" in prompt
+        "`vld8 map " not in prompt
+        and "the rule `vld8 install` uses" in prompt
+        and f"`{command} map check-path -- <path>`" in prompt
         and f"`{command} map schema`" in prompt
         and proc.returncode == 0
         and proc.stdout.strip().endswith("servicemap.json"),

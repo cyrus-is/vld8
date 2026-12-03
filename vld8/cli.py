@@ -91,11 +91,16 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
 
 def _cmd_check_path(args: argparse.Namespace) -> int:
     try:
-        where = servicemap.check_map_path(args.path, Path(args.repo))
+        where, redirected = servicemap.check_map_path(args.path, Path(args.repo))
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     print(checks.safe_error_text(str(where), max_len=4096))
+    if redirected:
+        print(
+            "note: this path is outside the repository, and a symlink sends it here "
+            "rather than where it was given; confirm it with the user"
+        )
     return 0
 
 

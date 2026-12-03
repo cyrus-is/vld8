@@ -28,7 +28,8 @@ From Claude Code in your repo:
 /vld8-map --path tools/servicemap.json
 ```
 
-The skill checks `--path` with `vld8 map check-path` before it reads or writes the map. A relative
+The skill checks `--path` with `vld8 map check-path` before it reads or writes the map (from a clone
+without the CLI: `PYTHONPATH=<clone> python3 -P -m vld8 map check-path`). A relative
 `--path`, or an absolute one inside the repo, must stay inside the repo, outside `.git/`. A `--path`
 that is a symlink is refused; replace the link with a regular file or pass another `--path`.
 

@@ -42,17 +42,21 @@ on every discovery.
    Read the schema to internalize the full JSON structure. Every field matters — the schema is
    the contract that downstream skills and apps depend on.
 2. **Check the `--path` file** before you read it: from the root of the repository you are mapping,
-   run `vld8 map check-path <path>` (`python3 -P -m vld8 map check-path <path>` if `vld8` isn't on
-   PATH). A cloned repo can carry links that point anywhere, and this applies `vld8 install`'s rule:
+   run `vld8 map check-path -- <path>`. If `vld8` isn't on PATH, use
+   `python3 -P -m vld8 map check-path -- <path>` when vld8 is installed for that Python, or run it
+   from a vld8 clone outside the repository:
+   `PYTHONPATH=<clone> python3 -P -m vld8 map check-path -- <path>`. Use the same form for every
+   `vld8 map` command below. A cloned repo can carry links that point anywhere, and this check
+   applies the rule `vld8 install` uses:
    - It refuses a `--path` that is a symlink, even one that names nothing, or isn't a regular file.
    - It refuses a relative `--path`, the default included, or an absolute one inside the
      repository, that leads outside the repository or into its `.git/`, through `..` or links.
    - Otherwise it prints where the map will be read and written.
 
-   If it refuses, or neither command runs, stop and tell the user what it printed; don't check the
-   path another way. If the location it prints isn't the path you were given, show the user both
-   and ask before going on. If a regular file is there, this is an **incremental update** — read
-   the Incremental Update Strategy section below.
+   If it refuses, or the command can't run, stop and tell the user what it printed; don't check the
+   path another way. If it also prints a `note:` that a symlink sends an outside path somewhere
+   else, show the user where it leads and ask before going on. If a regular file is there, this is
+   an **incremental update** — read the Incremental Update Strategy section below.
 
 ## Crawl Philosophy
 
@@ -299,10 +303,10 @@ establish a connection.
 4. **Set `source_repo`** on every component discovered in this crawl to the current repo name.
 5. **Set timestamps**: `last_crawled` on every component and `generated_at` on the root.
 6. **Merge with existing map** if one exists at the target path (see Multi-Repo and Incremental
-   Update Strategy below). Before you read it again, run `vld8 map check-path <path>` again, as in
-   Before You Start.
-7. Write to the `--path` location. Run `vld8 map check-path <path>` again first; if it refuses now,
-   don't write: stop and tell the user, as in Before You Start.
+   Update Strategy below). Before you read it again, run `vld8 map check-path -- <path>` again, as
+   in Before You Start.
+7. Write to the `--path` location. Run `vld8 map check-path -- <path>` again first; if it refuses
+   now, don't write: stop and tell the user, as in Before You Start.
 
 ## Multi-Repo and Incremental Update Strategy
 
