@@ -1870,8 +1870,9 @@ def test_git_command_isolation() -> None:
                     try:
                         checks.git_command(repo, "rev-parse", "HEAD")
                         seen[shape] = "not refused"
-                    except checks.ChecksError:
-                        pass
+                    except checks.ChecksError as exc:
+                        if "May 2024" not in str(exc):
+                            seen[shape] = f"other error: {exc}"
         config.write_text(plain_config, encoding="utf-8")
         check(
             "partial clones are told apart as git does, and an old git refuses them",
