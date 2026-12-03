@@ -1156,109 +1156,6 @@ def check_git_timeout_kills_group() -> None:
                 pass
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def check_signals_end_git() -> None:
-    """#155: SIGTERM or SIGHUP to the generator's group also ends the git it started.
-
-    git runs in its own process group, so a signal sent to the generator's
-    group, as timeout(1) sends one, would otherwise leave it blocked. A fake git
-    records its pid, then blocks on a FIFO; each run is a child process with
-    its own timeout, so a regression fails here instead of hanging.
-    """
-    with tempfile.TemporaryDirectory(prefix="vld8-gen-signals-") as tmp:
-        base = Path(tmp)
-        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
-        fifo = base / "block"
-        os.mkfifo(fifo)
-        pid_file = base / "git.pid"
-        fake_git = base / "bin" / "git"
-        fake_git.parent.mkdir()
-        fake_git.write_text(
-            "#!/bin/sh\n"
-            f"echo $$ > {shlex.quote(str(pid_file))}.tmp\n"
-            f"mv {shlex.quote(str(pid_file))}.tmp {shlex.quote(str(pid_file))}\n"
-            f"exec cat {shlex.quote(str(fifo))}\n"
-        )
-        fake_git.chmod(0o755)
-        env = isolated_env()
-        env["PATH"] = f"{fake_git.parent}{os.pathsep}{env.get('PATH', '')}"
-        for g, path in GENERATORS.items():
-            for signum in (signal.SIGTERM, signal.SIGHUP):
-                pid_file.unlink(missing_ok=True)
-                child = subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(path),
-                        str(repo),
-                        "--no-service-map",
-                        "-n",
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    env=env,
-                    start_new_session=True,
-                )
-                deadline = time.monotonic() + 30
-                while not pid_file.is_file():
-                    if time.monotonic() > deadline or child.poll() is not None:
-                        break
-                git_pid = int(pid_file.read_text()) if pid_file.is_file() else None
-                os.killpg(child.pid, signum)
-                try:
-                    child.communicate(timeout=30)
-                except subprocess.TimeoutExpired:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.communicate()
-                check(
-                    f"{g}: {signum.name} to the generator's group ends its git [exit {child.returncode}]",
-                    git_pid is not None
-                    and not _pid_alive(git_pid)
-                    and child.returncode == 128 + signum,
-                )
-                if git_pid is not None and _pid_alive(git_pid):
-                    os.kill(git_pid, signal.SIGKILL)  # a regression's orphan
-
-        # In-process: the old handlers come back, an ignored signal is never
-        # taken over, and a run off the main thread, where no handler can be
-        # set, still works.
-        git_repo = make_repo(base, "git-repo", {"main.go": "package main\n"})
-        mod = load_generator(GENERATORS["peer"])
-        saved_hup = signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        try:
-            before = signal.getsignal(signal.SIGTERM)
-            with mock.patch.object(mod.signal, "signal", wraps=signal.signal) as setter:
-                main_rels = mod.RepoAnalyzer(str(git_repo)).relative_paths()
-            restored = (
-                signal.getsignal(signal.SIGTERM) == before
-                and signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
-                and all(c.args[0] != signal.SIGHUP for c in setter.call_args_list)
-                and any(c.args[0] == signal.SIGTERM for c in setter.call_args_list)
-            )
-        finally:
-            signal.signal(signal.SIGHUP, saved_hup)
-        thread_rels = []
-        worker = threading.Thread(
-            target=lambda: thread_rels.append(
-                mod.RepoAnalyzer(str(git_repo)).relative_paths()
-            )
-        )
-        worker.start()
-        worker.join(timeout=30)
-        check(
-            "peer: run_git restores signal handlers, leaves an ignored one, and runs off the main thread",
-            restored and main_rels == ["main.go"] and thread_rels == [["main.go"]],
-        )
-
-
 def check_generator_path_hardening() -> None:
     """#155: symlinks, sizes and encodings of what the generators read and write."""
     with tempfile.TemporaryDirectory(prefix="vld8-gen-paths-") as tmp:
@@ -2761,7 +2658,6 @@ def main() -> int:
     check_detection_coverage_regressions()
     check_generator_git_hardening()
     check_git_timeout_kills_group()
-    check_signals_end_git()
     check_generator_path_hardening()
     check_generator_matching()
     check_generator_input_shapes()

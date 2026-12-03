@@ -183,10 +183,6 @@ def _output_path(raw: str, repo: Path) -> Path:
     return candidate
 
 
-def _exit_on_signal(signum: int, _frame) -> NoReturn:
-    raise SystemExit(128 + signum)
-
-
 def _exit_error(message: str) -> NoReturn:
     print(f"Error: {message}", file=sys.stderr)
     sys.exit(1)
@@ -396,20 +392,7 @@ class RepoAnalyzer:
                 # A hung git is killed, which ends the read with a failed exit.
                 timer = threading.Timer(GIT_TIMEOUT_S, kill)
                 timer.start()
-                previous = {}
                 try:
-                    # git is outside this process group, so SIGTERM or SIGHUP
-                    # sent to the group (timeout(1), a job runner) would leave
-                    # it running: raise instead, so the except below kills it.
-                    # Only the main thread may set handlers; an ignored signal
-                    # stays ignored, and the old handlers return in finally.
-                    if threading.current_thread() is threading.main_thread():
-                        for name in ("SIGTERM", "SIGHUP"):
-                            signum = getattr(signal, name, None)
-                            if signum and signal.getsignal(signum) != signal.SIG_IGN:
-                                previous[signum] = signal.signal(
-                                    signum, _exit_on_signal
-                                )
                     pending = b""
                     while chunk := proc.stdout.read1(65536):
                         *entries, pending = (pending + chunk).split(b"\0")
@@ -431,10 +414,6 @@ class RepoAnalyzer:
                     raise
                 finally:
                     timer.cancel()
-                    for signum, handler in previous.items():
-                        signal.signal(
-                            signum, signal.SIG_DFL if handler is None else handler
-                        )
             if returncode:
                 raise subprocess.CalledProcessError(returncode, args)
             return count
