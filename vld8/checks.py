@@ -366,6 +366,8 @@ _GIT_LAZY_FETCH_FIXES = {39: 4, 40: 2, 41: 1, 42: 2, 43: 4, 44: 1, 45: 1}
 # keychain credential helper).
 _GIT_REPO_SCOPES = frozenset({"local", "worktree"})
 _GIT_FILTER_COMMANDS = ("clean", "smudge", "process")
+# The most -c options a printed checkout command carries.
+_MAX_CHECKOUT_PINS = 32
 
 
 @dataclass(frozen=True)
@@ -637,11 +639,13 @@ def checkout_config_args(
     and filter drivers, and whether LFS downloads must be skipped because the
     repo's config names a credential helper, askPass or sshCommand that a
     download would run. Only names and values made of letters, digits, ".", "_"
-    and "-" are rendered; None when anything else, or a conditional include,
-    would be needed.
+    and "-" are rendered, at most _MAX_CHECKOUT_PINS of them. None when anything
+    else would be needed: a conditional include, or a partial clone, whose
+    checkout fetches missing files with the repo's uploadpack, transports and
+    helpers, which -c options can't all cancel.
     """
     scan = _scan_git_config(repo, _scrubbed_git_env(env))
-    if scan.conditional_include:
+    if scan.conditional_include or scan.partial_clone:
         return None
     pins = [
         (key, value)
@@ -649,7 +653,7 @@ def checkout_config_args(
         if key.startswith(("hook.", "filter."))
     ]
     # A key can't hold "=", which ends the key in -c.
-    if not all(
+    if len(pins) > _MAX_CHECKOUT_PINS or not all(
         _SHELL_SAFE_RE.match(key) and _SHELL_SAFE_RE.match(value) for key, value in pins
     ):
         return None

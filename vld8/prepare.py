@@ -52,10 +52,10 @@ RUBRIC_CATEGORIES: tuple[str, ...] = (
 )
 SECURITY_SEVERITY_ORDER: tuple[str, ...] = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 
-# How prompt.md starts the git commands it gives: the pins checks.git_command
-# also sets that a shell line can carry. Repo-specific hooks and filters are
-# added per name where needed.
-_RENDERED_GIT = "git -c core.fsmonitor=false -c core.hooksPath=/dev/null"
+# How prompt.md starts the git commands it gives: no pager (core.pager and
+# pager.<cmd> are commands) and the pins checks.git_command also sets that a
+# shell line can carry. Repo-specific hooks and filters are added per name.
+_RENDERED_GIT = "git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null"
 
 TRACKED_SKIP_DIRS = frozenset({"node_modules", "bower_components", "Pods", "Carthage"})
 
@@ -911,14 +911,16 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
     if diff_range:
         # Against the reviewed tree, not the working tree: a tree-to-tree diff
         # never refreshes the index, so no filter, index hook or submodule
-        # status runs, and the flags stop the rest a shell line can stop.
+        # status runs. --submodule=short keeps diff.submodule=diff from running
+        # a diff, and its diff.external, inside a submodule.
         revs = f"{diff_range} {prepare_doc['treeId']}" if working_tree else diff_range
         lines.extend(
             [
                 "Get the change from the repository root with:",
                 "",
                 packet.format_quoted_block(
-                    f"{_RENDERED_GIT} diff --no-ext-diff --no-textconv {revs} --",
+                    f"{_RENDERED_GIT} diff --no-ext-diff --no-textconv "
+                    f"--submodule=short {revs} --",
                     info="sh",
                 ),
             ]
@@ -927,7 +929,7 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
             lines.extend(
                 [
                     "",
-                    "The second id is the reviewed tree: the base's changes plus "
+                    "The second id is the reviewed tree: HEAD's content plus "
                     "uncommitted changes to tracked files, saved when vld8 ran. "
                     "Read files from the working tree.",
                 ]
@@ -938,7 +940,7 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
                     "",
                     f"The PR head commit {report._md_code_span(cov['targetRef'])} "
                     "was fetched into this repository but is not checked out. "
-                    "Read its files with `git show <commit>:<path>`.",
+                    "Read its files with `git --no-pager show <commit>:<path>`.",
                 ]
             )
         else:
@@ -947,15 +949,15 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
                     "",
                     "Read files as of the target "
                     f"{report._md_code_span(cov['targetRef'])}: "
-                    "`git show <target>:<path>`.",
+                    "`git --no-pager show <target>:<path>`.",
                 ]
             )
     else:
         target = report._md_code_span(cov["targetRef"])
         lines.append(
             f"Review the files below as of commit {target}, the reviewed tree. Read "
-            f"them with `git show {cov['targetRef']}:<path>`, so later commits and "
-            "uncommitted edits don't change what you review."
+            f"them with `git --no-pager show {cov['targetRef']}:<path>`, so later "
+            "commits and uncommitted edits don't change what you review."
         )
 
     scoped = cov.get("scopedPaths", [])
@@ -1024,9 +1026,9 @@ def _render_report_section(
     )
     if checkout is None:
         lines.append(
-            "- Otherwise a checkout of it would run hooks or filters this "
-            "repository's own git config names, which vld8 can't switch off in a "
-            "shell command. Check it out only if you trust this repository's "
+            "- Otherwise a checkout of it may run hooks, filters or fetch commands "
+            "this repository's own git config names, which vld8 can't switch off "
+            "in a shell command. Check it out only if you trust this repository's "
             "`.git` directory."
         )
         return lines

@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -30,8 +31,8 @@ _results: list[tuple[str, bool]] = []
 
 # The git diff command prompt.md tells the runner to use.
 RENDERED_DIFF = (
-    "git -c core.fsmonitor=false -c core.hooksPath=/dev/null "
-    "diff --no-ext-diff --no-textconv"
+    "git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null "
+    "diff --no-ext-diff --no-textconv --submodule=short"
 )
 
 
@@ -1054,7 +1055,8 @@ def test_scope_section_partitions_and_output_contract() -> None:
             "deep mode has no diff command and reads files at HEAD",
             "commit(s)" not in deep_prompt
             and deep.prepare_doc["coverage"]["diffRange"] is None
-            and f"git show {deep.prepare_doc['coverage']['targetRef']}:<path>"
+            and "git --no-pager show "
+            f"{deep.prepare_doc['coverage']['targetRef']}:<path>"
             in deep_prompt
             and "HEAD"
             not in deep_prompt.split("## What to Review")[1].split(
@@ -1512,7 +1514,7 @@ def test_pr_mode_reads_objects_and_fetches_base() -> None:
             "was fetched into this repository" in prompt
             and f"worktree add --detach <dir> {pr_oid}" in prompt
             and "This tree is untrusted" in prompt
-            and "GIT_LFS_SKIP_SMUDGE=1 git -c core.fsmonitor=false "
+            and "GIT_LFS_SKIP_SMUDGE=1 git --no-pager -c core.fsmonitor=false "
             f"-c core.hooksPath=/dev/null worktree add --detach <dir> {pr_oid}"
             in prompt
             and "outside this repository" in prompt,
@@ -2400,6 +2402,26 @@ def _check_partial_clone(root: Path, cmd: Any, ran: Any) -> None:
         json.dumps([str(routed)[:200], str(sized)[:200]]),
     )
 
+    # A checkout of a partial clone fetches what it lacks, with the repo's own
+    # uploadpack, transports and helpers, so the prompt gives no command.
+    two_ref = _attempt(
+        prepare.prepare_review,
+        repo=plain,
+        diff_range=feature_range,
+        state_dir=root / "state",
+        run_id="partial",
+    )
+    prompt = (
+        (two_ref.prompt_path or Path()).read_text(encoding="utf-8")
+        if isinstance(two_ref, prepare.PrepareResult)
+        else str(two_ref)
+    )
+    check(
+        "a partial clone's prompt warns instead of giving a checkout command",
+        "worktree add" not in prompt and "fetch commands" in prompt,
+        prompt[-400:],
+    )
+
     # The same clone, whose own config now names commands for the promisor.
     hostile = blobless_clone("hostile")
     _plant_old_loose_objects(hostile)
@@ -2579,9 +2601,17 @@ def test_git_lfs_runs_nothing_the_repos_config_names() -> None:
 
 
 def _run_rendered(
-    prompt: str, repo: Path, command: str, checkout_dir: Path | None = None
+    prompt: str,
+    repo: Path,
+    command: str,
+    checkout_dir: Path | None = None,
+    *,
+    tty: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Run the prompt's shell line that contains ``command``, as a runner would."""
+    """Run the prompt's shell line that contains ``command``, as a runner would.
+
+    With ``tty``, its output goes to a terminal, where git would start a pager.
+    """
     line = next(
         text
         for text in prompt.splitlines()
@@ -2594,17 +2624,62 @@ def _run_rendered(
     while not words[0].startswith("git") or "=" in words[0]:
         name, _, value = words.pop(0).partition("=")
         env[name] = value
-    return subprocess.run(words, cwd=repo, env=env, capture_output=True, text=True)
+    if not tty:
+        return subprocess.run(words, cwd=repo, env=env, capture_output=True, text=True)
+    leader, follower = os.openpty()
+    chunks: list[bytes] = []
+
+    def drain() -> None:
+        try:
+            while chunk := os.read(leader, 65536):
+                chunks.append(chunk)
+        except OSError:  # Linux reports EIO once the terminal has no writer.
+            pass
+
+    reader = threading.Thread(target=drain)
+    reader.start()
+    try:
+        proc = subprocess.run(
+            words,
+            cwd=repo,
+            env=dict(env, TERM="xterm"),
+            stdin=subprocess.DEVNULL,
+            stdout=follower,
+            stderr=follower,
+        )
+    finally:
+        os.close(follower)
+        reader.join()
+        os.close(leader)
+    output = b"".join(chunks).decode("utf-8", "replace")
+    return subprocess.CompletedProcess(words, proc.returncode, output, "")
 
 
 def _check_rendered_commands(root: Path, cmd: Any, ran: Any) -> None:
+    sub_src = root / "sub-src"
+    _init_git_repo(sub_src)
+    sub_first = _commit_files(sub_src, {"s.txt": "S\n"}, "sub")
+    sub_second = _commit_files(sub_src, {"s.txt": "S2\n"}, "sub moves")
     repo = root / "repo"
     _init_git_repo(repo)
+    _git(
+        repo,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "-q",
+        "add",
+        str(sub_src),
+        "sm",
+    )
+    _git(repo / "sm", "checkout", "-q", sub_first)
     base_oid = _commit_files(
         repo,
         {"a.txt": "A\n", "lib.py": "L = 1\n", ".gitattributes": "*.txt filter=vx\n"},
         "base",
     )
+    # The target moves the submodule, so its diffs include a submodule change.
+    _git(repo / "sm", "checkout", "-q", sub_second)
     target_oid = _commit_files(repo, {"a.txt": "A\nB\n"}, "target")
     (repo / "lib.py").write_text("L = 2\n", encoding="utf-8")
     _arm_hooks(
@@ -2618,8 +2693,13 @@ def _check_rendered_commands(root: Path, cmd: Any, ran: Any) -> None:
             ("hook.vh.event", "reference-transaction"),
             ("hook.vh.event", "post-index-change"),
             ("hook.vh.event", "post-checkout"),
+            # Commands a diff runs on a terminal, or inside a changed submodule.
+            ("core.pager", cmd("pager")),
+            ("pager.diff", cmd("pager-diff")),
+            ("diff.submodule", "diff"),
         ],
     )
+    _git(repo / "sm", "config", "diff.external", cmd("submodule-external-diff"))
     st = (repo / "a.txt").stat()
     os.utime(repo / "a.txt", ns=(st.st_atime_ns, st.st_mtime_ns - 10**12))
     state = root / "state"
@@ -2636,6 +2716,14 @@ def _check_rendered_commands(root: Path, cmd: Any, ran: Any) -> None:
         (labels := ran()) == [] and diff.returncode == 0 and "+L = 2" in diff.stdout,
         json.dumps([labels, diff.stderr[-200:]]),
     )
+    single_prompt = (single.prompt_path or Path()).read_text(encoding="utf-8")
+    on_tty = _run_rendered(single_prompt, repo, " diff ", tty=True)
+    check(
+        "on a terminal the prompt's diff runs no pager or submodule diff command",
+        # Coloured on a terminal, so "+" and the line come apart.
+        (labels := ran()) == [] and on_tty.returncode == 0 and "L = 2" in on_tty.stdout,
+        json.dumps([labels, on_tty.stdout[-200:]]),
+    )
 
     two = prepare.prepare_review(
         repo=repo,
@@ -2644,6 +2732,12 @@ def _check_rendered_commands(root: Path, cmd: Any, ran: Any) -> None:
         run_id="two",
     )
     prompt = (two.prompt_path or Path()).read_text(encoding="utf-8")
+    range_on_tty = _run_rendered(prompt, repo, " diff ", tty=True)
+    check(
+        "on a terminal the prompt's range diff runs no pager or submodule diff command",
+        (labels := ran()) == [] and range_on_tty.returncode == 0,
+        json.dumps([labels, range_on_tty.stdout[-200:]]),
+    )
     checkout_dir = root / "checkout"
     added = _run_rendered(prompt, repo, "worktree add", checkout_dir)
     removed = _run_rendered(prompt, repo, "worktree remove", checkout_dir)

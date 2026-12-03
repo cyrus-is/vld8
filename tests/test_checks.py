@@ -1903,6 +1903,17 @@ def test_git_command_isolation() -> None:
 
         many = Path(tmp) / "many-hooks"
         _init_git_repo(many)
+        for i in range(checks._MAX_CHECKOUT_PINS):
+            _git(many, "config", f"hook.h{i}.command", "repo-hook")
+        at_cap = checks.checkout_config_args(many)
+        _git(many, "config", "hook.one-more.command", "repo-hook")
+        check(
+            "a printed checkout carries at most _MAX_CHECKOUT_PINS -c options",
+            at_cap is not None
+            and len(at_cap[0]) == checks._MAX_CHECKOUT_PINS
+            and checks.checkout_config_args(many) is None,
+        )
+
         # A caller's GIT_ALLOW_PROTOCOL can narrow vld8's list, never widen it.
         narrowed = [
             checks.git_command(
