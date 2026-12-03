@@ -905,9 +905,16 @@ def _guidance_text(value: Any) -> str:
     return report._sanitize_text(value, allow_newlines=False)
 
 
-def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
+def _render_scope_section(
+    prepare_doc: dict[str, Any], partial_clone: bool = False
+) -> list[str]:
     """Tell the runner how to get the change and which files are in scope."""
     cov = prepare_doc["coverage"]
+    # A partial clone would fetch a missing object with the repo's own
+    # uploadpack, transports and helpers. With no transport allowed, git
+    # reports the object missing instead.
+    no_fetch = "GIT_ALLOW_PROTOCOL= " if partial_clone else ""
+    git_show = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} show"
     mode = cov["mode"]
     lines: list[str] = ["", "## What to Review", ""]
     diff_range = cov.get("diffRange")
@@ -923,7 +930,7 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
                 "Get the change from the repository root with:",
                 "",
                 packet.format_quoted_block(
-                    f"{_RENDERED_GIT} diff --no-ext-diff --no-textconv "
+                    f"{no_fetch}{_RENDERED_GIT} diff --no-ext-diff --no-textconv "
                     f"--submodule=short {revs} --",
                     info="sh",
                 ),
@@ -944,8 +951,7 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
                     "",
                     f"The PR head commit {report._md_code_span(cov['targetRef'])} "
                     "was fetched into this repository but is not checked out. "
-                    "Read its files with "
-                    f"`git {_RENDERED_GIT_OPTIONS} show <commit>:<path>`.",
+                    f"Read its files with `{git_show} <commit>:<path>`.",
                 ]
             )
         else:
@@ -954,15 +960,23 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
                     "",
                     "Read files as of the target "
                     f"{report._md_code_span(cov['targetRef'])}: "
-                    f"`git {_RENDERED_GIT_OPTIONS} show <target>:<path>`.",
+                    f"`{git_show} <target>:<path>`.",
                 ]
             )
     else:
         target = report._md_code_span(cov["targetRef"])
         lines.append(
             f"Review the files below as of commit {target}, the reviewed tree. Read "
-            f"them with `git {_RENDERED_GIT_OPTIONS} show {cov['targetRef']}:<path>`, "
-            "so later commits and uncommitted edits don't change what you review."
+            f"them with `{git_show} {cov['targetRef']}:<path>`, so later commits "
+            "and uncommitted edits don't change what you review."
+        )
+    if partial_clone:
+        lines.extend(
+            [
+                "",
+                "This is a partial clone, so these commands don't fetch missing "
+                "objects: a file vld8 didn't fetch is reported missing.",
+            ]
         )
 
     scoped = cov.get("scopedPaths", [])
@@ -1209,7 +1223,7 @@ def render_prompt_markdown(
                 f"{part['additions']} | {part['deletions']} |"
             )
 
-    lines.extend(_render_scope_section(prepare_doc))
+    lines.extend(_render_scope_section(prepare_doc, meta.get("partialClone", False)))
 
     lines.extend(
         [
@@ -1754,6 +1768,7 @@ def _compute_run_outputs(
                 if target_ref is not None
                 else None
             )
+            partial_clone = checks.is_partial_clone(resolved_repo)
         except checks.ChecksError as exc:
             raise PrepareError(str(exc)) from exc
         prompt_md = render_prompt_markdown(
@@ -1763,6 +1778,7 @@ def _compute_run_outputs(
                 "baseRef": clean_base,
                 "targetRef": target_ref,
                 "checkout": checkout,
+                "partialClone": partial_clone,
             },
         )
 

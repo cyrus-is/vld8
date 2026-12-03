@@ -633,6 +633,11 @@ def git_command(
     return _git_argv(repo, *args), git_env
 
 
+def is_partial_clone(repo: Path, env: Mapping[str, str] | None = None) -> bool:
+    """Whether the repo's config names a promisor remote, which lazily fetches."""
+    return _scan_git_config(repo, _scrubbed_git_env(env)).partial_clone
+
+
 def checkout_config_args(
     repo: Path, env: Mapping[str, str] | None = None
 ) -> tuple[list[str], bool] | None:

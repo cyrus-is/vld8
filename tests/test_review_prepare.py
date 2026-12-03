@@ -11,6 +11,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -2357,7 +2358,11 @@ def _check_partial_clone(root: Path, cmd: Any, ran: Any) -> None:
     _init_git_repo(work)
     _commit_files(
         work,
-        {"app.py": "def run():\n    return 1\n", "CLAUDE.md": "Base rule.\n"},
+        {
+            "app.py": "def run():\n    return 1\n",
+            "CLAUDE.md": "Base rule.\n",
+            "docs/notes.txt": "Notes.\n",
+        },
         "base",
     )
     main_oid = _commit_files(work, {"app.py": "def run():\n    return 2\n"}, "main")
@@ -2443,8 +2448,54 @@ def _check_partial_clone(root: Path, cmd: Any, ran: Any) -> None:
     )
     check(
         "a partial clone's prompt warns instead of giving a checkout command",
-        "worktree add" not in prompt and "fetch commands" in prompt,
+        "worktree add" not in prompt
+        and "fetch commands" in prompt
+        and "GIT_ALLOW_PROTOCOL= git --no-pager" in prompt,
         prompt[-400:],
+    )
+
+    # Deep mode on a sparse blobless clone, whose files outside the root have
+    # no blobs: the prompt's git show must not fetch one with the repo's own
+    # uploadpack.
+    sparse = root / "sparse"
+    _git(
+        root,
+        "clone",
+        "-q",
+        "--filter=blob:none",
+        "--sparse",
+        f"file://{server}",
+        str(sparse),
+    )
+    _arm_hooks(sparse, cmd, [("remote.origin.uploadpack", cmd("uploadpack"))])
+    ran()
+    deep = _attempt(
+        prepare.prepare_review,
+        repo=sparse,
+        deep=True,
+        state_dir=root / "state",
+        run_id="sparse-deep",
+    )
+    deep_prompt = (
+        (deep.prompt_path or Path()).read_text(encoding="utf-8")
+        if isinstance(deep, prepare.PrepareResult)
+        else str(deep)
+    )
+    show = re.search(
+        r"`((?:GIT_ALLOW_PROTOCOL= )?git [^`]* show [0-9a-f]+):<path>`", deep_prompt
+    )
+    shown = (
+        _run_rendered(f"{show.group(1)}:docs/notes.txt", sparse, " show ")
+        if show
+        else None
+    )
+    check(
+        "in a partial clone the prompt's git show reports a missing file, not fetch it",
+        (labels := ran()) == []
+        and shown is not None
+        and shown.returncode != 0
+        and "partial clone" in deep_prompt,
+        json.dumps([labels, deep_prompt[-300:]]),
     )
 
     # The same clone, whose own config now names commands for the promisor.
@@ -2640,7 +2691,8 @@ def _run_rendered(
     line = next(
         text
         for text in prompt.splitlines()
-        if command in text and text.startswith(("git ", "GIT_LFS_SKIP_SMUDGE="))
+        if command in text
+        and text.startswith(("git ", "GIT_LFS_SKIP_SMUDGE=", "GIT_ALLOW_PROTOCOL="))
     )
     if checkout_dir is not None:
         line = line.replace("<dir>", str(checkout_dir))
