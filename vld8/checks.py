@@ -522,13 +522,15 @@ def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
         elif section == "remote" and var == "uploadpack":
             names_uploadpack = names_uploadpack or repo_set
         elif key == "extensions.partialclone" or (
-            section == "remote" and var == "promisor"
+            section == "remote" and var == "partialclonefilter"
         ):
-            partial_clone = partial_clone or value.lower() not in (
-                "false",
-                "no",
-                "off",
-                "0",
+            # A promisor remote whatever the value: the extension names one.
+            partial_clone = True
+        elif section == "remote" and var == "promisor":
+            # A key with no value is true; an empty value is false.
+            partial_clone = partial_clone or (
+                "\n" not in entry
+                or value.lower() not in ("false", "no", "off", "0", "")
             )
         elif section == "includeif":
             conditional_include = conditional_include or repo_set

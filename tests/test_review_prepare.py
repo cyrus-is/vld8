@@ -32,7 +32,7 @@ _results: list[tuple[str, bool]] = []
 
 # The git diff command prompt.md tells the runner to use.
 RENDERED_DIFF = (
-    "git --no-pager --no-replace-objects -c core.fsmonitor=false "
+    "GIT_ALLOW_PROTOCOL= git --no-pager --no-replace-objects -c core.fsmonitor=false "
     "-c core.hooksPath=/dev/null "
     "diff --no-ext-diff --no-textconv --submodule=short"
 )
@@ -2550,6 +2550,50 @@ def _check_partial_clone(root: Path, cmd: Any, ran: Any) -> None:
         (labels := ran()) == [] and isinstance(sized, checks.ChecksError),
         json.dumps(labels),
     )
+
+    # Two more shapes git reads as a partial clone, each with a promisor
+    # remote whose uploadpack leaves a mark: the prompt gives no checkout,
+    # and its git show reports a missing file instead of fetching it.
+    def check_shape(name: str, run_id: str) -> None:
+        ran()
+        res = _attempt(
+            prepare.prepare_review,
+            repo=plain,
+            diff_range=feature_range,
+            state_dir=root / "state",
+            run_id=run_id,
+        )
+        prompt = (
+            (res.prompt_path or Path()).read_text(encoding="utf-8")
+            if isinstance(res, prepare.PrepareResult)
+            else str(res)
+        )
+        show = re.search(r"`((?:GIT_ALLOW_PROTOCOL= )?git [^`]* show) <target>", prompt)
+        shown = (
+            _run_rendered(f"{show.group(1)} {other_oid}:lib.py", plain, " show ")
+            if show
+            else None
+        )
+        check(
+            f"{name}: no checkout command, and the prompt's git show doesn't fetch",
+            (labels := ran()) == []
+            and "worktree add" not in prompt
+            and shown is not None
+            and shown.returncode != 0,
+            json.dumps([labels, prompt[-300:]]),
+        )
+
+    _git(plain, "config", "--unset", "remote.origin.promisor")
+    _git(plain, "config", "--unset", "remote.origin.partialclonefilter")
+    _git(plain, "config", "extensions.partialClone", "false")
+    _git(plain, "config", "remote.false.url", f"file://{server}")
+    _git(plain, "config", "remote.false.uploadpack", cmd("uploadpack"))
+    check_shape("extensions.partialClone = false", "shape-extension")
+    _git(plain, "config", "--unset", "extensions.partialClone")
+    _git(plain, "config", "--remove-section", "remote.false")
+    _git(plain, "config", "remote.origin.partialclonefilter", "blob:none")
+    _git(plain, "config", "remote.origin.uploadpack", cmd("uploadpack"))
+    check_shape("a partialclonefilter without promisor", "shape-filter")
 
     (plain / ".git" / "config").write_text("[broken\n", encoding="utf-8")
     _expect_error(

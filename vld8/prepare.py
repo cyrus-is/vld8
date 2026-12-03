@@ -912,8 +912,8 @@ def _render_scope_section(
     cov = prepare_doc["coverage"]
     # A partial clone would fetch a missing object with the repo's own
     # uploadpack, transports and helpers. With no transport allowed, git
-    # reports the object missing instead.
-    no_fetch = "GIT_ALLOW_PROTOCOL= " if partial_clone else ""
+    # reports the object missing instead; a full clone never starts one here.
+    no_fetch = "GIT_ALLOW_PROTOCOL= "
     git_show = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} show"
     mode = cov["mode"]
     lines: list[str] = ["", "## What to Review", ""]

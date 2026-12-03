@@ -1848,6 +1848,35 @@ def test_git_command_isolation() -> None:
             and not_partial["GIT_NO_LAZY_FETCH"] == "1",
         )
         _git(repo, "config", "--unset", "remote.origin.promisor")
+
+        # Every shape git reads as a partial clone, and two it doesn't.
+        config = repo / ".git" / "config"
+        plain_config = config.read_text(encoding="utf-8")
+        shapes = {
+            "[extensions]\n\tpartialClone = false\n": True,
+            '[remote "origin"]\n\tpartialclonefilter = blob:none\n': True,
+            '[remote "origin"]\n\tpromisor\n': True,
+            '[remote "origin"]\n\tpromisor = off\n': False,
+            '[remote "origin"]\n\tpromisor =\n': False,
+        }
+        seen = {}
+        for shape in shapes:
+            config.write_text(plain_config + shape, encoding="utf-8")
+            seen[shape] = checks.is_partial_clone(repo)
+            if seen[shape]:
+                with mock.patch(
+                    "vld8.checks._git_lazy_fetch_is_safe", return_value=False
+                ):
+                    try:
+                        checks.git_command(repo, "rev-parse", "HEAD")
+                        seen[shape] = "not refused"
+                    except checks.ChecksError:
+                        pass
+        config.write_text(plain_config, encoding="utf-8")
+        check(
+            "partial clones are told apart as git does, and an old git refuses them",
+            seen == shapes,
+        )
         _git(repo, "config", "--unset", "remote.origin.uploadpack")
 
         # Inside git_config_cache() each repository's config is read once.
