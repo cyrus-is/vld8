@@ -1438,10 +1438,24 @@ def main() -> int:
     step2 = " ".join(setup_md.split("\n### 2. ", 1)[1].split("\n### 3. ", 1)[0].split())
     check(
         "/vld8-setup step 2 reads the map process from `vld8 map skill` or the clone",
-        "the file `vld8 map skill` names (`python3 -m vld8 map skill`" in step2
-        and "`<toolkit>/generate-servicemap/SKILL.md` in the clone from step 1"
+        "the file `vld8 map skill` names when step 1 found the `vld8` CLI" in step2
+        and "`<toolkit>/generate-servicemap/SKILL.md` in the clone step 1 found"
         in step2,
     )
+    # Run from the target repo, `python -m vld8` would import a vld8/ folder
+    # there before the installed package. -P leaves the current directory off
+    # sys.path, so every bundled skill that runs vld8 through Python uses it.
+    unsafe = {
+        skill.name if skill.name != "SKILL.md" else skill.parent.name: hits
+        for skill in (paths.SETUP_SKILL, paths.SERVICEMAP_SKILL, paths.MCP_SKILL)
+        if (
+            hits := re.findall(
+                r"python3?(?: -[A-OQ-Za-z]\w*)* -m vld8\b",
+                skill.read_text(encoding="utf-8"),
+            )
+        )
+    }
+    check(f"skills run `python -m vld8` only with -P {unsafe}", not unsafe)
     check(
         "/vld8-setup names the repo's map command and skills only to rule them out",
         setup_md.count(".claude/commands/vld8-map.md") == 1

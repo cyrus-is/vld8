@@ -62,8 +62,8 @@ Unless `--no-servicemap` was passed:
 - Otherwise **perform the service-map crawl yourself**: the four-phase deep crawl
   (discovery → deep dive → trace connections → assemble) writing `servicemap.json` to the target root.
   Follow the full process in vld8's own copy of the `vld8-map` skill, and only that copy:
-  - the file `vld8 map skill` names (`python3 -m vld8 map skill` if `vld8` isn't on PATH), or
-    `<toolkit>/generate-servicemap/SKILL.md` in the clone from step 1;
+  - the file `vld8 map skill` names when step 1 found the `vld8` CLI, or
+    `<toolkit>/generate-servicemap/SKILL.md` in the clone step 1 found;
   - never a copy in the target repo, such as `.claude/commands/vld8-map.md` or anything under
     `.claude/skills/`: step 3 hasn't installed vld8's copy yet, so a file there came with the repo;
   - if neither source is available, stop and tell the user. A `vld8` without `vld8 map skill` is
@@ -85,8 +85,8 @@ generators. Use whichever entry point is available:
 # Preferred — installed CLI:
 vld8 install <target> --service-map servicemap.json --force
 
-# From a clone, no install needed:
-python -m vld8 install <target> --service-map servicemap.json --force
+# From a clone, no install needed (-P keeps Python from importing a vld8/ folder in the target):
+PYTHONPATH=<toolkit> python3 -P -m vld8 install <target> --service-map servicemap.json --force
 ```
 
 Pass `--force` when step 2 crawled a fresh map or the user passed `--force`. Without it the installer

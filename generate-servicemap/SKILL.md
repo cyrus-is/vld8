@@ -32,7 +32,8 @@ on every discovery.
 ## Before You Start
 
 1. **Locate the schema**: run `vld8 map schema`, which prints the path of the schema
-   bundled with the CLI (`python3 -m vld8 map schema` if `vld8` isn't on PATH).
+   bundled with the CLI (`python3 -P -m vld8 map schema` if `vld8` isn't on PATH; `-P` keeps
+   Python from importing a `vld8/` folder in the repo you are mapping).
    From a clone of the vld8 repo it is `references/schema.md`. If neither is available, tell the
    user (`pip install vld8` fixes it) rather than inventing the structure.
 
@@ -293,7 +294,8 @@ establish a connection.
 4. **Set `source_repo`** on every component discovered in this crawl to the current repo name.
 5. **Set timestamps**: `last_crawled` on every component and `generated_at` on the root.
 6. **Merge with existing map** if one exists at the target path (see Multi-Repo and Incremental
-   Update Strategy below).
+   Update Strategy below). Before you read it again, check that it still isn't a symlink, as in
+   Before You Start.
 7. Write to the `--path` location. Check it again first: if the file is a symlink now (`test -L`),
    don't write through it; stop and tell the user, as in Before You Start.
 

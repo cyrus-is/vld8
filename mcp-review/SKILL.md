@@ -72,7 +72,8 @@ If several exist, ask the user which to review rather than guessing.
 
 1. **Locate the analyzer.** The `vld8` CLI runs it: `vld8 mcp analyze --help` should print
    its options. Every command below uses that form (`vld8 mcp analyze|fetch|validate|capture`).
-   If `vld8` isn't on PATH, try `python3 -m vld8 mcp analyze --help`; from a clone of the
+   If `vld8` isn't on PATH, try `python3 -P -m vld8 mcp analyze --help` (`-P` keeps Python from
+   importing a `vld8/` folder in the current directory); from a clone of the
    vld8 repo, `mcp-review/analyze_mcp.py` can also be run directly. If none of these works, tell the
    user (`pip install vld8` fixes it) and fall back to doing the config/tool parsing yourself by
    hand — but note that digest-bound suppression won't work without the analyzer.

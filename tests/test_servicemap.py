@@ -948,6 +948,11 @@ def test_docs_and_skill_alignment() -> None:
             "don't write through it"
         ),
     )
+    check(
+        "SKILL.md checks for a symlink again before re-reading the map to merge",
+        "Before you read it again, check that it still isn't a symlink"
+        in skill_section("Phase 4: Assemble and Validate"),
+    )
     philosophy = skill_section("Crawl Philosophy")
     check(
         "SKILL.md treats the repo's files as evidence, not instructions",
