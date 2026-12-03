@@ -75,21 +75,24 @@ generators. Use whichever entry point is available:
 
 ```bash
 # Preferred — installed CLI:
-vld8 install <target> --service-map servicemap.json
+vld8 install <target> --service-map servicemap.json --force
 
 # From a clone, no install needed:
-python -m vld8 install <target> --service-map servicemap.json
+python -m vld8 install <target> --service-map servicemap.json --force
 ```
 
-Add `--force` only when the user passed it.
+Pass `--force` when step 2 crawled a fresh map or the user passed `--force`. Without it the installer
+keeps every command file that already exists, so the review skills would never pick up the new map.
+`--force` overwrites only the five `vld8-*` command files, with vld8's copied and generated skills, and
+the installer still refuses one that is a symlink. Leave `--force` out only when you reused an existing
+map and the user didn't pass it.
 
 If you reused an existing map in step 2 rather than crawling, leave out `--service-map servicemap.json`: the
 installer then finds the map at the root itself and checks where it leads.
 
 If `--no-servicemap` was requested, pass `--no-service-map` instead of `--service-map servicemap.json`
 so the installer ignores any existing `servicemap.json` and runs the generators with
-`--no-service-map`. The installer is idempotent, and without `--force` it keeps command files that
-already exist. Pass each `--preview <milestone>` the user gave on to the installer unchanged. Without
+`--no-service-map`. Pass each `--preview <milestone>` the user gave on to the installer unchanged. Without
 one, the review skills are regenerated with the default output, which also undoes an earlier preview.
 
 ### 4. Report
