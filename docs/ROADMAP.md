@@ -118,7 +118,7 @@ Every item below traces to one of these:
 - **Hardening:**
   - the skill generators' git calls, file access, globs and script runner, and test isolation from the host's git config (#188, for #155 and #160);
   - `vld8 install` handles symlinks inside the target repo safely, and `--crawl` runs vld8's bundled prompt with the target's project settings excluded (#192);
-  - every git command in the `vld8` package is isolated from the reviewed repo's own config and environment (#193).
+  - every git command in the `vld8` package is isolated from the reviewed repo's own config and environment (#193, with a test follow-up in #197).
 - **Follow-ups** from these reviews are filed under 2.0.x (see Open).
 
 **Open:**
@@ -133,7 +133,7 @@ Every item below traces to one of these:
 | **Release 2.0.2:** schema 1.2, the Python floor, the 2.0.x fixes and hardening, and 2.1's CLI helpers (no skill calls them yet) are on `staging`. Before it ships: decide and record D12 and D16 (#174), and decide whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #170, #172) block it. The notes must name 2.0.1 as the last release for Python 3.10–3.13 | Cyrus | Release train |
 | **The replay** (#125), on consumer loops' recorded history (private):<br>• the candidate lister is frozen before the test changes are chosen, and no change that informed the design is eligible;<br>• three arms: the old prompt, today's thorough prompt, and that prompt plus vld8's code findings and candidates;<br>• win, partial, tie and loss outcomes are fixed before any run.<br>The result decides how much of 2.2's candidate machinery gets built | vld8 | Design §15 |
 | Write `decisions/` records (#49) for: the MCP auditor built instead of the triage layer (April, written up after the fact); the rename (D7); dev-tooling positioning (D3). Also the design's decisions D9–D16, design §17 (#174) | vld8 | STD, CR-8 |
-| **Follow-ups from the 2.0.x fixes and hardening:** <br>• Mode 2 PR review (#179); <br>• the CI and publish workflows (#182, #189); <br>• stale line numbers in a design note (#184); <br>• MCP review and map validator input handling (#187); <br>• generator crashes on null guidance and the git timeout (#190, #191); <br>• the install crawl's timeout and symlink follow-ups (#194, #195); <br>• a test assertion (#196) | vld8 | Reviews |
+| **Follow-ups from the 2.0.x fixes and hardening:** <br>• Mode 2 PR review (#179); <br>• the CI and publish workflows (#182, #189); <br>• stale line numbers in a design note (#184); <br>• MCP review and map validator input handling (#187); <br>• generator crashes on null guidance and the git timeout (#190, #191); <br>• the install crawl's timeout and symlink follow-ups (#194, #195) | vld8 | Reviews |
 | MCP review file handling (#151) | vld8 | Reviews |
 
 ## 2.1: the verbs, and precision without a spec
