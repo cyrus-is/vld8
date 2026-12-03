@@ -1821,16 +1821,26 @@ def check_null_guidance_lists() -> None:
 def check_named_pipes() -> None:
     """#155: a service map or guidance the user names may be a pipe, as `<(cat x)` gives.
 
-    The writer starts after the generator opens the pipe, as a slow producer
-    would, so the open must wait for it rather than read an empty pipe.
+    A pipe's writer may start after the open, so a path the user named opens
+    without O_NONBLOCK and waits for it; the repo's own map keeps O_NONBLOCK so
+    a FIFO planted there can't hang the run. The flags are checked on the open
+    itself, and a writer thread checks the read works.
     """
     guidance = {"backend": {"go": {"name": "Go", "detect_files": ["**/*.go"]}}}
+    nonblock = getattr(os, "O_NONBLOCK", 0)
     with tempfile.TemporaryDirectory(prefix="vld8-gen-pipes-") as tmp:
         base = Path(tmp)
         repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
+        found = make_repo(
+            base,
+            "found",
+            {"main.go": "package main\n", "servicemap.json": json.dumps(SERVICE_MAP)},
+            git=False,
+        )
+        found_map = (found / "servicemap.json").resolve()
         for g, path in GENERATORS.items():
             mod = load_generator(path)
-            statuses = []
+            statuses, named_flags = [], []
             for flags, text in (
                 (["-s"], json.dumps(SERVICE_MAP)),
                 (["--no-service-map", "-g"], json.dumps(guidance)),
@@ -1838,23 +1848,42 @@ def check_named_pipes() -> None:
                 fifo = base / f"{g}-{len(statuses)}.fifo"
                 os.mkfifo(fifo)
 
-                def write_late(fifo: Path = fifo, text: str = text) -> None:
-                    time.sleep(0.2)
-                    with open(fifo, "w", encoding="utf-8") as pipe:
+                def write(fifo: Path = fifo, text: str = text) -> None:
+                    # Blocks until the generator opens the pipe to read it. A
+                    # reader that gives up early breaks the pipe; that's a FAIL
+                    # below, not a thread traceback.
+                    with (
+                        contextlib.suppress(BrokenPipeError),
+                        open(fifo, "w", encoding="utf-8") as pipe,
+                    ):
                         pipe.write(text)
 
-                writer = threading.Thread(target=write_late, daemon=True)
+                writer = threading.Thread(target=write, daemon=True)
                 writer.start()
-                statuses.append(run_main(mod, str(repo), *flags, str(fifo), "-n"))
+                with mock.patch.object(mod.os, "open", wraps=os.open) as opened:
+                    statuses.append(run_main(mod, str(repo), *flags, str(fifo), "-n"))
+                named_flags += [
+                    c.args[1] for c in opened.call_args_list if Path(c.args[0]) == fifo
+                ]
                 writer.join(timeout=5)
                 if writer.is_alive():
                     # The generator didn't read the pipe: release the writer.
                     release = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
                     writer.join()
                     os.close(release)
+            with mock.patch.object(mod.os, "open", wraps=os.open) as opened:
+                found_status, _ = run_main(mod, str(found), "-n")
+            found_flags = [
+                c.args[1] for c in opened.call_args_list if Path(c.args[0]) == found_map
+            ]
             check(
-                f"{g}: -s and -g wait for a pipe's writer [{statuses}]",
-                [status for status, _ in statuses] == [0, 0],
+                f"{g}: a named -s or -g opens blocking and reads a pipe; the repo's own map doesn't [{statuses}]",
+                [status for status, _ in statuses] == [0, 0]
+                and len(named_flags) == 2
+                and not any(flag & nonblock for flag in named_flags)
+                and found_status == 0
+                and len(found_flags) == 1
+                and found_flags[0] & nonblock,
             )
 
 
