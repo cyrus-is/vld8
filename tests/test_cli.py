@@ -1290,8 +1290,12 @@ def main() -> int:
         )
         raised, made = crawl_leaving(lambda: None)
         check(
-            "a crawl that leaves no servicemap.json says so",
-            "was not produced" in raised and made is None,
+            "a crawl that leaves no servicemap.json says so, and how to map by hand",
+            "was not produced. Run `vld8 install` without --crawl to install "
+            "/vld8-map, run /vld8-map in Claude Code, then re-run with --service-map "
+            "servicemap.json --force."
+            in raised
+            and made is None,
         )
 
     # The crawl hands claude vld8's own map skill on stdin, not a slash command,

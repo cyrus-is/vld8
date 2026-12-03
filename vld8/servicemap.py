@@ -212,7 +212,8 @@ def _crawl(target: Path, *, log=print) -> Path:
     produced = _existing_map(target)
     if produced is None:
         raise RuntimeError(
-            f"crawl finished but {out} was not produced. "
-            "Run /vld8-map manually in Claude Code, then re-run with --service-map."
+            f"crawl finished but {out} was not produced. Run `vld8 install` "
+            "without --crawl to install /vld8-map, run /vld8-map in Claude Code, "
+            "then re-run with --service-map servicemap.json --force."
         )
     return produced
