@@ -302,7 +302,7 @@ backend:
         severity: issue
 
       - id: java-spring-transaction
-        title: Missing @Transactional
+        title: Missing `@Transactional`
         pattern: "Service method performing multiple repository writes without `@Transactional`"
         failure_mode: "Partial write on failure — data inconsistency between related entities"
         fix: "Add `@Transactional` to methods with multiple writes; consider read-only variant for queries"
@@ -319,7 +319,7 @@ backend:
 
     focus_areas:
       - area: "Transaction boundaries"
-        description: "Are @Transactional scopes correct? Could a RuntimeException roll back more than intended?"
+        description: "Are `@Transactional` scopes correct? Could a RuntimeException roll back more than intended?"
         lens: data-integrity
 
       - area: "Connection pool sizing"
@@ -327,7 +327,7 @@ backend:
         lens: production-reliability
 
       - area: "Thread safety of shared beans"
-        description: "Are singleton Spring beans thread-safe? Mutable state in @Service or @Component?"
+        description: "Are singleton Spring beans thread-safe? Mutable state in `@Service` or `@Component`?"
         lens: correctness
 
     change_type_signals:
@@ -815,8 +815,8 @@ apple:
     # fires on any Swift repo; holds the checks that are true regardless of UI framework
     preflight_checks:
       - id: swift-unchecked-sendable-unaudited
-        title: "@unchecked Sendable with no visible synchronization"
-        pattern: "A type declares `: @unchecked Sendable` but has `var` stored properties (or a `let` holding a reference type) and no lock, serial queue, or actor visible in the same file. Also: `@unchecked Sendable` added in the same commit that introduced the concurrency error it silences."
+        title: "`@unchecked Sendable` with no visible synchronization"
+        pattern: "A type conforms with `@unchecked Sendable` but has `var` stored properties (or a `let` holding a reference type) and no lock, serial queue, or actor visible in the same file. Also: `@unchecked Sendable` added in the same commit that introduced the concurrency error it silences."
         failure_mode: "The compiler stopped checking this type. Concurrent mutation is now a genuine data race — torn reads, lost writes, or a crash in a Dictionary/Array resize under load. It will not reproduce in tests and will not be caught by `swift build`."
         fix: "Replace with an `actor`, make the type a value type with only Sendable stored properties, or keep `@unchecked` but document the synchronization invariant IN A COMMENT ON THE CONFORMANCE and enforce it with a private lock (`OSAllocatedUnfairLock`, `Mutex`). If the reason is C interop or a legacy framework type, say so."
         lens: correctness
@@ -915,7 +915,7 @@ apple:
     component_globs: ["App/**/*.swift", "Sources/**/*.swift", "**/*View.swift"]
     preflight_checks:
       - id: swiftui-state-owns-expensive-model
-        title: "@State initializer with side effects or I/O"
+        title: "`@State` initializer with side effects or I/O"
         pattern: "`@State private var model = SomeModel(...)` where the initializer opens a database, reads a file, starts a `Task`, registers an observer, or hits the network. The stored value is kept across re-inits, but the EXPRESSION still runs on every view initialization."
         failure_mode: "The work runs once per view struct construction — dozens of times per scroll — and the discarded instances may have already started tasks or registered observers. Presents as mysterious duplicate network calls and rising memory."
         fix: "Make the model's `init` free of side effects and move the work into `.task { await model.load() }`. If the model must be shared, own it above the view and pass it via `@Environment` or an initializer parameter."
@@ -953,7 +953,7 @@ apple:
         severity: issue
 
       - id: swiftui-observable-read-through-snapshot
-        title: "@Observable model read through a copy, so views never update"
+        title: "`@Observable` model read through a copy, so views never update"
         pattern: "An `@Observable` object whose properties are read outside `body` (in `init`, in `onAppear`, into a `let` snapshot) and then rendered; or an `@Observable` class stored in a plain `let`/array element and mutated through a helper that copies it; or `@Observable` combined with `@StateObject`/`@ObservedObject`."
         failure_mode: "Observation only registers a dependency for properties read DURING `body`. A snapshot read elsewhere renders once and then never updates — the UI silently shows stale data with no error anywhere."
         fix: "Read observable properties directly in `body`. Use `@State` for a view-owned `@Observable`, `@Bindable` for two-way bindings, `@Environment` for injected ones. Never mix `@Observable` with the `ObservableObject` property wrappers."
@@ -1201,7 +1201,7 @@ apple:
         severity: issue
 
       - id: afm-generable-output-trusted-as-fact
-        title: "@Generable structured output used without verification"
+        title: "`@Generable` structured output used without verification"
         pattern: "A `@Generable` / `@Guide`-annotated result decoded and then persisted, scored, or shown as fact — dates, employers, amounts, identifiers, citations — with no check that the values appear in the source text."
         failure_mode: "Guided generation constrains the SHAPE of the output, not its truth. A well-formed struct with a hallucinated employer, an invented date, or a subtly wrong number is indistinguishable from a correct one and gets written straight into the user's durable record."
         fix: "Verify every extracted value against the source: substring/fuzzy match for names and quotes, range checks for dates and numbers, and an explicit `unverified` state for anything that fails rather than silently accepting it. Structure the review UI around confirming, not around correcting."
