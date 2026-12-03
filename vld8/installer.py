@@ -2,9 +2,10 @@
 
 Given a target repo, this:
 
-1. copies the static skills (servicemap, mcp, setup) into ``.claude/commands/``
+1. obtains a service map (see :mod:`vld8.servicemap`), first, so that a map
+   it refuses stops the install before anything is written,
+2. copies the static skills (servicemap, mcp, setup) into ``.claude/commands/``
    with their correct ``vld8-*`` names,
-2. obtains a service map (see :mod:`vld8.servicemap`),
 3. runs the peer-review and security-review generators against the repo,
    wiring in the service map when one is available,
 4. moves the ``scrutineer-*`` command files that releases before the rename
@@ -18,7 +19,7 @@ agentic crawl; the CLI lets :mod:`vld8.servicemap` resolve one.
 
 import os
 import re
-import shutil
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -34,9 +35,15 @@ def _default_log(msg: str = "") -> None:
 
 @dataclass
 class InstallResult:
+    """What :func:`install` did.
+
+    The class is part of the package's API, so fields are added at the end and
+    never reordered: ``copy_failed`` came after the others.
+    """
+
     target: Path
     installed: list[str] = field(default_factory=list)  # command files written
-    # review skills whose generator ran and exited non-zero
+    # review skills whose generator exited non-zero or whose file was refused
     failed: list[str] = field(default_factory=list)
     # scrutineer-era files moved to the backup folder
     retired: list[str] = field(default_factory=list)
@@ -56,29 +63,156 @@ class InstallResult:
     preview_dropped: list[str] = field(default_factory=list)
     service_map_note: str = ""
     skipped_crawl: bool = False
+    # static skills that could not be copied (the log says why)
+    copy_failed: list[str] = field(default_factory=list)
 
 
 def _commands_dir(target: Path) -> Path:
     return target / ".claude" / "commands"
 
 
-def _copy_skill(src: Path, dest: Path, *, force: bool, log) -> bool:
-    if dest.exists() and not force:
-        log(f"  skip {dest.name} (exists; pass --force to overwrite)")
-        return False
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dest)
+# A skill file, vld8's or scrutineer's, is under 100 KB. The cap bounds what the
+# installer reads from a target repo it doesn't trust.
+MAX_SKILL_FILE_BYTES = checks.MAX_CONTENT_FILE_BYTES
+
+
+def _lstat_mode(path: Path) -> int | None:
+    """The mode of ``path`` itself, not of a file a symlink there names.
+
+    None when nothing is there or it can't be inspected, as ``is_file()`` treats
+    those cases.
+    """
+    try:
+        return os.lstat(path).st_mode
+    except OSError:
+        return None
+
+
+def _claude_dir_problem(root: Path, *, follow_link: bool) -> str | None:
+    """Why install must not write under ``root/.claude/commands``, or None.
+
+    ``git clone`` recreates a tracked symlink, and an archive carries any it
+    likes, so a symlinked ``.claude/`` or ``.claude/commands/`` may come with
+    the repo, and nothing in the repo can show who made it. Each hop is
+    checked. One that stays inside the repo, outside ``.git/``, is followed.
+    One that leads out of the repo is followed only when the user passes
+    ``--follow-claude-link`` (``follow_link``). One into ``.git/`` never is.
+    """
+    parent = root
+    # Each hop is named as the user knows it, since after a followed hop the
+    # path no longer lies under root.
+    for name, shown in ((".claude", ".claude"), ("commands", ".claude/commands")):
+        path = parent / name
+        mode = _lstat_mode(path)
+        if mode is None or not stat.S_ISLNK(mode):
+            parent = path
+            continue
+        dest = path.resolve()
+        if not checks.in_repo_tree(dest, root):
+            link = f"{shown} is a symlink to {checks.safe_error_text(str(dest))}"
+            if dest.is_relative_to(root):
+                return f"{link}, inside .git/"
+            if not follow_link:
+                return (
+                    f"{link}, outside the repository; if you made that link "
+                    "yourself, re-run with --follow-claude-link"
+                )
+        parent = dest
+    return None
+
+
+def _refuse_claude_dirs(target: Path, follow_link: bool) -> None:
+    """Raise ValueError when :func:`_claude_dir_problem` finds a problem."""
+    problem = _claude_dir_problem(target, follow_link=follow_link)
+    if problem is not None:
+        raise ValueError(f"not installing into {target}: {problem}")
+
+
+def _command_file_mode(dest: Path) -> int | None:
+    """The mode of the command file at ``dest``, None if there is none.
+
+    ``.claude/`` comes with the repo, so a symlink or anything but a regular
+    file there is refused with ValueError. The directories on the way have
+    passed :func:`_claude_dir_problem` by the time this runs.
+    """
+    mode = _lstat_mode(dest)
+    if mode is None:
+        return None
+    if stat.S_ISLNK(mode):
+        raise ValueError("it is a symlink, and vld8 does not write through one")
+    if not stat.S_ISREG(mode):
+        raise ValueError("it is not a regular file")
+    return mode
+
+
+def _replace_file(dest: Path, data: bytes, mode: int | None) -> None:
+    """Write ``data`` to a new file beside ``dest`` and rename it over ``dest``.
+
+    The rename replaces a symlink that appears at ``dest`` after the check
+    instead of writing through it, a failure leaves any old file whole, and
+    the temp file is removed on every failure. An old file's permissions carry
+    over.
+    """
+    tmp = dest.with_name(f".{dest.name}.{os.urandom(8).hex()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o666)
+    try:
+        with open(fd, "wb") as f:
+            if mode is not None:
+                os.fchmod(f.fileno(), stat.S_IMODE(mode))
+            f.write(data)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _copy_skill(src: Path, dest: Path, *, force: bool, log) -> str:
+    """Copy a static skill to ``dest``: "installed", "skipped" or "failed"."""
+    try:
+        mode = _command_file_mode(dest)
+        if mode is not None and not force:
+            log(f"  skip {dest.name} (exists; pass --force to overwrite)")
+            return "skipped"
+        data = src.read_bytes()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        _replace_file(dest, data, mode)
+    except (OSError, ValueError) as exc:
+        log(f"  ✗ cannot write {dest.name}: {checks.safe_error_text(str(exc))}")
+        return "failed"
     log(f"  ✓ copied {dest.name}")
-    return True
+    return "installed"
 
 
 def _backup_path(backup_dir: Path, name: str) -> Path:
-    """Return a non-colliding backup path in ``backup_dir`` for ``name``."""
+    """Return a backup path in ``backup_dir`` for ``name`` that nothing holds yet.
+
+    A dangling symlink counts as taken, so a move never lands on one.
+    """
     dest = backup_dir / name
     n = 1
-    while dest.exists():
+    while os.path.lexists(dest):
         dest = backup_dir / f"{Path(name).stem}.{n}{Path(name).suffix}"
         n += 1
+    return dest
+
+
+def _move_to_backup(path: Path, backup_dir: Path) -> Path:
+    """Move ``path`` into ``backup_dir`` under a free name and return where it went.
+
+    The backup folder must be a real directory, not a symlink, so the move
+    can't be sent to another folder. The name is one nothing holds, and rename
+    doesn't follow a symlink there, so it replaces no file.
+    """
+    mode = _lstat_mode(backup_dir)
+    if mode is None:
+        backup_dir.mkdir()
+    elif stat.S_ISLNK(mode):
+        raise ValueError(f"{paths.LEGACY_BACKUP_DIR} is a symlink")
+    elif not stat.S_ISDIR(mode):
+        raise ValueError(f"{paths.LEGACY_BACKUP_DIR} is not a directory")
+    dest = _backup_path(backup_dir, path.name)
+    path.rename(dest)
     return dest
 
 
@@ -95,22 +229,35 @@ def _retire_legacy(target: Path, cmd_dir: Path, log) -> list[str]:
     backup_dir = target / paths.LEGACY_BACKUP_DIR
     for old, (new, marker) in paths.LEGACY_COMMANDS.items():
         old_path = cmd_dir / old
-        if not old_path.is_file() or not (cmd_dir / new).is_file():
+        new_mode = _lstat_mode(cmd_dir / new)
+        if new_mode is None or not stat.S_ISREG(new_mode):
+            continue
+        mode = _lstat_mode(old_path)
+        if mode is None:
+            continue
+        if stat.S_ISLNK(mode):
+            log(f"  kept {old} (it is a symlink; delete it by hand if it is stale)")
+            continue
+        if not stat.S_ISREG(mode):
             continue
         try:
-            text = old_path.read_text(errors="replace")
-        except OSError as exc:
-            log(f"  kept {old} (could not read it: {exc})")
+            raw = checks.read_regular_file_nofollow(
+                old_path, max_bytes=MAX_SKILL_FILE_BYTES
+            )
+        except (OSError, ValueError) as exc:
+            log(f"  kept {old} (could not read it: {checks.safe_error_text(str(exc))})")
             continue
-        if marker not in text:
+        if marker not in raw.decode("utf-8", errors="replace"):
             log(
                 f"  kept {old} (scrutineer did not write it; delete it by hand "
                 "if it is stale)"
             )
             continue
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        dest = _backup_path(backup_dir, old)
-        old_path.rename(dest)
+        try:
+            dest = _move_to_backup(old_path, backup_dir)
+        except (OSError, ValueError) as exc:
+            log(f"  kept {old} (could not move it: {checks.safe_error_text(str(exc))})")
+            continue
         log(f"  ✓ moved {old} → {dest.relative_to(target)} (replaced by {new})")
         retired.append(old)
     return retired
@@ -120,15 +267,34 @@ def _migrate_suppressions(target: Path, log) -> bool:
     """Rename scrutineer's MCP suppressions file to vld8's name; True if moved."""
     old = target / paths.LEGACY_SUPPRESSIONS_FILE
     new = target / paths.SUPPRESSIONS_FILE
-    if not old.is_file():
+    mode = _lstat_mode(old)
+    if mode is None:
         return False
-    if new.exists():
+    if stat.S_ISLNK(mode):
+        log(
+            f"  kept {paths.LEGACY_SUPPRESSIONS_FILE} (it is a symlink; rename "
+            f"or copy it to {paths.SUPPRESSIONS_FILE} by hand)"
+        )
+        return False
+    if not stat.S_ISREG(mode):
+        return False
+    # lexists: a symlink at the new name, even one naming nothing, is kept too.
+    if os.path.lexists(new):
         log(
             f"  kept {paths.LEGACY_SUPPRESSIONS_FILE}: {paths.SUPPRESSIONS_FILE} "
             "already exists; merge any entries you still need by hand"
         )
         return False
-    old.rename(new)
+    # Both names sit in one directory, and rename doesn't follow a symlink at
+    # either, so the move can't touch a file elsewhere.
+    try:
+        old.rename(new)
+    except OSError as exc:
+        log(
+            f"  kept {paths.LEGACY_SUPPRESSIONS_FILE} (could not rename it: "
+            f"{checks.safe_error_text(str(exc))})"
+        )
+        return False
     log(f"  ✓ moved {paths.LEGACY_SUPPRESSIONS_FILE} → {paths.SUPPRESSIONS_FILE}")
     return True
 
@@ -143,11 +309,17 @@ def _run_generator(
     previews: list[str],
     log,
 ) -> str:
-    # Skip an existing skill the way _copy_skill does, rather than letting the
-    # generator prompt. Its "Overwrite? [y/N]" exits 0 on N, which made a
-    # declined file look regenerated.
-    if (target / output_rel).exists() and not force:
-        log(f"  skip {Path(output_rel).name} (exists; pass --force to regenerate)")
+    # Refuse or skip an existing skill the way _copy_skill does, rather than
+    # letting the generator prompt. Its "Overwrite? [y/N]" exits 0 on N, which
+    # made a declined file look regenerated.
+    name = Path(output_rel).name
+    try:
+        exists = _command_file_mode(target / output_rel) is not None
+    except ValueError as exc:
+        log(f"  ✗ cannot write {name}: {exc}")
+        return "failed"
+    if exists and not force:
+        log(f"  skip {name} (exists; pass --force to regenerate)")
         return "skipped"
     cmd = [sys.executable, str(generator), str(target), "--output", output_rel]
     for milestone in previews:
@@ -165,10 +337,6 @@ def _run_generator(
         return "failed"
     return "installed"
 
-
-# A generated review skill is under 100 KB. The cap bounds what the installer
-# reads from a target repo it doesn't trust.
-MAX_SKILL_FILE_BYTES = checks.MAX_CONTENT_FILE_BYTES
 
 _PREVIEW_LINE_RE = re.compile(
     r"^<!-- vld8 preview output: generated "
@@ -188,18 +356,14 @@ def _preview_marker_line(path: Path, root: Path) -> str | None:
     be a regular file, not a symlink, of at most ``MAX_SKILL_FILE_BYTES``.
     Anything else reads as no marker.
     """
-    normalized = os.path.abspath(path)
-    if not Path(normalized).is_relative_to(os.path.abspath(root)):
+    normalized = Path(os.path.abspath(path))
+    if not normalized.is_relative_to(os.path.abspath(root)):
         return None
     try:
-        fd = os.open(
-            normalized,
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        raw = checks.read_regular_file_nofollow(
+            normalized, max_bytes=MAX_SKILL_FILE_BYTES
         )
-    except OSError:
-        return None
-    raw = checks._read_fd_bounded(fd, max_bytes=MAX_SKILL_FILE_BYTES)
-    if raw is None:
+    except OSError, ValueError:
         return None
     text = raw.decode("utf-8", errors="replace")
     last = next((ln for ln in reversed(text.splitlines()) if ln.strip()), "")
@@ -238,6 +402,7 @@ def install(
     no_service_map: bool = False,
     force: bool = False,
     previews: list[str] | tuple[str, ...] = (),
+    follow_claude_link: bool = False,
     log=_default_log,
 ) -> InstallResult:
     """Install the full vld8 skill set into ``target``.
@@ -258,6 +423,11 @@ def install(
     previews
         Preview milestones (keys of ``paths.PREVIEW_MILESTONES``) whose output the
         generated review skills include. Empty means the default output only.
+    follow_claude_link
+        Follow a ``.claude`` or ``.claude/commands`` symlink that leads outside
+        the repo, such as into the user's dotfiles. Without it such a link is
+        refused, since a cloned repo can bring one. A link into ``.git/`` is
+        refused either way.
     """
     target = Path(target).resolve()
     if not target.is_dir():
@@ -277,32 +447,16 @@ def install(
             f"available: {', '.join(sorted(paths.PREVIEW_MILESTONES)) or 'none'}"
         )
 
+    # Every write below goes under .claude/, so its directories are checked
+    # before anything is written.
+    _refuse_claude_dirs(target, follow_claude_link)
+
     result = InstallResult(target=target, previews=sorted(set(previews)))
     cmd_dir = _commands_dir(target)
 
-    # 1. Copy the static skills first — the servicemap skill must be present
-    #    before a headless crawl can invoke /vld8-map.
-    log("Copying static skills…")
-    if _copy_skill(
-        paths.SERVICEMAP_SKILL,
-        cmd_dir / paths.SERVICEMAP_COMMAND,
-        force=force,
-        log=log,
-    ):
-        result.installed.append(paths.SERVICEMAP_COMMAND)
-    if _copy_skill(paths.MCP_SKILL, cmd_dir / paths.MCP_COMMAND, force=force, log=log):
-        result.installed.append(paths.MCP_COMMAND)
-    # The setup skill too, so a pip-only install can later re-crawl the map and
-    # regenerate the review skills with /vld8-setup.
-    if _copy_skill(
-        paths.SETUP_SKILL,
-        cmd_dir / paths.SETUP_COMMAND,
-        force=force,
-        log=log,
-    ):
-        result.installed.append(paths.SETUP_COMMAND)
-
-    # 2. Resolve a service map (existing / crawl / disabled / skip).
+    # 1. Resolve a service map (existing / crawl / disabled / skip) before any
+    #    write, so a map it refuses leaves the repo untouched. The crawl runs
+    #    vld8's bundled map skill, not the copy step 2 installs.
     log("Resolving service map…")
     sm = servicemap.acquire(
         target,
@@ -314,6 +468,25 @@ def install(
     result.service_map_note = sm.note
     result.skipped_crawl = sm.method == "skip"
     log(f"  {sm.note}")
+    if sm.method == "crawl":
+        # The crawl ran in the repo and could have changed .claude/ since the
+        # check above, so check again before writing.
+        _refuse_claude_dirs(target, follow_claude_link)
+
+    # 2. Copy the static skills.
+    log("Copying static skills…")
+    # The setup skill too, so a pip-only install can later re-crawl the map and
+    # regenerate the review skills with /vld8-setup.
+    for src, cmd_name in (
+        (paths.SERVICEMAP_SKILL, paths.SERVICEMAP_COMMAND),
+        (paths.MCP_SKILL, paths.MCP_COMMAND),
+        (paths.SETUP_SKILL, paths.SETUP_COMMAND),
+    ):
+        outcome = _copy_skill(src, cmd_dir / cmd_name, force=force, log=log)
+        if outcome == "installed":
+            result.installed.append(cmd_name)
+        elif outcome == "failed":
+            result.copy_failed.append(cmd_name)
 
     # 3. Run the two generators against the repo, wiring in the map when present.
     review = [paths.PEER_COMMAND, paths.SECURITY_COMMAND]
@@ -380,7 +553,7 @@ def install(
 
     # 4. Retire the scrutineer-* files this install replaces, so the old and new
     #    commands don't both appear in Claude Code.
-    if any((cmd_dir / old).exists() for old in paths.LEGACY_COMMANDS):
+    if any(os.path.lexists(cmd_dir / old) for old in paths.LEGACY_COMMANDS):
         log("Retiring scrutineer-era commands…")
         result.retired = _retire_legacy(target, cmd_dir, log)
     result.moved_suppressions = _migrate_suppressions(target, log)

@@ -99,8 +99,9 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         "--crawl",
         action="store_true",
         help=(
-            "If no servicemap.json exists, run a headless `claude -p` crawl to "
-            "create one."
+            "If no servicemap.json exists, create one with a headless `claude -p` "
+            "crawl that runs vld8's own map skill, with the repo's project "
+            "settings, skills and commands turned off."
         ),
     )
     sm.add_argument(
@@ -123,6 +124,16 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         "-f",
         action="store_true",
         help="Overwrite existing command files.",
+    )
+    p.add_argument(
+        "--follow-claude-link",
+        action="store_true",
+        help=(
+            "Follow a .claude or .claude/commands symlink that leads outside the "
+            "repo, such as into your dotfiles. Pass it only for a link you made "
+            "yourself: a cloned repo can bring one that sends the skills "
+            "anywhere. A link into .git/ is refused either way."
+        ),
     )
     p.add_argument(
         "--preview",
@@ -153,6 +164,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
             no_service_map=args.no_service_map,
             force=args.force,
             previews=args.preview,
+            follow_claude_link=args.follow_claude_link,
         )
     except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError) as exc:
         print(f"\nERROR: {exc}", file=sys.stderr)
@@ -163,9 +175,15 @@ def _cmd_install(args: argparse.Namespace) -> int:
         print(f"✓ Installed into {result.target}/.claude/commands/:")
         for name in result.installed:
             print(f"    /{name[:-3]}")  # strip .md → slash command name
-    elif not result.failed:
+    elif not result.failed and not result.copy_failed:
         print("Nothing was written (all targets existed; re-run with --force).")
     status = 0
+    if result.copy_failed:
+        print(
+            f"✗ Could not copy {_commands(result.copy_failed)} (see above).",
+            file=sys.stderr,
+        )
+        status = 1
     if result.failed:
         print(
             f"✗ Generation failed for {_commands(result.failed)} (see above).",

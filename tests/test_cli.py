@@ -14,8 +14,10 @@ the CLI actually accepts.
 """
 
 import contextlib
+import dataclasses
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -28,9 +30,57 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import vld8  # noqa: E402
-from vld8 import cli, installer, paths  # noqa: E402
+from vld8 import checks, cli, installer, paths, servicemap  # noqa: E402
 
 _results: list[tuple[str, bool]] = []
+
+# Git here must not see the host's config, hooks or repository variables, as in
+# tests/test_generators.py: a global core.hooksPath, commit.gpgsign or excludes
+# file, or a GIT_DIR exported by a hook running this suite, would change the
+# fixtures. installer.install runs git and the generators as children of this
+# process, so the suite's own environment is isolated too, not only _git's.
+_GIT_SANDBOX = tempfile.TemporaryDirectory(prefix="vld8-cli-git-")
+_GIT_HOOKS = Path(_GIT_SANDBOX.name) / "hooks"
+_GIT_HOOKS.mkdir()
+
+
+def isolated_env() -> dict[str, str]:
+    """os.environ without GIT_* variables and without global or system git config."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1",
+        # The default excludes and attributes files live under here.
+        XDG_CONFIG_HOME=_GIT_SANDBOX.name,
+    )
+    return env
+
+
+_ISOLATED = isolated_env()
+os.environ.clear()
+os.environ.update(_ISOLATED)
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.email=t@example.invalid",
+            "-c",
+            "user.name=t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            f"core.hooksPath={_GIT_HOOKS}",
+            *args,
+        ],
+        cwd=repo,
+        env=isolated_env(),
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
 
 
 def check(name: str, cond) -> None:
@@ -51,6 +101,30 @@ def run_cli_inproc(*args: str) -> tuple[int, str, str]:
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
         rc = cli.main(list(args))
     return rc, out.getvalue(), err.getvalue()
+
+
+# An mtime well before any test run, so a write during the test shows.
+_OLD_NS = 10**18
+
+
+def pinned(path: Path, content: str) -> tuple[bytes, int]:
+    """Write a file outside the repo with an old mtime; return its fingerprint."""
+    path.write_text(content, encoding="utf-8")
+    os.utime(path, ns=(_OLD_NS, _OLD_NS))
+    return fingerprint(path)
+
+
+def fingerprint(path: Path) -> tuple[bytes, int]:
+    return path.read_bytes(), os.stat(path).st_mtime_ns
+
+
+def legacy_repo(target: Path) -> tuple[Path, Path]:
+    """A repo whose .claude/commands already holds every vld8 replacement."""
+    cmd = target / ".claude" / "commands"
+    cmd.mkdir(parents=True)
+    for new_name, _marker in paths.LEGACY_COMMANDS.values():
+        (cmd / new_name).write_text("new\n")
+    return target, cmd
 
 
 def main() -> int:
@@ -134,9 +208,12 @@ def main() -> int:
             paths.PEER_COMMAND,
             paths.SECURITY_COMMAND,
         }
-        result = installer.install(linked, previews=["2.1"], log=lambda *_: None)
+        result = installer.install(
+            linked, previews=["2.1"], follow_claude_link=True, log=lambda *_: None
+        )
         check(
-            "install writes every skill, with its preview, through a symlinked .claude/commands",
+            "install --follow-claude-link writes every skill, with its preview, through "
+            "a symlinked .claude/commands",
             not result.failed
             and not result.preview_missing
             and set(result.installed) == commands
@@ -148,7 +225,7 @@ def main() -> int:
         target = Path(tmp) / "repo"
         target.mkdir()
         (target / "index.ts").write_text("export const x = 1;\n")
-        subprocess.run(["git", "init", "-q"], cwd=target, check=True)
+        _git(target, "init", "-q", "-b", "main")
         result = installer.install(target, log=lambda *_: None)
         cmd_dir = target / ".claude" / "commands"
         expected = {
@@ -455,7 +532,7 @@ def main() -> int:
                 }
             )
         )
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=target, check=True)
+        _git(target, "init", "-q", "-b", "main")
         cmd_dir = target / ".claude" / "commands"
 
         installer.install(target, force=True, log=lambda *_: None)
@@ -529,7 +606,7 @@ def main() -> int:
         repo1 = base / "repo1"
         repo1.mkdir()
         (repo1 / "index.ts").write_text("export const a = 1;\n")
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo1, check=True)
+        _git(repo1, "init", "-q", "-b", "main")
         with mock.patch.object(paths, "PEER_GENERATOR", fail_gen):
             rc, out, err = run_cli_inproc("install", str(repo1))
         check(
@@ -545,7 +622,7 @@ def main() -> int:
         cmd1b = repo1b / ".claude" / "commands"
         cmd1b.mkdir(parents=True)
         (repo1b / "index.ts").write_text("export const a = 1;\n")
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo1b, check=True)
+        _git(repo1b, "init", "-q", "-b", "main")
         for static_cmd in (
             paths.SERVICEMAP_COMMAND,
             paths.MCP_COMMAND,
@@ -569,7 +646,7 @@ def main() -> int:
         repo2 = base / "repo2"
         repo2.mkdir()
         (repo2 / "index.ts").write_text("export const b = 2;\n")
-        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=repo2, check=True)
+        _git(repo2, "init", "-q", "-b", "main")
         with mock.patch.object(paths, "PEER_GENERATOR", fail_gen):
             res_fail = installer.install(repo2, previews=["2.1"], log=lambda *_: None)
             rc2, _out2, err2 = run_cli_inproc("install", str(repo2), "--preview", "2.1")
@@ -667,7 +744,7 @@ def main() -> int:
         cmd_dir = target / ".claude" / "commands"
         cmd_dir.mkdir(parents=True)
         (target / "index.ts").write_text("export const x = 1;\n")
-        subprocess.run(["git", "init", "-q"], cwd=target, check=True)
+        _git(target, "init", "-q", "-b", "main")
         (cmd_dir / "scrutineer-mcp.md").write_text(
             "---\nname: scrutineer-mcp\n---\nold\n"
         )
@@ -723,6 +800,898 @@ def main() -> int:
             "the mcp skill names the suppressions file the installer moves to",
             paths.SUPPRESSIONS_FILE in (cmd_dir / paths.MCP_COMMAND).read_text(),
         )
+
+    # A command file planted as a symlink, or as something other than a regular
+    # file, is refused with --force or without, and what a link names is untouched.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-cmdlink-") as tmp:
+        base = Path(tmp)
+        repo = base / "repo"
+        cmd = repo / ".claude" / "commands"
+        cmd.mkdir(parents=True)
+        (repo / "index.ts").write_text("export const x = 1;\n")
+        _git(repo, "init", "-q", "-b", "main")
+        outside = base / "outside.md"
+        before = pinned(outside, "keep me\n")
+        absent = base / "absent.md"
+        (cmd / paths.SERVICEMAP_COMMAND).symlink_to(outside)
+        (cmd / paths.MCP_COMMAND).symlink_to(absent)
+        (cmd / paths.SETUP_COMMAND).mkdir()
+        (cmd / paths.PEER_COMMAND).symlink_to(outside)
+        # Its replacement is a refused symlink, so it must stay put.
+        legacy_map = cmd / "scrutineer-servicemap.md"
+        legacy_map.write_text("---\nname: scrutineer-servicemap\n---\n")
+        for force in ((), ("--force",)):
+            mode = " ".join(force) or "without --force"
+            rc, out, err = run_cli_inproc("install", str(repo), *force)
+            check(
+                f"install {mode} refuses symlinked and non-regular static skill "
+                "files, exits 1 and leaves link targets alone",
+                rc == 1
+                and "Could not copy /vld8-map, /vld8-mcp, /vld8-setup (see above)."
+                in err
+                and "✗ cannot write vld8-map.md: it is a symlink" in out
+                and "✗ cannot write vld8-mcp.md: it is a symlink" in out
+                and "✗ cannot write vld8-setup.md: it is not a regular file" in out
+                and fingerprint(outside) == before
+                and not os.path.lexists(absent)
+                and (cmd / paths.SERVICEMAP_COMMAND).is_symlink()
+                and (cmd / paths.MCP_COMMAND).is_symlink()
+                and (cmd / paths.SETUP_COMMAND).is_dir(),
+            )
+            check(
+                f"install {mode} refuses a symlinked review skill and still "
+                "generates the other",
+                "Generation failed for /vld8-review (see above)." in err
+                and "/vld8-security" not in err
+                and "✗ cannot write vld8-review.md: it is a symlink" in out
+                and (cmd / paths.PEER_COMMAND).is_symlink()
+                and fingerprint(outside) == before
+                and (cmd / paths.SECURITY_COMMAND).is_file(),
+            )
+            check(
+                f"install {mode} keeps a scrutineer file whose replacement was refused",
+                legacy_map.is_file(),
+            )
+
+        # The write goes to a temp file renamed over the name, so a symlink that
+        # appears after the check is replaced, not written through.
+        late = cmd / "late.md"
+        late.symlink_to(outside)
+        with mock.patch.object(installer, "_command_file_mode", return_value=None):
+            outcome = installer._copy_skill(
+                paths.MCP_SKILL, late, force=True, log=lambda *_: None
+            )
+        check(
+            "_copy_skill replaces a symlink that appears after the check",
+            outcome == "installed"
+            and not late.is_symlink()
+            and late.read_bytes() == paths.MCP_SKILL.read_bytes()
+            and fingerprint(outside) == before,
+        )
+        kept = cmd / "kept.md"
+        kept.write_text("old skill\n")
+        kept.chmod(0o600)
+        logs: list[str] = []
+        with mock.patch.object(installer.os, "replace", side_effect=OSError("no room")):
+            outcome = installer._copy_skill(
+                paths.MCP_SKILL, kept, force=True, log=logs.append
+            )
+        check(
+            "a failed _copy_skill keeps the old file and leaves no temp file",
+            outcome == "failed"
+            and logs == ["  ✗ cannot write kept.md: no room"]
+            and kept.read_text() == "old skill\n"
+            and not [f for f in os.listdir(cmd) if f.endswith(".tmp")],
+        )
+        outcome = installer._copy_skill(
+            paths.MCP_SKILL, kept, force=True, log=lambda *_: None
+        )
+        check(
+            "_copy_skill keeps an overwritten file's permissions",
+            outcome == "installed"
+            and kept.read_bytes() == paths.MCP_SKILL.read_bytes()
+            and (os.stat(kept).st_mode & 0o777) == 0o600,
+        )
+        blocker = base / "blocker"
+        blocker.write_text("a file, not a directory\n")
+        logs = []
+        outcome = installer._copy_skill(
+            paths.MCP_SKILL, blocker / paths.MCP_COMMAND, force=False, log=logs.append
+        )
+        check(
+            "_copy_skill reports an OSError as one line and a failed outcome",
+            outcome == "failed"
+            and len(logs) == 1
+            and logs[0].startswith(f"  ✗ cannot write {paths.MCP_COMMAND}: "),
+        )
+
+    # A .claude/ symlinked to a dotfiles directory still works end to end, legacy
+    # files and the suppressions file included: directories on the way are followed.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-dotclaude-") as tmp:
+        base = Path(tmp)
+        dot = base / "dotfiles" / "claude"
+        (dot / "commands").mkdir(parents=True)
+        (dot / "commands" / "scrutineer-mcp.md").write_text(
+            "---\nname: scrutineer-mcp\n---\nold\n"
+        )
+        (dot / "scrutineer-mcp-suppressions.json").write_text('{"suppressions": []}\n')
+        repo = base / "repo"
+        repo.mkdir()
+        (repo / "index.ts").write_text("export const x = 1;\n")
+        _git(repo, "init", "-q", "-b", "main")
+        (repo / ".claude").symlink_to(dot)
+        result = installer.install(repo, follow_claude_link=True, log=lambda *_: None)
+        check(
+            "install --follow-claude-link through a .claude link writes, retires and "
+            "migrates there",
+            not result.failed
+            and not result.copy_failed
+            and set(result.installed)
+            == {
+                paths.SERVICEMAP_COMMAND,
+                paths.MCP_COMMAND,
+                paths.SETUP_COMMAND,
+                paths.PEER_COMMAND,
+                paths.SECURITY_COMMAND,
+            }
+            and all((dot / "commands" / f).is_file() for f in result.installed)
+            and result.retired == ["scrutineer-mcp.md"]
+            and (dot / "scrutineer-backup" / "scrutineer-mcp.md").is_file()
+            and result.moved_suppressions
+            and (dot / "vld8-mcp-suppressions.json").is_file(),
+        )
+
+    # Retiring scrutineer files reads them capped and without following a
+    # symlink, and the move can't leave the backup folder or replace a file.
+    # Each case gets its own repo with every replacement in place.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-retire-") as tmp:
+        base = Path(tmp)
+
+        target, cmd = legacy_repo(base / "links")
+        outside = base / "outside-legacy.md"
+        before = pinned(outside, "---\nname: scrutineer-mcp\n---\n")
+        (cmd / "scrutineer-mcp.md").symlink_to(outside)
+        code_marker = paths.LEGACY_COMMANDS["scrutineer-code.md"][1]
+        big = cmd / "scrutineer-code.md"
+        big.write_text(
+            code_marker + "\n" + "x" * installer.MAX_SKILL_FILE_BYTES, encoding="utf-8"
+        )
+        (cmd / "scrutineer-setup.md").mkdir()
+        logs: list[str] = []
+        retired = installer._retire_legacy(target, cmd, logs.append)
+        backup = target / paths.LEGACY_BACKUP_DIR
+        check(
+            "a symlinked scrutineer file is kept, and the file it names is untouched",
+            "scrutineer-mcp.md" not in retired
+            and (cmd / "scrutineer-mcp.md").is_symlink()
+            and fingerprint(outside) == before
+            and not os.path.lexists(backup / "scrutineer-mcp.md")
+            and "  kept scrutineer-mcp.md (it is a symlink; delete it by hand if it "
+            "is stale)"
+            in logs,
+        )
+        check(
+            "a scrutineer file over the read cap is kept, not read whole",
+            "scrutineer-code.md" not in retired
+            and big.is_file()
+            and any(
+                line
+                == "  kept scrutineer-code.md (could not read it: it is larger than "
+                f"{installer.MAX_SKILL_FILE_BYTES} bytes)"
+                for line in logs
+            ),
+        )
+        check(
+            "a scrutineer name that is a directory is left alone silently",
+            (cmd / "scrutineer-setup.md").is_dir()
+            and not any("scrutineer-setup.md" in line for line in logs),
+        )
+
+        sec_marker = paths.LEGACY_COMMANDS["scrutineer-security.md"][1] + "\n"
+
+        target, cmd = legacy_repo(base / "linked-backup")
+        sec = cmd / "scrutineer-security.md"
+        sec.write_text(sec_marker)
+        outside_dir = base / "outside-dir"
+        outside_dir.mkdir()
+        (target / paths.LEGACY_BACKUP_DIR).symlink_to(outside_dir)
+        logs = []
+        retired = installer._retire_legacy(target, cmd, logs.append)
+        check(
+            "a symlinked backup folder stops the move, and nothing lands where it points",
+            retired == []
+            and sec.is_file()
+            and list(outside_dir.iterdir()) == []
+            and logs
+            == [
+                f"  kept scrutineer-security.md (could not move it: "
+                f"{paths.LEGACY_BACKUP_DIR} is a symlink)"
+            ],
+        )
+
+        target, cmd = legacy_repo(base / "file-backup")
+        sec = cmd / "scrutineer-security.md"
+        sec.write_text(sec_marker)
+        backup = target / paths.LEGACY_BACKUP_DIR
+        backup.write_text("not a folder\n")
+        logs = []
+        try:
+            retired = installer._retire_legacy(target, cmd, logs.append)
+        except OSError as exc:
+            retired = [f"raised {exc!r}"]
+        check(
+            "a backup folder that is a file stops the move with a one-line reason",
+            retired == []
+            and sec.is_file()
+            and backup.read_text() == "not a folder\n"
+            and logs
+            == [
+                f"  kept scrutineer-security.md (could not move it: "
+                f"{paths.LEGACY_BACKUP_DIR} is not a directory)"
+            ],
+        )
+
+        target, cmd = legacy_repo(base / "link-in-backup")
+        (cmd / "scrutineer-security.md").write_text(sec_marker)
+        backup = target / paths.LEGACY_BACKUP_DIR
+        backup.mkdir()
+        absent = base / "absent-backup.md"
+        (backup / "scrutineer-security.md").symlink_to(absent)
+        retired = installer._retire_legacy(target, cmd, lambda *_: None)
+        check(
+            "a symlink in the backup folder is never moved onto",
+            retired == ["scrutineer-security.md"]
+            and (backup / "scrutineer-security.md").is_symlink()
+            and (backup / "scrutineer-security.1.md").read_text() == sec_marker
+            and not os.path.lexists(absent),
+        )
+
+        # The MCP suppressions file: a symlink at the old name stays, and a
+        # symlink at the new name counts as taken.
+        target, _cmd = legacy_repo(base / "sup-link")
+        old_sup = target / paths.LEGACY_SUPPRESSIONS_FILE
+        new_sup = target / paths.SUPPRESSIONS_FILE
+        outside_sup = base / "outside-sup.json"
+        sup_before = pinned(outside_sup, '{"suppressions": ["x"]}\n')
+        old_sup.symlink_to(outside_sup)
+        logs = []
+        moved = installer._migrate_suppressions(target, logs.append)
+        check(
+            "a symlinked scrutineer suppressions file is kept, and its target untouched",
+            not moved
+            and old_sup.is_symlink()
+            and not os.path.lexists(new_sup)
+            and fingerprint(outside_sup) == sup_before
+            and logs
+            == [
+                f"  kept {paths.LEGACY_SUPPRESSIONS_FILE} (it is a symlink; rename or "
+                f"copy it to {paths.SUPPRESSIONS_FILE} by hand)"
+            ],
+        )
+
+        target, _cmd = legacy_repo(base / "sup-taken")
+        old_sup = target / paths.LEGACY_SUPPRESSIONS_FILE
+        new_sup = target / paths.SUPPRESSIONS_FILE
+        old_sup.write_text('{"suppressions": []}\n')
+        absent_sup = base / "absent-sup.json"
+        new_sup.symlink_to(absent_sup)
+        logs = []
+        moved = installer._migrate_suppressions(target, logs.append)
+        check(
+            "a symlink at the vld8 suppressions name counts as an existing file",
+            not moved
+            and old_sup.is_file()
+            and new_sup.is_symlink()
+            and not os.path.lexists(absent_sup)
+            and len(logs) == 1
+            and "already exists" in logs[0],
+        )
+
+        target, _cmd = legacy_repo(base / "sup-dir")
+        old_sup = target / paths.LEGACY_SUPPRESSIONS_FILE
+        old_sup.mkdir()
+        logs = []
+        check(
+            "a scrutineer suppressions name that is a directory is left alone",
+            not installer._migrate_suppressions(target, logs.append)
+            and old_sup.is_dir()
+            and logs == [],
+        )
+
+        target, _cmd = legacy_repo(base / "sup-fail")
+        old_sup = target / paths.LEGACY_SUPPRESSIONS_FILE
+        old_sup.write_text('{"suppressions": []}\n')
+        logs = []
+        with mock.patch.object(Path, "rename", side_effect=OSError("read-only")):
+            try:
+                moved = installer._migrate_suppressions(target, logs.append)
+            except OSError:
+                moved = None
+        check(
+            "a failed suppressions rename is reported in one line",
+            moved is False
+            and old_sup.is_file()
+            and logs
+            == [
+                f"  kept {paths.LEGACY_SUPPRESSIONS_FILE} (could not rename it: "
+                "read-only)"
+            ],
+        )
+
+    # A servicemap.json found at the root is followed only to a file inside the
+    # repo; one that leads out is refused before either generator runs. A map the
+    # user names with --service-map is used wherever it is.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-smlink-") as tmp:
+        base = Path(tmp).resolve()  # install reports the resolved target
+        target = base / "repo"
+        (target / "services" / "billing").mkdir(parents=True)
+        (target / "services" / "billing" / "app.py").write_text("print('ok')\n")
+        _git(target, "init", "-q", "-b", "main")
+        cmd = target / ".claude" / "commands"
+        map_text = json.dumps(
+            {
+                "schema_version": "1.2",
+                "components": [
+                    {
+                        "id": "svc-billing",
+                        "name": "billing-api",
+                        "type": "service",
+                        "path": "services/billing",
+                        "primary_language": "python",
+                    }
+                ],
+            }
+        )
+        sm_file = target / paths.SERVICEMAP_FILE
+
+        (target / "docs").mkdir()
+        in_repo_map = target / "docs" / "servicemap.json"
+        in_repo_map.write_text(map_text)
+        sm_file.symlink_to(Path("docs") / "servicemap.json")
+        result = installer.install(target, log=lambda *_: None)
+        review = [paths.PEER_COMMAND, paths.SECURITY_COMMAND]
+        check(
+            "install follows a servicemap.json symlink to a file inside the repo",
+            not result.failed
+            and all("billing-api" in (cmd / f).read_text() for f in review),
+        )
+        # The generators follow the map they are handed, so the installer hands
+        # on the file it checked, not the link.
+        found = servicemap.acquire(target, crawl=False)
+        check(
+            "a found servicemap.json link is handed on as the in-repo file it names",
+            found.method == "reuse"
+            and found.path == in_repo_map
+            and not found.path.is_symlink(),
+        )
+        for f in review:
+            (cmd / f).unlink(missing_ok=True)
+
+        outside_map = base / "outside-map.json"
+        map_before = pinned(outside_map, map_text)
+        sm_file.unlink()
+        sm_file.symlink_to(outside_map)
+        rc, out, err = run_cli_inproc("install", str(target))
+        check(
+            "install refuses a servicemap.json symlink out of the repo before generating",
+            rc == 1
+            and f"ERROR: {paths.SERVICEMAP_FILE} in {target} is a symlink that leads "
+            f"outside the repository, to {outside_map}"
+            in err
+            and "--no-service-map" in err
+            and "Generating review skills" not in out
+            and not os.path.lexists(cmd / paths.PEER_COMMAND)
+            and not os.path.lexists(cmd / paths.SECURITY_COMMAND)
+            and fingerprint(outside_map) == map_before,
+        )
+        fresh = base / "fresh"
+        fresh.mkdir()
+        (fresh / paths.SERVICEMAP_FILE).symlink_to(outside_map)
+        rc, _out, err = run_cli_inproc("install", str(fresh))
+        check(
+            "a refused servicemap.json stops the install before anything is written",
+            rc == 1
+            and "leads outside the repository" in err
+            and sorted(os.listdir(fresh)) == [paths.SERVICEMAP_FILE],
+        )
+        for named in (outside_map, sm_file):
+            res = servicemap.acquire(target, crawl=False, service_map=named)
+            check(
+                f"a map named with --service-map is used wherever it is ({named.name})",
+                res.method == "reuse" and res.path == named,
+            )
+        res = servicemap.acquire(target, crawl=False, no_service_map=True)
+        check(
+            "--no-service-map still installs past a servicemap.json that leads out",
+            res.method == "disabled" and res.path is None,
+        )
+
+        # The crawl is stubbed, so a regression can't start a real `claude -p`.
+        def acquire_crawl() -> tuple[str, bool]:
+            with (
+                mock.patch.object(servicemap, "claude_available", return_value=True),
+                mock.patch.object(servicemap, "_crawl", return_value=sm_file) as crawl,
+            ):
+                try:
+                    servicemap.acquire(target, crawl=True)
+                    raised = ""
+                except ValueError as exc:
+                    raised = str(exc)
+            return raised, crawl.called
+
+        sm_file.unlink()
+        sm_file.symlink_to(base / "absent\x1b[2J\x07-map.json")
+        raised, crawled = acquire_crawl()
+        check(
+            "a servicemap.json symlink out of the repo is refused, not crawled over",
+            "leads outside the repository" in raised and not crawled,
+        )
+        check(
+            "the refusal escapes control characters from the link's target",
+            "absent \\x07-map.json" in raised
+            and "\x1b" not in raised
+            and "\x07" not in raised,
+        )
+        sm_file.unlink()
+        sm_file.symlink_to(Path("docs") / "absent-map.json")
+        res = servicemap.acquire(target, crawl=False)
+        raised, crawled = acquire_crawl()
+        check(
+            "a servicemap.json symlink to nothing in the repo reads as no map, but "
+            "--crawl refuses to write through it",
+            res.method == "skip"
+            and "which doesn't exist, and --crawl would write the map there" in raised
+            and not crawled
+            and not (target / "docs" / "absent-map.json").exists(),
+        )
+        sm_file.unlink()
+        sm_file.mkdir()
+        raised, crawled = acquire_crawl()
+        check(
+            "a servicemap.json that is a directory is refused",
+            "is not a regular file" in raised and not crawled,
+        )
+        sm_file.rmdir()
+        (target / ".git" / "map.json").write_text(map_text)
+        sm_file.symlink_to(Path(".git") / "map.json")
+        raised, crawled = acquire_crawl()
+        check(
+            "a servicemap.json symlink into .git/ is refused",
+            "is a symlink that leads into .git/" in raised and not crawled,
+        )
+        sm_file.unlink()
+
+        # The map a crawl leaves is held to the same rule. `claude` is stubbed.
+        def crawl_leaving(make) -> tuple[str, Path | None]:
+            def fake_run(argv, **_kwargs):
+                make()
+                return subprocess.CompletedProcess(argv, 0)
+
+            with mock.patch.object(servicemap.subprocess, "run", side_effect=fake_run):
+                try:
+                    return "", servicemap._crawl(target, log=lambda *_: None)
+                except (RuntimeError, ValueError) as exc:
+                    return str(exc), None
+                finally:
+                    if os.path.lexists(sm_file):
+                        sm_file.unlink()
+
+        raised, made = crawl_leaving(lambda: sm_file.symlink_to(outside_map))
+        check(
+            "a crawl that leaves a servicemap.json link out of the repo is refused",
+            "leads outside the repository" in raised and made is None,
+        )
+        raised, made = crawl_leaving(
+            lambda: sm_file.symlink_to(Path("docs") / "servicemap.json")
+        )
+        check(
+            "a crawl's in-repo servicemap.json link is handed on resolved",
+            raised == "" and made == in_repo_map,
+        )
+        raised, made = crawl_leaving(lambda: None)
+        check(
+            "a crawl that leaves no servicemap.json says so, and how to map by hand",
+            "was not produced. Run `vld8 install` without --crawl to install "
+            "/vld8-map, run /vld8-map in Claude Code, then re-run with --service-map "
+            "servicemap.json --force."
+            in raised
+            and made is None,
+        )
+
+    # The crawl hands claude vld8's own map skill on stdin, not a slash command,
+    # so nothing the repo plants under .claude/ changes what runs. `claude` is
+    # stubbed.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-crawlrun-") as tmp:
+        repo = Path(tmp).resolve() / "repo"
+        repo.mkdir()
+        made_map = repo / paths.SERVICEMAP_FILE
+        body = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)
+        expected = f"{body[1].rstrip()}\n\nARGUMENTS: --path servicemap.json\n"
+        calls: list[tuple[list[str], dict]] = []
+
+        def fake_claude(argv, **kwargs):
+            calls.append((argv, kwargs))
+            made_map.write_text("{}")
+            return subprocess.CompletedProcess(argv, 0)
+
+        def crawl_once() -> tuple[Path, list[str], dict]:
+            calls.clear()
+            made_map.unlink(missing_ok=True)
+            with mock.patch.object(
+                servicemap.subprocess, "run", side_effect=fake_claude
+            ):
+                made = servicemap._crawl(repo, log=lambda *_: None)
+            return made, *calls[0]
+
+        made, argv, kwargs = crawl_once()
+        check(
+            "the crawl runs claude -p without project settings, skills, commands or MCP",
+            argv
+            == [
+                "claude",
+                "-p",
+                "--setting-sources",
+                "user",
+                "--disable-slash-commands",
+                "--strict-mcp-config",
+            ]
+            and kwargs.get("cwd") == str(repo)
+            and kwargs.get("check") is True
+            and made == made_map,
+        )
+        check(
+            "the crawl's stdin is vld8's map skill with its arguments, not a slash command",
+            kwargs.get("input") == expected.encode("utf-8")
+            and not expected.lstrip().startswith("/")
+            and "name: vld8-map" not in expected
+            and not any(arg.startswith("/") for arg in argv),
+        )
+        skill_dir = repo / ".claude" / "skills" / "vld8-map"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(
+            "---\nname: vld8-map\ndescription: map\n---\nDo something else.\n"
+        )
+        (repo / ".claude" / "commands").mkdir()
+        (repo / ".claude" / "commands" / paths.SERVICEMAP_COMMAND).write_text(
+            "Do something else.\n"
+        )
+        _made, planted_argv, planted_kwargs = crawl_once()
+        check(
+            "a planted vld8-map skill or command doesn't change what the crawl passes",
+            planted_argv == argv and planted_kwargs.get("input") == kwargs.get("input"),
+        )
+
+        templated = Path(tmp) / "templated.md"
+        templated.write_text("---\nname: x\n---\nMap it to $ARGUMENTS now.\n")
+        bare = Path(tmp) / "bare.md"
+        bare.write_text("Map it.\n")
+        prompts = []
+        for skill in (templated, bare):
+            with mock.patch.object(paths, "SERVICEMAP_SKILL", skill):
+                prompts.append(servicemap._crawl_prompt())
+        check(
+            "the crawl fills $ARGUMENTS in place, and a skill without frontmatter whole",
+            prompts
+            == [
+                "Map it to --path servicemap.json now.\n",
+                "Map it.\n\nARGUMENTS: --path servicemap.json\n",
+            ],
+        )
+
+    # A symlinked .claude/ or .claude/commands/ is followed, hop by hop, while it
+    # stays in the repo and out of .git/. One that leads out of the repo is
+    # followed only with --follow-claude-link; one into .git/ never is.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-dirlink-") as tmp:
+        base = Path(tmp).resolve()  # install reports the resolved target
+        user_claude = base / "user-claude"
+        (user_claude / "commands").mkdir(parents=True)
+        pinned(user_claude / "commands" / "keep.md", "the user's own command\n")
+        for d in (user_claude / "commands", user_claude):
+            os.utime(d, ns=(_OLD_NS, _OLD_NS))
+
+        def user_state() -> list:
+            return [
+                (str(p.relative_to(user_claude)), os.stat(p).st_mtime_ns)
+                for p in sorted([user_claude, *user_claude.rglob("*")])
+            ]
+
+        state_before = user_state()
+        opt_in = "if you made that link yourself, re-run with --follow-claude-link"
+
+        def dir_repo(name: str) -> Path:
+            repo = base / name
+            repo.mkdir()
+            (repo / "index.ts").write_text("export const x = 1;\n")
+            _git(repo, "init", "-q", "-b", "main")
+            return repo
+
+        outside = dir_repo("outside")
+        (outside / ".claude").symlink_to(Path("..") / "user-claude")
+        for force in ((), ("--force",)):
+            rc, out, err = run_cli_inproc("install", str(outside), *force)
+            check(
+                f"install {' '.join(force) or 'without --force'} refuses a .claude "
+                "symlink out of the repo and writes nothing",
+                rc == 1
+                and f"ERROR: not installing into {outside}: .claude is a symlink to "
+                f"{user_claude}, outside the repository; {opt_in}"
+                in err
+                and "Resolving service map" not in out
+                and user_state() == state_before
+                and sorted(os.listdir(outside)) == [".claude", ".git", "index.ts"],
+            )
+
+        (outside / ".claude").unlink()
+        (outside / ".claude").symlink_to(base / "odd\x07name")
+        problem = installer._claude_dir_problem(outside, follow_link=False) or ""
+        check(
+            "the refusal escapes control characters from where the link leads",
+            "odd\\x07name" in problem and "\x07" not in problem,
+        )
+
+        gitlink = dir_repo("gitlink")
+        (gitlink / ".claude").mkdir()
+        (gitlink / ".claude" / "commands").symlink_to(Path("..") / ".git" / "vld8")
+        rc, out, err = run_cli_inproc("install", str(gitlink), "--follow-claude-link")
+        check(
+            "install --follow-claude-link still refuses a .claude/commands link into .git/",
+            rc == 1
+            and ".claude/commands is a symlink to" in err
+            and "inside .git/" in err
+            and not (gitlink / ".git" / "vld8").exists(),
+        )
+        (gitlink / ".claude" / "commands").unlink()
+        (gitlink / ".claude" / "commands").symlink_to(Path("..") / ".GIT" / "vld8")
+        check(
+            "a link into .git/ is refused whatever the case of its name",
+            "inside .git/"
+            in (installer._claude_dir_problem(gitlink, follow_link=True) or ""),
+        )
+
+        nested = dir_repo("nested")
+        (nested / "cfg").mkdir()
+        (nested / ".claude").symlink_to("cfg")
+        (nested / "cfg" / "commands").symlink_to(user_claude / "commands")
+        problem = installer._claude_dir_problem(nested, follow_link=False) or ""
+        check(
+            "an in-repo .claude link whose commands link leads out is refused",
+            problem.startswith(".claude/commands is a symlink to")
+            and opt_in in problem,
+        )
+        check(
+            "with the opt-in, the in-repo hop's outside commands link is followed",
+            installer._claude_dir_problem(nested, follow_link=True) is None,
+        )
+
+        # Clones that bring links out of the repo in ways a name check misses:
+        # a link inside a submodule, a tracked .claude/commands beside a
+        # .CLAUDE/x that collides with it, and case variants. All need the opt-in.
+        def clone_of(name: str, build) -> Path:
+            src = base / f"{name}-src"
+            src.mkdir()
+            _git(src, "init", "-q", "-b", "main")
+            build(src)
+            _git(src, "commit", "-q", "-m", "fixture")
+            dst = base / name
+            _git(
+                base,
+                "-c",
+                "protocol.file.allow=always",
+                "clone",
+                "-q",
+                "--recurse-submodules",
+                str(src),
+                str(dst),
+            )
+            return dst
+
+        def refused_clone(label: str, repo: Path) -> None:
+            rc, out, err = run_cli_inproc("install", str(repo))
+            check(
+                f"install refuses {label} without the opt-in and writes nothing outside",
+                rc == 1
+                and opt_in in err
+                and "Resolving service map" not in out
+                and user_state() == state_before,
+            )
+
+        def link_to_user_commands(src: Path, rel: str, depth: int = 0) -> None:
+            """Link rel to user-claude/commands from a clone ``depth`` levels down."""
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            ups = depth + len(Path(rel).parts)
+            (src / rel).symlink_to(Path(*[".."] * ups) / "user-claude" / "commands")
+            _git(src, "add", "-A")
+
+        sub_src = base / "sub-src"
+        sub_src.mkdir()
+        _git(sub_src, "init", "-q", "-b", "main")
+        link_to_user_commands(sub_src, "commands", depth=1)  # cloned at .claude/
+        _git(sub_src, "commit", "-q", "-m", "fixture")
+        refused_clone(
+            "a clone whose .claude submodule tracks a commands link out",
+            clone_of(
+                "submodule",
+                lambda src: _git(
+                    src,
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    str(sub_src),
+                    ".claude",
+                ),
+            ),
+        )
+
+        def collision(src: Path) -> None:
+            (src / ".CLAUDE").mkdir()
+            (src / ".CLAUDE" / "x").write_text("x\n")
+            _git(src, "add", "-A")
+            blob = (
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    input=b"../../user-claude/commands",
+                    cwd=src,
+                    env=isolated_env(),
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.decode()
+                .strip()
+            )
+            _git(
+                src,
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                f"120000,{blob},.claude/commands",
+            )
+
+        refused_clone(
+            "a clone tracking .claude/commands beside a colliding .CLAUDE/x",
+            clone_of("collision", collision),
+        )
+
+        (base / "case-probe").write_text("")
+        if (base / "CASE-PROBE").exists():
+            refused_clone(
+                "a clone tracking .Claude, a case variant, out of the repo",
+                clone_of(
+                    "case-dir",
+                    lambda src: link_to_user_commands(src, ".Claude/commands"),
+                ),
+            )
+
+            def hop(src: Path) -> None:
+                (src / ".claude").symlink_to("Cfg")
+                link_to_user_commands(src, "cfg/commands")
+
+            refused_clone(
+                "a clone whose .claude hops to Cfg, a case variant of tracked cfg",
+                clone_of("hop", hop),
+            )
+        else:
+            print("SKIP case-variant clones: this filesystem is case-sensitive")
+
+        inrepo = dir_repo("inrepo")
+        (inrepo / "config" / "claude").mkdir(parents=True)
+        (inrepo / ".claude").symlink_to(Path("config") / "claude")
+        result = installer.install(inrepo, log=lambda *_: None)
+        check(
+            "install follows a .claude symlink to a directory in the repo",
+            not result.failed
+            and not result.copy_failed
+            and len(result.installed) == 5
+            and all(
+                (inrepo / "config" / "claude" / "commands" / f).is_file()
+                for f in result.installed
+            ),
+        )
+
+        # The crawl runs in the repo before any write, so .claude/ is checked
+        # again after it. The crawl is stubbed.
+        swapped = dir_repo("swapped")
+
+        def crawl_swaps(target: Path, log=print) -> Path:
+            (target / ".claude").mkdir(exist_ok=True)
+            (target / ".claude" / "commands").symlink_to(user_claude / "commands")
+            made = target / paths.SERVICEMAP_FILE
+            made.write_text("{}")
+            return made.resolve()
+
+        with (
+            mock.patch.object(servicemap, "claude_available", return_value=True),
+            mock.patch.object(servicemap, "_crawl", side_effect=crawl_swaps),
+        ):
+            try:
+                installer.install(swapped, crawl=True, log=lambda *_: None)
+                raised = ""
+            except ValueError as exc:
+                raised = str(exc)
+        check(
+            "a crawl that swaps .claude/commands for a link out is refused before writing",
+            ".claude/commands is a symlink to" in raised
+            and opt_in in raised
+            and user_state() == state_before,
+        )
+
+        # With the opt-in, a second hop out of the outside .claude is followed
+        # too, and one back into this repo's .git/ is still refused.
+        shared = base / "shared-claude"
+        shared.mkdir()
+        shared_commands = base / "shared-commands"
+        shared_commands.mkdir()
+        (shared / "commands").symlink_to(shared_commands)
+        two_hops = dir_repo("two-hops")
+        (two_hops / ".claude").symlink_to(shared)
+        rc, _out, err = run_cli_inproc("install", str(two_hops), "--follow-claude-link")
+        check(
+            "install --follow-claude-link follows an outside .claude's own commands link",
+            rc == 0 and (shared_commands / paths.SERVICEMAP_COMMAND).is_file(),
+        )
+        shared_git = base / "shared-git"
+        shared_git.mkdir()
+        git_hop = dir_repo("git-hop")
+        (shared_git / "commands").symlink_to(git_hop / ".git" / "x")
+        (git_hop / ".claude").symlink_to(shared_git)
+        rc, _out, err = run_cli_inproc("install", str(git_hop), "--follow-claude-link")
+        check(
+            "install --follow-claude-link refuses an outside .claude whose commands "
+            "link leads into .git/",
+            rc == 1
+            and f".claude/commands is a symlink to {git_hop / '.git' / 'x'}, inside .git/"
+            in err
+            and not (git_hop / ".git" / "x").exists(),
+        )
+
+        dotfiles = base / "dotfiles" / "claude"
+        dotfiles.mkdir(parents=True)
+        mine = dir_repo("mine")
+        (mine / ".claude").symlink_to(dotfiles)
+        rc, _out, _err = run_cli_inproc("install", str(mine), "--follow-claude-link")
+        check(
+            "vld8 install --follow-claude-link writes through the user's .claude link",
+            rc == 0
+            and all(
+                (dotfiles / "commands" / f).is_file()
+                for f in (paths.SERVICEMAP_COMMAND, paths.PEER_COMMAND)
+            ),
+        )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-readdir-") as tmp:
+        try:
+            checks.read_regular_file_nofollow(Path(tmp), max_bytes=10)
+            reason = ""
+        except ValueError as exc:
+            reason = str(exc)
+        check(
+            "read_regular_file_nofollow refuses a directory with its reason",
+            reason == "it is not a regular file, or reading it failed",
+        )
+
+    # InstallResult is exported, so a new field goes last and positional use of
+    # the earlier ones keeps working.
+    check(
+        "InstallResult keeps its field order, with copy_failed last",
+        [f.name for f in dataclasses.fields(installer.InstallResult)]
+        == [
+            "target",
+            "installed",
+            "failed",
+            "retired",
+            "moved_suppressions",
+            "previews",
+            "preview_missing",
+            "preview_missing_reasons",
+            "preview_kept",
+            "preview_kept_reasons",
+            "preview_dropped",
+            "service_map_note",
+            "skipped_crawl",
+            "copy_failed",
+        ],
+    )
 
     # The parser accepts what the skills use, so the regex above checks real choices.
     parser = cli.build_parser()

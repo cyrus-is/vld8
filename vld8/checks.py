@@ -288,6 +288,37 @@ def _read_fd_bounded(
     return raw
 
 
+def read_regular_file_nofollow(path: Path, *, max_bytes: int) -> bytes:
+    """The bytes of ``path``, a regular file that is not a symlink.
+
+    Raises OSError when it can't be opened, a symlink included, and ValueError
+    with a one-line reason when it isn't a regular file or is over
+    ``max_bytes``. O_NONBLOCK keeps a FIFO from hanging the open.
+    """
+    fd = os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+    )
+    try:
+        raw = _read_fd_bounded(fd, max_bytes=max_bytes, raise_on_oversized=True)
+    except OversizedFileError:
+        raise ValueError(f"it is larger than {max_bytes} bytes") from None
+    if raw is None:
+        raise ValueError("it is not a regular file, or reading it failed")
+    return raw
+
+
+def in_repo_tree(path: Path, root: Path) -> bool:
+    """True if the resolved ``path`` lies inside ``root`` but not in its .git/.
+
+    The .git/ test ignores case, as a case-insensitive filesystem does.
+    """
+    if not path.is_relative_to(root):
+        return False
+    parts = path.relative_to(root).parts
+    return not (parts and parts[0].casefold() == ".git")
+
+
 def _read_repo_regular_file(
     repo_root: Path,
     rel_path: str,
