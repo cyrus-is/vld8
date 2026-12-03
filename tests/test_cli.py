@@ -200,8 +200,6 @@ def main() -> int:
         linked = Path(tmp) / "repo"
         (linked / ".claude").mkdir(parents=True)
         (linked / "index.ts").write_text("export const x = 1;\n")
-        # The user made this link, so git doesn't track it.
-        _git(linked, "init", "-q", "-b", "main")
         (linked / ".claude" / "commands").symlink_to(dotfiles)
         commands = {
             paths.SERVICEMAP_COMMAND,
@@ -210,9 +208,12 @@ def main() -> int:
             paths.PEER_COMMAND,
             paths.SECURITY_COMMAND,
         }
-        result = installer.install(linked, previews=["2.1"], log=lambda *_: None)
+        result = installer.install(
+            linked, previews=["2.1"], follow_claude_link=True, log=lambda *_: None
+        )
         check(
-            "install writes every skill, with its preview, through a symlinked .claude/commands",
+            "install --follow-claude-link writes every skill, with its preview, through "
+            "a symlinked .claude/commands",
             not result.failed
             and not result.preview_missing
             and set(result.installed) == commands
@@ -919,9 +920,10 @@ def main() -> int:
         (repo / "index.ts").write_text("export const x = 1;\n")
         _git(repo, "init", "-q", "-b", "main")
         (repo / ".claude").symlink_to(dot)
-        result = installer.install(repo, log=lambda *_: None)
+        result = installer.install(repo, follow_claude_link=True, log=lambda *_: None)
         check(
-            "install through a symlinked .claude writes, retires and migrates there",
+            "install --follow-claude-link through a .claude link writes, retires and "
+            "migrates there",
             not result.failed
             and not result.copy_failed
             and set(result.installed)
@@ -1357,8 +1359,9 @@ def main() -> int:
             ],
         )
 
-    # A symlinked .claude/ or .claude/commands/ is followed inside the repo, not
-    # into .git/, and out of it only when git lists it as an untracked file.
+    # A symlinked .claude/ or .claude/commands/ is followed, hop by hop, while it
+    # stays in the repo and out of .git/. One that leads out of the repo is
+    # followed only with --follow-claude-link; one into .git/ never is.
     with tempfile.TemporaryDirectory(prefix="vld8-cli-dirlink-") as tmp:
         base = Path(tmp).resolve()  # install reports the resolved target
         user_claude = base / "user-claude"
@@ -1374,45 +1377,34 @@ def main() -> int:
             ]
 
         state_before = user_state()
+        opt_in = "if you made that link yourself, re-run with --follow-claude-link"
 
-        def dir_repo(name: str, git: bool = True) -> Path:
+        def dir_repo(name: str) -> Path:
             repo = base / name
             repo.mkdir()
             (repo / "index.ts").write_text("export const x = 1;\n")
-            if git:
-                _git(repo, "init", "-q", "-b", "main")
+            _git(repo, "init", "-q", "-b", "main")
             return repo
 
-        tracked = dir_repo("tracked")
-        (tracked / ".claude").symlink_to(Path("..") / "user-claude")
-        _git(tracked, "add", ".claude")
+        outside = dir_repo("outside")
+        (outside / ".claude").symlink_to(Path("..") / "user-claude")
         for force in ((), ("--force",)):
-            rc, out, err = run_cli_inproc("install", str(tracked), *force)
+            rc, out, err = run_cli_inproc("install", str(outside), *force)
             check(
-                f"install {' '.join(force) or 'without --force'} refuses a tracked "
-                ".claude symlink out of the repo and writes nothing",
+                f"install {' '.join(force) or 'without --force'} refuses a .claude "
+                "symlink out of the repo and writes nothing",
                 rc == 1
-                and f"ERROR: not installing into {tracked}: .claude is a symlink to "
-                f"{user_claude}, outside the repository, and git doesn't show it as an "
-                "untracked file of this repository"
+                and f"ERROR: not installing into {outside}: .claude is a symlink to "
+                f"{user_claude}, outside the repository; {opt_in}"
                 in err
-                and "Copying static skills" not in out
-                and user_state() == state_before,
+                and "Resolving service map" not in out
+                and user_state() == state_before
+                and sorted(os.listdir(outside)) == [".claude", ".git", "index.ts"],
             )
 
-        plain = dir_repo("plain", git=False)
-        (plain / ".claude").symlink_to(user_claude)
-        rc, out, err = run_cli_inproc("install", str(plain))
-        check(
-            "install refuses a .claude symlink out of a target that isn't a git repo",
-            rc == 1
-            and "outside the repository, and git can't say who made it" in err
-            and "Copying static skills" not in out
-            and user_state() == state_before,
-        )
-        (plain / ".claude").unlink()
-        (plain / ".claude").symlink_to(base / "odd\x07name")
-        problem = installer._claude_dir_problem(plain) or ""
+        (outside / ".claude").unlink()
+        (outside / ".claude").symlink_to(base / "odd\x07name")
+        problem = installer._claude_dir_problem(outside, follow_link=False) or ""
         check(
             "the refusal escapes control characters from where the link leads",
             "odd\\x07name" in problem and "\x07" not in problem,
@@ -1421,9 +1413,9 @@ def main() -> int:
         gitlink = dir_repo("gitlink")
         (gitlink / ".claude").mkdir()
         (gitlink / ".claude" / "commands").symlink_to(Path("..") / ".git" / "vld8")
-        rc, out, err = run_cli_inproc("install", str(gitlink))
+        rc, out, err = run_cli_inproc("install", str(gitlink), "--follow-claude-link")
         check(
-            "install refuses a .claude/commands symlink into .git/",
+            "install --follow-claude-link still refuses a .claude/commands link into .git/",
             rc == 1
             and ".claude/commands is a symlink to" in err
             and "inside .git/" in err
@@ -1433,50 +1425,32 @@ def main() -> int:
         (gitlink / ".claude" / "commands").symlink_to(Path("..") / ".GIT" / "vld8")
         check(
             "a link into .git/ is refused whatever the case of its name",
-            "inside .git/" in (installer._claude_dir_problem(gitlink) or ""),
+            "inside .git/"
+            in (installer._claude_dir_problem(gitlink, follow_link=True) or ""),
         )
 
         nested = dir_repo("nested")
         (nested / "cfg").mkdir()
         (nested / ".claude").symlink_to("cfg")
         (nested / "cfg" / "commands").symlink_to(user_claude / "commands")
-        _git(nested, "add", ".claude", "cfg/commands")
-        problem = installer._claude_dir_problem(nested) or ""
+        problem = installer._claude_dir_problem(nested, follow_link=False) or ""
         check(
-            "behind an in-repo .claude link, a tracked commands link out is refused",
-            problem.startswith("cfg/commands is a symlink to")
-            and "doesn't show it as an untracked file" in problem,
+            "an in-repo .claude link whose commands link leads out is refused",
+            problem.startswith("cfg/commands is a symlink to") and opt_in in problem,
         )
-        _git(nested, "rm", "-q", "--cached", "cfg/commands")
         check(
-            "behind an in-repo .claude link, an untracked commands link out is followed",
-            installer._claude_dir_problem(nested) is None,
+            "with the opt-in, the in-repo hop's outside commands link is followed",
+            installer._claude_dir_problem(nested, follow_link=True) is None,
         )
 
-        with mock.patch.object(installer.os, "listdir", return_value=[]):
-            unmatched = installer._stored_rel(base, user_claude)
-        check(
-            "_stored_rel gives up on an entry it can't match or reach",
-            unmatched is None and installer._stored_rel(base, base / "absent") is None,
-        )
-
-        ignored = dir_repo("ignored")
-        (ignored / ".gitignore").write_text(".claude\n")
-        (ignored / ".claude").symlink_to(user_claude)
-        check(
-            "a gitignored .claude link out of the repo, made by the user, is followed",
-            installer._claude_dir_problem(ignored) is None,
-        )
-
-        # Clones whose tracked links git doesn't list under the name looked up:
-        # a case variant, a link inside a submodule, and an in-repo hop to a
-        # case variant of a tracked directory.
+        # Clones that bring links out of the repo in ways a name check misses:
+        # a link inside a submodule, a tracked .claude/commands beside a
+        # .CLAUDE/x that collides with it, and case variants. All need the opt-in.
         def clone_of(name: str, build) -> Path:
             src = base / f"{name}-src"
             src.mkdir()
             _git(src, "init", "-q", "-b", "main")
             build(src)
-            _git(src, "add", "-A")
             _git(src, "commit", "-q", "-m", "fixture")
             dst = base / name
             _git(
@@ -1494,20 +1468,24 @@ def main() -> int:
         def refused_clone(label: str, repo: Path) -> None:
             rc, out, err = run_cli_inproc("install", str(repo))
             check(
-                f"install refuses {label} and writes nothing outside",
+                f"install refuses {label} without the opt-in and writes nothing outside",
                 rc == 1
-                and "doesn't show it as an untracked file of this repository" in err
-                and "Copying static skills" not in out
+                and opt_in in err
+                and "Resolving service map" not in out
                 and user_state() == state_before,
             )
+
+        def link_to_user_commands(src: Path, rel: str, depth: int = 0) -> None:
+            """Link rel to user-claude/commands from a clone ``depth`` levels down."""
+            (src / rel).parent.mkdir(parents=True, exist_ok=True)
+            ups = depth + len(Path(rel).parts)
+            (src / rel).symlink_to(Path(*[".."] * ups) / "user-claude" / "commands")
+            _git(src, "add", "-A")
 
         sub_src = base / "sub-src"
         sub_src.mkdir()
         _git(sub_src, "init", "-q", "-b", "main")
-        (sub_src / "commands").symlink_to(
-            Path("..") / ".." / "user-claude" / "commands"
-        )
-        _git(sub_src, "add", "-A")
+        link_to_user_commands(sub_src, "commands", depth=1)  # cloned at .claude/
         _git(sub_src, "commit", "-q", "-m", "fixture")
         refused_clone(
             "a clone whose .claude submodule tracks a commands link out",
@@ -1526,35 +1504,48 @@ def main() -> int:
             ),
         )
 
+        def collision(src: Path) -> None:
+            (src / ".CLAUDE").mkdir()
+            (src / ".CLAUDE" / "x").write_text("x\n")
+            _git(src, "add", "-A")
+            blob = (
+                subprocess.run(
+                    ["git", "hash-object", "-w", "--stdin"],
+                    input=b"../../user-claude/commands",
+                    cwd=src,
+                    env=isolated_env(),
+                    capture_output=True,
+                    check=True,
+                )
+                .stdout.decode()
+                .strip()
+            )
+            _git(
+                src,
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                f"120000,{blob},.claude/commands",
+            )
+
+        refused_clone(
+            "a clone tracking .claude/commands beside a colliding .CLAUDE/x",
+            clone_of("collision", collision),
+        )
+
         (base / "case-probe").write_text("")
         if (base / "CASE-PROBE").exists():
             refused_clone(
                 "a clone tracking .Claude, a case variant, out of the repo",
                 clone_of(
                     "case-dir",
-                    lambda src: (src / ".Claude").symlink_to(
-                        Path("..") / "user-claude"
-                    ),
+                    lambda src: link_to_user_commands(src, ".Claude/commands"),
                 ),
             )
 
-            def commands_variant(src: Path) -> None:
-                (src / ".claude").mkdir()
-                (src / ".claude" / "Commands").symlink_to(
-                    Path("..") / ".." / "user-claude" / "commands"
-                )
-
-            refused_clone(
-                "a clone tracking .claude/Commands, a case variant, out of the repo",
-                clone_of("case-commands", commands_variant),
-            )
-
             def hop(src: Path) -> None:
-                (src / "cfg").mkdir()
-                (src / "cfg" / "commands").symlink_to(
-                    Path("..") / ".." / "user-claude" / "commands"
-                )
                 (src / ".claude").symlink_to("Cfg")
+                link_to_user_commands(src, "cfg/commands")
 
             refused_clone(
                 "a clone whose .claude hops to Cfg, a case variant of tracked cfg",
@@ -1566,16 +1557,29 @@ def main() -> int:
         inrepo = dir_repo("inrepo")
         (inrepo / "config" / "claude").mkdir(parents=True)
         (inrepo / ".claude").symlink_to(Path("config") / "claude")
-        _git(inrepo, "add", ".claude")
         result = installer.install(inrepo, log=lambda *_: None)
         check(
-            "install follows a tracked .claude symlink to a directory in the repo",
+            "install follows a .claude symlink to a directory in the repo",
             not result.failed
             and not result.copy_failed
             and len(result.installed) == 5
             and all(
                 (inrepo / "config" / "claude" / "commands" / f).is_file()
                 for f in result.installed
+            ),
+        )
+
+        dotfiles = base / "dotfiles" / "claude"
+        dotfiles.mkdir(parents=True)
+        mine = dir_repo("mine")
+        (mine / ".claude").symlink_to(dotfiles)
+        rc, _out, _err = run_cli_inproc("install", str(mine), "--follow-claude-link")
+        check(
+            "vld8 install --follow-claude-link writes through the user's .claude link",
+            rc == 0
+            and all(
+                (dotfiles / "commands" / f).is_file()
+                for f in (paths.SERVICEMAP_COMMAND, paths.PEER_COMMAND)
             ),
         )
 

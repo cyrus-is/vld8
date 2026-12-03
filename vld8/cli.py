@@ -126,6 +126,16 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         help="Overwrite existing command files.",
     )
     p.add_argument(
+        "--follow-claude-link",
+        action="store_true",
+        help=(
+            "Follow a .claude or .claude/commands symlink that leads outside the "
+            "repo, such as into your dotfiles. Pass it only for a link you made "
+            "yourself: a cloned repo can bring one that sends the skills "
+            "anywhere. A link into .git/ is refused either way."
+        ),
+    )
+    p.add_argument(
         "--preview",
         action="append",
         default=[],
@@ -154,6 +164,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
             no_service_map=args.no_service_map,
             force=args.force,
             previews=args.preview,
+            follow_claude_link=args.follow_claude_link,
         )
     except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError) as exc:
         print(f"\nERROR: {exc}", file=sys.stderr)

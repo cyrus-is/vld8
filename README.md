@@ -159,13 +159,14 @@ vld8 install /path/to/your-repo --no-service-map      # ignore any existing serv
 vld8 install /path/to/your-repo --crawl               # also crawl a service map with a headless `claude -p`
 vld8 install /path/to/your-repo --service-map m.json  # use an existing map
 vld8 install /path/to/your-repo --force               # overwrite existing commands (e.g. to regenerate)
+vld8 install /path/to/your-repo --follow-claude-link  # write through your own .claude link out of the repo
 ```
 
 `vld8 install` uses `servicemap.json` at the repo root if there is one; pass `--no-service-map` to generate map-less skills anyway.
 
 A repo you install into may come from someone else, and `git clone` recreates the symlinks it tracks, so `vld8 install` won't write through one the repo could have brought:
 
-- A `.claude/` or `.claude/commands/` that is a symlinked directory is followed when it leads somewhere inside the repo other than `.git/`. One that leads out of the repo, say into your dotfiles, is followed only when git lists it as an untracked file of this repository (an ignored one counts), which is true of a link you made yourself and never of one the repo or a submodule tracks. Otherwise, and always outside a git repo, the install stops before it writes anything.
+- A `.claude/` or `.claude/commands/` that is a symlinked directory is followed when it leads somewhere inside the repo other than `.git/`, at each step of the way. One that leads out of the repo, say into your dotfiles, stops the install before it writes anything, and the error says where the link leads. If you made that link yourself, re-run with `--follow-claude-link` to write through it. A link into `.git/` is refused even then.
 - A command file that is a symlink is reported and left alone, and the install exits non-zero.
 - A `servicemap.json` at the root may be a symlink to a file elsewhere in the repo, but one that leads out of the repo or into `.git/` stops the install before the review skills are generated. A map you name with `--service-map` is used wherever it is.
 - `--crawl` hands `claude -p` the text of vld8's own map skill, not a `/vld8-map` command the repo could supply as a command or project skill, and runs it with the repo's project settings (hooks, permissions), skills, commands and MCP servers turned off. Tool permissions come from your user settings.

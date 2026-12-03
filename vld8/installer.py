@@ -21,7 +21,6 @@ import re
 import stat
 import subprocess
 import sys
-import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -88,101 +87,15 @@ def _lstat_mode(path: Path) -> int | None:
         return None
 
 
-# Every git call on the target starts so, as the generators' do: a repo's own
-# .git/config can name a core.fsmonitor command that ls-files would run.
-# --literal-pathspecs keeps a path from the repo from being read as pathspec magic.
-_GIT_ARGV = ("git", "--literal-pathspecs", "-c", "core.fsmonitor=false")
-
-# The variables the generators drop: what `git rev-parse --local-env-vars`
-# lists, which would aim git at another repository, and the pathspec switches.
-_GIT_DROPPED_ENV = frozenset(
-    {
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_CONFIG",
-        "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_DIR",
-        "GIT_GRAFT_FILE",
-        "GIT_IMPLICIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_NO_REPLACE_OBJECTS",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_PREFIX",
-        "GIT_REPLACE_REF_BASE",
-        "GIT_SHALLOW_FILE",
-        "GIT_WORK_TREE",
-        "GIT_GLOB_PATHSPECS",
-        "GIT_ICASE_PATHSPECS",
-        "GIT_LITERAL_PATHSPECS",
-        "GIT_NOGLOB_PATHSPECS",
-    }
-)
-
-
-def _name_key(name: str) -> str:
-    return unicodedata.normalize("NFC", name).casefold()
-
-
-def _stored_rel(root: Path, path: Path) -> str | None:
-    """``path`` relative to ``root``, each name spelled as its directory stores it.
-
-    A case-insensitive filesystem finds an entry stored as ``.Claude`` under the
-    name ``.claude``, but git compares names exactly, so it has to be asked
-    about the stored spelling. None when an entry can't be matched.
-    """
-    cur = root
-    names = []
-    try:
-        for part in path.relative_to(root).parts:
-            want = os.lstat(cur / part)
-            key = _name_key(part)
-            stored = next(
-                (
-                    entry
-                    for entry in os.listdir(cur)
-                    if _name_key(entry) == key
-                    and os.path.samestat(os.lstat(cur / entry), want)
-                ),
-                None,
-            )
-            if stored is None:
-                return None
-            names.append(stored)
-            cur = cur / stored
-    except OSError:
-        return None
-    return "/".join(names)
-
-
-def _git_lists_untracked(root: Path, rel: str) -> bool | None:
-    """Whether git lists ``rel`` under ``root`` as an untracked file of this repo.
-
-    This is positive evidence that the repository didn't bring the entry: a
-    tracked one, a case variant of one, or one inside a submodule is never
-    listed. Ignored entries count as untracked, because a dotfiles link the
-    user made is often gitignored. None when git can't answer: the directory
-    isn't a git work tree, or git isn't installed.
-    """
-    env = {k: v for k, v in os.environ.items() if k not in _GIT_DROPPED_ENV}
-    argv = [*_GIT_ARGV, "-C", str(root), "ls-files", "-o", "-z", "--", rel]
-    try:
-        out = checks._run_command(argv, cwd=root, env=env)
-    except checks.ChecksError:
-        return None
-    return out == os.fsencode(rel) + b"\0"
-
-
-def _claude_dir_problem(root: Path) -> str | None:
+def _claude_dir_problem(root: Path, *, follow_link: bool) -> str | None:
     """Why install must not write under ``root/.claude/commands``, or None.
 
-    ``git clone`` recreates a tracked symlink, so a symlinked ``.claude/`` or
-    ``.claude/commands/`` may come with the repo. Each hop is checked. One that
-    resolves inside the repo, outside ``.git/``, is followed. One that leads
-    out of the repo is followed only when git lists it, under the name its
-    directory stores, as an untracked file of this repository: a link the user
-    made, such as into a dotfiles repo, below which everything is the user's
-    own.
+    ``git clone`` recreates a tracked symlink, and an archive carries any it
+    likes, so a symlinked ``.claude/`` or ``.claude/commands/`` may come with
+    the repo, and nothing in the repo can show who made it. Each hop is
+    checked. One that stays inside the repo, outside ``.git/``, is followed.
+    One that leads out of the repo is followed only when the user passes
+    ``--follow-claude-link`` (``follow_link``). One into ``.git/`` never is.
     """
     parent = root
     for name in (".claude", "commands"):
@@ -192,29 +105,19 @@ def _claude_dir_problem(root: Path) -> str | None:
             parent = path
             continue
         dest = path.resolve()
-        if checks.in_repo_tree(dest, root):
-            parent = dest
-            continue
-        rel = path.relative_to(root)
-        link = (
-            f"{checks.safe_error_text(rel.as_posix())} is a symlink to "
-            f"{checks.safe_error_text(str(dest))}"
-        )
-        if dest.is_relative_to(root):
-            return f"{link}, inside .git/"
-        stored = _stored_rel(root, path)
-        untracked = False if stored is None else _git_lists_untracked(root, stored)
-        if untracked is None:
-            return (
-                f"{link}, outside the repository, and git can't say who made it "
-                "(not a git work tree, or no git)"
+        if not checks.in_repo_tree(dest, root):
+            link = (
+                f"{checks.safe_error_text(path.relative_to(root).as_posix())} is a "
+                f"symlink to {checks.safe_error_text(str(dest))}"
             )
-        if not untracked:
-            return (
-                f"{link}, outside the repository, and git doesn't show it as an "
-                "untracked file of this repository, so it may have come with it"
-            )
-        return None
+            if dest.is_relative_to(root):
+                return f"{link}, inside .git/"
+            if not follow_link:
+                return (
+                    f"{link}, outside the repository; if you made that link "
+                    "yourself, re-run with --follow-claude-link"
+                )
+        parent = dest
     return None
 
 
@@ -492,6 +395,7 @@ def install(
     no_service_map: bool = False,
     force: bool = False,
     previews: list[str] | tuple[str, ...] = (),
+    follow_claude_link: bool = False,
     log=_default_log,
 ) -> InstallResult:
     """Install the full vld8 skill set into ``target``.
@@ -512,6 +416,11 @@ def install(
     previews
         Preview milestones (keys of ``paths.PREVIEW_MILESTONES``) whose output the
         generated review skills include. Empty means the default output only.
+    follow_claude_link
+        Follow a ``.claude`` or ``.claude/commands`` symlink that leads outside
+        the repo, such as into the user's dotfiles. Without it such a link is
+        refused, since a cloned repo can bring one. A link into ``.git/`` is
+        refused either way.
     """
     target = Path(target).resolve()
     if not target.is_dir():
@@ -533,7 +442,7 @@ def install(
 
     # Every write below goes under .claude/, so its directories are checked
     # before anything is written.
-    problem = _claude_dir_problem(target)
+    problem = _claude_dir_problem(target, follow_link=follow_claude_link)
     if problem is not None:
         raise ValueError(f"not installing into {target}: {problem}")
 

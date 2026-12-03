@@ -87,6 +87,11 @@ keeps every command file that already exists, so the review skills would never p
 the installer still refuses one that is a symlink. Leave `--force` out only when you reused an existing
 map and the user didn't pass it.
 
+If the installer refuses because `.claude` or `.claude/commands` is a symlink that leads outside the
+repo, tell the user where it points, word for word from the error. Ask whether they made that link
+themselves, for example into their dotfiles. Re-run with `--follow-claude-link` only if they confirm
+it; never pass that flag on your own initiative.
+
 If you reused an existing map in step 2 rather than crawling, leave out `--service-map servicemap.json`: the
 installer then finds the map at the root itself and checks where it leads.
 
