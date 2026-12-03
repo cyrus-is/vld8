@@ -1651,12 +1651,48 @@ def main() -> int:
         (mine / ".claude").symlink_to(dotfiles)
         rc, _out, _err = run_cli_inproc("install", str(mine), "--follow-claude-link")
         check(
-            "vld8 install --follow-claude-link writes through the user's .claude link",
+            "vld8 install --follow-claude-link writes through the user's .claude link, "
+            "both review skills included",
             rc == 0
             and all(
                 (dotfiles / "commands" / f).is_file()
-                for f in (paths.SERVICEMAP_COMMAND, paths.PEER_COMMAND)
+                for f in (
+                    paths.SERVICEMAP_COMMAND,
+                    paths.PEER_COMMAND,
+                    paths.SECURITY_COMMAND,
+                )
             ),
+        )
+
+        # Without the opt-in the generator gets the relative path, so it checks
+        # the links again itself; with it, the absolute path it takes as given.
+        # _run_generator is called directly, past install's own check.
+        guarded = dir_repo("guarded")
+        (guarded / ".claude").symlink_to(Path("..") / "user-claude")
+        no_map = servicemap.ServiceMapResult(path=None, method="disabled", note="")
+
+        def run_peer(follow_link: bool) -> str:
+            return installer._run_generator(
+                paths.PEER_GENERATOR,
+                guarded,
+                f".claude/commands/{paths.PEER_COMMAND}",
+                no_map,
+                force=False,
+                previews=[],
+                follow_link=follow_link,
+                log=lambda *_: None,
+            )
+
+        refused = run_peer(False)
+        untouched = user_state() == state_before
+        followed = run_peer(True)
+        check(
+            "install's generator refuses a link out itself unless --follow-claude-link "
+            "accepted it",
+            refused == "failed"
+            and untouched
+            and followed == "installed"
+            and (user_claude / "commands" / paths.PEER_COMMAND).is_file(),
         )
 
     with tempfile.TemporaryDirectory(prefix="vld8-cli-readdir-") as tmp:

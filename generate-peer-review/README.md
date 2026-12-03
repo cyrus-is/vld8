@@ -154,8 +154,10 @@ Generate a service map first: see `../generate-servicemap/`.
 
 ```
 --output, -o        Output path (default: .claude/commands/vld8-review.md)
-                    A relative path must stay inside the repo; symlinked directories are
-                    followed, but the file itself can't be a symlink
+                    A relative path must stay inside the repo: a symlinked directory on
+                    the way is followed only to elsewhere in the repo, outside .git/, and
+                    the file itself can't be a symlink. An absolute path is used as given,
+                    so pass one to write through a link you made yourself
 --service-map, -s   Path to servicemap.json for richer context, read wherever it points
                     Without it, <repo>/servicemap.json is used only if it resolves inside the repo
 --guidance, -g      Custom guidance YAML path

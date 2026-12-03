@@ -1299,8 +1299,8 @@ def check_generator_path_hardening() -> None:
             )
 
         # The output: a relative path can't climb out of the repo with `..`,
-        # symlinked directories on the way are followed (a dotfiles .claude/),
-        # and the file itself is never a symlink or a non-file.
+        # and the file itself is never a symlink or a non-file. Directory
+        # links on the way are checked in check_output_dir_links.
         out_repo = make_repo(
             base,
             "out-link",
@@ -1312,8 +1312,6 @@ def check_generator_path_hardening() -> None:
         (out_repo / "a-dir").mkdir()
         for g, path in GENERATORS.items():
             mod = load_generator(path)
-            command = "vld8-review.md" if g == "peer" else "vld8-security.md"
-            default_status, _ = run_main(mod, str(out_repo), "--no-service-map", "-f")
             up_status, up_err = run_main(
                 mod, str(out_repo), "--no-service-map", "-f", "-o", "../escape.md"
             )
@@ -1341,10 +1339,8 @@ def check_generator_path_hardening() -> None:
                 mod, str(out_repo), "--no-service-map", "-f", "-o", str(abs_out)
             )
             check(
-                f"{g}: --output follows a symlinked .claude/, but refuses '..' out of the repo and a symlink or non-file target",
-                default_status == 0
-                and "review" in (outside / "commands" / command).read_text()
-                and up_status == 1
+                f"{g}: --output refuses '..' out of the repo and a symlink or non-file target",
+                up_status == 1
                 and "leads outside the repository" in up_err
                 and not (base / "escape.md").exists()
                 and dry_status == 1
@@ -1931,6 +1927,128 @@ def check_generator_write() -> None:
                 and failed
                 and out.read_text(encoding="utf-8") == "new \u00e9\n"
                 and sorted(p.name for p in out_dir.iterdir()) == ["skill.md"],
+            )
+
+
+def check_output_dir_links() -> None:
+    """A relative --output follows a directory link only inside the repo, outside .git/.
+
+    `git clone` recreates a tracked symlink, so a .claude/ or .claude/commands/
+    link can come with the repo. One that leads out of the repo or into .git/,
+    or a dangling one naming a path outside, is refused before any work, with
+    --dry-run too, and nothing outside changes. The refusal names the hop by
+    its path in the repo, never by where it leads. An absolute --output is the
+    user's choice.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-dirlink-") as tmp:
+        base = Path(tmp).resolve()  # the generators report the resolved repo
+        user_claude = base / "user-claude"
+        (user_claude / "commands").mkdir(parents=True)
+        for name in ("vld8-review.md", "vld8-security.md"):
+            (user_claude / "commands" / name).write_text("mine\n", encoding="utf-8")
+        old_ns = 10**18  # an mtime well before any run, so a write shows
+        for p in [*user_claude.rglob("*"), user_claude]:
+            os.utime(p, ns=(old_ns, old_ns))
+
+        def repo(name: str, git: bool = False) -> Path:
+            return make_repo(base, name, {"main.go": "package main\n"}, git=git)
+
+        out_dot = repo("out-dot")
+        (out_dot / ".claude").symlink_to(Path("..") / "user-claude")
+        out_cmds = repo("out-commands")
+        (out_cmds / ".claude").mkdir()
+        (out_cmds / ".claude" / "commands").symlink_to(user_claude / "commands")
+        two_hops = repo("two-hops")  # a hop out, then another: the first is named
+        (base / "shared-claude").mkdir()
+        (base / "shared-claude" / "commands").symlink_to(user_claude / "commands")
+        (two_hops / ".claude").symlink_to(Path("..") / "shared-claude")
+        nested = repo("nested")  # an in-repo hop, then one out
+        (nested / "cfg").mkdir()
+        (nested / ".claude").symlink_to("cfg")
+        (nested / "cfg" / "commands").symlink_to(user_claude / "commands")
+        git_link = repo("git-link", git=True)
+        (git_link / ".claude").mkdir()
+        (git_link / ".claude" / "commands").symlink_to(Path("..") / ".git" / "vld8")
+        dangling = repo("dangling")
+        (dangling / ".claude").symlink_to(Path("..") / "absent\x1b]0;owned\x07")
+        in_repo = repo("in-repo")
+        (in_repo / "config" / "claude").mkdir(parents=True)
+        (in_repo / ".claude").symlink_to(Path("config") / "claude")
+        case_git = repo("case-git")
+        (case_git / ".claude").symlink_to(Path(".GIT") / "x")
+
+        def outside_state() -> tuple:
+            return sorted(os.listdir(base)), [
+                (
+                    str(p.relative_to(base)),
+                    os.lstat(p).st_mtime_ns,
+                    p.read_bytes() if p.is_file() else None,
+                )
+                for p in sorted([user_claude, *user_claude.rglob("*")])
+            ]
+
+        before = outside_state()
+        opt_in = "to write through a link you made yourself, pass an absolute --output"
+        refused = {
+            out_dot: (".claude", f"out of the repository {out_dot}"),
+            out_cmds: (".claude/commands", f"out of the repository {out_cmds}"),
+            two_hops: (".claude", f"out of the repository {two_hops}"),
+            nested: (".claude/commands", f"out of the repository {nested}"),
+            git_link: (".claude/commands", "into .git/"),
+            dangling: (".claude", f"out of the repository {dangling}"),
+        }
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            command = "vld8-review.md" if g == "peer" else "vld8-security.md"
+            for repo_dir, (hop, where) in refused.items():
+                want = (
+                    f"Error: --output .claude/commands/{command}: {hop} is a symlink "
+                    f"{where}; {opt_in}\n"
+                )
+                runs = []
+                for mode in ("-f", "-n"):
+                    out = io.StringIO()
+                    status, err = run_main(
+                        mod, str(repo_dir), "--no-service-map", mode, stdout=out
+                    )
+                    runs.append((status, err, out.getvalue()))
+                check(
+                    f"{g}: a relative --output through {repo_dir.name}'s {hop} link is "
+                    "refused, with --dry-run too, and nothing outside changes",
+                    all(r == (1, want, "") for r in runs)
+                    and outside_state() == before
+                    and not (git_link / ".git" / "vld8").exists(),
+                )
+            try:
+                mod._output_path(".claude/x.md", case_git)
+                case_err = ""
+            except ValueError as exc:
+                case_err = str(exc)
+            check(
+                f"{g}: a link into .git/ is refused whatever the case of its name",
+                case_err.startswith(
+                    "--output .claude/x.md: .claude is a symlink into .git/;"
+                ),
+            )
+            in_status, _ = run_main(mod, str(in_repo), "--no-service-map", "-f")
+            check(
+                f"{g}: a relative --output follows a link to a directory in the repo",
+                in_status == 0
+                and (in_repo / "config" / "claude" / "commands" / command).is_file()
+                and outside_state() == before,
+            )
+
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            command = "vld8-review.md" if g == "peer" else "vld8-security.md"
+            abs_out = out_dot / ".claude" / "commands" / command
+            abs_status, _ = run_main(
+                mod, str(out_dot), "--no-service-map", "-f", "-o", str(abs_out)
+            )
+            written = (user_claude / "commands" / command).read_text(encoding="utf-8")
+            check(
+                f"{g}: an absolute --output through a link out of the repo is the user's choice",
+                abs_status == 0 and written != "mine\n" and "review" in written,
             )
 
 
@@ -2966,6 +3084,7 @@ def main() -> int:
     check_null_guidance_lists()
     check_gated_guidance()
     check_generator_write()
+    check_output_dir_links()
     check_generator_read_text()
     check_untrusted_text()
     check_guidance_command_marks()

@@ -167,13 +167,28 @@ def _write_text(path: Path, text: str) -> None:
         raise
 
 
+def _in_repo_tree(path: Path, root: Path) -> bool:
+    """True if the resolved path lies inside root but not in its .git/.
+
+    The .git/ test ignores case, as a case-insensitive filesystem does. This
+    is vld8's checks.in_repo_tree, which a standalone generator can't import.
+    """
+    if not path.is_relative_to(root):
+        return False
+    parts = path.relative_to(root).parts
+    return not (parts and parts[0].casefold() == ".git")
+
+
 def _output_path(raw: str, repo: Path) -> Path:
-    """Where --output writes: a relative path may not climb out of the repo.
+    """Where --output writes: a relative path may not lead out of the repo.
 
     `..` is collapsed before the check, and the collapsed path is the one
-    written, so the check covers the write. Symlinked directories on the way
-    are followed, as for the static skills `vld8 install` copies; _write_text
-    refuses a symlink at the file itself. An absolute path is the user's choice.
+    written, so the check covers the write. `git clone` recreates a tracked
+    symlink, so a symlinked directory on the way may come with the repo. Each
+    one is followed only while it resolves inside the repo and outside .git/,
+    as `vld8 install` does; a dangling one counts as leading where it names.
+    _write_text refuses a symlink at the file itself. An absolute path is the
+    user's choice, links and all.
     """
     path = Path(raw)
     if path.is_absolute():
@@ -181,6 +196,23 @@ def _output_path(raw: str, repo: Path) -> Path:
     candidate = Path(os.path.normpath(repo / path))
     if not candidate.is_relative_to(repo):
         raise ValueError(f"--output {raw} leads outside the repository {repo}")
+    # Each directory on the way, from the root down, so the first link out is
+    # the one named. It is named by its path in the repo, never by where it
+    # leads: that is the repo's choice and may hold terminal escapes.
+    for hop in reversed(candidate.relative_to(repo).parents[:-1]):
+        if not (repo / hop).is_symlink():
+            continue
+        dest = (repo / hop).resolve()
+        if not _in_repo_tree(dest, repo):
+            where = (
+                "into .git/"
+                if dest.is_relative_to(repo)
+                else f"out of the repository {repo}"
+            )
+            raise ValueError(
+                f"--output {raw}: {hop} is a symlink {where}; "
+                "to write through a link you made yourself, pass an absolute --output"
+            )
     return candidate
 
 
@@ -2339,8 +2371,10 @@ def main():
         "--output",
         "-o",
         default=".claude/commands/vld8-review.md",
-        help="Output path. A relative path must stay inside the repo; symlinked "
-        "directories are followed, but the file itself can't be a symlink "
+        help="Output path. A relative path must stay inside the repo: a symlinked "
+        "directory on the way is followed only to elsewhere in the repo, outside "
+        ".git/, and the file itself can't be a symlink. An absolute path is used "
+        "as given, so pass one to write through a link you made yourself "
         "(default: .claude/commands/vld8-review.md)",
     )
     sm_group = parser.add_mutually_exclusive_group()

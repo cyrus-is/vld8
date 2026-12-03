@@ -307,6 +307,7 @@ def _run_generator(
     *,
     force: bool,
     previews: list[str],
+    follow_link: bool,
     log,
 ) -> str:
     # Refuse or skip an existing skill the way _copy_skill does, rather than
@@ -321,7 +322,12 @@ def _run_generator(
     if exists and not force:
         log(f"  skip {name} (exists; pass --force to regenerate)")
         return "skipped"
-    cmd = [sys.executable, str(generator), str(target), "--output", output_rel]
+    # A relative --output makes the generator check the links on the way
+    # itself. With --follow-claude-link, _claude_dir_problem has already
+    # accepted a link out of the repo, so the generator gets the absolute
+    # path, which it takes as the user's choice.
+    output = str(target / output_rel) if follow_link else output_rel
+    cmd = [sys.executable, str(generator), str(target), "--output", output]
     for milestone in previews:
         cmd += ["--preview", milestone]
     if sm.path is not None:
@@ -503,6 +509,7 @@ def install(
             sm,
             force=force,
             previews=result.previews,
+            follow_link=follow_claude_link,
             log=log,
         )
         if outcome == "installed":
