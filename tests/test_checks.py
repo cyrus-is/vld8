@@ -8,11 +8,16 @@ Dependency-free (no pytest): run from the repo root with
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
 
@@ -1567,6 +1572,493 @@ def test_round1_review_regressions() -> None:
         )
 
 
+@contextlib.contextmanager
+def _user_git_config(text: str) -> Iterator[Path]:
+    """Run git with ``text`` as the user's global config and no system config."""
+    saved = dict(os.environ)
+    with tempfile.TemporaryDirectory(prefix="vld8-git-home-") as home:
+        global_config = Path(home) / "gitconfig"
+        global_config.write_text(text, encoding="utf-8")
+        for key in list(os.environ):
+            if key.startswith(("GIT_", "SSH_ASKPASS")):
+                del os.environ[key]
+        os.environ.update(
+            GIT_CONFIG_GLOBAL=str(global_config),
+            GIT_CONFIG_NOSYSTEM="1",
+            XDG_CONFIG_HOME=home,
+        )
+        try:
+            yield global_config
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+def _config_overrides(env: dict[str, str]) -> list[tuple[str, str]]:
+    """The 'key'='value' pairs in GIT_CONFIG_PARAMETERS, unquoted."""
+    quoted = r"'((?:[^']|'\\'')*)'"
+    return [
+        (key.replace("'\\''", "'"), value.replace("'\\''", "'"))
+        for key, value in re.findall(
+            f"{quoted}={quoted}", env.get("GIT_CONFIG_PARAMETERS", "")
+        )
+    ]
+
+
+def test_git_command_isolation() -> None:
+    user_config = (
+        "[user]\n\tname = Test\n\temail = test@example.invalid\n"
+        '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n\trequired = true\n'
+        '[filter "mixed"]\n\tclean = user-clean\n\tsmudge = user-smudge\n'
+        "[credential]\n\thelper = user-helper\n"
+        '[credential "https://example.invalid"]\n\thelper = user-url-helper\n'
+        "[core]\n\talternateRefsCommand = user-alt-refs\n"
+        '[remote "mirror"]\n\tuploadpack = user-upload-pack\n'
+    )
+    with (
+        _user_git_config(user_config),
+        tempfile.TemporaryDirectory(prefix="vld8-gitcmd-") as tmp,
+    ):
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n"}, "init")
+
+        argv, env = checks.git_command(repo, "rev-parse", "HEAD")
+        check(
+            "git_command pins fsmonitor, hooksPath and auto maintenance everywhere",
+            argv
+            == [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-c",
+                "maintenance.auto=false",
+                "-C",
+                str(repo),
+                "rev-parse",
+                "HEAD",
+            ],
+        )
+        check(
+            "any command may lazily fetch, over local, https and ssh transports",
+            "GIT_NO_LAZY_FETCH" not in env
+            and env["GIT_ALLOW_PROTOCOL"] == "file:https:ssh"
+            and env["GIT_LFS_SKIP_SMUDGE"] == "1",
+        )
+        clean_env = checks.git_command(repo, "diff", "HEAD")[1]
+        check(
+            "a clean repo config adds no config overrides",
+            "GIT_CONFIG_PARAMETERS" not in clean_env,
+        )
+        check(
+            "an uploadpack only the user's config names leaves lazy fetching on",
+            "GIT_NO_LAZY_FETCH" not in clean_env,
+        )
+        diff_argv = checks.git_command(repo, "diff", "--name-only", "HEAD")[0]
+        fetch_argv, fetch_env = checks.git_command(repo, "fetch", "origin", "main")
+        sub_argv, sub_env = checks.git_command(repo, "submodule", "update", "--init")
+        start = argv.index("-C") + 2
+        check(
+            "subcommand flags follow the subcommand, before the caller's arguments",
+            diff_argv[start:]
+            == [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+                "--name-only",
+                "HEAD",
+            ]
+            and fetch_argv[start:]
+            == [
+                "fetch",
+                "--no-recurse-submodules",
+                "--upload-pack=git-upload-pack",
+                "origin",
+                "main",
+            ]
+            and sub_argv[start:] == ["submodule", "update", "--checkout", "--init"],
+        )
+        check(
+            "fetch may use local, https and ssh remotes; submodules https and ssh",
+            fetch_env["GIT_ALLOW_PROTOCOL"] == "file:https:ssh"
+            and sub_env["GIT_ALLOW_PROTOCOL"] == "https:ssh",
+        )
+
+        # Variables the caller exported never reach git; an index file is set last.
+        listed = subprocess.run(
+            ["git", "rev-parse", "--local-env-vars"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        check(
+            "every variable git calls repository-local is scrubbed",
+            listed and set(listed) <= checks._GIT_LOCAL_ENV_VARS,
+        )
+        # The caller's own config variables are kept; see the check below.
+        aiming = set(listed) - checks._GIT_CALLER_CONFIG_VARS
+        dirty_env = dict(os.environ, KEEP="1", GIT_LITERAL_PATHSPECS="1")
+        dirty_env.update({name: "/elsewhere" for name in aiming})
+        _, scrubbed = checks.git_command(
+            repo, "write-tree", env=dirty_env, index_file=Path(tmp) / "idx"
+        )
+        check(
+            "git_command drops local and pathspec variables but keeps the rest",
+            all(scrubbed.get(name) != "/elsewhere" for name in aiming)
+            and "GIT_LITERAL_PATHSPECS" not in scrubbed
+            and scrubbed["GIT_INDEX_FILE"] == str(Path(tmp) / "idx")
+            and scrubbed["KEEP"] == "1",
+        )
+
+        # The repository's own config names commands; the user's config stays.
+        for key, value in [
+            ("hook.lint.command", "repo-hook"),
+            ("hook.a=b.event", "post-index-change"),
+            ("filter.evil.clean", "repo-clean"),
+            ("filter.a=b.process", "repo-process"),
+            ("filter.a=b.required", "true"),
+            ("filter.mixed.smudge", "repo-smudge"),
+            ("credential.helper", "repo-helper"),
+            ("core.sshCommand", "repo-ssh"),
+            ("core.askPass", "repo-askpass"),
+            ("core.alternateRefsCommand", "repo-alt-refs"),
+            ("remote.origin.uploadpack", "repo-upload-pack"),
+        ]:
+            _git(repo, "config", "--add", key, value)
+        hostile_env = checks.git_command(repo, "diff", "HEAD")[1]
+        overrides = _config_overrides(hostile_env)
+        values = dict(overrides)
+        check(
+            "every hook defined in config is turned off by name",
+            values.get("hook.lint.enabled") == "false"
+            and values.get("hook.a=b.enabled") == "false",
+        )
+        check(
+            "the filter commands the repo's config sets are blanked, not required",
+            values.get("filter.evil.clean") == ""
+            and values.get("filter.a=b.process") == ""
+            and values.get("filter.evil.required") == "false"
+            and values.get("filter.a=b.required") == "false"
+            and not {"filter.evil.smudge", "filter.evil.process"} & set(values),
+        )
+        check(
+            "a repo override of the user's filter gets the user's command back",
+            values.get("filter.mixed.smudge") == "user-smudge"
+            and not {"filter.mixed.clean", "filter.mixed.process"} & set(values),
+        )
+        check(
+            "a filter only the user's config defines is left alone",
+            not any(key.startswith("filter.lfs.") for key, _ in overrides),
+        )
+        helper_entries = [kv for kv in overrides if kv[0].startswith("credential.")]
+        check(
+            "credential helpers reset, then only the user's, in order",
+            helper_entries
+            == [
+                ("credential.helper", ""),
+                ("credential.helper", "user-helper"),
+                ("credential.https://example.invalid.helper", "user-url-helper"),
+            ],
+        )
+        check(
+            "an uploadpack in the repo's config turns lazy fetching off",
+            hostile_env.get("GIT_NO_LAZY_FETCH") == "1"
+            and not any(key.startswith("remote.") for key, _ in overrides),
+        )
+        check(
+            "single command keys fall back to the user's value or a harmless one",
+            values.get("core.alternaterefscommand") == "user-alt-refs"
+            and values.get("core.sshcommand") == "ssh"
+            and values.get("core.askpass") == "",
+        )
+        env_with_ssh = dict(
+            os.environ, GIT_SSH="/opt/my ssh", SSH_ASKPASS="/opt/askpass"
+        )
+        values = dict(
+            _config_overrides(
+                checks.git_command(repo, "diff", "HEAD", env=env_with_ssh)[1]
+            )
+        )
+        check(
+            "without a user value, sshCommand uses GIT_SSH and askPass SSH_ASKPASS",
+            values.get("core.sshcommand") == shlex.quote("/opt/my ssh")
+            and values.get("core.askpass") == "/opt/askpass",
+        )
+
+        (repo / ".git" / "config").write_text("[broken\n", encoding="utf-8")
+        _expect_error(
+            "an unreadable repo config fails closed",
+            checks.git_command,
+            repo,
+            "diff",
+            "HEAD",
+            needle="git exited with status",
+        )
+
+        # The caller's own config entries stay, and vld8's come after them.
+        (repo / ".git" / "config").write_text(
+            "[core]\n\trepositoryformatversion = 0\n"
+            '[hook "lint"]\n\tcommand = repo-hook\n',
+            encoding="utf-8",
+        )
+        caller_env = dict(
+            os.environ,
+            GIT_CONFIG_COUNT="1",
+            GIT_CONFIG_KEY_0="vld8test.caller",
+            GIT_CONFIG_VALUE_0="kept",
+            GIT_CONFIG_PARAMETERS="'vld8test.param'='kept'",
+        )
+        argv, env = checks.git_command(repo, "config", "--list", env=caller_env)
+        listed = subprocess.run(
+            argv, env=env, capture_output=True, text=True, check=True
+        ).stdout
+        lines = listed.splitlines()
+        check(
+            "the caller's GIT_CONFIG_* entries stay, with vld8's after them",
+            env.get("GIT_CONFIG_COUNT") == "1"
+            and _config_overrides(env)
+            == [("vld8test.param", "kept"), ("hook.lint.enabled", "false")]
+            and lines.index("vld8test.caller=kept")
+            < lines.index("vld8test.param=kept")
+            < lines.index("hook.lint.enabled=false"),
+        )
+
+        # With a git older than the May 2024 fixes: no local transport, and a
+        # partial clone naming an uploadpack is refused.
+        with mock.patch("vld8.checks._git_lazy_fetch_is_safe", return_value=False):
+            old_env = checks.git_command(repo, "rev-parse", "HEAD")[1]
+            _git(repo, "config", "remote.origin.uploadpack", "repo-upload-pack")
+            not_partial = checks.git_command(repo, "rev-parse", "HEAD")[1]
+            _git(repo, "config", "remote.origin.promisor", "true")
+            _expect_error(
+                "an old git refuses a partial clone whose config names an uploadpack",
+                checks.git_command,
+                repo,
+                "rev-parse",
+                "HEAD",
+                needle="May 2024",
+            )
+        check(
+            "an old git gets https and ssh only; a full clone still works",
+            old_env["GIT_ALLOW_PROTOCOL"] == "https:ssh"
+            and not_partial["GIT_NO_LAZY_FETCH"] == "1",
+        )
+        _git(repo, "config", "--unset", "remote.origin.promisor")
+
+        # Every shape git reads as a partial clone, and two it doesn't.
+        config = repo / ".git" / "config"
+        plain_config = config.read_text(encoding="utf-8")
+        shapes = {
+            "[extensions]\n\tpartialClone = false\n": True,
+            '[remote "origin"]\n\tpartialclonefilter = blob:none\n': True,
+            '[remote "origin"]\n\tpromisor\n': True,
+            '[remote "origin"]\n\tpromisor = off\n': False,
+            '[remote "origin"]\n\tpromisor =\n': False,
+        }
+        seen = {}
+        for shape in shapes:
+            config.write_text(plain_config + shape, encoding="utf-8")
+            seen[shape] = checks.is_partial_clone(repo)
+            if seen[shape]:
+                with mock.patch(
+                    "vld8.checks._git_lazy_fetch_is_safe", return_value=False
+                ):
+                    try:
+                        checks.git_command(repo, "rev-parse", "HEAD")
+                        seen[shape] = "not refused"
+                    except checks.ChecksError:
+                        pass
+        config.write_text(plain_config, encoding="utf-8")
+        check(
+            "partial clones are told apart as git does, and an old git refuses them",
+            seen == shapes,
+        )
+        _git(repo, "config", "--unset", "remote.origin.uploadpack")
+
+        # Inside git_config_cache() each repository's config is read once.
+        scans: list[list[str]] = []
+        real_run = checks._run_command
+
+        def counting_run(argv: list[str], **kwargs: object) -> bytes:
+            if "--show-scope" in argv:
+                scans.append(argv)
+            return real_run(argv, **kwargs)  # type: ignore[arg-type]
+
+        with mock.patch("vld8.checks._run_command", side_effect=counting_run):
+            with checks.git_config_cache():
+                for _ in range(3):
+                    checks.git_command(repo, "diff", "HEAD")
+            cached = len(scans)
+            checks.git_command(repo, "diff", "HEAD")
+            checks.git_command(repo, "diff", "HEAD")
+        check(
+            "git_config_cache reads a repository's config once, and only inside it",
+            cached == 1 and len(scans) == 3,
+        )
+
+        # What a hand-run checkout needs, in -c options safe to print.
+        _git(repo, "config", "filter.evil.smudge", "repo-smudge")
+        safe = checks.checkout_config_args(repo)
+        _git(repo, "config", "credential.helper", "repo-helper")
+        with_helper = checks.checkout_config_args(repo)
+        _git(repo, "config", "filter.a=b.smudge", "repo-smudge")
+        check(
+            "checkout_config_args renders hook and filter pins for safe names",
+            safe is not None
+            and "hook.lint.enabled=false" in safe[0]
+            and "filter.evil.smudge=" in safe[0]
+            and "filter.evil.required=false" in safe[0]
+            and safe[1] is False
+            and with_helper is not None
+            and with_helper[1] is True,
+        )
+        check(
+            "checkout_config_args refuses a name -c can't carry",
+            checks.checkout_config_args(repo) is None,
+        )
+        _git(repo, "config", "--unset", "filter.a=b.smudge")
+        _git(repo, "config", "includeIf.gitdir:elsewhere/.path", "/dev/null")
+        check(
+            "checkout_config_args refuses a repo with conditional includes",
+            checks.checkout_config_args(repo) is None,
+        )
+
+        many = Path(tmp) / "many-hooks"
+        _init_git_repo(many)
+        for i in range(checks._MAX_CHECKOUT_PINS):
+            _git(many, "config", f"hook.h{i}.command", "repo-hook")
+        at_cap = checks.checkout_config_args(many)
+        _git(many, "config", "hook.one-more.command", "repo-hook")
+        check(
+            "a printed checkout carries at most _MAX_CHECKOUT_PINS -c options",
+            at_cap is not None
+            and len(at_cap[0]) == checks._MAX_CHECKOUT_PINS
+            and checks.checkout_config_args(many) is None,
+        )
+
+        # A caller's GIT_ALLOW_PROTOCOL can narrow vld8's list, never widen it.
+        narrowed = [
+            checks.git_command(
+                many, "fetch", "origin", env=dict(os.environ, GIT_ALLOW_PROTOCOL=value)
+            )[1]["GIT_ALLOW_PROTOCOL"]
+            for value in ("https:ext", "")
+        ]
+        check(
+            "a caller's stricter GIT_ALLOW_PROTOCOL still holds",
+            narrowed == ["https", ""],
+        )
+        check(
+            "replace refs never swap the objects vld8 reads",
+            checks.git_command(many, "rev-parse", "HEAD")[1]["GIT_NO_REPLACE_OBJECTS"]
+            == "1",
+        )
+
+        # Config read as subprocess encodes the environment: os.fsdecode.
+        # Under a Latin-1 locale (simulated), UTF-8 bytes in a name decode
+        # byte by byte, and the override must name those same bytes.
+        _git(many, "config", "hook.\u00e9.command", "repo-hook")
+        latin1 = "hook.\u00e9.enabled".encode().decode("latin-1")
+        with mock.patch(
+            "vld8.checks.os.fsdecode", side_effect=lambda raw: raw.decode("latin-1")
+        ):
+            keys = [
+                key
+                for key, _ in checks._scan_git_config(
+                    many, checks._scrubbed_git_env()
+                ).overrides
+            ]
+        check(
+            "config names are decoded the way subprocess encodes the environment",
+            latin1 in keys and "hook.\u00e9.enabled" not in keys,
+        )
+
+        # git reads an include named /dev/stdin from stdin; vld8's gives it none.
+        stalled = Path(tmp) / "stdin-include"
+        _init_git_repo(stalled)
+        _git(stalled, "config", "include.path", "/dev/stdin")
+        child = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from pathlib import Path; from vld8 import checks; "
+                "checks.git_command(Path(sys.argv[1]), 'diff', 'HEAD')",
+                str(stalled),
+            ],
+            cwd=ROOT,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            # vld8 would wait out its 60-second git timeout on an open stdin.
+            finished = child.wait(timeout=20) == 0
+        except subprocess.TimeoutExpired:
+            child.kill()
+            finished = False
+        finally:
+            assert child.stdin is not None
+            child.stdin.close()
+            child.wait()
+        check("git commands never read vld8's stdin", finished)
+
+    for text, want in [
+        ("git version 2.54.0 (Apple Git-157)", True),
+        ("git version 2.45.1.windows.1", True),
+        ("git version 2.46.0.rc1", True),
+        ("git version 3.0.0", True),
+        ("git version 2.45.0", False),
+        ("git version 2.44.1", True),
+        ("git version 2.44.0", False),
+        ("git version 2.43.4", True),
+        ("git version 2.43.3", False),
+        ("git version 2.42.2", True),
+        ("git version 2.41.1", True),
+        ("git version 2.40.2", True),
+        ("git version 2.40.1", False),
+        ("git version 2.39.4", True),
+        ("git version 2.39.3", False),
+        ("git version 2.38.9", False),
+        ("not git", False),
+    ]:
+        got = checks._git_has_lazy_fetch_fixes(checks._parse_git_version(text))
+        check(f"lazy-fetch fixes {'in' if want else 'not in'} {text!r}", got is want)
+    check(
+        "the git on PATH is asked for its version once",
+        isinstance(checks._git_lazy_fetch_is_safe(), bool)
+        and checks._git_lazy_fetch_is_safe.cache_info().misses == 1,
+    )
+
+    # No code in vld8/ starts a git argv itself; checks._git_argv builds them all,
+    # and _git_lazy_fetch_is_safe asks `git version`, which reads no repository.
+    allowed = {("checks.py", "_git_argv"), ("checks.py", "_git_lazy_fetch_is_safe")}
+    bypasses: list[str] = []
+    for src in sorted((ROOT / "vld8").glob("*.py")):
+        tree = ast.parse(src.read_text(encoding="utf-8"))
+        owners = {
+            id(node): fn.name
+            for fn in ast.walk(tree)
+            if isinstance(fn, ast.FunctionDef)
+            for node in ast.walk(fn)
+        }
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.List, ast.Tuple))
+                and node.elts
+                and isinstance(node.elts[0], ast.Constant)
+                and node.elts[0].value == "git"
+                and (src.name, owners.get(id(node))) not in allowed
+            ):
+                bypasses.append(f"{src.name}:{node.lineno}")
+    check(
+        f"every git argv in vld8/ comes from checks.git_command (bypasses: {bypasses})",
+        not bypasses,
+    )
+
+
 def main() -> int:
     # Ensure no leftover environment overrides break deterministic cwd checks.
     os.environ.pop("GIT_DIR", None)
@@ -1578,6 +2070,7 @@ def main() -> int:
     test_size_pr_mocked_gh()
     test_cli_integration()
     test_round1_review_regressions()
+    test_git_command_isolation()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

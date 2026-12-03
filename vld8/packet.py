@@ -234,20 +234,8 @@ def _lookup_git_tree_blobs(
         return {}
     pathspecs = [f":(literal){rel}" for rel in candidate_paths]
     try:
-        ls_raw = trust._run_git_or_gh(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "ls-tree",
-                "--full-tree",
-                "-z",
-                "-l",
-                tree_ref,
-                "--",
-                *pathspecs,
-            ],
-            cwd=repo_root,
+        ls_raw = trust._run_git(
+            repo_root, "ls-tree", "--full-tree", "-z", "-l", tree_ref, "--", *pathspecs
         )
     except trust.TrustError as exc:
         raise PacketError(str(exc)) from exc
@@ -366,9 +354,11 @@ def collect_rules_files(
                     capped = True
                     break
                 try:
-                    raw = trust._run_git_or_gh(
-                        ["git", "-C", str(resolved_repo), "cat-file", "blob", oid],
-                        cwd=resolved_repo,
+                    raw = trust._run_git(
+                        resolved_repo,
+                        "cat-file",
+                        "blob",
+                        oid,
                         max_stdout_bytes=file_cap,
                     )
                 except trust.TrustError as exc:

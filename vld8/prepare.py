@@ -52,6 +52,15 @@ RUBRIC_CATEGORIES: tuple[str, ...] = (
 )
 SECURITY_SEVERITY_ORDER: tuple[str, ...] = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 
+# How prompt.md starts the git commands it gives: no pager (core.pager and
+# pager.<cmd> are commands), no replace refs (so the runner reads the objects
+# vld8 measured), and the pins checks.git_command also sets that a shell line
+# can carry. Repo-specific hooks and filters are added per name.
+_RENDERED_GIT_OPTIONS = "--no-pager --no-replace-objects"
+_RENDERED_GIT = (
+    f"git {_RENDERED_GIT_OPTIONS} -c core.fsmonitor=false -c core.hooksPath=/dev/null"
+)
+
 TRACKED_SKIP_DIRS = frozenset({"node_modules", "bower_components", "Pods", "Carthage"})
 
 # Same table as the generator's change-type modifiers
@@ -182,19 +191,15 @@ def _resolve_commit(
     """
     clean = packet._validate_single_git_ref_no_colon(ref, label=label)
     try:
-        out = checks._run_command(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                f"{clean}^{{commit}}",
-            ],
-            cwd=repo_root,
+        argv, git_env = checks.git_command(
+            repo_root,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{clean}^{{commit}}",
             env=env,
         )
+        out = checks._run_command(argv, cwd=repo_root, env=git_env)
     except checks.ChecksError as exc:
         raise PrepareError(
             f"cannot resolve {label} {checks.safe_error_text(clean)} to a commit"
@@ -238,21 +243,17 @@ def _fetch_pr_base(
 
     tmp_ref = f"refs/vld8/tmp/base-{secrets.token_hex(8)}"
     try:
-        checks._run_command(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--refmap=",
-                remote,
-                f"+refs/heads/{base_name}:{tmp_ref}",
-            ],
-            cwd=repo_root,
+        argv, git_env = checks.git_command(
+            repo_root,
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            remote,
+            f"+refs/heads/{base_name}:{tmp_ref}",
             env=env,
         )
+        checks._run_command(argv, cwd=repo_root, env=git_env)
         fetched = _resolve_commit(repo_root, tmp_ref, env=env, label="PR base")
     except checks.ChecksError as exc:
         raise PrepareError(
@@ -261,11 +262,10 @@ def _fetch_pr_base(
         ) from exc
     finally:
         try:
-            checks._run_command(
-                ["git", "-C", str(repo_root), "update-ref", "-d", tmp_ref],
-                cwd=repo_root,
-                env=env,
+            argv, git_env = checks.git_command(
+                repo_root, "update-ref", "-d", tmp_ref, env=env
             )
+            checks._run_command(argv, cwd=repo_root, env=git_env)
         except checks.ChecksError:
             pass
 
@@ -294,21 +294,17 @@ def _deleted_paths(
 ) -> set[str]:
     """Paths the diff deletes, so the prompt doesn't send runners to read them."""
     try:
-        raw = checks._run_command(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "diff",
-                "--name-only",
-                "-z",
-                "--diff-filter=D",
-                diff_range,
-                "--",
-            ],
-            cwd=repo_root,
+        argv, git_env = checks.git_command(
+            repo_root,
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=D",
+            diff_range,
+            "--",
             env=env,
         )
+        raw = checks._run_command(argv, cwd=repo_root, env=git_env)
         return {
             checks.validate_repo_relative_path(tok.decode("utf-8", "surrogateescape"))
             for tok in raw.split(b"\x00")
@@ -325,10 +321,7 @@ def _toplevel(repo_dir: Path) -> Path:
     against this path; a subdirectory would let in-repo files pass as external.
     """
     try:
-        out = trust._run_git_or_gh(
-            ["git", "-C", str(repo_dir), "rev-parse", "--show-toplevel"],
-            cwd=repo_dir,
-        )
+        out = trust._run_git(repo_dir, "rev-parse", "--show-toplevel")
     except trust.TrustError as exc:
         raise PrepareError(f"--repo must be inside a git working tree: {exc}") from exc
     raw = out.decode("utf-8", "surrogateescape").strip()
@@ -344,11 +337,10 @@ def _toplevel(repo_dir: Path) -> Path:
 
 def _is_shallow(repo_root: Path, *, env: dict[str, str]) -> bool:
     try:
-        out = checks._run_command(
-            ["git", "-C", str(repo_root), "rev-parse", "--is-shallow-repository"],
-            cwd=repo_root,
-            env=env,
+        argv, git_env = checks.git_command(
+            repo_root, "rev-parse", "--is-shallow-repository", env=env
         )
+        out = checks._run_command(argv, cwd=repo_root, env=git_env)
     except checks.ChecksError as exc:
         raise PrepareError(str(exc)) from exc
     return out.decode("utf-8", "replace").strip() == "true"
@@ -359,13 +351,19 @@ def _has_merge_base(
 ) -> bool:
     """True when the commits share history; False only when git finds none."""
     try:
+        argv, git_env = checks.git_command(
+            repo_root, "merge-base", base_oid, head_oid, env=env
+        )
         proc = subprocess.run(
-            ["git", "-C", str(repo_root), "merge-base", base_oid, head_oid],
-            env=env,
+            argv,
+            env=git_env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=checks.MAX_COMMAND_TIMEOUT_S,
             check=False,
         )
+    except checks.ChecksError as exc:
+        raise PrepareError(f"git merge-base failed: {exc}") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise PrepareError(
             f"git merge-base failed: {checks.safe_error_text(exc)}"
@@ -389,10 +387,7 @@ def _working_tree_id(repo_root: Path, env: dict[str, str]) -> str:
     of the index is used, so the user's index and working tree are untouched.
     """
     try:
-        raw = trust._run_git_or_gh(
-            ["git", "-C", str(repo_root), "rev-parse", "--git-path", "index"],
-            cwd=repo_root,
-        )
+        raw = trust._run_git(repo_root, "rev-parse", "--git-path", "index")
     except trust.TrustError as exc:
         raise PrepareError(str(exc)) from exc
     index_path = Path(raw.decode("utf-8", "surrogateescape").strip())
@@ -401,26 +396,39 @@ def _working_tree_id(repo_root: Path, env: dict[str, str]) -> str:
 
     with tempfile.TemporaryDirectory(prefix="vld8-index-") as tmp:
         tmp_index = Path(tmp) / "index"
-        index_env = dict(env)
-        index_env["GIT_INDEX_FILE"] = str(tmp_index)
-        steps: list[list[str]] = [["add", "--update"], ["write-tree"]]
         try:
-            if index_path.is_file() and not index_path.is_symlink():
-                shutil.copyfile(index_path, tmp_index)
-            else:
-                steps.insert(0, ["read-tree", "HEAD"])
+            has_index = index_path.is_file() and not index_path.is_symlink()
+            if has_index:
+                # With its mtime: git trusts an entry's stat data only if the
+                # file is older than the index, so a fresh mtime would hide an
+                # edit made in the same second the index was written.
+                shutil.copy2(index_path, tmp_index)
         except OSError as exc:
             raise PrepareError(
                 f"cannot copy the git index: {checks.safe_error_text(exc)}"
             ) from exc
-        out = b""
+
+        def git(*args: str, stdin: bytes | None = None) -> bytes:
+            argv, git_env = checks.git_command(
+                repo_root, *args, env=env, index_file=tmp_index
+            )
+            return checks._run_command(argv, cwd=repo_root, env=git_env, stdin=stdin)
+
         try:
-            for step in steps:
-                out = checks._run_command(
-                    ["git", "-C", str(repo_root), *step],
-                    cwd=repo_root,
-                    env=index_env,
+            if not has_index:
+                git("read-tree", "HEAD")
+            # What `git add --update` stages. add runs `git status` inside each
+            # submodule, under that submodule's own config; these don't.
+            # --force-remove drops a deleted path even when a symlink now
+            # stands where its directory was, which --remove refuses.
+            git("update-index", "-q", "--unmerged", "--ignore-submodules", "--refresh")
+            for flag, diff_filter in (("--force-remove", "D"), ("--remove", "d")):
+                paths = git(
+                    "diff-files", "--name-only", "-z", f"--diff-filter={diff_filter}"
                 )
+                if paths:
+                    git("update-index", flag, "-z", "--stdin", stdin=paths)
+            out = git("write-tree")
         except checks.ChecksError as exc:
             raise PrepareError(f"cannot compute the working tree id: {exc}") from exc
     tree_oid = out.decode("utf-8", "replace").strip()
@@ -446,19 +454,8 @@ def _is_vendored(rel: str, *, prefix: str = "") -> bool:
 
 def _list_tracked_paths(repo_root: Path, commit: str) -> list[str]:
     try:
-        raw = trust._run_git_or_gh(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "ls-tree",
-                "--full-tree",
-                "-r",
-                "--name-only",
-                "-z",
-                commit,
-            ],
-            cwd=repo_root,
+        raw = trust._run_git(
+            repo_root, "ls-tree", "--full-tree", "-r", "--name-only", "-z", commit
         )
     except trust.TrustError as exc:
         raise PrepareError(str(exc)) from exc
@@ -908,27 +905,44 @@ def _guidance_text(value: Any) -> str:
     return report._sanitize_text(value, allow_newlines=False)
 
 
-def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
+def _render_scope_section(
+    prepare_doc: dict[str, Any], partial_clone: bool = False
+) -> list[str]:
     """Tell the runner how to get the change and which files are in scope."""
     cov = prepare_doc["coverage"]
+    # A partial clone would fetch a missing object with the repo's own
+    # uploadpack, transports and helpers. With no transport allowed, git
+    # reports the object missing instead; a full clone never starts one here.
+    no_fetch = "GIT_ALLOW_PROTOCOL= "
+    git_show = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} show"
     mode = cov["mode"]
     lines: list[str] = ["", "## What to Review", ""]
     diff_range = cov.get("diffRange")
+    working_tree = mode == "diff" and cov.get("targetRef") is None
     if diff_range:
+        # Against the reviewed tree, not the working tree: a tree-to-tree diff
+        # never refreshes the index, so no filter, index hook or submodule
+        # status runs. --submodule=short keeps diff.submodule=diff from running
+        # a diff, and its diff.external, inside a submodule.
+        revs = f"{diff_range} {prepare_doc['treeId']}" if working_tree else diff_range
         lines.extend(
             [
                 "Get the change from the repository root with:",
                 "",
-                packet.format_quoted_block(f"git diff {diff_range} --", info="sh"),
+                packet.format_quoted_block(
+                    f"{no_fetch}{_RENDERED_GIT} diff --no-ext-diff --no-textconv "
+                    f"--submodule=short {revs} --",
+                    info="sh",
+                ),
             ]
         )
-        if mode == "diff" and cov.get("targetRef") is None:
+        if working_tree:
             lines.extend(
                 [
                     "",
-                    "This compares the base with the working tree, including "
-                    "uncommitted changes to tracked files. The reviewed tree ID "
-                    "covers those changes, so read files from the working tree.",
+                    "The second id is the reviewed tree: HEAD's content plus "
+                    "uncommitted changes to tracked files, saved when vld8 ran. "
+                    "Read files from the working tree.",
                 ]
             )
         elif mode == "pr":
@@ -937,7 +951,7 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
                     "",
                     f"The PR head commit {report._md_code_span(cov['targetRef'])} "
                     "was fetched into this repository but is not checked out. "
-                    "Read its files with `git show <commit>:<path>`.",
+                    f"Read its files with `{git_show} <commit>:<path>`.",
                 ]
             )
         else:
@@ -946,15 +960,23 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
                     "",
                     "Read files as of the target "
                     f"{report._md_code_span(cov['targetRef'])}: "
-                    "`git show <target>:<path>`.",
+                    f"`{git_show} <target>:<path>`.",
                 ]
             )
     else:
         target = report._md_code_span(cov["targetRef"])
         lines.append(
             f"Review the files below as of commit {target}, the reviewed tree. Read "
-            f"them with `git show {cov['targetRef']}:<path>`, so later commits and "
-            "uncommitted edits don't change what you review."
+            f"them with `{git_show} {cov['targetRef']}:<path>`, so later commits "
+            "and uncommitted edits don't change what you review."
+        )
+    if partial_clone:
+        lines.extend(
+            [
+                "",
+                "This is a partial clone, so these commands don't fetch missing "
+                "objects: a file vld8 didn't fetch is reported missing.",
+            ]
         )
 
     scoped = cov.get("scopedPaths", [])
@@ -998,8 +1020,13 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _render_report_section(cov: dict[str, Any]) -> list[str]:
-    """Say which checkout ``vld8 review report --repo`` must point at."""
+def _render_report_section(
+    cov: dict[str, Any], checkout: tuple[list[str], bool] | None
+) -> list[str]:
+    """Say which checkout ``vld8 review report --repo`` must point at.
+
+    ``checkout`` is what checks.checkout_config_args returned for the repo.
+    """
     lines = [
         "",
         "## Checking Your Findings",
@@ -1012,18 +1039,34 @@ def _render_report_section(cov: dict[str, Any]) -> list[str]:
         lines.append("- Use this repository as `--repo`, before making further edits.")
         return lines
     target = cov["targetRef"]
-    skip_lfs = "" if cov["trusted"] else "GIT_LFS_SKIP_SMUDGE=1 "
+    lines.append(
+        "- If this repository's working tree is a clean checkout of "
+        f"{report._md_code_span(target)}, use it as `--repo`."
+    )
+    if checkout is None:
+        lines.append(
+            "- Otherwise a checkout of it may run hooks, filters or fetch commands "
+            "this repository's own git config names, which vld8 can't switch off "
+            "in a shell command. Check it out only if you trust this repository's "
+            "`.git` directory."
+        )
+        return lines
+    pins, downloads_run_repo_commands = checkout
+    skip_lfs = (
+        "GIT_LFS_SKIP_SMUDGE=1 "
+        if downloads_run_repo_commands or not cov["trusted"]
+        else ""
+    )
+    git_c = "".join(f" -c {pin}" for pin in pins)
     lines.extend(
         [
-            "- If this repository's working tree is a clean checkout of "
-            f"{report._md_code_span(target)}, use it as `--repo`.",
             "- Otherwise check the target out into a new temporary directory "
             "outside this repository, pass it as `--repo`, and remove it "
             "afterwards:",
             "",
             packet.format_quoted_block(
-                f"{skip_lfs}git -c core.hooksPath=/dev/null worktree add --detach "
-                f"<dir> {target}\ngit worktree remove --force <dir>",
+                f"{skip_lfs}{_RENDERED_GIT}{git_c} worktree add --detach <dir> "
+                f"{target}\ngit {_RENDERED_GIT_OPTIONS} worktree remove --force <dir>",
                 info="sh",
             ),
         ]
@@ -1180,7 +1223,7 @@ def render_prompt_markdown(
                 f"{part['additions']} | {part['deletions']} |"
             )
 
-    lines.extend(_render_scope_section(prepare_doc))
+    lines.extend(_render_scope_section(prepare_doc, meta.get("partialClone", False)))
 
     lines.extend(
         [
@@ -1476,7 +1519,7 @@ def render_prompt_markdown(
         )
 
     lines.extend(_render_output_contract(lens, tree_id))
-    lines.extend(_render_report_section(cov))
+    lines.extend(_render_report_section(cov, meta.get("checkout")))
 
     warnings = cov.get("warnings", [])
     if warnings:
@@ -1719,10 +1762,24 @@ def _compute_run_outputs(
 
     prompt_md: str | None = None
     if tier == "deep":
+        try:
+            checkout = (
+                checks.checkout_config_args(resolved_repo)
+                if target_ref is not None
+                else None
+            )
+            partial_clone = checks.is_partial_clone(resolved_repo)
+        except checks.ChecksError as exc:
+            raise PrepareError(str(exc)) from exc
         prompt_md = render_prompt_markdown(
             prepare_doc,
             routing=routing,
-            meta={"baseRef": clean_base, "targetRef": target_ref},
+            meta={
+                "baseRef": clean_base,
+                "targetRef": target_ref,
+                "checkout": checkout,
+                "partialClone": partial_clone,
+            },
         )
 
     try:
