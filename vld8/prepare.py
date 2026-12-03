@@ -52,6 +52,11 @@ RUBRIC_CATEGORIES: tuple[str, ...] = (
 )
 SECURITY_SEVERITY_ORDER: tuple[str, ...] = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 
+# How prompt.md starts the git commands it gives: the pins checks.git_command
+# also sets that a shell line can carry. Repo-specific hooks and filters are
+# added per name where needed.
+_RENDERED_GIT = "git -c core.fsmonitor=false -c core.hooksPath=/dev/null"
+
 TRACKED_SKIP_DIRS = frozenset({"node_modules", "bower_components", "Pods", "Carthage"})
 
 # Same table as the generator's change-type modifiers
@@ -901,27 +906,29 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
     mode = cov["mode"]
     lines: list[str] = ["", "## What to Review", ""]
     diff_range = cov.get("diffRange")
+    working_tree = mode == "diff" and cov.get("targetRef") is None
     if diff_range:
+        # Against the reviewed tree, not the working tree: a tree-to-tree diff
+        # never refreshes the index, so no filter, index hook or submodule
+        # status runs, and the flags stop the rest a shell line can stop.
+        revs = f"{diff_range} {prepare_doc['treeId']}" if working_tree else diff_range
         lines.extend(
             [
                 "Get the change from the repository root with:",
                 "",
-                # The same pins vld8's own git diff runs with (checks.git_command):
-                # no fsmonitor, external diff or textconv command from config.
                 packet.format_quoted_block(
-                    "git -c core.fsmonitor=false diff --no-ext-diff --no-textconv "
-                    f"{diff_range} --",
+                    f"{_RENDERED_GIT} diff --no-ext-diff --no-textconv {revs} --",
                     info="sh",
                 ),
             ]
         )
-        if mode == "diff" and cov.get("targetRef") is None:
+        if working_tree:
             lines.extend(
                 [
                     "",
-                    "This compares the base with the working tree, including "
-                    "uncommitted changes to tracked files. The reviewed tree ID "
-                    "covers those changes, so read files from the working tree.",
+                    "The second id is the reviewed tree: the base's changes plus "
+                    "uncommitted changes to tracked files, saved when vld8 ran. "
+                    "Read files from the working tree.",
                 ]
             )
         elif mode == "pr":
@@ -991,8 +998,13 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
     return lines
 
 
-def _render_report_section(cov: dict[str, Any]) -> list[str]:
-    """Say which checkout ``vld8 review report --repo`` must point at."""
+def _render_report_section(
+    cov: dict[str, Any], checkout: tuple[list[str], bool] | None
+) -> list[str]:
+    """Say which checkout ``vld8 review report --repo`` must point at.
+
+    ``checkout`` is what checks.checkout_config_args returned for the repo.
+    """
     lines = [
         "",
         "## Checking Your Findings",
@@ -1005,19 +1017,34 @@ def _render_report_section(cov: dict[str, Any]) -> list[str]:
         lines.append("- Use this repository as `--repo`, before making further edits.")
         return lines
     target = cov["targetRef"]
-    skip_lfs = "" if cov["trusted"] else "GIT_LFS_SKIP_SMUDGE=1 "
+    lines.append(
+        "- If this repository's working tree is a clean checkout of "
+        f"{report._md_code_span(target)}, use it as `--repo`."
+    )
+    if checkout is None:
+        lines.append(
+            "- Otherwise a checkout of it would run hooks or filters this "
+            "repository's own git config names, which vld8 can't switch off in a "
+            "shell command. Check it out only if you trust this repository's "
+            "`.git` directory."
+        )
+        return lines
+    pins, downloads_run_repo_commands = checkout
+    skip_lfs = (
+        "GIT_LFS_SKIP_SMUDGE=1 "
+        if downloads_run_repo_commands or not cov["trusted"]
+        else ""
+    )
+    git_c = "".join(f" -c {pin}" for pin in pins)
     lines.extend(
         [
-            "- If this repository's working tree is a clean checkout of "
-            f"{report._md_code_span(target)}, use it as `--repo`.",
             "- Otherwise check the target out into a new temporary directory "
             "outside this repository, pass it as `--repo`, and remove it "
             "afterwards:",
             "",
             packet.format_quoted_block(
-                f"{skip_lfs}git -c core.fsmonitor=false -c core.hooksPath=/dev/null "
-                f"worktree add --detach <dir> {target}\n"
-                "git worktree remove --force <dir>",
+                f"{skip_lfs}{_RENDERED_GIT}{git_c} worktree add --detach <dir> "
+                f"{target}\ngit worktree remove --force <dir>",
                 info="sh",
             ),
         ]
@@ -1470,7 +1497,7 @@ def render_prompt_markdown(
         )
 
     lines.extend(_render_output_contract(lens, tree_id))
-    lines.extend(_render_report_section(cov))
+    lines.extend(_render_report_section(cov, meta.get("checkout")))
 
     warnings = cov.get("warnings", [])
     if warnings:
@@ -1713,10 +1740,22 @@ def _compute_run_outputs(
 
     prompt_md: str | None = None
     if tier == "deep":
+        try:
+            checkout = (
+                checks.checkout_config_args(resolved_repo)
+                if target_ref is not None
+                else None
+            )
+        except checks.ChecksError as exc:
+            raise PrepareError(str(exc)) from exc
         prompt_md = render_prompt_markdown(
             prepare_doc,
             routing=routing,
-            meta={"baseRef": clean_base, "targetRef": target_ref},
+            meta={
+                "baseRef": clean_base,
+                "targetRef": target_ref,
+                "checkout": checkout,
+            },
         )
 
     try:

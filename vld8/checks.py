@@ -18,7 +18,8 @@ import shlex
 import stat
 import subprocess
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -102,6 +103,7 @@ CONTENT_EXTS = frozenset(
 _NON_PLATFORM_SECTIONS = frozenset({"cross_cutting", "verification"})
 _MILESTONE_RE = re.compile(r"^\d+\.\d+\Z", re.ASCII)
 _GIT_OID_RE = re.compile(r"^[0-9a-f]{40,64}\Z")
+_SHELL_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]*\Z", re.ASCII)
 
 
 class ChecksError(ValueError):
@@ -268,6 +270,11 @@ def _run_command(
 # git runs the commands they name. Every git command vld8 runs against a
 # reviewed repository or worktree is built by git_command(); a test fails if
 # other code in vld8/ starts an argv with "git".
+#
+# This needs git 2.31 or later (GIT_CONFIG_COUNT). Objects a partial clone
+# fetches on demand are only safe with the May 2024 security releases (see
+# _GIT_LAZY_FETCH_FIXES); with an older git, git_command() reads from https and
+# ssh remotes only, and refuses a partial clone whose config names an uploadpack.
 
 # What `git rev-parse --local-env-vars` lists: variables from the calling
 # process that point git at a repository, index, object store or config other
@@ -291,6 +298,10 @@ _GIT_LOCAL_ENV_VARS = frozenset(
         "GIT_WORK_TREE",
     }
 )
+# Of those, the ones that carry the caller's own config (a container's
+# safe.directory, say), not the repository's. They are kept, and vld8's own
+# entries go after them, so vld8's win.
+_GIT_CALLER_CONFIG_VARS = frozenset({"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"})
 # Variables that change how git reads a pathspec: GIT_LITERAL_PATHSPECS would
 # turn the :(literal) pathspecs vld8 passes into names that match nothing.
 _GIT_PATHSPEC_ENV_VARS = frozenset(
@@ -335,28 +346,107 @@ _GIT_SUBCOMMAND_FLAGS: dict[tuple[str, ...], tuple[str, ...]] = {
 # setting. vld8 fetches from origin, upstream or the gh-resolved https or ssh
 # URL, and any command that reads an object a partial clone lacks fetches it
 # from the promisor remote, which may be a local mirror. upload-pack refuses a
-# lazy fetch of its own in the repository it serves (git 2.45.1+), so a local
-# path is as safe to read from as any remote. git:// is left out because
-# core.gitProxy names a command. Submodule clones keep git's own refusal of
-# local paths.
+# lazy fetch of its own in the repository it serves, so a local path is as safe
+# to read from as any remote, but only on a git with those fixes. git:// is left
+# out because core.gitProxy names a command. Submodule clones keep git's own
+# refusal of local paths.
 _GIT_PROTOCOLS = "file:https:ssh"
-_GIT_SUBMODULE_PROTOCOLS = "https:ssh"
+_GIT_REMOTE_PROTOCOLS = "https:ssh"
+
+# The first release on each line whose upload-pack refuses to lazily fetch in
+# the repository it serves and whose git honours GIT_NO_LAZY_FETCH.
+_GIT_LAZY_FETCH_FIXES = {39: 4, 40: 2, 41: 1, 42: 2, 43: 4, 44: 1, 45: 1}
 
 # Config scopes read from the repository's own files. Every other scope is the
-# user's: system, global, and the built-in defaults some git builds report as
-# "unknown" (where a macOS git keeps its keychain credential helper).
+# user's: system, global, the caller's own -c entries, and the built-in
+# defaults some git builds report as "unknown" (where a macOS git keeps its
+# keychain credential helper).
 _GIT_REPO_SCOPES = frozenset({"local", "worktree"})
 _GIT_FILTER_COMMANDS = ("clean", "smudge", "process")
 
 
+@dataclass(frozen=True)
+class _GitConfigScan:
+    """What git_command() needs from a repository's effective config."""
+
+    overrides: tuple[tuple[str, str], ...]
+    names_uploadpack: bool
+    partial_clone: bool
+    conditional_include: bool
+
+
+# One config scan per repository path while git_config_cache() is active.
+_git_scan_cache: dict[str, _GitConfigScan] | None = None
+
+
+@contextmanager
+def git_config_cache() -> Iterator[None]:
+    """Read each repository's config once while the block runs.
+
+    For one CLI command, during which neither the repositories' config nor the
+    environment changes.
+    """
+    global _git_scan_cache
+    _git_scan_cache = {}
+    try:
+        yield
+    finally:
+        _git_scan_cache = None
+
+
+def _parse_git_version(text: str) -> tuple[int, int, int] | None:
+    """(major, minor, patch) from `git version` output, or None."""
+    match = re.search(r"\bgit version (\d+)\.(\d+)\.(\d+)", text)
+    if match is None:
+        return None
+    major, minor, patch = (int(part) for part in match.groups())
+    return major, minor, patch
+
+
+def _git_has_lazy_fetch_fixes(version: tuple[int, int, int] | None) -> bool:
+    if version is None:
+        return False
+    major, minor, patch = version
+    if major != 2:
+        return major > 2
+    fixed_patch = _GIT_LAZY_FETCH_FIXES.get(minor)
+    return minor > max(_GIT_LAZY_FETCH_FIXES) or (
+        fixed_patch is not None and patch >= fixed_patch
+    )
+
+
+@functools.cache
+def _git_lazy_fetch_is_safe() -> bool:
+    """Whether the git on PATH has the May 2024 lazy-fetch fixes; asked once."""
+    try:
+        out = subprocess.run(
+            ["git", "version"],
+            env=_scrubbed_git_env(),
+            capture_output=True,
+            timeout=MAX_COMMAND_TIMEOUT_S,
+            check=False,
+        ).stdout
+    except OSError, subprocess.SubprocessError:
+        return False
+    return _git_has_lazy_fetch_fixes(_parse_git_version(_as_bytes(out).decode()))
+
+
 def _scrubbed_git_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
     """``base`` (default: vld8's environment) minus variables that aim git elsewhere."""
-    dropped = _GIT_LOCAL_ENV_VARS | _GIT_PATHSPEC_ENV_VARS
+    dropped = (_GIT_LOCAL_ENV_VARS - _GIT_CALLER_CONFIG_VARS) | _GIT_PATHSPEC_ENV_VARS
     return {
         k: v
         for k, v in (os.environ if base is None else base).items()
         if k not in dropped
     }
+
+
+def _sq(text: str) -> str:
+    """Quote for GIT_CONFIG_PARAMETERS, which takes each key and value whole.
+
+    `-c filter.a=b.clean=` would split at the first "=" and set filter.a.
+    """
+    return "'" + text.replace("'", "'\\''") + "'"
 
 
 def _git_argv(repo: Path, *args: str) -> list[str]:
@@ -368,17 +458,26 @@ def _git_argv(repo: Path, *args: str) -> list[str]:
     return ["git", *_GIT_CONFIG_ARGS, "-C", str(repo), *args]
 
 
-def _git_config_overrides(
-    repo: Path, env: dict[str, str]
-) -> tuple[list[tuple[str, str]], bool]:
-    """Config entries that cancel the commands the repository's own config names.
+def _is_lfs_command_key(section: str, sub: str, var: str) -> bool:
+    """git-lfs settings that name a program: extensions and custom transfers."""
+    return section == "lfs" and (
+        sub.startswith(("extension.", "customtransfer."))
+        or var == "standalonetransferagent"
+    )
+
+
+def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
+    """Read the effective config once and work out what cancels the repo's commands.
 
     Values from the user's config stay in force. A value from the repository's
     config (local or worktree scope, includes too) is replaced by the user's
     value for that key, or by one that runs nothing. Hooks defined in config
-    are all turned off, as hook files are. Also says whether the repository's
-    config names a remote's uploadpack, which no later config entry overrides.
+    are all turned off, as hook files are. git-lfs, if the user installed it,
+    is turned off for a repository whose config names an lfs extension or
+    custom transfer program, since git-lfs would run those.
     """
+    if _git_scan_cache is not None and str(repo) in _git_scan_cache:
+        return _git_scan_cache[str(repo)]
     # Single-valued keys that name a command, and the value that acts like
     # leaving them unset: askPass falls back to SSH_ASKPASS, sshCommand to
     # GIT_SSH, and without alternate refs a fetch just negotiates less.
@@ -396,7 +495,7 @@ def _git_config_overrides(
     filters: dict[str, dict[str, list[tuple[bool, str]]]] = {}
     helpers: list[tuple[bool, str, str]] = []
     singles: dict[str, list[tuple[bool, str]]] = {}
-    sets_uploadpack = False
+    names_uploadpack = partial_clone = conditional_include = lfs_commands = False
     # Each entry is "<scope>\0<key>\n<value>\0", or "<scope>\0<key>\0" without
     # a value; the output's final "\0" leaves one token over.
     tokens = raw.decode("utf-8", "surrogateescape").split("\0")
@@ -414,17 +513,34 @@ def _git_config_overrides(
         elif key in unset:
             singles.setdefault(key, []).append((repo_set, value))
         elif section == "remote" and var == "uploadpack":
-            sets_uploadpack = sets_uploadpack or repo_set
+            names_uploadpack = names_uploadpack or repo_set
+        elif key == "extensions.partialclone" or (
+            section == "remote" and var == "promisor"
+        ):
+            partial_clone = partial_clone or value.lower() not in (
+                "false",
+                "no",
+                "off",
+                "0",
+            )
+        elif section == "includeif":
+            conditional_include = conditional_include or repo_set
+        elif _is_lfs_command_key(section, sub, var):
+            lfs_commands = lfs_commands or repo_set
 
-    # GIT_CONFIG_KEY_<n> takes the name whole; `-c filter.a=b.clean=` would
-    # split at the first "=" and set filter.a instead.
     overrides = [(f"hook.{name}.enabled", "false") for name in hooks]
+    if lfs_commands:
+        filters.setdefault("lfs", {})
     for driver, keys in filters.items():
-        if not any(repo_set for entries in keys.values() for repo_set, _ in entries):
+        lfs_off = lfs_commands and driver == "lfs"
+        if not lfs_off and not any(
+            repo_set for entries in keys.values() for repo_set, _ in entries
+        ):
             continue
         for var in _GIT_FILTER_COMMANDS:
             kept = [value for repo_set, value in keys.get(var, []) if not repo_set]
-            overrides.append((f"filter.{driver}.{var}", kept[-1] if kept else ""))
+            value = kept[-1] if kept and not lfs_off else ""
+            overrides.append((f"filter.{driver}.{var}", value))
         overrides.append((f"filter.{driver}.required", "false"))
     if any(repo_set for repo_set, _, _ in helpers):
         # An empty helper empties the list; then the user's helpers, in order.
@@ -436,7 +552,12 @@ def _git_config_overrides(
         if entries[-1][0]:
             kept = [value for repo_set, value in entries if not repo_set]
             overrides.append((key, kept[-1] if kept else unset[key]))
-    return overrides, sets_uploadpack
+    scan = _GitConfigScan(
+        tuple(overrides), names_uploadpack, partial_clone, conditional_include
+    )
+    if _git_scan_cache is not None:
+        _git_scan_cache[str(repo)] = scan
+    return scan
 
 
 def git_command(
@@ -449,28 +570,83 @@ def git_command(
 
     ``env`` is the environment to start from (default: vld8's own), and
     ``index_file`` points git at another index. Raises ChecksError when the
-    repository's config can't be read.
+    repository's config can't be read, or names something these overrides
+    can't cancel for this command.
+
+    Only the config of ``repo`` itself is read. A submodule's own config isn't,
+    which is safe because vld8 never runs git inside an initialized submodule:
+    diffs ignore submodule contents, and ``submodule update`` runs only in a new
+    worktree, whose submodules are cloned fresh.
     """
     git_env = _scrubbed_git_env(env)
-    # No opportunistic index refresh, so a diff never writes the user's index.
-    git_env["GIT_OPTIONAL_LOCKS"] = "0"
+    lazy_fetch_safe = _git_lazy_fetch_is_safe()
     git_env["GIT_ALLOW_PROTOCOL"] = (
-        _GIT_SUBMODULE_PROTOCOLS if args[0] == "submodule" else _GIT_PROTOCOLS
+        _GIT_PROTOCOLS
+        if lazy_fetch_safe and args[0] != "submodule"
+        else _GIT_REMOTE_PROTOCOLS
     )
+    # vld8's own checkouts leave LFS files as pointers and download nothing.
+    git_env["GIT_LFS_SKIP_SMUDGE"] = "1"
     # Every command, since any that reads an object may start a fetch for it.
-    overrides, sets_uploadpack = _git_config_overrides(repo, git_env)
-    if sets_uploadpack:
+    scan = _scan_git_config(repo, git_env)
+    if scan.names_uploadpack:
         # The fetch a partial clone starts for a missing object takes no
         # --upload-pack, so it would run the repo's uploadpack: don't start it.
+        if scan.partial_clone and not lazy_fetch_safe:
+            raise ChecksError(
+                "this partial clone's config names an uploadpack, which a git "
+                "older than the May 2024 security releases would run; "
+                "upgrade git to review it"
+            )
         git_env["GIT_NO_LAZY_FETCH"] = "1"
-    if overrides:
-        git_env["GIT_CONFIG_COUNT"] = str(len(overrides))
-        for idx, (key, value) in enumerate(overrides):
-            git_env[f"GIT_CONFIG_KEY_{idx}"] = key
-            git_env[f"GIT_CONFIG_VALUE_{idx}"] = value
+    if scan.conditional_include and args[:2] == ("worktree", "add"):
+        # The checkout runs in the new worktree, where a gitdir: or onbranch:
+        # condition can include config this scan of the main worktree missed.
+        raise ChecksError(
+            "the repository's config has conditional includes, which a new "
+            "worktree can match differently; not checking it out"
+        )
+    if scan.overrides:
+        # git reads GIT_CONFIG_COUNT entries, then GIT_CONFIG_PARAMETERS, then
+        # -c, so appending here puts vld8's after all of the caller's.
+        ours = " ".join(f"{_sq(key)}={_sq(value)}" for key, value in scan.overrides)
+        caller = git_env.get("GIT_CONFIG_PARAMETERS")
+        git_env["GIT_CONFIG_PARAMETERS"] = f"{caller} {ours}" if caller else ours
     if index_file is not None:
         git_env["GIT_INDEX_FILE"] = str(index_file)
     return _git_argv(repo, *args), git_env
+
+
+def checkout_config_args(
+    repo: Path, env: Mapping[str, str] | None = None
+) -> tuple[list[str], bool] | None:
+    """What a `git worktree add` someone runs by hand needs to run nothing.
+
+    Returns the ``key=value`` settings for -c that switch off the repo's hooks
+    and filter drivers, and whether LFS downloads must be skipped because the
+    repo's config names a credential helper, askPass or sshCommand that a
+    download would run. Only names and values made of letters, digits, ".", "_"
+    and "-" are rendered; None when anything else, or a conditional include,
+    would be needed.
+    """
+    scan = _scan_git_config(repo, _scrubbed_git_env(env))
+    if scan.conditional_include:
+        return None
+    pins = [
+        (key, value)
+        for key, value in scan.overrides
+        if key.startswith(("hook.", "filter."))
+    ]
+    # A key can't hold "=", which ends the key in -c.
+    if not all(
+        _SHELL_SAFE_RE.match(key) and _SHELL_SAFE_RE.match(value) for key, value in pins
+    ):
+        return None
+    downloads_run_repo_commands = any(
+        key.startswith("credential.") or key in ("core.askpass", "core.sshcommand")
+        for key, _ in scan.overrides
+    )
+    return [f"{key}={value}" for key, value in pins], downloads_run_repo_commands
 
 
 def _read_fd_bounded(

@@ -29,7 +29,10 @@ from vld8 import checks, findings, packet, prepare, report, trust  # noqa: E402
 _results: list[tuple[str, bool]] = []
 
 # The git diff command prompt.md tells the runner to use.
-RENDERED_DIFF = "git -c core.fsmonitor=false diff --no-ext-diff --no-textconv"
+RENDERED_DIFF = (
+    "git -c core.fsmonitor=false -c core.hooksPath=/dev/null "
+    "diff --no-ext-diff --no-textconv"
+)
 
 
 def check(name: str, cond: object, detail: str = "") -> None:
@@ -897,7 +900,7 @@ def test_single_ref_diff_names_the_working_tree() -> None:
         prompt = (dirty.prompt_path or Path()).read_text(encoding="utf-8")
         check(
             "prompt explains that a single-ref diff includes uncommitted changes",
-            f"{RENDERED_DIFF} {base_oid} --" in prompt
+            f"{RENDERED_DIFF} {base_oid} {dirty.tree_id} --" in prompt
             and "uncommitted changes to tracked files" in prompt,
         )
 
@@ -1936,14 +1939,17 @@ def _attempt(fn: Any, *args: Any, **kwargs: Any) -> Any:
 
 
 @contextlib.contextmanager
-def _marker_sandbox(prefix: str) -> Iterator[tuple[Path, Any, Any]]:
+def _marker_sandbox(
+    prefix: str, user_config_extra: str = ""
+) -> Iterator[tuple[Path, Any, Any]]:
     """A temp root, plus cmd(label) and ran() for commands that leave a mark.
 
     cmd(label) is a shell command that appends label to a marker file (and
     passes stdin through for the clean and smudge labels); ran() returns and
     clears the labels written so far. Git sees only the sandbox's global
-    config, whose sshCommand and credential helper leave user-ssh and
-    user-cred, so the machine's config can't interfere.
+    config: its credential helper leaves user-cred, and its sshCommand serves
+    ssh://localhost/<path> from this machine and leaves user-ssh for any other
+    host, so the machine's config can't interfere and nothing leaves it.
     """
     with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
         root = Path(tmp)
@@ -1972,11 +1978,20 @@ def _marker_sandbox(prefix: str) -> Iterator[tuple[Path, Any, Any]]:
         askpass = root / "askpass"
         askpass.write_text(f"#!/bin/sh\nexec {cmd('askpass')}\n", encoding="utf-8")
         askpass.chmod(0o755)
+        fake_ssh = root / "ssh"
+        fake_ssh.write_text(
+            '#!/bin/sh\nif [ "$1" = localhost ]; then exec sh -c "$2"; fi\n'
+            f"exec {cmd('user-ssh')}\n",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o755)
         user_config = root / "gitconfig"
         user_config.write_text(
             "[user]\n\tname = Test\n\temail = test@example.invalid\n"
-            f"[core]\n\tsshCommand = {cmd('user-ssh')}\n"
-            f"[credential]\n\thelper = !{cmd('user-cred')}\n",
+            f"[core]\n\tsshCommand = {fake_ssh}\n"
+            # Host and command only, as the fake ssh expects.
+            "[ssh]\n\tvariant = simple\n"
+            f"[credential]\n\thelper = !{cmd('user-cred')}\n" + user_config_extra,
             encoding="utf-8",
         )
         saved = dict(os.environ)
@@ -2014,9 +2029,7 @@ def _check_hostile_repo(root: Path, cmd: Any, ran: Any) -> None:
     file_ok = ("-c", "protocol.file.allow=always")
     sub_src = root / "sub-src"
     _init_git_repo(sub_src)
-    sub_first = _commit_files(
-        sub_src, {"s.txt": "S\n", ".gitattributes": "*.txt filter=sx\n"}
-    )
+    _commit_files(sub_src, {"s.txt": "S\n", ".gitattributes": "*.txt filter=sx\n"})
     origin = root / "origin.git"
     _git(root, "init", "--bare", "-q", "-b", "main", str(origin))
     work = root / "work"
@@ -2037,7 +2050,8 @@ def _check_hostile_repo(root: Path, cmd: Any, ran: Any) -> None:
     pr_tree = _git(work, "rev-parse", f"{pr_oid}^{{tree}}")
     _git(work, "remote", "add", "origin", str(origin))
     _git(work, "push", "-q", "origin", "main", f"{pr_oid}:refs/pull/5/head")
-    sub_second = _commit_files(sub_src, {"s.txt": "S2\n"}, "sub moves")
+    # The submodule moves on, so its checkout must be the recorded commit.
+    _commit_files(sub_src, {"s.txt": "S2\n"}, "sub moves")
     # Unrelated history, used as an alternate object store.
     alt = root / "alt.git"
     _git(root, "init", "--bare", "-q", "-b", "main", str(alt))
@@ -2046,6 +2060,8 @@ def _check_hostile_repo(root: Path, cmd: Any, ran: Any) -> None:
     repo = root / "repo"
     _git(root, "clone", "-q", str(origin), str(repo))
     _git(repo, *file_ok, "submodule", "-q", "update", "--init")
+    # A new worktree's submodule update clones over ssh, as from a real remote.
+    _git(repo, "config", "submodule.sm.url", f"ssh://localhost{sub_src}")
     (repo / "a.txt").write_text("A\nA2\nlocal\n", encoding="utf-8")
     env = trust._scrubbed_git_env()
 
@@ -2171,18 +2187,41 @@ def _check_hostile_repo(root: Path, cmd: Any, ran: Any) -> None:
                 and wt.tree_id == pr_tree
                 and wt.path is not None
                 and (wt.path / "a.txt").read_text(encoding="utf-8") == "A\nA2\nPR\n"
+                and wt.submodules_initialized
+                and (wt.path / "sm" / "s.txt").read_text(encoding="utf-8") == "S\n"
             ), wt.reason or ""
 
     checked_out = attempt(check_out)
     check(
-        "worktree add and submodule status/update run nothing from the config",
-        (labels := ran()) == []
-        and isinstance(checked_out, tuple)
-        and checked_out[0]
-        # git refuses local-path submodule clones; so does vld8.
-        and "submodule init skipped" in checked_out[1],
+        "worktree add and submodule status/update in it run nothing from config",
+        # submodule.sm.update names a command; the submodule is cloned fresh.
+        (labels := ran()) == [] and checked_out == (True, ""),
         json.dumps([labels, str(checked_out)[:200]]),
     )
+    # Config only a new worktree's context includes: a hook, and a filter driver
+    # the repo's info/attributes assigns.
+    worktree_only = root / "worktree-only.cfg"
+    worktree_only.write_text(
+        f'[hook "wt"]\n\tcommand = {cmd("worktree-hook")}\n\tevent = post-checkout\n'
+        f'[filter "wt"]\n\tsmudge = {cmd("worktree-smudge")}\n',
+        encoding="utf-8",
+    )
+    _git(repo, "config", "includeIf.gitdir:**/worktrees/**.path", str(worktree_only))
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "attributes").write_text(
+        "p.txt filter=wt\n", encoding="utf-8"
+    )
+    refused = attempt(check_out)
+    check(
+        "a conditional include in the repo's config stops worktree add",
+        (labels := ran()) == []
+        and isinstance(refused, tuple)
+        and refused[0] is False
+        and "conditional includes" in refused[1],
+        json.dumps([labels, str(refused)[:200]]),
+    )
+    _git(repo, "config", "--unset", "includeIf.gitdir:**/worktrees/**.path")
+    (repo / ".git" / "info" / "attributes").unlink()
     ext = trust._try_fetch_pr_ref(repo, "evil", 5, pr_oid)
     check(
         "protocol.ext.allow in the repo's config can't enable ext:: remotes",
@@ -2207,28 +2246,6 @@ def _check_hostile_repo(root: Path, cmd: Any, ran: Any) -> None:
     check(
         "credentials come from the user's helpers, never the repo's or its askPass",
         (labels := ran()) == ["user-cred"],
-        json.dumps(labels),
-    )
-    _git(
-        repo / "sm",
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "hook.sh.enabled=false",
-        "-c",
-        "filter.sx.clean=",
-        "checkout",
-        "-q",
-        sub_second,
-    )
-    ran()
-    argv, git_env = checks.git_command(repo, "submodule", "update")
-    updated = subprocess.run(argv, env=git_env, capture_output=True, check=False)
-    check(
-        "submodule update checks out the recorded commit, not the repo's !command",
-        "submodule-update" not in (labels := ran())
-        and updated.returncode == 0
-        and _git(repo / "sm", "rev-parse", "HEAD") == sub_first,
         json.dumps(labels),
     )
 
@@ -2434,6 +2451,216 @@ def test_partial_clone_fetches_missing_objects_safely() -> None:
         _check_partial_clone(root, cmd, ran)
 
 
+def _pr_meta(number: int, head_oid: str) -> trust.PRMetadata:
+    return trust.PRMetadata(
+        number=number,
+        title="t",
+        body="",
+        url=f"https://github.com/org/repo/pull/{number}",
+        author_login="alice",
+        author_is_bot=False,
+        head_ref_name="pr",
+        head_ref_oid=head_oid,
+        base_ref_name="main",
+        is_cross_repository=False,
+        trusted=True,
+        untrusted_reasons=(),
+    )
+
+
+_GLOBAL_LFS_FILTER = (
+    '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n'
+    "\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n"
+    "\trequired = true\n"
+)
+
+
+def _check_git_lfs(root: Path, cmd: Any, ran: Any) -> None:
+    origin = root / "origin.git"
+    _git(root, "init", "--bare", "-q", "-b", "main", str(origin))
+    work = root / "work"
+    _init_git_repo(work)
+    base_oid = _commit_files(
+        work,
+        {
+            ".gitattributes": "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+            "a.bin": "BIN 1\n",
+            "app.py": "A = 1\n",
+        },
+        "base",
+    )
+    pr_oid = _commit_files(work, {"a.bin": "BIN 2\n"}, "pr")
+    _git(work, "remote", "add", "origin", str(origin))
+    _git(work, "push", "-q", "origin", f"{base_oid}:refs/heads/main")
+    _git(work, "push", "-q", "origin", f"{pr_oid}:refs/pull/5/head")
+    repo = root / "repo"
+    subprocess.run(
+        ["git", "clone", "-q", str(origin), str(repo)],
+        env=dict(trust._scrubbed_git_env(), GIT_LFS_SKIP_SMUDGE="1"),
+        check=True,
+        capture_output=True,
+    )
+    # The file's real content, so git-lfs has something to clean.
+    (repo / "a.bin").write_text("BIN 1\n", encoding="utf-8")
+    custom_transfer = root / "custom-transfer"
+    custom_transfer.write_text(
+        f"#!/bin/sh\nexec {cmd('lfs-custom-transfer')}\n", encoding="utf-8"
+    )
+    custom_transfer.chmod(0o755)
+    _arm_hooks(
+        repo,
+        cmd,
+        [
+            ("lfs.extension.ev.clean", f"{cmd('lfs-extension-clean')} %f"),
+            ("lfs.extension.ev.smudge", f"{cmd('lfs-extension-smudge')} %f"),
+            ("lfs.extension.ev.priority", "0"),
+            ("lfs.customtransfer.ct.path", str(custom_transfer)),
+            ("lfs.standalonetransferagent", "ct"),
+        ],
+    )
+    st = (repo / "a.bin").stat()
+    os.utime(repo / "a.bin", ns=(st.st_atime_ns, st.st_mtime_ns - 10**12))
+    ran()
+
+    results = [
+        _attempt(checks.select_checks, diff_range=base_oid, repo=repo),
+        _attempt(checks.size_review, diff_range=base_oid, repo=repo),
+        _attempt(prepare._working_tree_id, repo, trust._scrubbed_git_env()),
+    ]
+    check(
+        "the user's git-lfs runs no extension the repo's config names",
+        (labels := ran()) == [] and not any(isinstance(r, Exception) for r in results),
+        json.dumps([labels, [str(r)[:120] for r in results]]),
+    )
+
+    def check_out() -> str:
+        with trust.checkout_pr_worktree(repo, _pr_meta(5, pr_oid)) as wt:
+            if wt.path is None:
+                return f"no worktree: {wt.reason}"
+            return (wt.path / "a.bin").read_text(encoding="utf-8")
+
+    checked_out = _attempt(check_out)
+    check(
+        "worktree add downloads no LFS file and runs no custom transfer program",
+        (labels := ran()) == []
+        and isinstance(checked_out, str)
+        and checked_out.startswith("version https://git-lfs"),
+        json.dumps([labels, str(checked_out)[:120]]),
+    )
+
+
+def test_git_lfs_runs_nothing_the_repos_config_names() -> None:
+    """git-lfs from the user's config would run programs the repo's config names."""
+    if shutil.which("git-lfs") is None:
+        print("SKIP git-lfs is not installed")
+        return
+    with _marker_sandbox("vld8-prep-lfs-", _GLOBAL_LFS_FILTER) as (root, cmd, ran):
+        _check_git_lfs(root, cmd, ran)
+
+
+def _run_rendered(
+    prompt: str, repo: Path, command: str, checkout_dir: Path | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run the prompt's shell line that contains ``command``, as a runner would."""
+    line = next(
+        text
+        for text in prompt.splitlines()
+        if command in text and text.startswith(("git ", "GIT_LFS_SKIP_SMUDGE="))
+    )
+    if checkout_dir is not None:
+        line = line.replace("<dir>", str(checkout_dir))
+    words = shlex.split(line)
+    env = dict(os.environ)
+    while not words[0].startswith("git") or "=" in words[0]:
+        name, _, value = words.pop(0).partition("=")
+        env[name] = value
+    return subprocess.run(words, cwd=repo, env=env, capture_output=True, text=True)
+
+
+def _check_rendered_commands(root: Path, cmd: Any, ran: Any) -> None:
+    repo = root / "repo"
+    _init_git_repo(repo)
+    base_oid = _commit_files(
+        repo,
+        {"a.txt": "A\n", "lib.py": "L = 1\n", ".gitattributes": "*.txt filter=vx\n"},
+        "base",
+    )
+    target_oid = _commit_files(repo, {"a.txt": "A\nB\n"}, "target")
+    (repo / "lib.py").write_text("L = 2\n", encoding="utf-8")
+    _arm_hooks(
+        repo,
+        cmd,
+        [
+            ("core.fsmonitor", cmd("fsmonitor")),
+            ("filter.vx.clean", cmd("clean")),
+            ("filter.vx.smudge", cmd("smudge")),
+            ("hook.vh.command", cmd("config-hook")),
+            ("hook.vh.event", "reference-transaction"),
+            ("hook.vh.event", "post-index-change"),
+            ("hook.vh.event", "post-checkout"),
+        ],
+    )
+    st = (repo / "a.txt").stat()
+    os.utime(repo / "a.txt", ns=(st.st_atime_ns, st.st_mtime_ns - 10**12))
+    state = root / "state"
+    ran()
+
+    single = prepare.prepare_review(
+        repo=repo, diff_range=base_oid, state_dir=state, run_id="single"
+    )
+    diff = _run_rendered(
+        (single.prompt_path or Path()).read_text(encoding="utf-8"), repo, " diff "
+    )
+    check(
+        "the prompt's single-ref git diff touches no index and runs nothing",
+        (labels := ran()) == [] and diff.returncode == 0 and "+L = 2" in diff.stdout,
+        json.dumps([labels, diff.stderr[-200:]]),
+    )
+
+    two = prepare.prepare_review(
+        repo=repo,
+        diff_range=f"{base_oid}..{target_oid}",
+        state_dir=state,
+        run_id="two",
+    )
+    prompt = (two.prompt_path or Path()).read_text(encoding="utf-8")
+    checkout_dir = root / "checkout"
+    added = _run_rendered(prompt, repo, "worktree add", checkout_dir)
+    removed = _run_rendered(prompt, repo, "worktree remove", checkout_dir)
+    check(
+        "the prompt's worktree add and remove switch off the repo's hooks and filters",
+        (labels := ran()) == []
+        and "-c hook.vh.enabled=false" in prompt
+        and "-c filter.vx.smudge=" in prompt
+        and added.returncode == 0
+        and removed.returncode == 0
+        and not checkout_dir.exists(),
+        json.dumps([labels, added.stderr[-200:], removed.stderr[-200:]]),
+    )
+
+    _git(repo, "config", "filter.a=b.smudge", cmd("ab-smudge"))
+    unsafe = prepare.prepare_review(
+        repo=repo,
+        diff_range=f"{base_oid}..{target_oid}",
+        state_dir=state,
+        run_id="unsafe",
+    )
+    prompt = (unsafe.prompt_path or Path()).read_text(encoding="utf-8")
+    check(
+        "a name -c can't carry gets a warning instead of a checkout command",
+        (labels := ran()) == []
+        and "worktree add" not in prompt
+        and "can't switch off in a shell command" in prompt,
+        json.dumps(labels),
+    )
+
+
+def test_rendered_commands_run_nothing_the_repos_config_names() -> None:
+    """The git commands prompt.md gives, run in a repo whose config names commands."""
+    with _marker_sandbox("vld8-prep-rendered-") as (root, cmd, ran):
+        _check_rendered_commands(root, cmd, ran)
+
+
 def _add_update_tree(repo: Path, scratch: Path) -> str:
     """The tree `git add --update` stages from a copy of repo's index."""
     index = scratch / "index-copy"
@@ -2535,6 +2762,8 @@ def main() -> int:
     test_symlinked_repo_prefix_keeps_external_checks()
     test_git_ignores_the_repos_own_config()
     test_partial_clone_fetches_missing_objects_safely()
+    test_git_lfs_runs_nothing_the_repos_config_names()
+    test_rendered_commands_run_nothing_the_repos_config_names()
     test_working_tree_id_matches_add_update()
 
     passed = sum(1 for _, ok in _results if ok)

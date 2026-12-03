@@ -629,7 +629,9 @@ def main(argv: list[str] | None = None) -> int:
         return code
     parser = build_parser()
     args = parser.parse_args(argv)
-    return args.func(args)
+    # One command reads each repository's git config once.
+    with checks.git_config_cache():
+        return args.func(args)
 
 
 if __name__ == "__main__":
