@@ -38,8 +38,16 @@ on every discovery.
 
    Read the schema to internalize the full JSON structure. Every field matters — the schema is
    the contract that downstream skills and apps depend on.
-2. Check if a `servicemap.json` already exists at the target path. If it does, this is an **incremental
-   update** — read the Incremental Update Strategy section below.
+2. **Check the `--path` file** before you read it:
+   - A relative `--path`, the default included, must stay in the repository you are mapping: the
+     `realpath` of its parent directory (if that doesn't exist yet, of the closest directory above
+     it that does) must lie inside the repository and outside its `.git/`. Otherwise, stop and tell
+     the user. An absolute `--path` the user typed is their choice.
+   - If the file is a symlink (`test -L <path>`, true even when the link names nothing), don't read
+     it and don't write through it: a cloned repo can carry a link that points anywhere. Stop and
+     tell the user they can replace the link with a regular file or pass another `--path`.
+   - If a regular file is there, this is an **incremental update** — read the Incremental Update
+     Strategy section below.
 
 ## Crawl Philosophy
 
@@ -281,7 +289,8 @@ establish a connection.
 5. **Set timestamps**: `last_crawled` on every component and `generated_at` on the root.
 6. **Merge with existing map** if one exists at the target path (see Multi-Repo and Incremental
    Update Strategy below).
-7. Write to the `--path` location.
+7. Write to the `--path` location. Check it again first: if the file is a symlink now (`test -L`),
+   don't write through it; stop and tell the user, as in Before You Start.
 
 ## Multi-Repo and Incremental Update Strategy
 

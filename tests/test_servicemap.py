@@ -915,6 +915,40 @@ def test_docs_and_skill_alignment() -> None:
             "set `schema_version` to" in doc,
         )
 
+    # The map file and the repo's text are handled where the skill acts on them.
+    # These keep the instructions from being dropped; they can't test a model.
+    def skill_section(heading: str) -> str:
+        body = skill_md.split(f"\n## {heading}\n", 1)[1].split("\n## ", 1)[0]
+        return " ".join(body.split())
+
+    before = skill_section("Before You Start")
+    check(
+        "SKILL.md keeps a relative --path inside the repo, outside .git/",
+        "A relative `--path`, the default included, must stay in the repository you "
+        "are mapping: the `realpath` of its parent directory"
+        in before
+        and "must lie inside the repository and outside its `.git/`. Otherwise, stop "
+        "and tell the user."
+        in before,
+    )
+    check(
+        "SKILL.md refuses a symlinked --path file before reading it",
+        "If the file is a symlink (`test -L <path>`, true even when the link names "
+        "nothing), don't read it and don't write through it"
+        in before
+        and "replace the link with a regular file or pass another `--path`" in before,
+    )
+    write_step = skill_section("Phase 4: Assemble and Validate").split(
+        "Write to the `--path` location.", 1
+    )[1]
+    check(
+        "SKILL.md checks for a symlink again right before writing the map",
+        write_step.startswith(
+            " Check it again first: if the file is a symlink now (`test -L`), "
+            "don't write through it"
+        ),
+    )
+
     sm_readme = (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8")
     check(
         "servicemap README locates the schema with `vld8 map schema`",
