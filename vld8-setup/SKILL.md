@@ -52,10 +52,12 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 
 Unless `--no-servicemap` was passed:
 
-- If `servicemap.json` at the target root is a symlink, check where it leads (`realpath servicemap.json`).
-  If that is outside the target repo, stop and tell the user: the installer refuses a map it finds there that
-  leads out of the repo, and a crawl would write to the file the link names. They can replace it with a
-  regular file, or re-run with `--no-servicemap`.
+- If `servicemap.json` at the target root is a symlink (`test -L servicemap.json`, true even when the link
+  names nothing), never crawl: the crawl would write to the file the link names, wherever that is.
+  - With `--force`, stop and tell the user. They can replace the link with a regular file, or re-run with
+    `--no-servicemap`.
+  - Without it, reuse the link through the installer as step 3 describes. The installer follows it only to
+    a file inside the repo and refuses it otherwise; report its error word for word if it does.
 - If `servicemap.json` already exists at the target root and the user did not pass `--force`, reuse it.
 - Otherwise **perform the service-map crawl yourself**, following the full process in the
   `vld8-map` skill (`.claude/commands/vld8-map.md` once installed, or
@@ -73,20 +75,22 @@ generators. Use whichever entry point is available:
 
 ```bash
 # Preferred — installed CLI:
-vld8 install <target> --service-map servicemap.json --force
+vld8 install <target> --service-map servicemap.json
 
 # From a clone, no install needed:
-python -m vld8 install <target> --service-map servicemap.json --force
+python -m vld8 install <target> --service-map servicemap.json
 ```
+
+Add `--force` only when the user passed it.
 
 If you reused an existing map in step 2 rather than crawling, leave out `--service-map servicemap.json`: the
 installer then finds the map at the root itself and checks where it leads.
 
 If `--no-servicemap` was requested, pass `--no-service-map` instead of `--service-map servicemap.json`
 so the installer ignores any existing `servicemap.json` and runs the generators with
-`--no-service-map`. The installer is idempotent; pass `--force` to overwrite. Pass each
-`--preview <milestone>` the user gave on to the installer unchanged. Without one, the review skills are
-regenerated with the default output, which also undoes an earlier preview.
+`--no-service-map`. The installer is idempotent, and without `--force` it keeps command files that
+already exist. Pass each `--preview <milestone>` the user gave on to the installer unchanged. Without
+one, the review skills are regenerated with the default output, which also undoes an earlier preview.
 
 ### 4. Report
 
