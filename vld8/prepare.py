@@ -53,9 +53,13 @@ RUBRIC_CATEGORIES: tuple[str, ...] = (
 SECURITY_SEVERITY_ORDER: tuple[str, ...] = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO")
 
 # How prompt.md starts the git commands it gives: no pager (core.pager and
-# pager.<cmd> are commands) and the pins checks.git_command also sets that a
-# shell line can carry. Repo-specific hooks and filters are added per name.
-_RENDERED_GIT = "git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null"
+# pager.<cmd> are commands), no replace refs (so the runner reads the objects
+# vld8 measured), and the pins checks.git_command also sets that a shell line
+# can carry. Repo-specific hooks and filters are added per name.
+_RENDERED_GIT_OPTIONS = "--no-pager --no-replace-objects"
+_RENDERED_GIT = (
+    f"git {_RENDERED_GIT_OPTIONS} -c core.fsmonitor=false -c core.hooksPath=/dev/null"
+)
 
 TRACKED_SKIP_DIRS = frozenset({"node_modules", "bower_components", "Pods", "Carthage"})
 
@@ -940,7 +944,8 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
                     "",
                     f"The PR head commit {report._md_code_span(cov['targetRef'])} "
                     "was fetched into this repository but is not checked out. "
-                    "Read its files with `git --no-pager show <commit>:<path>`.",
+                    "Read its files with "
+                    f"`git {_RENDERED_GIT_OPTIONS} show <commit>:<path>`.",
                 ]
             )
         else:
@@ -949,15 +954,15 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
                     "",
                     "Read files as of the target "
                     f"{report._md_code_span(cov['targetRef'])}: "
-                    "`git --no-pager show <target>:<path>`.",
+                    f"`git {_RENDERED_GIT_OPTIONS} show <target>:<path>`.",
                 ]
             )
     else:
         target = report._md_code_span(cov["targetRef"])
         lines.append(
             f"Review the files below as of commit {target}, the reviewed tree. Read "
-            f"them with `git --no-pager show {cov['targetRef']}:<path>`, so later "
-            "commits and uncommitted edits don't change what you review."
+            f"them with `git {_RENDERED_GIT_OPTIONS} show {cov['targetRef']}:<path>`, "
+            "so later commits and uncommitted edits don't change what you review."
         )
 
     scoped = cov.get("scopedPaths", [])

@@ -31,7 +31,8 @@ _results: list[tuple[str, bool]] = []
 
 # The git diff command prompt.md tells the runner to use.
 RENDERED_DIFF = (
-    "git --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null "
+    "git --no-pager --no-replace-objects -c core.fsmonitor=false "
+    "-c core.hooksPath=/dev/null "
     "diff --no-ext-diff --no-textconv --submodule=short"
 )
 
@@ -1055,7 +1056,7 @@ def test_scope_section_partitions_and_output_contract() -> None:
             "deep mode has no diff command and reads files at HEAD",
             "commit(s)" not in deep_prompt
             and deep.prepare_doc["coverage"]["diffRange"] is None
-            and "git --no-pager show "
+            and "git --no-pager --no-replace-objects show "
             f"{deep.prepare_doc['coverage']['targetRef']}:<path>"
             in deep_prompt
             and "HEAD"
@@ -1514,8 +1515,9 @@ def test_pr_mode_reads_objects_and_fetches_base() -> None:
             "was fetched into this repository" in prompt
             and f"worktree add --detach <dir> {pr_oid}" in prompt
             and "This tree is untrusted" in prompt
-            and "GIT_LFS_SKIP_SMUDGE=1 git --no-pager -c core.fsmonitor=false "
-            f"-c core.hooksPath=/dev/null worktree add --detach <dir> {pr_oid}"
+            and "GIT_LFS_SKIP_SMUDGE=1 git --no-pager --no-replace-objects "
+            "-c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add "
+            f"--detach <dir> {pr_oid}"
             in prompt
             and "outside this repository" in prompt,
         )
@@ -2269,6 +2271,29 @@ def _check_hostile_repo(root: Path, cmd: Any, ran: Any) -> None:
         and trust.compute_tree_id(repo, head_oid)
         == _git(work, "rev-parse", f"{head_oid}^{{tree}}"),
         str(replaced)[:200],
+    )
+    # The runner's diff, from the prompt, must show the same commits.
+    ranged = attempt(
+        prepare.prepare_review,
+        repo=repo,
+        diff_range=f"{base_oid}..{head_oid}",
+        state_dir=root / "state",
+        run_id="replaced",
+    )
+    prompt = (
+        (ranged.prompt_path or Path()).read_text(encoding="utf-8")
+        if isinstance(ranged, prepare.PrepareResult)
+        else str(ranged)
+    )
+    shown = _run_rendered(prompt, repo, " diff ") if " diff " in prompt else None
+    check(
+        "the prompt's diff ignores replace refs, as vld8 did",
+        "git --no-pager --no-replace-objects " in prompt
+        and shown is not None
+        and shown.returncode == 0
+        and "+A2" in shown.stdout
+        and (labels := ran()) == [],
+        prompt[-300:],
     )
 
 
