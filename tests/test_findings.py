@@ -1452,7 +1452,13 @@ def test_file_loading() -> None:
 
         bidi = "".join(
             chr(c)
-            for c in (*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200E, 0x200F)
+            for c in (
+                *range(0x202A, 0x202F),
+                *range(0x2066, 0x206A),
+                0x200E,
+                0x200F,
+                0x061C,
+            )
         )
         bidi_out = findings._safe_label(f"x{bidi}y", max_len=240)
         check(

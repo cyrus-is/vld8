@@ -183,11 +183,11 @@ def _safe_label(value: Any, *, max_len: int = 64) -> str:
         elif (
             0xD800 <= code <= 0xDFFF
             or code in (0x2028, 0x2029)
-            # Bidi embeddings, overrides and isolates, and the directional marks,
-            # can make the text read differently from what it says.
+            # Bidi embeddings, overrides and isolates, and the directional marks
+            # (LRM, RLM, ALM), can make the text read differently from what it says.
             or 0x202A <= code <= 0x202E
             or 0x2066 <= code <= 0x2069
-            or code in (0x200E, 0x200F)
+            or code in (0x200E, 0x200F, 0x061C)
         ):
             cleaned.append(f"\\u{code:04x}")
         else:
