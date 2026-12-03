@@ -14,6 +14,7 @@ the CLI actually accepts.
 """
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -849,19 +850,44 @@ def main() -> int:
                 legacy_map.is_file(),
             )
 
-        # The write itself doesn't follow a symlink that appears after the check.
+        # The write goes to a temp file renamed over the name, so a symlink that
+        # appears after the check is replaced, not written through.
         late = cmd / "late.md"
         late.symlink_to(outside)
-        logs: list[str] = []
-        with mock.patch.object(installer, "_command_file_exists", return_value=False):
+        with mock.patch.object(installer, "_command_file_mode", return_value=None):
             outcome = installer._copy_skill(
-                paths.MCP_SKILL, late, force=True, log=logs.append
+                paths.MCP_SKILL, late, force=True, log=lambda *_: None
             )
         check(
-            "_copy_skill opens the file without following a symlink",
-            outcome == "failed"
-            and logs[0].startswith("  ✗ cannot write late.md: ")
+            "_copy_skill replaces a symlink that appears after the check",
+            outcome == "installed"
+            and not late.is_symlink()
+            and late.read_bytes() == paths.MCP_SKILL.read_bytes()
             and fingerprint(outside) == before,
+        )
+        kept = cmd / "kept.md"
+        kept.write_text("old skill\n")
+        kept.chmod(0o600)
+        logs: list[str] = []
+        with mock.patch.object(installer.os, "replace", side_effect=OSError("no room")):
+            outcome = installer._copy_skill(
+                paths.MCP_SKILL, kept, force=True, log=logs.append
+            )
+        check(
+            "a failed _copy_skill keeps the old file and leaves no temp file",
+            outcome == "failed"
+            and logs == ["  ✗ cannot write kept.md: no room"]
+            and kept.read_text() == "old skill\n"
+            and not [f for f in os.listdir(cmd) if f.endswith(".tmp")],
+        )
+        outcome = installer._copy_skill(
+            paths.MCP_SKILL, kept, force=True, log=lambda *_: None
+        )
+        check(
+            "_copy_skill keeps an overwritten file's permissions",
+            outcome == "installed"
+            and kept.read_bytes() == paths.MCP_SKILL.read_bytes()
+            and (os.stat(kept).st_mode & 0o777) == 0o600,
         )
         blocker = base / "blocker"
         blocker.write_text("a file, not a directory\n")
@@ -945,7 +971,9 @@ def main() -> int:
             "scrutineer-code.md" not in retired
             and big.is_file()
             and any(
-                line.startswith("  kept scrutineer-code.md (could not read it")
+                line
+                == "  kept scrutineer-code.md (could not read it: it is larger than "
+                f"{installer.MAX_SKILL_FILE_BYTES} bytes)"
                 for line in logs
             ),
         )
@@ -1066,6 +1094,26 @@ def main() -> int:
             and logs == [],
         )
 
+        target, _cmd = legacy_repo(base / "sup-fail")
+        old_sup = target / paths.LEGACY_SUPPRESSIONS_FILE
+        old_sup.write_text('{"suppressions": []}\n')
+        logs = []
+        with mock.patch.object(Path, "rename", side_effect=OSError("read-only")):
+            try:
+                moved = installer._migrate_suppressions(target, logs.append)
+            except OSError:
+                moved = None
+        check(
+            "a failed suppressions rename is reported in one line",
+            moved is False
+            and old_sup.is_file()
+            and logs
+            == [
+                f"  kept {paths.LEGACY_SUPPRESSIONS_FILE} (could not rename it: "
+                "read-only)"
+            ],
+        )
+
     # A servicemap.json found at the root is followed only to a file inside the
     # repo; one that leads out is refused before either generator runs. A map the
     # user names with --service-map is used wherever it is.
@@ -1184,6 +1232,28 @@ def main() -> int:
             "a servicemap.json that is a directory is refused",
             "is not a regular file" in raised and not crawled,
         )
+    # InstallResult is exported, so a new field goes last and positional use of
+    # the earlier ones keeps working.
+    check(
+        "InstallResult keeps its field order, with copy_failed last",
+        [f.name for f in dataclasses.fields(installer.InstallResult)]
+        == [
+            "target",
+            "installed",
+            "failed",
+            "retired",
+            "moved_suppressions",
+            "previews",
+            "preview_missing",
+            "preview_missing_reasons",
+            "preview_kept",
+            "preview_kept_reasons",
+            "preview_dropped",
+            "service_map_note",
+            "skipped_crawl",
+            "copy_failed",
+        ],
+    )
 
     # The parser accepts what the skills use, so the regex above checks real choices.
     parser = cli.build_parser()

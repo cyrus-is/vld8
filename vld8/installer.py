@@ -34,10 +34,14 @@ def _default_log(msg: str = "") -> None:
 
 @dataclass
 class InstallResult:
+    """What :func:`install` did.
+
+    The class is part of the package's API, so fields are added at the end and
+    never reordered: ``copy_failed`` came after the others.
+    """
+
     target: Path
     installed: list[str] = field(default_factory=list)  # command files written
-    # static skills that could not be copied (the log says why)
-    copy_failed: list[str] = field(default_factory=list)
     # review skills whose generator exited non-zero or whose file was refused
     failed: list[str] = field(default_factory=list)
     # scrutineer-era files moved to the backup folder
@@ -58,6 +62,8 @@ class InstallResult:
     preview_dropped: list[str] = field(default_factory=list)
     service_map_note: str = ""
     skipped_crawl: bool = False
+    # static skills that could not be copied (the log says why)
+    copy_failed: list[str] = field(default_factory=list)
 
 
 def _commands_dir(target: Path) -> Path:
@@ -67,19 +73,6 @@ def _commands_dir(target: Path) -> Path:
 # A skill file, vld8's or scrutineer's, is under 100 KB. The cap bounds what the
 # installer reads from a target repo it doesn't trust.
 MAX_SKILL_FILE_BYTES = checks.MAX_CONTENT_FILE_BYTES
-
-
-def _read_command(path: Path) -> bytes | None:
-    """The bytes of ``path``, or None unless it is a regular file, not a
-    symlink, of at most ``MAX_SKILL_FILE_BYTES``."""
-    try:
-        fd = os.open(
-            path,
-            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
-        )
-    except OSError:
-        return None
-    return checks._read_fd_bounded(fd, max_bytes=MAX_SKILL_FILE_BYTES)
 
 
 def _lstat_mode(path: Path) -> int | None:
@@ -94,42 +87,56 @@ def _lstat_mode(path: Path) -> int | None:
         return None
 
 
-def _command_file_exists(dest: Path) -> bool:
-    """True if a command file is at ``dest``; ValueError if it is not one we write.
+def _command_file_mode(dest: Path) -> int | None:
+    """The mode of the command file at ``dest``, None if there is none.
 
-    ``.claude/`` comes with the repo, so the file must be a regular file and not
-    a symlink. Symlinked directories on the way to it are followed (a
-    ``.claude/`` kept in a dotfiles repo), as the generators follow them for
-    ``--output``.
+    ``.claude/`` comes with the repo, so a symlink or anything but a regular
+    file there is refused with ValueError. Symlinked directories on the way to
+    it are followed (a ``.claude/`` kept in a dotfiles repo), as the generators
+    follow them for ``--output``.
     """
     mode = _lstat_mode(dest)
     if mode is None:
-        return False
+        return None
     if stat.S_ISLNK(mode):
         raise ValueError("it is a symlink, and vld8 does not write through one")
     if not stat.S_ISREG(mode):
         raise ValueError("it is not a regular file")
-    return True
+    return mode
+
+
+def _replace_file(dest: Path, data: bytes, mode: int | None) -> None:
+    """Write ``data`` to a new file beside ``dest`` and rename it over ``dest``.
+
+    The rename replaces a symlink that appears at ``dest`` after the check
+    instead of writing through it, a failure leaves any old file whole, and
+    the temp file is removed on every failure. An old file's permissions carry
+    over.
+    """
+    tmp = dest.with_name(f".{dest.name}.{os.urandom(8).hex()}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o666)
+    try:
+        with open(fd, "wb") as f:
+            if mode is not None:
+                os.fchmod(f.fileno(), stat.S_IMODE(mode))
+            f.write(data)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _copy_skill(src: Path, dest: Path, *, force: bool, log) -> str:
     """Copy a static skill to ``dest``: "installed", "skipped" or "failed"."""
     try:
-        if _command_file_exists(dest) and not force:
+        mode = _command_file_mode(dest)
+        if mode is not None and not force:
             log(f"  skip {dest.name} (exists; pass --force to overwrite)")
             return "skipped"
         data = src.read_bytes()
         dest.parent.mkdir(parents=True, exist_ok=True)
-        # O_NOFOLLOW: a symlink that appears after the check is not written through.
-        flags = (
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_TRUNC
-            | getattr(os, "O_NOFOLLOW", 0)
-            | getattr(os, "O_NONBLOCK", 0)
-        )
-        with open(os.open(dest, flags, 0o666), "wb") as f:
-            f.write(data)
+        _replace_file(dest, data, mode)
     except (OSError, ValueError) as exc:
         log(f"  ✗ cannot write {dest.name}: {checks.safe_error_text(str(exc))}")
         return "failed"
@@ -193,12 +200,12 @@ def _retire_legacy(target: Path, cmd_dir: Path, log) -> list[str]:
             continue
         if not stat.S_ISREG(mode):
             continue
-        raw = _read_command(old_path)
-        if raw is None:
-            log(
-                f"  kept {old} (could not read it as a file of at most "
-                f"{MAX_SKILL_FILE_BYTES} bytes)"
+        try:
+            raw = checks.read_regular_file_nofollow(
+                old_path, max_bytes=MAX_SKILL_FILE_BYTES
             )
+        except (OSError, ValueError) as exc:
+            log(f"  kept {old} (could not read it: {checks.safe_error_text(str(exc))})")
             continue
         if marker not in raw.decode("utf-8", errors="replace"):
             log(
@@ -240,7 +247,14 @@ def _migrate_suppressions(target: Path, log) -> bool:
         return False
     # Both names sit in one directory, and rename doesn't follow a symlink at
     # either, so the move can't touch a file elsewhere.
-    old.rename(new)
+    try:
+        old.rename(new)
+    except OSError as exc:
+        log(
+            f"  kept {paths.LEGACY_SUPPRESSIONS_FILE} (could not rename it: "
+            f"{checks.safe_error_text(str(exc))})"
+        )
+        return False
     log(f"  ✓ moved {paths.LEGACY_SUPPRESSIONS_FILE} → {paths.SUPPRESSIONS_FILE}")
     return True
 
@@ -260,7 +274,7 @@ def _run_generator(
     # made a declined file look regenerated.
     name = Path(output_rel).name
     try:
-        exists = _command_file_exists(target / output_rel)
+        exists = _command_file_mode(target / output_rel) is not None
     except ValueError as exc:
         log(f"  ✗ cannot write {name}: {exc}")
         return "failed"
@@ -305,8 +319,11 @@ def _preview_marker_line(path: Path, root: Path) -> str | None:
     normalized = Path(os.path.abspath(path))
     if not normalized.is_relative_to(os.path.abspath(root)):
         return None
-    raw = _read_command(normalized)
-    if raw is None:
+    try:
+        raw = checks.read_regular_file_nofollow(
+            normalized, max_bytes=MAX_SKILL_FILE_BYTES
+        )
+    except OSError, ValueError:
         return None
     text = raw.decode("utf-8", errors="replace")
     last = next((ln for ln in reversed(text.splitlines()) if ln.strip()), "")
