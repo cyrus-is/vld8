@@ -102,8 +102,9 @@ Two matching gotchas worth knowing before adding a block:
 - **Matching is `fnmatch` plus `**/`, and ignores case.** `*` matches `/`, and each `**/` matches
   zero or more directories, so `**/Package.swift` matches a root-level `Package.swift` as well as
   a nested one. Case doesn't matter: `**/*.swift` matches `App/Main.SWIFT`. A glob may hold at most
-  8 `**/`; every `detect_files` and `component_globs` entry is checked when the guidance loads, and
-  one past the limit is an error.
+  8 `**/`. When the guidance loads, every `detect_files` and `component_globs` entry is checked,
+  and every `detect_content` entry must be a regex and is compiled, gated-off blocks included; a
+  bad entry is an error.
 - **`component_globs`** (optional) sets which paths get named in the generated skill, for blocks
   whose `detect_files` include single manifest files rather than review surfaces. Paths are ranked
   by how much code each contributes, so the ones the skill names are the ones that matter.

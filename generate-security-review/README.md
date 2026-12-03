@@ -68,7 +68,8 @@ Edit `security_guidance.yaml` to add new platforms or checklist items. Each entr
 - `detect_files`: glob patterns to identify the platform. Matching ignores case, `*` matches `/`,
   and each `**/` matches zero or more directories; a glob may hold at most 8 `**/`, which is
   checked for every glob when the guidance loads
-- `detect_content`: regex patterns to confirm (for content-only detection like JWT)
+- `detect_content`: regex patterns to confirm (for content-only detection like JWT). Each must be a
+  regex, and all are compiled when the guidance loads, gated-off blocks included
 - `checklist`: specific, actionable security items — not generic advice
 
 ## Options
