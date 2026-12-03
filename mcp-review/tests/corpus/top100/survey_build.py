@@ -91,11 +91,10 @@ def recompute_after_validation(d, vout, drop_categories=frozenset()):
     return TIER_RATING.get(top["tier"], "MINIMAL"), cats
 
 
-# Leave OUTDIR untouched until #151 is decided.
-# fmt: off
-OUTDIR = sys.argv[1] if len(sys.argv) > 1 else \
-    "/Users/clawrus/Projects/scrutineer/mcp-review/tests/corpus/top100"
-# fmt: on
+# Defaults to this script's own directory, which holds the corpus files.
+OUTDIR = (
+    sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
+)
 # Which per-server analysis dir to aggregate: "analysis" (raw deterministic) or
 # "analysis_validated" (post agentic Pass-4 FP sweep). Default: validated if present.
 ANALYSIS_DIR = (
@@ -167,7 +166,8 @@ def derive_security(d):
 
 
 def main():
-    manifest = {m["slug"]: m for m in json.load(open(f"{OUTDIR}/manifest.json"))}
+    with open(f"{OUTDIR}/manifest.json", encoding="utf-8") as fh:
+        manifest = {m["slug"]: m for m in json.load(fh)}
     rows = []
     fp_suppressed_total = 0
     validated_servers = 0
@@ -176,7 +176,8 @@ def main():
         d = None
         if os.path.exists(af) and os.path.getsize(af) > 0:
             try:
-                d = json.load(open(af))
+                with open(af, encoding="utf-8") as fh:
+                    d = json.load(fh)
             except json.JSONDecodeError:
                 d = None
         if not d or not d.get("servers"):
@@ -274,9 +275,10 @@ def main():
         "validated_servers": validated_servers,
         "fp_suppressed_total": fp_suppressed_total,
     }
-    json.dump(stats, open(f"{OUTDIR}/stats.json", "w"), indent=2)
+    with open(f"{OUTDIR}/stats.json", "w", encoding="utf-8") as fh:
+        json.dump(stats, fh, indent=2)
 
-    with open(f"{OUTDIR}/leaderboard.csv", "w") as f:
+    with open(f"{OUTDIR}/leaderboard.csv", "w", encoding="utf-8") as f:
         f.write(
             "rank,slug,registry_name,repo,stars,install,pin,credentials,"
             "data_sensitivity,security_posture,tool_count,toxic_combinations\n"
@@ -467,7 +469,8 @@ Everything is in the repo under `mcp-review/tests/corpus/top100/`:
 (deterministic analysis), `survey_build.py` (this file → leaderboard + stats + survey).
 `manifest.json` carries the per-server stars, repo, and registry identifier for audit.
 """)
-    open(f"{OUTDIR}/SURVEY.md", "w").write("\n".join(L) + "\n")
+    with open(f"{OUTDIR}/SURVEY.md", "w", encoding="utf-8") as fh:
+        fh.write("\n".join(L) + "\n")
     print(json.dumps(stats, indent=2))
     print(f"\nwrote SURVEY.md, leaderboard.csv, stats.json -> {OUTDIR}")
 

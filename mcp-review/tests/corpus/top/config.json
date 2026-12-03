@@ -7,7 +7,7 @@
     },
     "filesystem": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/clawrus/Projects"]
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/Users/example/Projects"]
     },
     "memory": {
       "command": "npx",
@@ -19,7 +19,7 @@
     },
     "git": {
       "command": "uvx",
-      "args": ["mcp-server-git", "--repository", "/Users/clawrus/Projects/scrutineer"]
+      "args": ["mcp-server-git", "--repository", "/Users/example/Projects/scrutineer"]
     },
     "time": {
       "command": "uvx",

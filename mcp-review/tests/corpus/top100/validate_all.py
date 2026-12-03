@@ -24,19 +24,25 @@ PAR = int(os.environ.get("PAR", "6"))
 os.makedirs(DST, exist_ok=True)
 
 
-def captured(f):
+def load_json_object(path):
+    """The JSON object in `path`, or None if it can't be read or isn't an object."""
     try:
-        return json.load(open(f)).get("data_profile", {}).get("surface_assessed")
-    except Exception:
-        return False
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except OSError, ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def captured(f):
+    data = load_json_object(f) or {}
+    profile = data.get("data_profile")
+    return bool(isinstance(profile, dict) and profile.get("surface_assessed"))
 
 
 def already_done(out):
-    return (
-        os.path.exists(out)
-        and os.path.getsize(out) > 0
-        and json.load(open(out)).get("validation") is not None
-    )
+    data = load_json_object(out)
+    return data is not None and data.get("validation") is not None
 
 
 def run_one(s):
@@ -71,7 +77,8 @@ def main():
     for s in cfg:
         shutil.copy(os.path.join(SRC, f"{s}.json"), os.path.join(DST, f"{s}.json"))
     print(
-        f"captured={len(cap)} config-only={len(cfg)} (copied through); validating with {MODEL} x{PAR}"
+        f"captured={len(cap)} config-only={len(cfg)} (copied through); "
+        f"validating with {MODEL} x{PAR}"
     )
     done = 0
     with ThreadPoolExecutor(max_workers=PAR) as ex:
@@ -80,15 +87,13 @@ def main():
             s, status = fut.result()
             done += 1
             print(f"  [{done}/{len(cap)}] {s}: {status}", flush=True)
-    tot = sum(
-        len(
-            json.load(open(os.path.join(DST, f"{s}.json")))
-            .get("validation", {})
-            .get("validated_out", [])
+    tot = 0
+    for s in cap:
+        validation = (load_json_object(os.path.join(DST, f"{s}.json")) or {}).get(
+            "validation"
         )
-        for s in cap
-        if os.path.exists(os.path.join(DST, f"{s}.json"))
-    )
+        if isinstance(validation, dict):
+            tot += len(validation.get("validated_out") or [])
     print(f"=== done. total FPs suppressed across captured corpus: {tot} ===")
 
 
