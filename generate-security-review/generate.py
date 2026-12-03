@@ -179,6 +179,18 @@ def _in_repo_tree(path: Path, root: Path) -> bool:
     return not (parts and parts[0].casefold() == ".git")
 
 
+def _resolve(path: Path) -> Path:
+    """path with every symlink resolved; OSError when one can't be.
+
+    Path.resolve() stops at the first lstat error, such as a name longer than
+    the system allows, and keeps the rest as plain text without following its
+    links. A repo could build a chain of links that reads as inside the repo
+    while the system follows it out. A missing part is still allowed: a
+    dangling link resolves to the path it names.
+    """
+    return Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+
+
 def _output_path(raw: str, repo: Path) -> Path:
     """Where --output writes: a relative path may not lead out of the repo.
 
@@ -202,15 +214,17 @@ def _output_path(raw: str, repo: Path) -> Path:
     for hop in reversed(candidate.relative_to(repo).parents[:-1]):
         if not (repo / hop).is_symlink():
             continue
-        dest = (repo / hop).resolve()
-        if not _in_repo_tree(dest, repo):
-            where = (
-                "into .git/"
-                if dest.is_relative_to(repo)
-                else f"out of the repository {repo}"
-            )
+        try:
+            dest = _resolve(repo / hop)
+        except OSError:
             raise ValueError(
-                f"--output {raw}: {hop} is a symlink {where}; "
+                f"--output {raw}: {hop} is a symlink that can't be resolved"
+            ) from None
+        if not _in_repo_tree(dest, repo):
+            if dest.is_relative_to(repo):
+                raise ValueError(f"--output {raw}: {hop} is a symlink into .git/")
+            raise ValueError(
+                f"--output {raw}: {hop} is a symlink out of the repository {repo}; "
                 "to write through a link you made yourself, pass an absolute --output"
             )
     return candidate
@@ -525,8 +539,8 @@ class RepoAnalyzer:
         would read, and name in the skill, a file that isn't the repo's.
         """
         try:
-            real = f.resolve()
-        except OSError, RuntimeError:
+            real = _resolve(f)
+        except OSError:
             return None
         return real if real.is_relative_to(self.repo_path) else None
 
@@ -2053,7 +2067,8 @@ def main():
         "-s",
         default=None,
         help="Path to servicemap.json for richer context, read wherever it points. "
-        "If omitted, <repo>/servicemap.json is used when it resolves inside the repo.",
+        "If omitted, <repo>/servicemap.json is used when it resolves inside the repo, "
+        "outside .git/.",
     )
     sm_group.add_argument(
         "--no-service-map",
@@ -2136,7 +2151,10 @@ def main():
             # inside the repo, outside .git/, as `vld8 install` requires; a link
             # to another file in the repo is fine. The link's target is the
             # repo's choice too, so it is never printed.
-            sm_path, sm_shown = candidate.resolve(), candidate
+            try:
+                sm_path, sm_shown = _resolve(candidate), candidate
+            except OSError:
+                _exit_error(f"{candidate} is a symlink that can't be resolved")
             if not _in_repo_tree(sm_path, repo_path):
                 where = (
                     "into .git/"
@@ -2166,7 +2184,9 @@ def main():
             print(f"  {len(unauth)} known unauthenticated endpoints")
             print(f"  {len(shared)} shared datastores")
         else:
-            print(f"Warning: service map not found at {sm_path}, proceeding without it")
+            print(
+                f"Warning: service map not found at {sm_shown}, proceeding without it"
+            )
 
     # Analyze repo
     print(f"Analyzing repository: {repo_path}")

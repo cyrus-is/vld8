@@ -107,7 +107,10 @@ def _claude_dir_problem(root: Path, *, follow_link: bool) -> str | None:
         if mode is None or not stat.S_ISLNK(mode):
             parent = path
             continue
-        dest = path.resolve()
+        try:
+            dest = checks.resolve_links(path)
+        except OSError:
+            return f"{shown} is a symlink that can't be resolved"
         if not checks.in_repo_tree(dest, root):
             link = f"{shown} is a symlink to {checks.safe_error_text(str(dest))}"
             if dest.is_relative_to(root):

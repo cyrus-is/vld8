@@ -31,6 +31,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unicodedata
 from pathlib import Path
 from unittest import mock
@@ -108,6 +109,33 @@ def make_repo(base: Path, name: str, files: dict[str, str], git: bool = True) ->
     _git(repo, "add", "-A")
     _git(repo, "commit", "-qm", "fixture")
     return repo
+
+
+def plant_long_link(repo: Path, name: str, target: str) -> None:
+    """Make repo/name a chain of short links whose resolved path passes PATH_MAX.
+
+    Each link names the next one a directory deeper, and the deepest names
+    ``target``, relative to the repo's parent. The system follows the chain a
+    link at a time, but the path Path.resolve() builds is too long to look up,
+    so it stops there and reports a path inside the repo. git checks such a
+    tree out the same way, with relative calls.
+    """
+    comp = "a" * min(os.pathconf(repo, "PC_NAME_MAX"), 250)
+    depth = os.pathconf(repo, "PC_PATH_MAX") // (len(comp) + 1) + 1
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    fds = [os.open(repo, flags)]
+    try:
+        os.mkdir("d", dir_fd=fds[0])
+        fds.append(os.open("d", flags, dir_fd=fds[0]))
+        for _ in range(depth):
+            os.symlink(f"{comp}/n", "n", dir_fd=fds[-1])
+            os.mkdir(comp, dir_fd=fds[-1])
+            fds.append(os.open(comp, flags, dir_fd=fds[-1]))
+        os.symlink("../" * (depth + 2) + target, "n", dir_fd=fds[-1])
+        os.symlink("d/n", name, dir_fd=fds[0])
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 SERVICE_MAP = {
@@ -1941,6 +1969,57 @@ def check_generator_write() -> None:
             )
 
 
+def check_long_link_chains() -> None:
+    """A link chain too long for Path.resolve() to follow is refused, not trusted.
+
+    Non-strict resolution would report it as inside the repo while the system
+    follows it out, so the default --output, the repo's own servicemap.json
+    and an indexed file would all lead outside.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-long-") as tmp:
+        base = Path(tmp).resolve()
+        outside = base / "user-claude"
+        (outside / "commands").mkdir(parents=True)
+        (base / "secret.json").write_text(json.dumps(SERVICE_MAP))
+        out_repo = make_repo(base, "out", {"main.go": "package main\n"}, git=False)
+        plant_long_link(out_repo, ".claude", "user-claude")
+        sm_repo = make_repo(base, "sm", {"main.go": "package main\n"}, git=False)
+        plant_long_link(sm_repo, "servicemap.json", "secret.json")
+        check(
+            "the planted chain leads outside, though Path.resolve() says inside",
+            (out_repo / ".claude").resolve().is_relative_to(out_repo)
+            and os.path.samefile(out_repo / ".claude", outside),
+        )
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            default = (
+                f".claude/commands/vld8-{'review' if g == 'peer' else 'security'}.md"
+            )
+            for flag in ("-f", "-n"):
+                status, err = run_main(mod, str(out_repo), "--no-service-map", flag)
+                check(
+                    f"{g} {flag}: the default --output through a long link chain is refused",
+                    status == 1
+                    and err.strip()
+                    == f"Error: --output {default}: .claude is a symlink that can't be resolved"
+                    and os.listdir(outside / "commands") == [],
+                )
+            status, err = run_main(mod, str(sm_repo), "-n")
+            check(
+                f"{g}: the repo's own servicemap.json through a long link chain is refused",
+                status == 1
+                and err.strip()
+                == f"Error: {sm_repo / 'servicemap.json'} is a symlink that can't be resolved",
+            )
+            stub = types.SimpleNamespace(repo_path=sm_repo)
+            check(
+                f"{g}: an indexed file behind a long link chain isn't read",
+                mod.RepoAnalyzer._repo_file(stub, sm_repo / "servicemap.json") is None
+                and mod.RepoAnalyzer._repo_file(stub, sm_repo / "main.go")
+                == sm_repo / "main.go",
+            )
+
+
 def check_output_dir_links() -> None:
     """A relative --output follows a directory link only inside the repo, outside .git/.
 
@@ -2000,13 +2079,18 @@ def check_output_dir_links() -> None:
 
         before = outside_state()
         opt_in = "to write through a link you made yourself, pass an absolute --output"
+        # Only a link out of the repo gets the absolute-path hint: install
+        # never follows one into .git/, so neither should a user.
         refused = {
-            out_dot: (".claude", f"out of the repository {out_dot}"),
-            out_cmds: (".claude/commands", f"out of the repository {out_cmds}"),
-            two_hops: (".claude", f"out of the repository {two_hops}"),
-            nested: (".claude/commands", f"out of the repository {nested}"),
+            out_dot: (".claude", f"out of the repository {out_dot}; {opt_in}"),
+            out_cmds: (
+                ".claude/commands",
+                f"out of the repository {out_cmds}; {opt_in}",
+            ),
+            two_hops: (".claude", f"out of the repository {two_hops}; {opt_in}"),
+            nested: (".claude/commands", f"out of the repository {nested}; {opt_in}"),
             git_link: (".claude/commands", "into .git/"),
-            dangling: (".claude", f"out of the repository {dangling}"),
+            dangling: (".claude", f"out of the repository {dangling}; {opt_in}"),
         }
         for g, path in GENERATORS.items():
             mod = load_generator(path)
@@ -2014,7 +2098,7 @@ def check_output_dir_links() -> None:
             for repo_dir, (hop, where) in refused.items():
                 want = (
                     f"Error: --output .claude/commands/{command}: {hop} is a symlink "
-                    f"{where}; {opt_in}\n"
+                    f"{where}\n"
                 )
                 runs = []
                 for mode in ("-f", "-n"):
@@ -2037,9 +2121,7 @@ def check_output_dir_links() -> None:
                 case_err = str(exc)
             check(
                 f"{g}: a link into .git/ is refused whatever the case of its name",
-                case_err.startswith(
-                    "--output .claude/x.md: .claude is a symlink into .git/;"
-                ),
+                case_err == "--output .claude/x.md: .claude is a symlink into .git/",
             )
             in_status, _ = run_main(mod, str(in_repo), "--no-service-map", "-f")
             check(
@@ -3096,6 +3178,7 @@ def main() -> int:
     check_gated_guidance()
     check_generator_write()
     check_output_dir_links()
+    check_long_link_chains()
     check_generator_read_text()
     check_untrusted_text()
     check_guidance_command_marks()

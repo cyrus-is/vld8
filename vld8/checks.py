@@ -738,6 +738,18 @@ def in_repo_tree(path: Path, root: Path) -> bool:
     return not (parts and parts[0].casefold() == ".git")
 
 
+def resolve_links(path: Path) -> Path:
+    """``path`` with every symlink resolved; OSError when one can't be.
+
+    Path.resolve() stops at the first lstat error, such as a name longer than
+    the system allows, and keeps the rest as plain text without following its
+    links. A repo could build a chain of links that reads as inside the repo
+    while the system follows it out. A missing part is still allowed: a
+    dangling link resolves to the path it names.
+    """
+    return Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+
+
 def _read_repo_regular_file(
     repo_root: Path,
     rel_path: str,
