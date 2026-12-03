@@ -182,19 +182,15 @@ def _resolve_commit(
     """
     clean = packet._validate_single_git_ref_no_colon(ref, label=label)
     try:
-        out = checks._run_command(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "rev-parse",
-                "--verify",
-                "--quiet",
-                f"{clean}^{{commit}}",
-            ],
-            cwd=repo_root,
+        argv, git_env = checks.git_command(
+            repo_root,
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            f"{clean}^{{commit}}",
             env=env,
         )
+        out = checks._run_command(argv, cwd=repo_root, env=git_env)
     except checks.ChecksError as exc:
         raise PrepareError(
             f"cannot resolve {label} {checks.safe_error_text(clean)} to a commit"
@@ -238,21 +234,17 @@ def _fetch_pr_base(
 
     tmp_ref = f"refs/vld8/tmp/base-{secrets.token_hex(8)}"
     try:
-        checks._run_command(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--refmap=",
-                remote,
-                f"+refs/heads/{base_name}:{tmp_ref}",
-            ],
-            cwd=repo_root,
+        argv, git_env = checks.git_command(
+            repo_root,
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            remote,
+            f"+refs/heads/{base_name}:{tmp_ref}",
             env=env,
         )
+        checks._run_command(argv, cwd=repo_root, env=git_env)
         fetched = _resolve_commit(repo_root, tmp_ref, env=env, label="PR base")
     except checks.ChecksError as exc:
         raise PrepareError(
@@ -261,11 +253,10 @@ def _fetch_pr_base(
         ) from exc
     finally:
         try:
-            checks._run_command(
-                ["git", "-C", str(repo_root), "update-ref", "-d", tmp_ref],
-                cwd=repo_root,
-                env=env,
+            argv, git_env = checks.git_command(
+                repo_root, "update-ref", "-d", tmp_ref, env=env
             )
+            checks._run_command(argv, cwd=repo_root, env=git_env)
         except checks.ChecksError:
             pass
 
@@ -294,21 +285,17 @@ def _deleted_paths(
 ) -> set[str]:
     """Paths the diff deletes, so the prompt doesn't send runners to read them."""
     try:
-        raw = checks._run_command(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "diff",
-                "--name-only",
-                "-z",
-                "--diff-filter=D",
-                diff_range,
-                "--",
-            ],
-            cwd=repo_root,
+        argv, git_env = checks.git_command(
+            repo_root,
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=D",
+            diff_range,
+            "--",
             env=env,
         )
+        raw = checks._run_command(argv, cwd=repo_root, env=git_env)
         return {
             checks.validate_repo_relative_path(tok.decode("utf-8", "surrogateescape"))
             for tok in raw.split(b"\x00")
@@ -325,10 +312,7 @@ def _toplevel(repo_dir: Path) -> Path:
     against this path; a subdirectory would let in-repo files pass as external.
     """
     try:
-        out = trust._run_git_or_gh(
-            ["git", "-C", str(repo_dir), "rev-parse", "--show-toplevel"],
-            cwd=repo_dir,
-        )
+        out = trust._run_git(repo_dir, "rev-parse", "--show-toplevel")
     except trust.TrustError as exc:
         raise PrepareError(f"--repo must be inside a git working tree: {exc}") from exc
     raw = out.decode("utf-8", "surrogateescape").strip()
@@ -344,11 +328,10 @@ def _toplevel(repo_dir: Path) -> Path:
 
 def _is_shallow(repo_root: Path, *, env: dict[str, str]) -> bool:
     try:
-        out = checks._run_command(
-            ["git", "-C", str(repo_root), "rev-parse", "--is-shallow-repository"],
-            cwd=repo_root,
-            env=env,
+        argv, git_env = checks.git_command(
+            repo_root, "rev-parse", "--is-shallow-repository", env=env
         )
+        out = checks._run_command(argv, cwd=repo_root, env=git_env)
     except checks.ChecksError as exc:
         raise PrepareError(str(exc)) from exc
     return out.decode("utf-8", "replace").strip() == "true"
@@ -358,10 +341,13 @@ def _has_merge_base(
     repo_root: Path, base_oid: str, head_oid: str, *, env: dict[str, str]
 ) -> bool:
     """True when the commits share history; False only when git finds none."""
+    argv, git_env = checks.git_command(
+        repo_root, "merge-base", base_oid, head_oid, env=env
+    )
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_root), "merge-base", base_oid, head_oid],
-            env=env,
+            argv,
+            env=git_env,
             capture_output=True,
             timeout=checks.MAX_COMMAND_TIMEOUT_S,
             check=False,
@@ -389,10 +375,7 @@ def _working_tree_id(repo_root: Path, env: dict[str, str]) -> str:
     of the index is used, so the user's index and working tree are untouched.
     """
     try:
-        raw = trust._run_git_or_gh(
-            ["git", "-C", str(repo_root), "rev-parse", "--git-path", "index"],
-            cwd=repo_root,
-        )
+        raw = trust._run_git(repo_root, "rev-parse", "--git-path", "index")
     except trust.TrustError as exc:
         raise PrepareError(str(exc)) from exc
     index_path = Path(raw.decode("utf-8", "surrogateescape").strip())
@@ -401,26 +384,31 @@ def _working_tree_id(repo_root: Path, env: dict[str, str]) -> str:
 
     with tempfile.TemporaryDirectory(prefix="vld8-index-") as tmp:
         tmp_index = Path(tmp) / "index"
-        index_env = dict(env)
-        index_env["GIT_INDEX_FILE"] = str(tmp_index)
-        steps: list[list[str]] = [["add", "--update"], ["write-tree"]]
         try:
-            if index_path.is_file() and not index_path.is_symlink():
+            has_index = index_path.is_file() and not index_path.is_symlink()
+            if has_index:
                 shutil.copyfile(index_path, tmp_index)
-            else:
-                steps.insert(0, ["read-tree", "HEAD"])
         except OSError as exc:
             raise PrepareError(
                 f"cannot copy the git index: {checks.safe_error_text(exc)}"
             ) from exc
-        out = b""
+
+        def git(*args: str, stdin: bytes | None = None) -> bytes:
+            argv, git_env = checks.git_command(
+                repo_root, *args, env=env, index_file=tmp_index
+            )
+            return checks._run_command(argv, cwd=repo_root, env=git_env, stdin=stdin)
+
         try:
-            for step in steps:
-                out = checks._run_command(
-                    ["git", "-C", str(repo_root), *step],
-                    cwd=repo_root,
-                    env=index_env,
-                )
+            if not has_index:
+                git("read-tree", "HEAD")
+            # What `git add --update` stages. add runs `git status` inside each
+            # submodule, under that submodule's own config; these don't.
+            git("update-index", "-q", "--ignore-submodules", "--refresh")
+            changed = git("diff-files", "--name-only", "-z")
+            if changed:
+                git("update-index", "--remove", "-z", "--stdin", stdin=changed)
+            out = git("write-tree")
         except checks.ChecksError as exc:
             raise PrepareError(f"cannot compute the working tree id: {exc}") from exc
     tree_oid = out.decode("utf-8", "replace").strip()
@@ -446,19 +434,8 @@ def _is_vendored(rel: str, *, prefix: str = "") -> bool:
 
 def _list_tracked_paths(repo_root: Path, commit: str) -> list[str]:
     try:
-        raw = trust._run_git_or_gh(
-            [
-                "git",
-                "-C",
-                str(repo_root),
-                "ls-tree",
-                "--full-tree",
-                "-r",
-                "--name-only",
-                "-z",
-                commit,
-            ],
-            cwd=repo_root,
+        raw = trust._run_git(
+            repo_root, "ls-tree", "--full-tree", "-r", "--name-only", "-z", commit
         )
     except trust.TrustError as exc:
         raise PrepareError(str(exc)) from exc

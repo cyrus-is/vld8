@@ -14,9 +14,11 @@ import itertools
 import json
 import os
 import re
+import shlex
 import stat
 import subprocess
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -211,8 +213,13 @@ def _run_command(
     max_stdout_bytes: int = MAX_COMMAND_STDOUT_BYTES,
     max_stderr_bytes: int = MAX_COMMAND_STDERR_BYTES,
     env: dict[str, str] | None = None,
+    stdin: bytes | None = None,
 ) -> bytes:
-    """Run a subprocess with list argv only, bounded output, and safe errors."""
+    """Run a subprocess with list argv only, bounded output, and safe errors.
+
+    ``stdin`` is written to the command's standard input; without it the
+    command inherits vld8's.
+    """
     if (
         not isinstance(argv, list)
         or not argv
@@ -227,6 +234,7 @@ def _run_command(
             argv,
             cwd=str(cwd),
             env=env,
+            input=stdin,
             capture_output=True,
             timeout=timeout,
             check=False,
@@ -253,6 +261,203 @@ def _run_command(
             f"max {max_stdout_bytes} bytes"
         )
     return stdout
+
+
+# A reviewed repository's .git directory can come from anyone: a downloaded
+# archive or a vendored nested repository ships its own config and hooks, and
+# git runs the commands they name. Every git command vld8 runs against a
+# reviewed repository or worktree is built by git_command(); a test fails if
+# other code in vld8/ starts an argv with "git".
+
+# What `git rev-parse --local-env-vars` lists: variables from the calling
+# process that point git at a repository, index, object store or config other
+# than the one under -C.
+_GIT_LOCAL_ENV_VARS = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_DIR",
+        "GIT_GRAFT_FILE",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
+# Variables that change how git reads a pathspec: GIT_LITERAL_PATHSPECS would
+# turn the :(literal) pathspecs vld8 passes into names that match nothing.
+_GIT_PATHSPEC_ENV_VARS = frozenset(
+    {
+        "GIT_GLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+    }
+)
+
+# Passed with -c to every command. Command-line config outranks every config
+# file, and git hands it to every git process it starts, in submodules too. A
+# hooksPath that isn't a directory leaves git no hook files to run.
+_GIT_CONFIG_ARGS = ("-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}")
+
+# Flags inserted right after these subcommands.
+_GIT_SUBCOMMAND_FLAGS: dict[tuple[str, ...], tuple[str, ...]] = {
+    # No external diff or textconv command from config. A working-tree diff
+    # would also run `git status` inside each submodule under that submodule's
+    # own config; a submodule whose commit changed is still listed.
+    ("diff",): ("--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"),
+    ("diff-files",): ("--ignore-submodules=dirty",),
+    # remote.<name>.uploadpack is a command for local and ssh remotes. A fetch
+    # would also recurse into submodules and run gc, and gc.recentObjectsHook
+    # is a command.
+    ("fetch",): (
+        "--no-recurse-submodules",
+        "--no-auto-gc",
+        "--upload-pack=git-upload-pack",
+    ),
+    # submodule.<name>.update in .git/config may be "!command".
+    ("submodule", "update"): ("--checkout",),
+}
+
+# Transports each subcommand may use; GIT_ALLOW_PROTOCOL outranks every
+# protocol.*.allow setting. A fetch goes to origin, upstream or the gh-resolved
+# https or ssh URL, or to a local path for a local mirror. Submodule clones keep
+# git's own refusal of local paths. git:// is left out because core.gitProxy
+# names a command. Other subcommands get no transport, so a lazy fetch in a
+# partial clone fails even on a git too old for GIT_NO_LAZY_FETCH.
+_GIT_PROTOCOLS = {"fetch": "file:https:ssh", "submodule": "https:ssh"}
+
+# Subcommands that, with the arguments vld8 passes, run no filter, hook or
+# transport, so they skip the config scan.
+_GIT_READ_ONLY = frozenset(
+    {"cat-file", "ls-tree", "merge-base", "remote", "rev-list", "rev-parse"}
+)
+
+# Config scopes read from the repository's own files. Every other scope is the
+# user's: system, global, and the built-in defaults some git builds report as
+# "unknown" (where a macOS git keeps its keychain credential helper).
+_GIT_REPO_SCOPES = frozenset({"local", "worktree"})
+_GIT_FILTER_COMMANDS = ("clean", "smudge", "process")
+
+
+def _scrubbed_git_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
+    """``base`` (default: vld8's environment) minus variables that aim git elsewhere."""
+    dropped = _GIT_LOCAL_ENV_VARS | _GIT_PATHSPEC_ENV_VARS
+    return {
+        k: v
+        for k, v in (os.environ if base is None else base).items()
+        if k not in dropped
+    }
+
+
+def _git_argv(repo: Path, *args: str) -> list[str]:
+    """``git`` with vld8's -c settings and subcommand flags, run in ``repo``."""
+    for prefix, flags in _GIT_SUBCOMMAND_FLAGS.items():
+        if args[: len(prefix)] == prefix:
+            args = (*prefix, *flags, *args[len(prefix) :])
+            break
+    return ["git", *_GIT_CONFIG_ARGS, "-C", str(repo), *args]
+
+
+def _git_config_overrides(repo: Path, env: dict[str, str]) -> list[tuple[str, str]]:
+    """Config entries that cancel the commands the repository's own config names.
+
+    Values from the user's config stay in force. A value from the repository's
+    config (local or worktree scope, includes too) is replaced by the user's
+    value for that key, or by one that runs nothing. Hooks defined in config
+    are all turned off, as hook files are.
+    """
+    # Single-valued keys that name a command, and the value that acts like
+    # leaving them unset: askPass falls back to SSH_ASKPASS, sshCommand to
+    # GIT_SSH, and without alternate refs a fetch just negotiates less.
+    unset = {
+        "core.askpass": env.get("SSH_ASKPASS", ""),
+        "core.sshcommand": shlex.quote(env["GIT_SSH"]) if env.get("GIT_SSH") else "ssh",
+        "core.alternaterefscommand": "true",
+    }
+    raw = _run_command(
+        _git_argv(repo, "config", "--null", "--show-scope", "--list"),
+        cwd=repo,
+        env=env,
+    )
+    hooks: dict[str, None] = {}
+    filters: dict[str, dict[str, list[tuple[bool, str]]]] = {}
+    helpers: list[tuple[bool, str, str]] = []
+    singles: dict[str, list[tuple[bool, str]]] = {}
+    # Each entry is "<scope>\0<key>\n<value>\0", or "<scope>\0<key>\0" without
+    # a value; the output's final "\0" leaves one token over.
+    tokens = raw.decode("utf-8", "surrogateescape").split("\0")
+    for scope, entry in zip(tokens[0::2], tokens[1::2], strict=False):
+        key, _, value = entry.partition("\n")
+        repo_set = scope in _GIT_REPO_SCOPES
+        section, _, rest = key.partition(".")
+        sub, _, var = rest.rpartition(".")
+        if section == "hook" and sub:
+            hooks[sub] = None
+        elif section == "filter" and sub and var in (*_GIT_FILTER_COMMANDS, "required"):
+            filters.setdefault(sub, {}).setdefault(var, []).append((repo_set, value))
+        elif section == "credential" and var == "helper":
+            helpers.append((repo_set, key, value))
+        elif key in unset:
+            singles.setdefault(key, []).append((repo_set, value))
+
+    # GIT_CONFIG_KEY_<n> takes the name whole; `-c filter.a=b.clean=` would
+    # split at the first "=" and set filter.a instead.
+    overrides = [(f"hook.{name}.enabled", "false") for name in hooks]
+    for driver, keys in filters.items():
+        if not any(repo_set for entries in keys.values() for repo_set, _ in entries):
+            continue
+        for var in _GIT_FILTER_COMMANDS:
+            kept = [value for repo_set, value in keys.get(var, []) if not repo_set]
+            overrides.append((f"filter.{driver}.{var}", kept[-1] if kept else ""))
+        overrides.append((f"filter.{driver}.required", "false"))
+    if any(repo_set for repo_set, _, _ in helpers):
+        # An empty helper empties the list; then the user's helpers, in order.
+        overrides.append(("credential.helper", ""))
+        overrides.extend(
+            (key, value) for repo_set, key, value in helpers if not repo_set
+        )
+    for key, entries in singles.items():
+        if entries[-1][0]:
+            kept = [value for repo_set, value in entries if not repo_set]
+            overrides.append((key, kept[-1] if kept else unset[key]))
+    return overrides
+
+
+def git_command(
+    repo: Path,
+    *args: str,
+    env: Mapping[str, str] | None = None,
+    index_file: Path | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Argv and environment for one git command against a reviewed repository.
+
+    ``env`` is the environment to start from (default: vld8's own), and
+    ``index_file`` points git at another index. Raises ChecksError when the
+    repository's config can't be read.
+    """
+    git_env = _scrubbed_git_env(env)
+    git_env["GIT_NO_LAZY_FETCH"] = "1"
+    # No opportunistic index refresh, so a diff never writes the user's index.
+    git_env["GIT_OPTIONAL_LOCKS"] = "0"
+    git_env["GIT_ALLOW_PROTOCOL"] = _GIT_PROTOCOLS.get(args[0], "")
+    if args[0] not in _GIT_READ_ONLY:
+        overrides = _git_config_overrides(repo, git_env)
+        if overrides:
+            git_env["GIT_CONFIG_COUNT"] = str(len(overrides))
+            for idx, (key, value) in enumerate(overrides):
+                git_env[f"GIT_CONFIG_KEY_{idx}"] = key
+                git_env[f"GIT_CONFIG_VALUE_{idx}"] = value
+    if index_file is not None:
+        git_env["GIT_INDEX_FILE"] = str(index_file)
+    return _git_argv(repo, *args), git_env
 
 
 def _read_fd_bounded(
@@ -562,23 +767,19 @@ def _read_git_tree_regular_file(
 ) -> bytes | None:
     """Read a regular non-symlink blob from ``tree_ref`` bounded by ``max_bytes``."""
     validate_repo_relative_path(rel_path)
-    ls_raw = _run_command(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "ls-tree",
-            "--full-tree",
-            "-r",
-            "-z",
-            "-l",
-            tree_ref,
-            "--",
-            f":(literal){rel_path}",
-        ],
-        cwd=repo_root,
+    argv, git_env = git_command(
+        repo_root,
+        "ls-tree",
+        "--full-tree",
+        "-r",
+        "-z",
+        "-l",
+        tree_ref,
+        "--",
+        f":(literal){rel_path}",
         env=env,
     )
+    ls_raw = _run_command(argv, cwd=repo_root, env=git_env)
     if not ls_raw:
         return None
     for rec in ls_raw.split(b"\x00"):
@@ -608,11 +809,9 @@ def _read_git_tree_regular_file(
                     f"({size_str} bytes) exceeds max {max_bytes} bytes"
                 )
             return None
+        argv, git_env = git_command(repo_root, "cat-file", "blob", oid, env=env)
         return _run_command(
-            ["git", "-C", str(repo_root), "cat-file", "blob", oid],
-            cwd=repo_root,
-            max_stdout_bytes=max_bytes,
-            env=env,
+            argv, cwd=repo_root, max_stdout_bytes=max_bytes, env=git_env
         )
     return None
 
@@ -843,20 +1042,10 @@ def _git_changed_paths(
     env: dict[str, str] | None = None,
 ) -> list[str]:
     validate_git_ref_or_range(diff_range)
-    raw = _run_command(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "diff",
-            "--name-only",
-            "-z",
-            diff_range,
-            "--",
-        ],
-        cwd=repo_root,
-        env=env,
+    argv, git_env = git_command(
+        repo_root, "diff", "--name-only", "-z", diff_range, "--", env=env
     )
+    raw = _run_command(argv, cwd=repo_root, env=git_env)
     if not raw:
         return []
     tokens = raw.split(b"\x00")
@@ -1019,31 +1208,20 @@ def _git_diff_stats(
     env: dict[str, str] | None = None,
 ) -> tuple[list[_FileStat], int]:
     validate_git_ref_or_range(diff_range)
-    numstat_raw = _run_command(
-        [
-            "git",
-            "-C",
-            str(repo_root),
-            "diff",
-            "--numstat",
-            "-z",
-            diff_range,
-            "--",
-        ],
-        cwd=repo_root,
-        env=env,
+    argv, git_env = git_command(
+        repo_root, "diff", "--numstat", "-z", diff_range, "--", env=env
     )
+    numstat_raw = _run_command(argv, cwd=repo_root, env=git_env)
     entries = _parse_git_numstat_z(numstat_raw)
 
-    rev_cmd = ["git", "-C", str(repo_root), "rev-list", "--count"]
     if "..." in diff_range:
-        rev_cmd.extend(["--right-only", diff_range, "--"])
+        rev_args = ["--right-only", diff_range, "--"]
     elif ".." in diff_range:
-        rev_cmd.extend([diff_range, "--"])
+        rev_args = [diff_range, "--"]
     else:
-        rev_cmd.extend([f"{diff_range}..HEAD", "--"])
-
-    count_raw = _run_command(rev_cmd, cwd=repo_root, env=env)
+        rev_args = [f"{diff_range}..HEAD", "--"]
+    argv, git_env = git_command(repo_root, "rev-list", "--count", *rev_args, env=env)
+    count_raw = _run_command(argv, cwd=repo_root, env=git_env)
     count_str = count_raw.decode("utf-8", "replace").strip()
     try:
         commits = int(count_str)

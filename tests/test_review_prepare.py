@@ -8,6 +8,7 @@ Dependency-free (no pytest, no network, no sleeps): run from the repo root with
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -1918,6 +1919,308 @@ def test_symlinked_repo_prefix_keeps_external_checks() -> None:
         )
 
 
+def _arm(repo_dir: Path, note: Path, settings: list[tuple[str, str]]) -> None:
+    """Write ``settings`` into repo_dir's own config and point its hooks at note."""
+    git_dir = Path(_git(repo_dir, "rev-parse", "--absolute-git-dir"))
+    for key, value in settings:
+        _git(repo_dir, "config", "--add", key, value)
+    for name in ("reference-transaction", "post-index-change", "post-checkout"):
+        hook = git_dir / "hooks" / name
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(str(note))} hook-{name}\n",
+            encoding="utf-8",
+        )
+        hook.chmod(0o755)
+
+
+def _check_hostile_repo(root: Path, note: Path, marker: Path) -> None:
+    def cmd(label: str) -> str:
+        return f"{shlex.quote(str(note))} {label}"
+
+    def ran() -> list[str]:
+        if not marker.exists():
+            return []
+        labels = marker.read_text(encoding="utf-8").split()
+        marker.unlink()
+        return labels
+
+    def attempt(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        """fn's result, or the error a hostile setting made it raise."""
+        try:
+            return fn(*args, **kwargs)
+        except (checks.ChecksError, trust.TrustError, prepare.PrepareError) as exc:
+            return exc
+
+    file_ok = ("-c", "protocol.file.allow=always")
+    sub_src = root / "sub-src"
+    _init_git_repo(sub_src)
+    sub_first = _commit_files(
+        sub_src, {"s.txt": "S\n", ".gitattributes": "*.txt filter=sx\n"}
+    )
+    origin = root / "origin.git"
+    _git(root, "init", "--bare", "-q", "-b", "main", str(origin))
+    work = root / "work"
+    _init_git_repo(work)
+    base_oid = _commit_files(
+        work,
+        {
+            "a.txt": "A\n",
+            "c.cfg": "C\n",
+            ".gitattributes": "*.txt filter=vx diff=tc\n*.cfg filter=a=b\n",
+        },
+    )
+    _git(work, *file_ok, "submodule", "-q", "add", str(sub_src), "sm")
+    _git(work, "commit", "-qm", "add submodule")
+    head_oid = _commit_files(work, {"a.txt": "A\nA2\n"}, "main moves")
+    _git(work, "checkout", "-qb", "pr")
+    pr_oid = _commit_files(work, {"a.txt": "A\nA2\nPR\n", "p.txt": "P\n"}, "pr")
+    pr_tree = _git(work, "rev-parse", f"{pr_oid}^{{tree}}")
+    _git(work, "remote", "add", "origin", str(origin))
+    _git(work, "push", "-q", "origin", "main", f"{pr_oid}:refs/pull/5/head")
+    sub_second = _commit_files(sub_src, {"s.txt": "S2\n"}, "sub moves")
+    # Unrelated history, used as an alternate object store.
+    alt = root / "alt.git"
+    _git(root, "init", "--bare", "-q", "-b", "main", str(alt))
+    _git(sub_src, "push", "-q", str(alt), "main")
+
+    repo = root / "repo"
+    _git(root, "clone", "-q", str(origin), str(repo))
+    _git(repo, *file_ok, "submodule", "-q", "update", "--init")
+    (repo / "a.txt").write_text("A\nA2\nlocal\n", encoding="utf-8")
+    env = trust._scrubbed_git_env()
+
+    # What each path reports before the repo's config names any command.
+    want_paths = checks.select_checks(diff_range=base_oid, repo=repo)["changedPaths"]
+    want_size = checks.size_review(diff_range=base_oid, repo=repo)
+    want_range = checks.size_review(diff_range=f"{base_oid}..HEAD", repo=repo)
+    want_tree = _git(repo, "rev-parse", _git(repo, "stash", "create") + "^{tree}")
+
+    _arm(
+        repo,
+        note,
+        [
+            ("core.fsmonitor", cmd("fsmonitor")),
+            ("filter.vx.clean", cmd("clean")),
+            ("filter.vx.smudge", cmd("smudge")),
+            ("filter.a=b.process", cmd("process")),
+            ("filter.a=b.required", "true"),
+            ("diff.external", cmd("external")),
+            ("diff.tc.textconv", cmd("textconv")),
+            ("remote.origin.uploadpack", cmd("uploadpack")),
+            ("core.alternateRefsCommand", cmd("alternate-refs")),
+            ("core.sshCommand", cmd("ssh")),
+            # git runs askPass as a program, without a shell or arguments.
+            ("core.askPass", str(root / "askpass")),
+            ("credential.helper", f"!{cmd('credential')}"),
+            ("protocol.ext.allow", "always"),
+            ("remote.evil.url", f"ext::{cmd('ext')}"),
+            ("submodule.sm.update", f"!{cmd('submodule-update')}"),
+            # Hooks defined in config, which git 2.54 added.
+            ("hook.vh.command", cmd("config-hook")),
+            ("hook.vh.event", "reference-transaction"),
+            ("hook.vh.event", "post-index-change"),
+            ("hook.vh.event", "post-checkout"),
+        ],
+    )
+    (repo / ".git" / "objects" / "info" / "alternates").write_text(
+        f"{alt / 'objects'}\n", encoding="utf-8"
+    )
+    # The submodule's own config, which `git status` inside it would obey.
+    _arm(
+        repo / "sm",
+        note,
+        [
+            ("filter.sx.clean", cmd("sub-clean")),
+            ("core.fsmonitor", cmd("sub-fsmonitor")),
+            ("hook.sh.command", cmd("sub-hook")),
+            ("hook.sh.event", "post-index-change"),
+        ],
+    )
+    # Unchanged files whose stat no longer matches, so git must read them.
+    for stale in (repo / "c.cfg", repo / "sm" / "s.txt"):
+        st = stale.stat()
+        os.utime(stale, ns=(st.st_atime_ns, st.st_mtime_ns - 10**12))
+    ran()
+
+    routed = attempt(checks.select_checks, diff_range=base_oid, repo=repo)
+    check(
+        "checks --diff runs nothing the repo's config names, and lists the paths",
+        (labels := ran()) == []
+        and isinstance(routed, dict)
+        and routed["changedPaths"] == want_paths,
+        json.dumps([labels, str(routed)[:200], want_paths]),
+    )
+    sized = attempt(checks.size_review, diff_range=base_oid, repo=repo)
+    sized_range = attempt(checks.size_review, diff_range=f"{base_oid}..HEAD", repo=repo)
+    check(
+        "review size --diff runs nothing the repo's config names, and measures it",
+        (labels := ran()) == [] and sized == want_size and sized_range == want_range,
+        json.dumps(labels),
+    )
+    tree = attempt(prepare._working_tree_id, repo, env)
+    check(
+        "the working tree id runs nothing the repo's config names, and is right",
+        (labels := ran()) == [] and tree == want_tree,
+        json.dumps([labels, str(tree), want_tree]),
+    )
+    res = attempt(
+        prepare.prepare_review,
+        repo=repo,
+        diff_range=base_oid,
+        state_dir=root / "state",
+        run_id="hostile",
+    )
+    check(
+        "review prepare --diff runs nothing the repo's config names",
+        (labels := ran()) == [] and getattr(res, "tree_id", None) == want_tree,
+        json.dumps([labels, str(res)[:200]]),
+    )
+    fetched = trust._try_fetch_pr_ref(repo, "origin", 5, pr_oid)
+    check(
+        "the PR head fetch runs no uploadpack, alternate-refs command or hook",
+        (labels := ran()) == [] and fetched == (True, None),
+        json.dumps([labels, fetched]),
+    )
+    base = attempt(prepare._fetch_pr_base, repo, "origin", "main", env=env, warnings=[])
+    check(
+        "the PR base fetch and its temp ref's update-ref -d run no hook",
+        (labels := ran()) == []
+        and base == head_oid
+        and _git(repo, "for-each-ref", "refs/vld8") == "",
+        json.dumps([labels, str(base)[:200]]),
+    )
+    meta = trust.PRMetadata(
+        number=5,
+        title="t",
+        body="",
+        url="https://github.com/org/repo/pull/5",
+        author_login="alice",
+        author_is_bot=False,
+        head_ref_name="pr",
+        head_ref_oid=pr_oid,
+        base_ref_name="main",
+        is_cross_repository=False,
+        trusted=True,
+        untrusted_reasons=(),
+    )
+
+    def check_out() -> tuple[bool, str]:
+        with trust.checkout_pr_worktree(repo, meta) as wt:
+            return (
+                wt.available
+                and wt.tree_id == pr_tree
+                and wt.path is not None
+                and (wt.path / "a.txt").read_text(encoding="utf-8") == "A\nA2\nPR\n"
+            ), wt.reason or ""
+
+    checked_out = attempt(check_out)
+    check(
+        "worktree add and submodule status/update run nothing from the config",
+        (labels := ran()) == []
+        and isinstance(checked_out, tuple)
+        and checked_out[0]
+        # git refuses local-path submodule clones; so does vld8.
+        and "submodule init skipped" in checked_out[1],
+        json.dumps([labels, str(checked_out)[:200]]),
+    )
+    ext = trust._try_fetch_pr_ref(repo, "evil", 5, pr_oid)
+    check(
+        "protocol.ext.allow in the repo's config can't enable ext:: remotes",
+        (labels := ran()) == [] and ext[0] is False,
+        json.dumps(labels),
+    )
+    ssh = trust._try_fetch_pr_ref(repo, "ssh://example.invalid/r.git", 5, pr_oid)
+    check(
+        "an ssh fetch runs the user's core.sshCommand, not the repo's",
+        # git may also run it with -G first, to learn which ssh it is.
+        set(labels := ran()) == {"user-ssh"} and ssh[0] is False,
+        json.dumps(labels),
+    )
+    argv, git_env = checks.git_command(repo, "credential", "fill")
+    subprocess.run(
+        argv,
+        env=git_env,
+        input=b"protocol=https\nhost=example.invalid\n\n",
+        capture_output=True,
+        check=False,
+    )
+    check(
+        "credentials come from the user's helpers, never the repo's or its askPass",
+        (labels := ran()) == ["user-cred"],
+        json.dumps(labels),
+    )
+    _git(
+        repo / "sm",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "hook.sh.enabled=false",
+        "-c",
+        "filter.sx.clean=",
+        "checkout",
+        "-q",
+        sub_second,
+    )
+    ran()
+    argv, git_env = checks.git_command(repo, "submodule", "update")
+    updated = subprocess.run(argv, env=git_env, capture_output=True, check=False)
+    check(
+        "submodule update checks out the recorded commit, not the repo's !command",
+        "submodule-update" not in (labels := ran())
+        and updated.returncode == 0
+        and _git(repo / "sm", "rev-parse", "HEAD") == sub_first,
+        json.dumps(labels),
+    )
+
+
+def test_git_ignores_the_repos_own_config() -> None:
+    """The reviewed repo's config, hooks and submodules can't make git run commands.
+
+    Every command-running setting writes its label to a marker file. Git sees
+    only the test's own global config, so the machine's config can't interfere.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-hostile-") as tmp:
+        root = Path(tmp)
+        marker = root / "ran"
+        note = root / "note"
+        note.write_text(
+            "#!/bin/sh\n"
+            f'echo "$1" >> {shlex.quote(str(marker))}\n'
+            'case "$1" in clean|smudge|sub-clean) exec cat ;; esac\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        note.chmod(0o755)
+        askpass = root / "askpass"
+        askpass.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(str(note))} askpass\n", encoding="utf-8"
+        )
+        askpass.chmod(0o755)
+        user_config = root / "gitconfig"
+        user_config.write_text(
+            "[user]\n\tname = Test\n\temail = test@example.invalid\n"
+            f"[core]\n\tsshCommand = {shlex.quote(str(note))} user-ssh\n"
+            f"[credential]\n\thelper = !{shlex.quote(str(note))} user-cred\n",
+            encoding="utf-8",
+        )
+        saved = dict(os.environ)
+        for key in list(os.environ):
+            if key.startswith(("GIT_", "SSH_ASKPASS")):
+                del os.environ[key]
+        os.environ.update(
+            GIT_CONFIG_GLOBAL=str(user_config),
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_TERMINAL_PROMPT="0",
+            XDG_CONFIG_HOME=str(root),
+        )
+        try:
+            _check_hostile_repo(root, note, marker)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
 def main() -> int:
     os.environ.pop("GIT_DIR", None)
     test_diff_mode_prompt_determinism_and_report_integration()
@@ -1938,6 +2241,7 @@ def main() -> int:
     test_subdirectory_repo_and_run_dir_cleanup()
     test_shallow_clone_without_merge_base_fails()
     test_symlinked_repo_prefix_keeps_external_checks()
+    test_git_ignores_the_repos_own_config()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

@@ -36,16 +36,6 @@ MAX_REMOTE_URL_LENGTH = 2048
 _SSH_SCP_URL_RE = re.compile(
     r"^git@[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9._/@-]+\Z", re.ASCII
 )
-_GIT_ENV_OVERRIDES = frozenset(
-    {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_COMMON_DIR",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    }
-)
 
 _EVIDENCE_DOC_KEYS = frozenset(
     {"schemaVersion", "treeId", "tools", "exclusions", "findings"}
@@ -107,7 +97,7 @@ class WorktreeHandle:
 
 def _scrubbed_git_env() -> dict[str, str]:
     """Return process env without git repo/worktree override variables."""
-    return {k: v for k, v in os.environ.items() if k not in _GIT_ENV_OVERRIDES}
+    return checks._scrubbed_git_env()
 
 
 def _run_git_or_gh(
@@ -116,6 +106,7 @@ def _run_git_or_gh(
     cwd: Path,
     timeout: float = checks.MAX_COMMAND_TIMEOUT_S,
     max_stdout_bytes: int = checks.MAX_COMMAND_STDOUT_BYTES,
+    env: dict[str, str] | None = None,
 ) -> bytes:
     try:
         return checks._run_command(
@@ -123,10 +114,38 @@ def _run_git_or_gh(
             cwd=cwd,
             timeout=timeout,
             max_stdout_bytes=max_stdout_bytes,
-            env=_scrubbed_git_env(),
+            env=_scrubbed_git_env() if env is None else env,
         )
     except checks.ChecksError as exc:
         raise TrustError(str(exc)) from exc
+
+
+def _run_git(
+    repo: Path,
+    *args: str,
+    max_stdout_bytes: int = checks.MAX_COMMAND_STDOUT_BYTES,
+) -> bytes:
+    """Run ``git <args>`` against ``repo`` as :func:`checks.git_command` builds it."""
+    try:
+        argv, env = checks.git_command(repo, *args)
+    except checks.ChecksError as exc:
+        raise TrustError(str(exc)) from exc
+    return _run_git_or_gh(argv, cwd=repo, max_stdout_bytes=max_stdout_bytes, env=env)
+
+
+def _run_git_quietly(repo: Path, *args: str) -> None:
+    """Run a cleanup git command against ``repo``, ignoring any failure."""
+    try:
+        argv, env = checks.git_command(repo, *args)
+        subprocess.run(
+            argv,
+            env=env,
+            capture_output=True,
+            check=False,
+            timeout=checks.MAX_COMMAND_TIMEOUT_S,
+        )
+    except OSError, subprocess.SubprocessError, checks.ChecksError:
+        pass
 
 
 def _validate_single_git_ref(ref: Any, *, label: str = "ref") -> str:
@@ -355,16 +374,8 @@ def resolve_state_dir(
         raise TrustError(str(exc)) from exc
 
     if state_dir is None:
-        raw_out = _run_git_or_gh(
-            [
-                "git",
-                "-C",
-                str(resolved_repo),
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-            ],
-            cwd=resolved_repo,
+        raw_out = _run_git(
+            resolved_repo, "rev-parse", "--path-format=absolute", "--git-common-dir"
         )
         common_str = raw_out.decode("utf-8", errors="replace").strip()
         if not common_str:
@@ -418,17 +429,7 @@ def compute_tree_id(repo_root: str | Path, ref: str = "HEAD") -> str:
     except checks.ChecksError as exc:
         raise TrustError(str(exc)) from exc
     clean_ref = _validate_single_git_ref(ref, label="tree ref")
-    out = _run_git_or_gh(
-        [
-            "git",
-            "-C",
-            str(resolved_repo),
-            "rev-parse",
-            "--verify",
-            f"{clean_ref}^{{tree}}",
-        ],
-        cwd=resolved_repo,
-    )
+    out = _run_git(resolved_repo, "rev-parse", "--verify", f"{clean_ref}^{{tree}}")
     tree_oid = out.decode("utf-8", errors="replace").strip()
     if not checks._GIT_OID_RE.match(tree_oid):
         raise TrustError(f"unexpected git tree OID: {checks.safe_error_text(tree_oid)}")
@@ -646,14 +647,8 @@ def _try_fetch_pr_ref(
         return False, "invalid git remote or URL"
     refspec = f"pull/{pr_number}/head"
     try:
-        _run_git_or_gh(
-            ["git", "-C", str(repo_root), "fetch", "--no-tags", remote_or_url, refspec],
-            cwd=repo_root,
-        )
-        out = _run_git_or_gh(
-            ["git", "-C", str(repo_root), "rev-parse", "--verify", "FETCH_HEAD"],
-            cwd=repo_root,
-        )
+        _run_git(repo_root, "fetch", "--no-tags", remote_or_url, refspec)
+        out = _run_git(repo_root, "rev-parse", "--verify", "FETCH_HEAD")
     except TrustError as exc:
         return False, str(exc)
     fetched_oid = out.decode("utf-8", errors="replace").strip()
@@ -669,10 +664,7 @@ def _try_fetch_pr_ref(
 def _resolve_gh_repo_url(repo_root: Path) -> str | None:
     use_ssh = False
     try:
-        origin_raw = _run_git_or_gh(
-            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
-            cwd=repo_root,
-        )
+        origin_raw = _run_git(repo_root, "remote", "get-url", "origin")
         origin_url = origin_raw.decode("utf-8", errors="replace").strip()
         use_ssh = origin_url.startswith("git@") or origin_url.startswith("ssh://")
     except TrustError:
@@ -706,10 +698,7 @@ def _fetch_pr_head(
         failures.append(f"origin: {err}")
 
     try:
-        _run_git_or_gh(
-            ["git", "-C", str(repo_root), "remote", "get-url", "upstream"],
-            cwd=repo_root,
-        )
+        _run_git(repo_root, "remote", "get-url", "upstream")
         ok, err = _try_fetch_pr_ref(repo_root, "upstream", pr_number, expected_oid)
         if ok:
             return True, "upstream", None
@@ -776,29 +765,15 @@ def checkout_pr_worktree(
 
     try:
         wt_dir = _safe_resolve(Path(tmp_root), label="worktree") / "tree"
+        _run_git_quietly(resolved_repo, "worktree", "prune")
         try:
-            subprocess.run(
-                ["git", "-C", str(resolved_repo), "worktree", "prune"],
-                env=_scrubbed_git_env(),
-                capture_output=True,
-                check=False,
-                timeout=checks.MAX_COMMAND_TIMEOUT_S,
-            )
-        except OSError, subprocess.SubprocessError:
-            pass
-        try:
-            _run_git_or_gh(
-                [
-                    "git",
-                    "-C",
-                    str(resolved_repo),
-                    "worktree",
-                    "add",
-                    "--detach",
-                    str(wt_dir),
-                    meta.head_ref_oid,
-                ],
-                cwd=resolved_repo,
+            _run_git(
+                resolved_repo,
+                "worktree",
+                "add",
+                "--detach",
+                str(wt_dir),
+                meta.head_ref_oid,
             )
             added = True
         except TrustError as exc:
@@ -820,23 +795,9 @@ def checkout_pr_worktree(
             and meta.author_is_bot is False
         ):
             try:
-                status_raw = _run_git_or_gh(
-                    ["git", "-C", str(wt_dir), "submodule", "status"],
-                    cwd=wt_dir,
-                )
+                status_raw = _run_git(wt_dir, "submodule", "status")
                 if status_raw.strip():
-                    _run_git_or_gh(
-                        [
-                            "git",
-                            "-C",
-                            str(wt_dir),
-                            "submodule",
-                            "update",
-                            "--init",
-                            "--recursive",
-                        ],
-                        cwd=wt_dir,
-                    )
+                    _run_git(wt_dir, "submodule", "update", "--init", "--recursive")
                     submodules_ok = True
             except TrustError as exc:
                 reason = f"submodule init skipped: {exc}"
@@ -852,35 +813,11 @@ def checkout_pr_worktree(
         )
     finally:
         if added:
-            try:
-                subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(resolved_repo),
-                        "worktree",
-                        "remove",
-                        "--force",
-                        str(wt_dir),
-                    ],
-                    env=_scrubbed_git_env(),
-                    capture_output=True,
-                    check=False,
-                    timeout=checks.MAX_COMMAND_TIMEOUT_S,
-                )
-            except OSError, subprocess.SubprocessError:
-                pass
-        shutil.rmtree(tmp_root, ignore_errors=True)
-        try:
-            subprocess.run(
-                ["git", "-C", str(resolved_repo), "worktree", "prune"],
-                env=_scrubbed_git_env(),
-                capture_output=True,
-                check=False,
-                timeout=checks.MAX_COMMAND_TIMEOUT_S,
+            _run_git_quietly(
+                resolved_repo, "worktree", "remove", "--force", str(wt_dir)
             )
-        except OSError, subprocess.SubprocessError:
-            pass
+        shutil.rmtree(tmp_root, ignore_errors=True)
+        _run_git_quietly(resolved_repo, "worktree", "prune")
 
 
 def _parse_toml_bytes(raw: bytes, *, source_label: str) -> dict[str, Any]:

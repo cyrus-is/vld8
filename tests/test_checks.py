@@ -8,11 +8,15 @@ Dependency-free (no pytest): run from the repo root with
 
 from __future__ import annotations
 
+import ast
+import contextlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
 
@@ -1567,6 +1571,251 @@ def test_round1_review_regressions() -> None:
         )
 
 
+@contextlib.contextmanager
+def _user_git_config(text: str) -> Iterator[Path]:
+    """Run git with ``text`` as the user's global config and no system config."""
+    saved = dict(os.environ)
+    with tempfile.TemporaryDirectory(prefix="vld8-git-home-") as home:
+        global_config = Path(home) / "gitconfig"
+        global_config.write_text(text, encoding="utf-8")
+        for key in list(os.environ):
+            if key.startswith(("GIT_", "SSH_ASKPASS")):
+                del os.environ[key]
+        os.environ.update(
+            GIT_CONFIG_GLOBAL=str(global_config),
+            GIT_CONFIG_NOSYSTEM="1",
+            XDG_CONFIG_HOME=home,
+        )
+        try:
+            yield global_config
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+def _config_overrides(env: dict[str, str]) -> list[tuple[str, str]]:
+    count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    return [
+        (env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"]) for i in range(count)
+    ]
+
+
+def test_git_command_isolation() -> None:
+    user_config = (
+        "[user]\n\tname = Test\n\temail = test@example.invalid\n"
+        '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n\trequired = true\n'
+        '[filter "mixed"]\n\tclean = user-clean\n\tsmudge = user-smudge\n'
+        "[credential]\n\thelper = user-helper\n"
+        '[credential "https://example.invalid"]\n\thelper = user-url-helper\n'
+        "[core]\n\talternateRefsCommand = user-alt-refs\n"
+    )
+    with (
+        _user_git_config(user_config),
+        tempfile.TemporaryDirectory(prefix="vld8-gitcmd-") as tmp,
+    ):
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n"}, "init")
+
+        argv, env = checks.git_command(repo, "rev-parse", "HEAD")
+        check(
+            "git_command pins fsmonitor and hooksPath on every command",
+            argv
+            == [
+                "git",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                f"core.hooksPath={os.devnull}",
+                "-C",
+                str(repo),
+                "rev-parse",
+                "HEAD",
+            ],
+        )
+        check(
+            "git_command allows no transport and no lazy fetch by default",
+            env["GIT_NO_LAZY_FETCH"] == "1"
+            and env["GIT_OPTIONAL_LOCKS"] == "0"
+            and env["GIT_ALLOW_PROTOCOL"] == "",
+        )
+        check(
+            "a clean repo config adds no config overrides",
+            "GIT_CONFIG_COUNT" not in checks.git_command(repo, "diff", "HEAD")[1],
+        )
+        diff_argv = checks.git_command(repo, "diff", "--name-only", "HEAD")[0]
+        fetch_argv, fetch_env = checks.git_command(repo, "fetch", "origin", "main")
+        sub_argv, sub_env = checks.git_command(repo, "submodule", "update", "--init")
+        check(
+            "subcommand flags follow the subcommand, before the caller's arguments",
+            diff_argv[7:]
+            == [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=dirty",
+                "--name-only",
+                "HEAD",
+            ]
+            and fetch_argv[7:]
+            == [
+                "fetch",
+                "--no-recurse-submodules",
+                "--no-auto-gc",
+                "--upload-pack=git-upload-pack",
+                "origin",
+                "main",
+            ]
+            and sub_argv[7:] == ["submodule", "update", "--checkout", "--init"],
+        )
+        check(
+            "fetch may use local, https and ssh remotes; submodules https and ssh",
+            fetch_env["GIT_ALLOW_PROTOCOL"] == "file:https:ssh"
+            and sub_env["GIT_ALLOW_PROTOCOL"] == "https:ssh",
+        )
+
+        # Variables the caller exported never reach git; an index file is set last.
+        listed = subprocess.run(
+            ["git", "rev-parse", "--local-env-vars"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split()
+        check(
+            "every variable git calls repository-local is scrubbed",
+            listed and set(listed) <= checks._GIT_LOCAL_ENV_VARS,
+        )
+        dirty_env = dict(os.environ, KEEP="1", GIT_LITERAL_PATHSPECS="1")
+        dirty_env.update({name: "/elsewhere" for name in listed})
+        _, scrubbed = checks.git_command(
+            repo, "write-tree", env=dirty_env, index_file=Path(tmp) / "idx"
+        )
+        check(
+            "git_command drops local and pathspec variables but keeps the rest",
+            all(scrubbed.get(name) != "/elsewhere" for name in listed)
+            and "GIT_LITERAL_PATHSPECS" not in scrubbed
+            and scrubbed["GIT_INDEX_FILE"] == str(Path(tmp) / "idx")
+            and scrubbed["KEEP"] == "1",
+        )
+
+        # Read-only subcommands never read the config, so they can't fail on it.
+        with mock.patch(
+            "vld8.checks._run_command", side_effect=AssertionError("scanned")
+        ):
+            try:
+                for sub in sorted(checks._GIT_READ_ONLY):
+                    checks.git_command(repo, sub)
+                check("read-only subcommands skip the config scan", True)
+            except AssertionError:
+                check("read-only subcommands skip the config scan", False)
+
+        # The repository's own config names commands; the user's config stays.
+        for key, value in [
+            ("hook.lint.command", "repo-hook"),
+            ("hook.a=b.event", "post-index-change"),
+            ("filter.evil.clean", "repo-clean"),
+            ("filter.a=b.process", "repo-process"),
+            ("filter.a=b.required", "true"),
+            ("filter.mixed.smudge", "repo-smudge"),
+            ("credential.helper", "repo-helper"),
+            ("core.sshCommand", "repo-ssh"),
+            ("core.askPass", "repo-askpass"),
+            ("core.alternateRefsCommand", "repo-alt-refs"),
+        ]:
+            _git(repo, "config", "--add", key, value)
+        overrides = _config_overrides(checks.git_command(repo, "diff", "HEAD")[1])
+        values = dict(overrides)
+        check(
+            "every hook defined in config is turned off by name",
+            values.get("hook.lint.enabled") == "false"
+            and values.get("hook.a=b.enabled") == "false",
+        )
+        check(
+            "filter drivers from the repo's config are blanked and not required",
+            all(
+                values.get(f"filter.{driver}.{var}") == ""
+                for driver in ("evil", "a=b")
+                for var in ("clean", "smudge", "process")
+            )
+            and values.get("filter.evil.required") == "false"
+            and values.get("filter.a=b.required") == "false",
+        )
+        check(
+            "a repo override of the user's filter restores the user's commands",
+            values.get("filter.mixed.clean") == "user-clean"
+            and values.get("filter.mixed.smudge") == "user-smudge"
+            and values.get("filter.mixed.process") == "",
+        )
+        check(
+            "a filter only the user's config defines is left alone",
+            not any(key.startswith("filter.lfs.") for key, _ in overrides),
+        )
+        helper_entries = [kv for kv in overrides if kv[0].startswith("credential.")]
+        check(
+            "credential helpers reset, then only the user's, in order",
+            helper_entries
+            == [
+                ("credential.helper", ""),
+                ("credential.helper", "user-helper"),
+                ("credential.https://example.invalid.helper", "user-url-helper"),
+            ],
+        )
+        check(
+            "single command keys fall back to the user's value or a harmless one",
+            values.get("core.alternaterefscommand") == "user-alt-refs"
+            and values.get("core.sshcommand") == "ssh"
+            and values.get("core.askpass") == "",
+        )
+        env_with_ssh = dict(
+            os.environ, GIT_SSH="/opt/my ssh", SSH_ASKPASS="/opt/askpass"
+        )
+        values = dict(
+            _config_overrides(
+                checks.git_command(repo, "diff", "HEAD", env=env_with_ssh)[1]
+            )
+        )
+        check(
+            "without a user value, sshCommand uses GIT_SSH and askPass SSH_ASKPASS",
+            values.get("core.sshcommand") == shlex.quote("/opt/my ssh")
+            and values.get("core.askpass") == "/opt/askpass",
+        )
+
+        (repo / ".git" / "config").write_text("[broken\n", encoding="utf-8")
+        _expect_error(
+            "an unreadable repo config fails closed",
+            checks.git_command,
+            repo,
+            "diff",
+            "HEAD",
+            needle="git exited with status",
+        )
+
+    # No code in vld8/ starts a git argv itself; checks._git_argv builds them all.
+    bypasses: list[str] = []
+    for src in sorted((ROOT / "vld8").glob("*.py")):
+        tree = ast.parse(src.read_text(encoding="utf-8"))
+        owners = {
+            id(node): fn.name
+            for fn in ast.walk(tree)
+            if isinstance(fn, ast.FunctionDef)
+            for node in ast.walk(fn)
+        }
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, (ast.List, ast.Tuple))
+                and node.elts
+                and isinstance(node.elts[0], ast.Constant)
+                and node.elts[0].value == "git"
+                and (src.name, owners.get(id(node))) != ("checks.py", "_git_argv")
+            ):
+                bypasses.append(f"{src.name}:{node.lineno}")
+    check(
+        f"every git argv in vld8/ comes from checks.git_command (bypasses: {bypasses})",
+        not bypasses,
+    )
+
+
 def main() -> int:
     # Ensure no leftover environment overrides break deterministic cwd checks.
     os.environ.pop("GIT_DIR", None)
@@ -1578,6 +1827,7 @@ def main() -> int:
     test_size_pr_mocked_gh()
     test_cli_integration()
     test_round1_review_regressions()
+    test_git_command_isolation()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

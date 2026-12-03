@@ -1718,12 +1718,35 @@ def test_extended_trust_and_edge_branches() -> None:
             )
 
 
+def test_unreadable_repo_config_fails_closed() -> None:
+    """Git commands are built from the repo's config; if it can't be read, none run."""
+    with tempfile.TemporaryDirectory(prefix="vld8-trust-badcfg-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "x = 1\n"}, "init")
+        (repo / ".git" / "config").write_text("[broken\n", encoding="utf-8")
+        _expect_error(
+            "a git command whose repo config can't be read raises TrustError",
+            trust._run_git,
+            repo,
+            "fetch",
+            "origin",
+            needle="git exited with status",
+        )
+        try:
+            trust._run_git_quietly(repo, "worktree", "prune")
+            check("a cleanup git command ignores an unreadable repo config", True)
+        except checks.ChecksError:
+            check("a cleanup git command ignores an unreadable repo config", False)
+
+
 def main() -> int:
     os.environ.pop("GIT_DIR", None)
     test_state_dir_run_dir_and_atomic_writes()
     test_pr_metadata_fork_bot_and_worktree()
     test_config_evidence_and_trusted_execution()
     test_extended_trust_and_edge_branches()
+    test_unreadable_repo_config_fails_closed()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)
