@@ -1367,7 +1367,7 @@ def main() -> int:
         )
 
     # A symlinked .claude/ or .claude/commands/ is followed inside the repo, not
-    # into .git/, and out of it only when git doesn't track it.
+    # into .git/, and out of it only when git lists it as an untracked file.
     with tempfile.TemporaryDirectory(prefix="vld8-cli-dirlink-") as tmp:
         base = Path(tmp).resolve()  # install reports the resolved target
         user_claude = base / "user-claude"
@@ -1402,7 +1402,8 @@ def main() -> int:
                 ".claude symlink out of the repo and writes nothing",
                 rc == 1
                 and f"ERROR: not installing into {tracked}: .claude is a symlink to "
-                f"{user_claude}, outside the repository, and git tracks it"
+                f"{user_claude}, outside the repository, and git doesn't show it as an "
+                "untracked file of this repository"
                 in err
                 and "Copying static skills" not in out
                 and user_state() == state_before,
@@ -1414,9 +1415,7 @@ def main() -> int:
         check(
             "install refuses a .claude symlink out of a target that isn't a git repo",
             rc == 1
-            and "outside the repository, and git can't say whether the repository "
-            "brought it"
-            in err
+            and "outside the repository, and git can't say who made it" in err
             and "Copying static skills" not in out
             and user_state() == state_before,
         )
@@ -1455,13 +1454,123 @@ def main() -> int:
         check(
             "behind an in-repo .claude link, a tracked commands link out is refused",
             problem.startswith("cfg/commands is a symlink to")
-            and "git tracks it" in problem,
+            and "doesn't show it as an untracked file" in problem,
         )
         _git(nested, "rm", "-q", "--cached", "cfg/commands")
         check(
             "behind an in-repo .claude link, an untracked commands link out is followed",
             installer._claude_dir_problem(nested) is None,
         )
+
+        with mock.patch.object(installer.os, "listdir", return_value=[]):
+            unmatched = installer._stored_rel(base, user_claude)
+        check(
+            "_stored_rel gives up on an entry it can't match or reach",
+            unmatched is None and installer._stored_rel(base, base / "absent") is None,
+        )
+
+        ignored = dir_repo("ignored")
+        (ignored / ".gitignore").write_text(".claude\n")
+        (ignored / ".claude").symlink_to(user_claude)
+        check(
+            "a gitignored .claude link out of the repo, made by the user, is followed",
+            installer._claude_dir_problem(ignored) is None,
+        )
+
+        # Clones whose tracked links git doesn't list under the name looked up:
+        # a case variant, a link inside a submodule, and an in-repo hop to a
+        # case variant of a tracked directory.
+        def clone_of(name: str, build) -> Path:
+            src = base / f"{name}-src"
+            src.mkdir()
+            _git(src, "init", "-q", "-b", "main")
+            build(src)
+            _git(src, "add", "-A")
+            _git(src, "commit", "-q", "-m", "fixture")
+            dst = base / name
+            _git(
+                base,
+                "-c",
+                "protocol.file.allow=always",
+                "clone",
+                "-q",
+                "--recurse-submodules",
+                str(src),
+                str(dst),
+            )
+            return dst
+
+        def refused_clone(label: str, repo: Path) -> None:
+            rc, out, err = run_cli_inproc("install", str(repo))
+            check(
+                f"install refuses {label} and writes nothing outside",
+                rc == 1
+                and "doesn't show it as an untracked file of this repository" in err
+                and "Copying static skills" not in out
+                and user_state() == state_before,
+            )
+
+        sub_src = base / "sub-src"
+        sub_src.mkdir()
+        _git(sub_src, "init", "-q", "-b", "main")
+        (sub_src / "commands").symlink_to(
+            Path("..") / ".." / "user-claude" / "commands"
+        )
+        _git(sub_src, "add", "-A")
+        _git(sub_src, "commit", "-q", "-m", "fixture")
+        refused_clone(
+            "a clone whose .claude submodule tracks a commands link out",
+            clone_of(
+                "submodule",
+                lambda src: _git(
+                    src,
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    "-q",
+                    str(sub_src),
+                    ".claude",
+                ),
+            ),
+        )
+
+        (base / "case-probe").write_text("")
+        if (base / "CASE-PROBE").exists():
+            refused_clone(
+                "a clone tracking .Claude, a case variant, out of the repo",
+                clone_of(
+                    "case-dir",
+                    lambda src: (src / ".Claude").symlink_to(
+                        Path("..") / "user-claude"
+                    ),
+                ),
+            )
+
+            def commands_variant(src: Path) -> None:
+                (src / ".claude").mkdir()
+                (src / ".claude" / "Commands").symlink_to(
+                    Path("..") / ".." / "user-claude" / "commands"
+                )
+
+            refused_clone(
+                "a clone tracking .claude/Commands, a case variant, out of the repo",
+                clone_of("case-commands", commands_variant),
+            )
+
+            def hop(src: Path) -> None:
+                (src / "cfg").mkdir()
+                (src / "cfg" / "commands").symlink_to(
+                    Path("..") / ".." / "user-claude" / "commands"
+                )
+                (src / ".claude").symlink_to("Cfg")
+
+            refused_clone(
+                "a clone whose .claude hops to Cfg, a case variant of tracked cfg",
+                clone_of("hop", hop),
+            )
+        else:
+            print("SKIP case-variant clones: this filesystem is case-sensitive")
 
         inrepo = dir_repo("inrepo")
         (inrepo / "config" / "claude").mkdir(parents=True)

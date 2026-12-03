@@ -165,7 +165,7 @@ vld8 install /path/to/your-repo --force               # overwrite existing comma
 
 A repo you install into may come from someone else, and `git clone` recreates the symlinks it tracks, so `vld8 install` won't write through one the repo could have brought:
 
-- A `.claude/` or `.claude/commands/` that is a symlinked directory is followed when it leads somewhere inside the repo other than `.git/`. One that leads out of the repo, say into your dotfiles, is followed only when git doesn't track it, which is true of a link you made yourself. Otherwise, and always outside a git repo, the install stops before it writes anything.
+- A `.claude/` or `.claude/commands/` that is a symlinked directory is followed when it leads somewhere inside the repo other than `.git/`. One that leads out of the repo, say into your dotfiles, is followed only when git lists it as an untracked file of this repository (an ignored one counts), which is true of a link you made yourself and never of one the repo or a submodule tracks. Otherwise, and always outside a git repo, the install stops before it writes anything.
 - A command file that is a symlink is reported and left alone, and the install exits non-zero.
 - A `servicemap.json` at the root may be a symlink to a file elsewhere in the repo, but one that leads out of the repo or into `.git/` stops the install before the review skills are generated. A map you name with `--service-map` is used wherever it is.
 - `--crawl` runs `/vld8-map` only when `.claude/commands/vld8-map.md` is vld8's own copy; pass `--force` to install it.

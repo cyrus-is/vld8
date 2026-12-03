@@ -21,6 +21,7 @@ import re
 import stat
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -119,34 +120,69 @@ _GIT_DROPPED_ENV = frozenset(
 )
 
 
-def _git_tracks_symlink(root: Path, rel: Path) -> bool | None:
-    """Whether git tracks ``rel`` under ``root`` as a symlink.
+def _name_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
 
-    None when git can't answer: the directory isn't a git work tree, or git
-    isn't installed.
+
+def _stored_rel(root: Path, path: Path) -> str | None:
+    """``path`` relative to ``root``, each name spelled as its directory stores it.
+
+    A case-insensitive filesystem finds an entry stored as ``.Claude`` under the
+    name ``.claude``, but git compares names exactly, so it has to be asked
+    about the stored spelling. None when an entry can't be matched.
+    """
+    cur = root
+    names = []
+    try:
+        for part in path.relative_to(root).parts:
+            want = os.lstat(cur / part)
+            key = _name_key(part)
+            stored = next(
+                (
+                    entry
+                    for entry in os.listdir(cur)
+                    if _name_key(entry) == key
+                    and os.path.samestat(os.lstat(cur / entry), want)
+                ),
+                None,
+            )
+            if stored is None:
+                return None
+            names.append(stored)
+            cur = cur / stored
+    except OSError:
+        return None
+    return "/".join(names)
+
+
+def _git_lists_untracked(root: Path, rel: str) -> bool | None:
+    """Whether git lists ``rel`` under ``root`` as an untracked file of this repo.
+
+    This is positive evidence that the repository didn't bring the entry: a
+    tracked one, a case variant of one, or one inside a submodule is never
+    listed. Ignored entries count as untracked, because a dotfiles link the
+    user made is often gitignored. None when git can't answer: the directory
+    isn't a git work tree, or git isn't installed.
     """
     env = {k: v for k, v in os.environ.items() if k not in _GIT_DROPPED_ENV}
-    name = rel.as_posix()
-    argv = [*_GIT_ARGV, "-C", str(root), "ls-files", "-s", "-z", "--", name]
+    argv = [*_GIT_ARGV, "-C", str(root), "ls-files", "-o", "-z", "--", rel]
     try:
         out = checks._run_command(argv, cwd=root, env=env)
     except checks.ChecksError:
         return None
-    for entry in out.split(b"\0"):
-        meta, _, path = entry.partition(b"\t")
-        if path == os.fsencode(name) and meta.startswith(b"120000 "):
-            return True
-    return False
+    return out == os.fsencode(rel) + b"\0"
 
 
 def _claude_dir_problem(root: Path) -> str | None:
     """Why install must not write under ``root/.claude/commands``, or None.
 
     ``git clone`` recreates a tracked symlink, so a symlinked ``.claude/`` or
-    ``.claude/commands/`` may come with the repo. One that resolves inside the
-    repo, outside ``.git/``, is followed. One that leads out of the repo is
-    followed only when git says it doesn't track it: a link the user made, such
-    as into a dotfiles repo, below which everything is the user's own.
+    ``.claude/commands/`` may come with the repo. Each hop is checked. One that
+    resolves inside the repo, outside ``.git/``, is followed. One that leads
+    out of the repo is followed only when git lists it, under the name its
+    directory stores, as an untracked file of this repository: a link the user
+    made, such as into a dotfiles repo, below which everything is the user's
+    own.
     """
     parent = root
     for name in (".claude", "commands"):
@@ -166,14 +202,18 @@ def _claude_dir_problem(root: Path) -> str | None:
         )
         if dest.is_relative_to(root):
             return f"{link}, inside .git/"
-        tracked = _git_tracks_symlink(root, rel)
-        if tracked is None:
+        stored = _stored_rel(root, path)
+        untracked = False if stored is None else _git_lists_untracked(root, stored)
+        if untracked is None:
             return (
-                f"{link}, outside the repository, and git can't say whether the "
-                "repository brought it (not a git work tree, or no git)"
+                f"{link}, outside the repository, and git can't say who made it "
+                "(not a git work tree, or no git)"
             )
-        if tracked:
-            return f"{link}, outside the repository, and git tracks it"
+        if not untracked:
+            return (
+                f"{link}, outside the repository, and git doesn't show it as an "
+                "untracked file of this repository, so it may have come with it"
+            )
         return None
     return None
 
