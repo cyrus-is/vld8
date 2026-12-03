@@ -1052,7 +1052,7 @@ def _render_report_section(
             "",
             packet.format_quoted_block(
                 f"{skip_lfs}{_RENDERED_GIT}{git_c} worktree add --detach <dir> "
-                f"{target}\ngit worktree remove --force <dir>",
+                f"{target}\ngit {_RENDERED_GIT_OPTIONS} worktree remove --force <dir>",
                 info="sh",
             ),
         ]

@@ -2722,6 +2722,7 @@ def _check_rendered_commands(root: Path, cmd: Any, ran: Any) -> None:
             ("core.pager", cmd("pager")),
             ("pager.diff", cmd("pager-diff")),
             ("diff.submodule", "diff"),
+            ("pager.worktree", cmd("pager-worktree")),
         ],
     )
     _git(repo / "sm", "config", "diff.external", cmd("submodule-external-diff"))
@@ -2765,7 +2766,7 @@ def _check_rendered_commands(root: Path, cmd: Any, ran: Any) -> None:
     )
     checkout_dir = root / "checkout"
     added = _run_rendered(prompt, repo, "worktree add", checkout_dir)
-    removed = _run_rendered(prompt, repo, "worktree remove", checkout_dir)
+    removed = _run_rendered(prompt, repo, "worktree remove", checkout_dir, tty=True)
     check(
         "the prompt's worktree add and remove switch off the repo's hooks and filters",
         (labels := ran()) == []
