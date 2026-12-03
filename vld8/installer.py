@@ -121,6 +121,13 @@ def _claude_dir_problem(root: Path, *, follow_link: bool) -> str | None:
     return None
 
 
+def _refuse_claude_dirs(target: Path, follow_link: bool) -> None:
+    """Raise ValueError when :func:`_claude_dir_problem` finds a problem."""
+    problem = _claude_dir_problem(target, follow_link=follow_link)
+    if problem is not None:
+        raise ValueError(f"not installing into {target}: {problem}")
+
+
 def _command_file_mode(dest: Path) -> int | None:
     """The mode of the command file at ``dest``, None if there is none.
 
@@ -442,9 +449,7 @@ def install(
 
     # Every write below goes under .claude/, so its directories are checked
     # before anything is written.
-    problem = _claude_dir_problem(target, follow_link=follow_claude_link)
-    if problem is not None:
-        raise ValueError(f"not installing into {target}: {problem}")
+    _refuse_claude_dirs(target, follow_claude_link)
 
     result = InstallResult(target=target, previews=sorted(set(previews)))
     cmd_dir = _commands_dir(target)
@@ -463,6 +468,10 @@ def install(
     result.service_map_note = sm.note
     result.skipped_crawl = sm.method == "skip"
     log(f"  {sm.note}")
+    if sm.method == "crawl":
+        # The crawl ran in the repo and could have changed .claude/ since the
+        # check above, so check again before writing.
+        _refuse_claude_dirs(target, follow_claude_link)
 
     # 2. Copy the static skills.
     log("Copying static skills…")

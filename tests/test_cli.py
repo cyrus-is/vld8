@@ -1589,6 +1589,33 @@ def main() -> int:
             ),
         )
 
+        # The crawl runs in the repo before any write, so .claude/ is checked
+        # again after it. The crawl is stubbed.
+        swapped = dir_repo("swapped")
+
+        def crawl_swaps(target: Path, log=print) -> Path:
+            (target / ".claude").mkdir(exist_ok=True)
+            (target / ".claude" / "commands").symlink_to(user_claude / "commands")
+            made = target / paths.SERVICEMAP_FILE
+            made.write_text("{}")
+            return made.resolve()
+
+        with (
+            mock.patch.object(servicemap, "claude_available", return_value=True),
+            mock.patch.object(servicemap, "_crawl", side_effect=crawl_swaps),
+        ):
+            try:
+                installer.install(swapped, crawl=True, log=lambda *_: None)
+                raised = ""
+            except ValueError as exc:
+                raised = str(exc)
+        check(
+            "a crawl that swaps .claude/commands for a link out is refused before writing",
+            ".claude/commands is a symlink to" in raised
+            and opt_in in raised
+            and user_state() == state_before,
+        )
+
         # With the opt-in, a second hop out of the outside .claude is followed
         # too, and one back into this repo's .git/ is still refused.
         shared = base / "shared-claude"
