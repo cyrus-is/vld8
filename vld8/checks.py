@@ -304,8 +304,17 @@ _GIT_PATHSPEC_ENV_VARS = frozenset(
 
 # Passed with -c to every command. Command-line config outranks every config
 # file, and git hands it to every git process it starts, in submodules too. A
-# hooksPath that isn't a directory leaves git no hook files to run.
-_GIT_CONFIG_ARGS = ("-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}")
+# hooksPath that isn't a directory leaves git no hook files to run. A fetch,
+# including the one a partial clone starts for a missing object, would end by
+# running `git maintenance run --auto`, whose gc runs gc.recentObjectsHook.
+_GIT_CONFIG_ARGS = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    f"core.hooksPath={os.devnull}",
+    "-c",
+    "maintenance.auto=false",
+)
 
 # Flags inserted right after these subcommands.
 _GIT_SUBCOMMAND_FLAGS: dict[tuple[str, ...], tuple[str, ...]] = {
@@ -314,31 +323,24 @@ _GIT_SUBCOMMAND_FLAGS: dict[tuple[str, ...], tuple[str, ...]] = {
     # own config; a submodule whose commit changed is still listed.
     ("diff",): ("--no-ext-diff", "--no-textconv", "--ignore-submodules=dirty"),
     ("diff-files",): ("--ignore-submodules=dirty",),
-    # remote.<name>.uploadpack is a command for local and ssh remotes. A fetch
-    # would also recurse into submodules and run gc, and gc.recentObjectsHook
-    # is a command.
-    ("fetch",): (
-        "--no-recurse-submodules",
-        "--no-auto-gc",
-        "--upload-pack=git-upload-pack",
-    ),
+    # remote.<name>.uploadpack is a command for local and ssh remotes, and git
+    # keeps the first one it reads, so config can't override the repo's; this
+    # flag can. A fetch would also fetch in submodules, under their own config.
+    ("fetch",): ("--no-recurse-submodules", "--upload-pack=git-upload-pack"),
     # submodule.<name>.update in .git/config may be "!command".
     ("submodule", "update"): ("--checkout",),
 }
 
-# Transports each subcommand may use; GIT_ALLOW_PROTOCOL outranks every
-# protocol.*.allow setting. A fetch goes to origin, upstream or the gh-resolved
-# https or ssh URL, or to a local path for a local mirror. Submodule clones keep
-# git's own refusal of local paths. git:// is left out because core.gitProxy
-# names a command. Other subcommands get no transport, so a lazy fetch in a
-# partial clone fails even on a git too old for GIT_NO_LAZY_FETCH.
-_GIT_PROTOCOLS = {"fetch": "file:https:ssh", "submodule": "https:ssh"}
-
-# Subcommands that, with the arguments vld8 passes, run no filter, hook or
-# transport, so they skip the config scan.
-_GIT_READ_ONLY = frozenset(
-    {"cat-file", "ls-tree", "merge-base", "remote", "rev-list", "rev-parse"}
-)
+# Transports git may use; GIT_ALLOW_PROTOCOL outranks every protocol.*.allow
+# setting. vld8 fetches from origin, upstream or the gh-resolved https or ssh
+# URL, and any command that reads an object a partial clone lacks fetches it
+# from the promisor remote, which may be a local mirror. upload-pack refuses a
+# lazy fetch of its own in the repository it serves (git 2.45.1+), so a local
+# path is as safe to read from as any remote. git:// is left out because
+# core.gitProxy names a command. Submodule clones keep git's own refusal of
+# local paths.
+_GIT_PROTOCOLS = "file:https:ssh"
+_GIT_SUBMODULE_PROTOCOLS = "https:ssh"
 
 # Config scopes read from the repository's own files. Every other scope is the
 # user's: system, global, and the built-in defaults some git builds report as
@@ -366,13 +368,16 @@ def _git_argv(repo: Path, *args: str) -> list[str]:
     return ["git", *_GIT_CONFIG_ARGS, "-C", str(repo), *args]
 
 
-def _git_config_overrides(repo: Path, env: dict[str, str]) -> list[tuple[str, str]]:
+def _git_config_overrides(
+    repo: Path, env: dict[str, str]
+) -> tuple[list[tuple[str, str]], bool]:
     """Config entries that cancel the commands the repository's own config names.
 
     Values from the user's config stay in force. A value from the repository's
     config (local or worktree scope, includes too) is replaced by the user's
     value for that key, or by one that runs nothing. Hooks defined in config
-    are all turned off, as hook files are.
+    are all turned off, as hook files are. Also says whether the repository's
+    config names a remote's uploadpack, which no later config entry overrides.
     """
     # Single-valued keys that name a command, and the value that acts like
     # leaving them unset: askPass falls back to SSH_ASKPASS, sshCommand to
@@ -391,6 +396,7 @@ def _git_config_overrides(repo: Path, env: dict[str, str]) -> list[tuple[str, st
     filters: dict[str, dict[str, list[tuple[bool, str]]]] = {}
     helpers: list[tuple[bool, str, str]] = []
     singles: dict[str, list[tuple[bool, str]]] = {}
+    sets_uploadpack = False
     # Each entry is "<scope>\0<key>\n<value>\0", or "<scope>\0<key>\0" without
     # a value; the output's final "\0" leaves one token over.
     tokens = raw.decode("utf-8", "surrogateescape").split("\0")
@@ -407,6 +413,8 @@ def _git_config_overrides(repo: Path, env: dict[str, str]) -> list[tuple[str, st
             helpers.append((repo_set, key, value))
         elif key in unset:
             singles.setdefault(key, []).append((repo_set, value))
+        elif section == "remote" and var == "uploadpack":
+            sets_uploadpack = sets_uploadpack or repo_set
 
     # GIT_CONFIG_KEY_<n> takes the name whole; `-c filter.a=b.clean=` would
     # split at the first "=" and set filter.a instead.
@@ -428,7 +436,7 @@ def _git_config_overrides(repo: Path, env: dict[str, str]) -> list[tuple[str, st
         if entries[-1][0]:
             kept = [value for repo_set, value in entries if not repo_set]
             overrides.append((key, kept[-1] if kept else unset[key]))
-    return overrides
+    return overrides, sets_uploadpack
 
 
 def git_command(
@@ -444,17 +452,22 @@ def git_command(
     repository's config can't be read.
     """
     git_env = _scrubbed_git_env(env)
-    git_env["GIT_NO_LAZY_FETCH"] = "1"
     # No opportunistic index refresh, so a diff never writes the user's index.
     git_env["GIT_OPTIONAL_LOCKS"] = "0"
-    git_env["GIT_ALLOW_PROTOCOL"] = _GIT_PROTOCOLS.get(args[0], "")
-    if args[0] not in _GIT_READ_ONLY:
-        overrides = _git_config_overrides(repo, git_env)
-        if overrides:
-            git_env["GIT_CONFIG_COUNT"] = str(len(overrides))
-            for idx, (key, value) in enumerate(overrides):
-                git_env[f"GIT_CONFIG_KEY_{idx}"] = key
-                git_env[f"GIT_CONFIG_VALUE_{idx}"] = value
+    git_env["GIT_ALLOW_PROTOCOL"] = (
+        _GIT_SUBMODULE_PROTOCOLS if args[0] == "submodule" else _GIT_PROTOCOLS
+    )
+    # Every command, since any that reads an object may start a fetch for it.
+    overrides, sets_uploadpack = _git_config_overrides(repo, git_env)
+    if sets_uploadpack:
+        # The fetch a partial clone starts for a missing object takes no
+        # --upload-pack, so it would run the repo's uploadpack: don't start it.
+        git_env["GIT_NO_LAZY_FETCH"] = "1"
+    if overrides:
+        git_env["GIT_CONFIG_COUNT"] = str(len(overrides))
+        for idx, (key, value) in enumerate(overrides):
+            git_env[f"GIT_CONFIG_KEY_{idx}"] = key
+            git_env[f"GIT_CONFIG_VALUE_{idx}"] = value
     if index_file is not None:
         git_env["GIT_INDEX_FILE"] = str(index_file)
     return _git_argv(repo, *args), git_env

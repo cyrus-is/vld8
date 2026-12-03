@@ -1608,6 +1608,7 @@ def test_git_command_isolation() -> None:
         "[credential]\n\thelper = user-helper\n"
         '[credential "https://example.invalid"]\n\thelper = user-url-helper\n'
         "[core]\n\talternateRefsCommand = user-alt-refs\n"
+        '[remote "mirror"]\n\tuploadpack = user-upload-pack\n'
     )
     with (
         _user_git_config(user_config),
@@ -1619,7 +1620,7 @@ def test_git_command_isolation() -> None:
 
         argv, env = checks.git_command(repo, "rev-parse", "HEAD")
         check(
-            "git_command pins fsmonitor and hooksPath on every command",
+            "git_command pins fsmonitor, hooksPath and auto maintenance everywhere",
             argv
             == [
                 "git",
@@ -1627,6 +1628,8 @@ def test_git_command_isolation() -> None:
                 "core.fsmonitor=false",
                 "-c",
                 f"core.hooksPath={os.devnull}",
+                "-c",
+                "maintenance.auto=false",
                 "-C",
                 str(repo),
                 "rev-parse",
@@ -1634,21 +1637,27 @@ def test_git_command_isolation() -> None:
             ],
         )
         check(
-            "git_command allows no transport and no lazy fetch by default",
-            env["GIT_NO_LAZY_FETCH"] == "1"
+            "any command may lazily fetch, over local, https and ssh transports",
+            "GIT_NO_LAZY_FETCH" not in env
             and env["GIT_OPTIONAL_LOCKS"] == "0"
-            and env["GIT_ALLOW_PROTOCOL"] == "",
+            and env["GIT_ALLOW_PROTOCOL"] == "file:https:ssh",
         )
+        clean_env = checks.git_command(repo, "diff", "HEAD")[1]
         check(
             "a clean repo config adds no config overrides",
-            "GIT_CONFIG_COUNT" not in checks.git_command(repo, "diff", "HEAD")[1],
+            "GIT_CONFIG_COUNT" not in clean_env,
+        )
+        check(
+            "an uploadpack only the user's config names leaves lazy fetching on",
+            "GIT_NO_LAZY_FETCH" not in clean_env,
         )
         diff_argv = checks.git_command(repo, "diff", "--name-only", "HEAD")[0]
         fetch_argv, fetch_env = checks.git_command(repo, "fetch", "origin", "main")
         sub_argv, sub_env = checks.git_command(repo, "submodule", "update", "--init")
+        start = argv.index("-C") + 2
         check(
             "subcommand flags follow the subcommand, before the caller's arguments",
-            diff_argv[7:]
+            diff_argv[start:]
             == [
                 "diff",
                 "--no-ext-diff",
@@ -1657,16 +1666,15 @@ def test_git_command_isolation() -> None:
                 "--name-only",
                 "HEAD",
             ]
-            and fetch_argv[7:]
+            and fetch_argv[start:]
             == [
                 "fetch",
                 "--no-recurse-submodules",
-                "--no-auto-gc",
                 "--upload-pack=git-upload-pack",
                 "origin",
                 "main",
             ]
-            and sub_argv[7:] == ["submodule", "update", "--checkout", "--init"],
+            and sub_argv[start:] == ["submodule", "update", "--checkout", "--init"],
         )
         check(
             "fetch may use local, https and ssh remotes; submodules https and ssh",
@@ -1699,17 +1707,6 @@ def test_git_command_isolation() -> None:
             and scrubbed["KEEP"] == "1",
         )
 
-        # Read-only subcommands never read the config, so they can't fail on it.
-        with mock.patch(
-            "vld8.checks._run_command", side_effect=AssertionError("scanned")
-        ):
-            try:
-                for sub in sorted(checks._GIT_READ_ONLY):
-                    checks.git_command(repo, sub)
-                check("read-only subcommands skip the config scan", True)
-            except AssertionError:
-                check("read-only subcommands skip the config scan", False)
-
         # The repository's own config names commands; the user's config stays.
         for key, value in [
             ("hook.lint.command", "repo-hook"),
@@ -1722,9 +1719,11 @@ def test_git_command_isolation() -> None:
             ("core.sshCommand", "repo-ssh"),
             ("core.askPass", "repo-askpass"),
             ("core.alternateRefsCommand", "repo-alt-refs"),
+            ("remote.origin.uploadpack", "repo-upload-pack"),
         ]:
             _git(repo, "config", "--add", key, value)
-        overrides = _config_overrides(checks.git_command(repo, "diff", "HEAD")[1])
+        hostile_env = checks.git_command(repo, "diff", "HEAD")[1]
+        overrides = _config_overrides(hostile_env)
         values = dict(overrides)
         check(
             "every hook defined in config is turned off by name",
@@ -1760,6 +1759,11 @@ def test_git_command_isolation() -> None:
                 ("credential.helper", "user-helper"),
                 ("credential.https://example.invalid.helper", "user-url-helper"),
             ],
+        )
+        check(
+            "an uploadpack in the repo's config turns lazy fetching off",
+            hostile_env.get("GIT_NO_LAZY_FETCH") == "1"
+            and not any(key.startswith("remote.") for key, _ in overrides),
         )
         check(
             "single command keys fall back to the user's value or a harmless one",

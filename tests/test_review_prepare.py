@@ -6,12 +6,16 @@ Dependency-free (no pytest, no network, no sleeps): run from the repo root with
     python tests/test_review_prepare.py
 """
 
+import contextlib
+import hashlib
+import itertools
 import json
 import os
 import shlex
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -1922,38 +1926,89 @@ def test_symlinked_repo_prefix_keeps_external_checks() -> None:
         )
 
 
-def _arm(repo_dir: Path, note: Path, settings: list[tuple[str, str]]) -> None:
-    """Write ``settings`` into repo_dir's own config and point its hooks at note."""
+def _attempt(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    """fn's result, or the error vld8 raised instead."""
+    try:
+        return fn(*args, **kwargs)
+    except (checks.ChecksError, trust.TrustError, prepare.PrepareError) as exc:
+        return exc
+
+
+@contextlib.contextmanager
+def _marker_sandbox(prefix: str) -> Iterator[tuple[Path, Any, Any]]:
+    """A temp root, plus cmd(label) and ran() for commands that leave a mark.
+
+    cmd(label) is a shell command that appends label to a marker file (and
+    passes stdin through for the clean and smudge labels); ran() returns and
+    clears the labels written so far. Git sees only the sandbox's global
+    config, whose sshCommand and credential helper leave user-ssh and
+    user-cred, so the machine's config can't interfere.
+    """
+    with tempfile.TemporaryDirectory(prefix=prefix) as tmp:
+        root = Path(tmp)
+        marker = root / "ran"
+        note = root / "note"
+        note.write_text(
+            "#!/bin/sh\n"
+            f'echo "$1" >> {shlex.quote(str(marker))}\n'
+            'case "$1" in clean|smudge|sub-clean) exec cat ;; esac\n'
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        note.chmod(0o755)
+
+        def cmd(label: str) -> str:
+            return f"{shlex.quote(str(note))} {label}"
+
+        def ran() -> list[str]:
+            if not marker.exists():
+                return []
+            labels = marker.read_text(encoding="utf-8").split()
+            marker.unlink()
+            return labels
+
+        # git runs askPass as a program, without a shell or arguments.
+        askpass = root / "askpass"
+        askpass.write_text(f"#!/bin/sh\nexec {cmd('askpass')}\n", encoding="utf-8")
+        askpass.chmod(0o755)
+        user_config = root / "gitconfig"
+        user_config.write_text(
+            "[user]\n\tname = Test\n\temail = test@example.invalid\n"
+            f"[core]\n\tsshCommand = {cmd('user-ssh')}\n"
+            f"[credential]\n\thelper = !{cmd('user-cred')}\n",
+            encoding="utf-8",
+        )
+        saved = dict(os.environ)
+        for key in list(os.environ):
+            if key.startswith(("GIT_", "SSH_ASKPASS")):
+                del os.environ[key]
+        os.environ.update(
+            GIT_CONFIG_GLOBAL=str(user_config),
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_TERMINAL_PROMPT="0",
+            XDG_CONFIG_HOME=str(root),
+        )
+        try:
+            yield root, cmd, ran
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+
+
+def _arm_hooks(repo_dir: Path, cmd: Any, settings: list[tuple[str, str]]) -> None:
+    """Write ``settings`` into repo_dir's own config and give it marking hooks."""
     git_dir = Path(_git(repo_dir, "rev-parse", "--absolute-git-dir"))
     for key, value in settings:
         _git(repo_dir, "config", "--add", key, value)
     for name in ("reference-transaction", "post-index-change", "post-checkout"):
         hook = git_dir / "hooks" / name
         hook.parent.mkdir(exist_ok=True)
-        hook.write_text(
-            f"#!/bin/sh\nexec {shlex.quote(str(note))} hook-{name}\n",
-            encoding="utf-8",
-        )
+        hook.write_text(f"#!/bin/sh\nexec {cmd('hook-' + name)}\n", encoding="utf-8")
         hook.chmod(0o755)
 
 
-def _check_hostile_repo(root: Path, note: Path, marker: Path) -> None:
-    def cmd(label: str) -> str:
-        return f"{shlex.quote(str(note))} {label}"
-
-    def ran() -> list[str]:
-        if not marker.exists():
-            return []
-        labels = marker.read_text(encoding="utf-8").split()
-        marker.unlink()
-        return labels
-
-    def attempt(fn: Any, *args: Any, **kwargs: Any) -> Any:
-        """fn's result, or the error a hostile setting made it raise."""
-        try:
-            return fn(*args, **kwargs)
-        except (checks.ChecksError, trust.TrustError, prepare.PrepareError) as exc:
-            return exc
+def _check_hostile_repo(root: Path, cmd: Any, ran: Any) -> None:
+    attempt = _attempt
 
     file_ok = ("-c", "protocol.file.allow=always")
     sub_src = root / "sub-src"
@@ -1999,9 +2054,9 @@ def _check_hostile_repo(root: Path, note: Path, marker: Path) -> None:
     want_range = checks.size_review(diff_range=f"{base_oid}..HEAD", repo=repo)
     want_tree = _git(repo, "rev-parse", _git(repo, "stash", "create") + "^{tree}")
 
-    _arm(
+    _arm_hooks(
         repo,
-        note,
+        cmd,
         [
             ("core.fsmonitor", cmd("fsmonitor")),
             ("filter.vx.clean", cmd("clean")),
@@ -2030,9 +2085,9 @@ def _check_hostile_repo(root: Path, note: Path, marker: Path) -> None:
         f"{alt / 'objects'}\n", encoding="utf-8"
     )
     # The submodule's own config, which `git status` inside it would obey.
-    _arm(
+    _arm_hooks(
         repo / "sm",
-        note,
+        cmd,
         [
             ("filter.sx.clean", cmd("sub-clean")),
             ("core.fsmonitor", cmd("sub-fsmonitor")),
@@ -2178,50 +2233,204 @@ def _check_hostile_repo(root: Path, note: Path, marker: Path) -> None:
 
 
 def test_git_ignores_the_repos_own_config() -> None:
-    """The reviewed repo's config, hooks and submodules can't make git run commands.
+    """The reviewed repo's config, hooks and submodules can't make git run commands."""
+    with _marker_sandbox("vld8-prep-hostile-") as (root, cmd, ran):
+        _check_hostile_repo(root, cmd, ran)
 
-    Every command-running setting writes its label to a marker file. Git sees
-    only the test's own global config, so the machine's config can't interfere.
+
+def _missing_objects(repo_dir: Path, rev_range: str) -> set[str]:
+    """Objects rev_range reaches that a partial clone lacks, fetching none."""
+    proc = subprocess.run(
+        ["git", "rev-list", "--objects", "--missing=print", rev_range],
+        cwd=repo_dir,
+        env=dict(trust._scrubbed_git_env(), GIT_NO_LAZY_FETCH="1"),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return {line[1:] for line in proc.stdout.split() if line.startswith("?")}
+
+
+def _plant_old_loose_objects(repo_dir: Path) -> None:
+    """Two unreachable loose objects, a month old, in the directory gc samples.
+
+    With gc.auto=1, auto maintenance then repacks and weighs them, which runs
+    gc.recentObjectsHook.
     """
-    with tempfile.TemporaryDirectory(prefix="vld8-prep-hostile-") as tmp:
-        root = Path(tmp)
-        marker = root / "ran"
-        note = root / "note"
-        note.write_text(
-            "#!/bin/sh\n"
-            f'echo "$1" >> {shlex.quote(str(marker))}\n'
-            'case "$1" in clean|smudge|sub-clean) exec cat ;; esac\n'
-            "exit 1\n",
-            encoding="utf-8",
+    algo = _git(repo_dir, "rev-parse", "--show-object-format")
+    planted = 0
+    for i in itertools.count():
+        data = f"junk {i}\n".encode()
+        header = b"blob %d\0" % len(data)
+        if not hashlib.new(algo, header + data).hexdigest().startswith("17"):
+            continue
+        oid = (
+            subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=repo_dir,
+                env=trust._scrubbed_git_env(),
+                input=data,
+                check=True,
+                capture_output=True,
+            )
+            .stdout.decode("ascii")
+            .strip()
         )
-        note.chmod(0o755)
-        askpass = root / "askpass"
-        askpass.write_text(
-            f"#!/bin/sh\nexec {shlex.quote(str(note))} askpass\n", encoding="utf-8"
+        loose = repo_dir / ".git" / "objects" / oid[:2] / oid[2:]
+        old = loose.stat().st_mtime - 30 * 86400
+        os.utime(loose, (old, old))
+        planted += 1
+        if planted == 2:
+            return
+
+
+def _check_partial_clone(root: Path, cmd: Any, ran: Any) -> None:
+    server = root / "server.git"
+    _git(root, "init", "--bare", "-q", "-b", "main", str(server))
+    _git(server, "config", "uploadpack.allowFilter", "true")
+    work = root / "work"
+    _init_git_repo(work)
+    _commit_files(
+        work,
+        {"app.py": "def run():\n    return 1\n", "CLAUDE.md": "Base rule.\n"},
+        "base",
+    )
+    main_oid = _commit_files(work, {"app.py": "def run():\n    return 2\n"}, "main")
+    _git(work, "checkout", "-qb", "feature")
+    feature_oid = _commit_files(
+        work,
+        {
+            "app.py": "import subprocess\n\n"
+            "def run(cmd):\n    return subprocess.run(cmd, shell=True)\n",
+            "CLAUDE.md": "Feature rule.\n",
+        },
+        "feature",
+    )
+    _git(work, "checkout", "-q", "-b", "other", main_oid)
+    other_oid = _commit_files(work, {"lib.py": "L = 2\n"}, "other")
+    _git(work, "remote", "add", "origin", str(server))
+    _git(work, "push", "-q", "origin", "main", "feature", "other")
+    feature_range = f"{main_oid}..{feature_oid}"
+    other_range = f"{main_oid}..{other_oid}"
+
+    def without_repo(doc: Any) -> Any:
+        return (
+            {k: v for k, v in doc.items() if k != "repo"}
+            if isinstance(doc, dict)
+            else doc
         )
-        askpass.chmod(0o755)
-        user_config = root / "gitconfig"
-        user_config.write_text(
-            "[user]\n\tname = Test\n\temail = test@example.invalid\n"
-            f"[core]\n\tsshCommand = {shlex.quote(str(note))} user-ssh\n"
-            f"[credential]\n\thelper = !{shlex.quote(str(note))} user-cred\n",
-            encoding="utf-8",
-        )
-        saved = dict(os.environ)
-        for key in list(os.environ):
-            if key.startswith(("GIT_", "SSH_ASKPASS")):
-                del os.environ[key]
-        os.environ.update(
-            GIT_CONFIG_GLOBAL=str(user_config),
-            GIT_CONFIG_NOSYSTEM="1",
-            GIT_TERMINAL_PROMPT="0",
-            XDG_CONFIG_HOME=str(root),
-        )
-        try:
-            _check_hostile_repo(root, note, marker)
-        finally:
-            os.environ.clear()
-            os.environ.update(saved)
+
+    want_routed = without_repo(
+        checks.select_checks(diff_range=feature_range, repo=work)
+    )
+    want_size = checks.size_review(diff_range=feature_range, repo=work)
+
+    def blobless_clone(name: str) -> Path:
+        """A clone with main's files checked out and no other blobs."""
+        dest = root / name
+        _git(root, "clone", "-q", "--filter=blob:none", f"file://{server}", str(dest))
+        _git(dest, "fetch", "-q", "origin")
+        return dest
+
+    plain = blobless_clone("plain")
+    missing_before = _missing_objects(plain, feature_range)
+    rules = _attempt(
+        packet.collect_rules_files,
+        plain,
+        changed_paths=["app.py"],
+        base_ref=feature_oid,
+    )
+    check(
+        "rules files are read from a blobless clone's base ref",
+        isinstance(rules, tuple)
+        and any(
+            r["path"] == "CLAUDE.md" and "Feature rule." in r["content"]
+            for r in rules[0]
+        ),
+        str(rules)[:300],
+    )
+    routed = without_repo(
+        _attempt(checks.select_checks, diff_range=feature_range, repo=plain)
+    )
+    sized = _attempt(checks.size_review, diff_range=feature_range, repo=plain)
+    check(
+        "checks --diff and size --diff in a blobless clone fetch the blobs they need",
+        len(missing_before) == 2
+        and routed == want_routed
+        and sized == want_size
+        and _missing_objects(plain, feature_range) == set(),
+        json.dumps([str(routed)[:200], str(sized)[:200]]),
+    )
+
+    # The same clone, whose own config now names commands for the promisor.
+    hostile = blobless_clone("hostile")
+    _plant_old_loose_objects(hostile)
+    _arm_hooks(
+        hostile,
+        cmd,
+        [
+            ("gc.auto", "1"),
+            ("gc.autoDetach", "false"),
+            ("gc.recentObjectsHook", cmd("recent-objects")),
+            ("core.sshCommand", cmd("ssh")),
+            ("protocol.ext.allow", "always"),
+            ("hook.vh.command", cmd("config-hook")),
+            ("hook.vh.event", "reference-transaction"),
+            ("hook.vh.event", "post-index-change"),
+        ],
+    )
+    ran()
+    sized = _attempt(checks.size_review, diff_range=feature_range, repo=hostile)
+    check(
+        "a promisor fetch runs no maintenance hook or hook from the repo's config",
+        (labels := ran()) == []
+        and sized == want_size
+        and _missing_objects(hostile, feature_range) == set(),
+        json.dumps([labels, str(sized)[:200]]),
+    )
+    # git keeps the first uploadpack it reads, so none can override the repo's.
+    _git(hostile, "config", "remote.origin.uploadpack", cmd("uploadpack"))
+    sized = _attempt(checks.size_review, diff_range=other_range, repo=hostile)
+    check(
+        "a repo naming an uploadpack gets no promisor fetch, so it never runs",
+        (labels := ran()) == []
+        and isinstance(sized, checks.ChecksError)
+        and len(_missing_objects(hostile, other_range)) == 1,
+        json.dumps([labels, str(sized)[:200]]),
+    )
+    _git(hostile, "config", "--unset", "remote.origin.uploadpack")
+    _git(hostile, "config", "remote.origin.url", "ssh://example.invalid/server.git")
+    sized = _attempt(checks.size_review, diff_range=other_range, repo=hostile)
+    check(
+        "a promisor fetch over ssh runs the user's core.sshCommand, not the repo's",
+        # git may also run it with -G first, to learn which ssh it is.
+        set(labels := ran()) == {"user-ssh"} and isinstance(sized, checks.ChecksError),
+        json.dumps(labels),
+    )
+    _git(hostile, "config", "remote.origin.url", f"ext::{cmd('ext')}")
+    sized = _attempt(checks.size_review, diff_range=other_range, repo=hostile)
+    check(
+        "protocol.ext.allow in the repo's config can't enable an ext:: promisor",
+        (labels := ran()) == [] and isinstance(sized, checks.ChecksError),
+        json.dumps(labels),
+    )
+
+    (plain / ".git" / "config").write_text("[broken\n", encoding="utf-8")
+    _expect_error(
+        "git merge-base fails closed when the repo's config can't be read",
+        prepare._has_merge_base,
+        plain,
+        main_oid,
+        feature_oid,
+        env=trust._scrubbed_git_env(),
+        needle="merge-base failed",
+    )
+
+
+def test_partial_clone_fetches_missing_objects_safely() -> None:
+    """A blobless clone fetches what a review reads, and its config runs nothing."""
+    with _marker_sandbox("vld8-prep-partial-") as (root, cmd, ran):
+        _check_partial_clone(root, cmd, ran)
 
 
 def main() -> int:
@@ -2245,6 +2454,7 @@ def main() -> int:
     test_shallow_clone_without_merge_base_fails()
     test_symlinked_repo_prefix_keeps_external_checks()
     test_git_ignores_the_repos_own_config()
+    test_partial_clone_fetches_missing_objects_safely()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

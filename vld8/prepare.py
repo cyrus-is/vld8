@@ -341,10 +341,10 @@ def _has_merge_base(
     repo_root: Path, base_oid: str, head_oid: str, *, env: dict[str, str]
 ) -> bool:
     """True when the commits share history; False only when git finds none."""
-    argv, git_env = checks.git_command(
-        repo_root, "merge-base", base_oid, head_oid, env=env
-    )
     try:
+        argv, git_env = checks.git_command(
+            repo_root, "merge-base", base_oid, head_oid, env=env
+        )
         proc = subprocess.run(
             argv,
             env=git_env,
@@ -352,6 +352,8 @@ def _has_merge_base(
             timeout=checks.MAX_COMMAND_TIMEOUT_S,
             check=False,
         )
+    except checks.ChecksError as exc:
+        raise PrepareError(f"git merge-base failed: {exc}") from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise PrepareError(
             f"git merge-base failed: {checks.safe_error_text(exc)}"
