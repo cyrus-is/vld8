@@ -2879,6 +2879,31 @@ def test_working_tree_id_matches_add_update() -> None:
         )
 
 
+def _check_user_filter(root: Path, cmd: Any, ran: Any) -> None:
+    repo = root / "repo"
+    _init_git_repo(repo)
+    _commit_files(repo, {".gitattributes": "*.txt filter=up\n", "a.txt": "hello\n"})
+    # The repo's config names a command for the user's own driver.
+    _git(repo, "config", "filter.up.smudge", cmd("repo-smudge"))
+    (repo / "a.txt").write_text("hello again\n", encoding="utf-8")
+    want = _add_update_tree(repo, root)
+    got = _attempt(prepare._working_tree_id, repo, trust._scrubbed_git_env())
+    check(
+        "the user's own clean filter still runs where the repo's config names it",
+        (labels := ran()) == []
+        and got == want
+        and _git(repo, "cat-file", "-p", f"{want}:a.txt") == "HELLO AGAIN",
+        json.dumps([labels, str(got)]),
+    )
+
+
+def test_user_filters_still_apply() -> None:
+    """Cancelling the repo's filter commands leaves the user's own in force."""
+    user_filter = '[filter "up"]\n\tclean = tr a-z A-Z\n'
+    with _marker_sandbox("vld8-prep-userfilter-", user_filter) as (root, cmd, ran):
+        _check_user_filter(root, cmd, ran)
+
+
 def main() -> int:
     os.environ.pop("GIT_DIR", None)
     test_diff_mode_prompt_determinism_and_report_integration()
@@ -2904,6 +2929,7 @@ def main() -> int:
     test_git_lfs_runs_nothing_the_repos_config_names()
     test_rendered_commands_run_nothing_the_repos_config_names()
     test_working_tree_id_matches_add_update()
+    test_user_filters_still_apply()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

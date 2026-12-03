@@ -1738,20 +1738,17 @@ def test_git_command_isolation() -> None:
             and values.get("hook.a=b.enabled") == "false",
         )
         check(
-            "filter drivers from the repo's config are blanked and not required",
-            all(
-                values.get(f"filter.{driver}.{var}") == ""
-                for driver in ("evil", "a=b")
-                for var in ("clean", "smudge", "process")
-            )
+            "the filter commands the repo's config sets are blanked, not required",
+            values.get("filter.evil.clean") == ""
+            and values.get("filter.a=b.process") == ""
             and values.get("filter.evil.required") == "false"
-            and values.get("filter.a=b.required") == "false",
+            and values.get("filter.a=b.required") == "false"
+            and not {"filter.evil.smudge", "filter.evil.process"} & set(values),
         )
         check(
-            "a repo override of the user's filter restores the user's commands",
-            values.get("filter.mixed.clean") == "user-clean"
-            and values.get("filter.mixed.smudge") == "user-smudge"
-            and values.get("filter.mixed.process") == "",
+            "a repo override of the user's filter gets the user's command back",
+            values.get("filter.mixed.smudge") == "user-smudge"
+            and not {"filter.mixed.clean", "filter.mixed.process"} & set(values),
         )
         check(
             "a filter only the user's config defines is left alone",

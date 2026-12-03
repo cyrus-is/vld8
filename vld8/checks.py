@@ -540,11 +540,14 @@ def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
         filters.setdefault("lfs", {})
     for driver, keys in filters.items():
         lfs_off = lfs_commands and driver == "lfs"
-        if not lfs_off and not any(
-            repo_set for entries in keys.values() for repo_set, _ in entries
-        ):
+        repo_vars = {var for var, entries in keys.items() if any(r for r, _ in entries)}
+        if not lfs_off and not repo_vars:
             continue
+        # Only the commands the repo set: git ignores clean and smudge once
+        # process is set at all, so a blank process would cancel the user's.
         for var in _GIT_FILTER_COMMANDS:
+            if not lfs_off and var not in repo_vars:
+                continue
             kept = [value for repo_set, value in keys.get(var, []) if not repo_set]
             value = kept[-1] if kept and not lfs_off else ""
             overrides.append((f"filter.{driver}.{var}", value))
