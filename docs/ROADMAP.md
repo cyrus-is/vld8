@@ -1,19 +1,20 @@
 # vld8 roadmap: from 2.0 to the original pipeline
 
-**Status:** approved 2026-11-23; revised 2026-11-24 for the code-first conversion (`docs/plans/2026-11-24-code-first-engine.md`), approved when #122 merged on 2026-11-25; that approval was the design review, per `ENGINEERING.md`. Progress updated 2026-11-26.
+**Status:** approved 2026-11-23; revised 2026-11-24 for the code-first conversion (`docs/plans/2026-11-24-code-first-engine.md`), approved when #122 merged on 2026-11-25; that approval was the design review, per `ENGINEERING.md`. Progress updated 2026-12-03.
 
 **Design:**
 - The restructure plan, `docs/plans/2026-11-23-restructure.md` (landed in PR #45), holds the reasoning, the alternatives and the risks.
 - The code-first engine design, `docs/plans/2026-11-24-code-first-engine.md`, reshapes releases 2.1–2.4.
 - This roadmap puts both in order and says what each release has to prove.
 
-**Where we are (2026-11-26):**
+**Where we are (2026-12-03):**
 - **Released:**
   - vld8 2.0.0 shipped the rename, the generator fixes and the install fixes.
   - 2.0.1 fixed three review-guidance defects found by validation (#92–#94) and added `vld8 install --preview` (#81).
 - **Ready to release:** 2.0.2's changes are on `staging`; the version bump comes with the release.
   - map schema 1.2;
   - the Python 3.14 floor;
+  - the 2.0.x fixes to detection, the generated skills, install and the publish workflow, and hardening of the generators, the installer and vld8's git calls (see 2.0.x below);
   - 2.1's CLI helpers (`vld8 checks`, `vld8 review size|prepare|report`), which no skill calls yet.
 
   It waits on three things:
@@ -58,7 +59,7 @@ Every item below traces to one of these:
 
 | Release | Theme | Pipeline stage | Ships when |
 |---|---|---|---|
-| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 ships schema 1.2, the Python floor and 2.1's CLI helpers |
+| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 ships schema 1.2, the Python floor, the 2.0.x fixes and hardening, and 2.1's CLI helpers |
 | **2.1** | The verbs (`prepare`, the lens prompt, `report`) and precision without a spec | Scan: structured, accounted findings | The held-out test passes its pre-registered rule |
 | **2.2** | Code analysis and the fast tier: facts, code findings, repo rule packs | Scan: code and model together | No regression on the 2.1 eval; fast-tier precision and wall time |
 | **2.3** | Validation and re-review | Triage and validation | A paired run on fresh seeds: precision rises, and recall stays within 2 of the unvalidated arm |
@@ -102,7 +103,23 @@ Every item below traces to one of these:
   - a hash-pinned `requirements/ci-constraints.txt` applied through `PIP_CONSTRAINT`, so isolated builds are covered too;
   - Dependabot for that file, with a cooldown.
 
-  Seventeen older files are excluded from the format check until #149 formats them.
+  Seventeen older files were excluded from the format check until #149; #183 formatted them.
+
+**Done (2026-12-01 to 2026-12-03):**
+- **Fixes to today's skills, CLI and release tooling,** found by validation and review:
+  - detection: the git index, C/Vue/Svelte content, PyJWT and Apple paths (#176, #177, for #95–#98, #100 and #104);
+  - Swift Phase 0, triage without a Phase 0, and Mode 2 hints (#178, for #101, #110 and #111);
+  - install exit codes, `--no-service-map` and the preview gates (#180, for #102, #103 and #112);
+  - the publish workflow's pins, a floor check that fails closed, and Dependabot over every pip manifest (#181, for #99 and #150);
+  - bounded JSON reads in the validators, and the servicemap docs (#185, for #145 and #147).
+- **CI:**
+  - every Python file is formatted and the format-check excludes are gone (#183, for #149);
+  - the 80% diff-coverage gate runs on pull requests (#186, for #47).
+- **Hardening:**
+  - the skill generators' git calls, file access, globs and script runner, and test isolation from the host's git config (#188, for #155 and #160);
+  - `vld8 install` handles symlinks inside the target repo safely, and `--crawl` runs vld8's bundled prompt with the target's project settings excluded (#192);
+  - every git command in the `vld8` package is isolated from the reviewed repo's own config and environment (#193).
+- **Follow-ups** from these reviews are filed under 2.0.x (see Open).
 
 **Open:**
 
@@ -113,12 +130,11 @@ Every item below traces to one of these:
 | Archive `scrutineer` on PyPI | Cyrus | Rename |
 | Update the GitHub repo description, which still describes Scrutineer | Cyrus | Rename |
 | Point vld8.ai at cyrus.is/building/vld8 | Cyrus | Plan D8 |
-| **Release 2.0.2:** schema 1.2, the Python floor and 2.1's CLI helpers (no skill calls them yet) are on `staging`. Before it ships: decide and record D12 and D16 (#174), and decide whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #170, #172) block it. The notes must name 2.0.1 as the last release for Python 3.10–3.13 | Cyrus | Release train |
+| **Release 2.0.2:** schema 1.2, the Python floor, the 2.0.x fixes and hardening, and 2.1's CLI helpers (no skill calls them yet) are on `staging`. Before it ships: decide and record D12 and D16 (#174), and decide whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #170, #172) block it. The notes must name 2.0.1 as the last release for Python 3.10–3.13 | Cyrus | Release train |
 | **The replay** (#125), on consumer loops' recorded history (private):<br>• the candidate lister is frozen before the test changes are chosen, and no change that informed the design is eligible;<br>• three arms: the old prompt, today's thorough prompt, and that prompt plus vld8's code findings and candidates;<br>• win, partial, tie and loss outcomes are fixed before any run.<br>The result decides how much of 2.2's candidate machinery gets built | vld8 | Design §15 |
-| Add a diff-coverage gate at 80% to CI (#47) | vld8 | STD |
 | Write `decisions/` records (#49) for: the MCP auditor built instead of the triage layer (April, written up after the fact); the rename (D7); dev-tooling positioning (D3). Also the design's decisions D9–D16, design §17 (#174) | vld8 | STD, CR-8 |
-| **Fixes to today's skills, CLI and release tooling,** found by validation and review: <br>• detection (#95–#98, #100, #104); <br>• Mode 2 and Phase 0 (#101, #110, #111); <br>• install and setup (#102, #103); <br>• the preview flag (#112); <br>• the publish workflow's floor check (#99); <br>• servicemap docs (#145) | vld8 | Validation |
-| **Hardening filed during the 2.0.x work:** <br>• formatting the remaining files (#149); <br>• pinning `build` in the publish workflow and widening Dependabot (#150); <br>• MCP review file handling (#147, #151); <br>• generator hardening (#155); <br>• test isolation from the host's git config (#160) | vld8 | Reviews |
+| **Follow-ups from the 2.0.x fixes and hardening:** <br>• Mode 2 PR review (#179); <br>• the CI and publish workflows (#182, #189); <br>• stale line numbers in a design note (#184); <br>• MCP review and map validator input handling (#187); <br>• generator crashes on null guidance and the git timeout (#190, #191); <br>• the install crawl's timeout and symlink follow-ups (#194, #195); <br>• a test assertion (#196) | vld8 | Reviews |
+| MCP review file handling (#151) | vld8 | Reviews |
 
 ## 2.1: the verbs, and precision without a spec
 
