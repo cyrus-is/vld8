@@ -389,7 +389,10 @@ def _working_tree_id(repo_root: Path, env: dict[str, str]) -> str:
         try:
             has_index = index_path.is_file() and not index_path.is_symlink()
             if has_index:
-                shutil.copyfile(index_path, tmp_index)
+                # With its mtime: git trusts an entry's stat data only if the
+                # file is older than the index, so a fresh mtime would hide an
+                # edit made in the same second the index was written.
+                shutil.copy2(index_path, tmp_index)
         except OSError as exc:
             raise PrepareError(
                 f"cannot copy the git index: {checks.safe_error_text(exc)}"
@@ -406,10 +409,15 @@ def _working_tree_id(repo_root: Path, env: dict[str, str]) -> str:
                 git("read-tree", "HEAD")
             # What `git add --update` stages. add runs `git status` inside each
             # submodule, under that submodule's own config; these don't.
-            git("update-index", "-q", "--ignore-submodules", "--refresh")
-            changed = git("diff-files", "--name-only", "-z")
-            if changed:
-                git("update-index", "--remove", "-z", "--stdin", stdin=changed)
+            # --force-remove drops a deleted path even when a symlink now
+            # stands where its directory was, which --remove refuses.
+            git("update-index", "-q", "--unmerged", "--ignore-submodules", "--refresh")
+            for flag, diff_filter in (("--force-remove", "D"), ("--remove", "d")):
+                paths = git(
+                    "diff-files", "--name-only", "-z", f"--diff-filter={diff_filter}"
+                )
+                if paths:
+                    git("update-index", flag, "-z", "--stdin", stdin=paths)
             out = git("write-tree")
         except checks.ChecksError as exc:
             raise PrepareError(f"cannot compute the working tree id: {exc}") from exc

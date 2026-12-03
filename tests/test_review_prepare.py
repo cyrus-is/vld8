@@ -12,6 +12,7 @@ import itertools
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2433,6 +2434,85 @@ def test_partial_clone_fetches_missing_objects_safely() -> None:
         _check_partial_clone(root, cmd, ran)
 
 
+def _add_update_tree(repo: Path, scratch: Path) -> str:
+    """The tree `git add --update` stages from a copy of repo's index."""
+    index = scratch / "index-copy"
+    shutil.copy2(repo / ".git" / "index", index)
+    env = dict(trust._scrubbed_git_env(), GIT_INDEX_FILE=str(index))
+    for args in (["add", "--update"], ["write-tree"]):
+        out = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    return out.strip()
+
+
+def test_working_tree_id_matches_add_update() -> None:
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-wtid2-") as tmp:
+        root = Path(tmp)
+        env = trust._scrubbed_git_env()
+
+        conflicted = root / "conflicted"
+        _init_git_repo(conflicted)
+        _commit_files(conflicted, {"c.py": "C = 0\n", "k.py": "K = 0\n"}, "base")
+        _git(conflicted, "checkout", "-qb", "side")
+        _commit_files(conflicted, {"c.py": "C = 1\n"}, "side")
+        _git(conflicted, "checkout", "-q", "main")
+        _commit_files(conflicted, {"c.py": "C = 2\n"}, "main")
+        merge = subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "merge", "-q", "side"],
+            cwd=conflicted,
+            env=env,
+            capture_output=True,
+        )
+        want = _add_update_tree(conflicted, root)
+        got = _attempt(prepare._working_tree_id, conflicted, env)
+        check(
+            "mid-merge with a conflict, the working tree id is what add -u stages",
+            merge.returncode == 1 and got == want,
+            str(got),
+        )
+
+        relinked = root / "relinked"
+        _init_git_repo(relinked)
+        _commit_files(relinked, {"pkg/m.py": "M = 1\n", "k.py": "K = 0\n"}, "base")
+        shutil.rmtree(relinked / "pkg")
+        (relinked / "pkg").symlink_to(root, target_is_directory=True)
+        want = _add_update_tree(relinked, root)
+        got = _attempt(prepare._working_tree_id, relinked, env)
+        check(
+            "with a tracked directory now a symlink, the tree id is what add -u stages",
+            got == want,
+            str(got),
+        )
+
+        # A same-size edit whose mtime matches the index entry and the index
+        # file: only git's racy-entry check, which compares them, can see it.
+        racy = root / "racy"
+        _init_git_repo(racy)
+        lib = racy / "lib.py"
+        lib.write_text("L = 1\n", encoding="utf-8")
+        past = 1_767_225_600 * 10**9
+        os.utime(lib, ns=(past, past))
+        _git(racy, "add", "lib.py")
+        _git(racy, "commit", "-qm", "base")
+        lib.write_text("L = 2\n", encoding="utf-8")
+        os.utime(lib, ns=(past, past))
+        os.utime(racy / ".git" / "index", ns=(past, past))
+        got = _attempt(prepare._working_tree_id, racy, env)
+        check(
+            "an edit made in the second the index was written is in the tree id",
+            isinstance(got, str)
+            and _git(racy, "rev-parse", f"{got}:lib.py")
+            == _git(racy, "hash-object", "lib.py"),
+            str(got),
+        )
+
+
 def main() -> int:
     os.environ.pop("GIT_DIR", None)
     test_diff_mode_prompt_determinism_and_report_integration()
@@ -2455,6 +2535,7 @@ def main() -> int:
     test_symlinked_repo_prefix_keeps_external_checks()
     test_git_ignores_the_repos_own_config()
     test_partial_clone_fetches_missing_objects_safely()
+    test_working_tree_id_matches_add_update()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)
