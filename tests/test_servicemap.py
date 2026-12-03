@@ -924,11 +924,15 @@ def test_docs_and_skill_alignment() -> None:
     before = skill_section("Before You Start")
     check(
         "SKILL.md keeps a relative --path inside the repo, outside .git/",
-        "A relative `--path`, the default included, must stay in the repository you "
-        "are mapping: the `realpath` of its parent directory"
+        "resolve the repository root (`git rev-parse --show-toplevel`) and the "
+        "`--path` with `python3 -I -c 'import os, sys; "
+        "print(os.path.realpath(sys.argv[1], strict=os.path.ALLOW_MISSING))' <path>`, "
+        "which follows the links that exist "
+        "and collapses `..`. If that command fails, stop and tell the user"
         in before
-        and "must lie inside the repository and outside its `.git/`. Otherwise, stop "
-        "and tell the user."
+        and "A relative `--path`, the default included, and an absolute one inside the "
+        "repository must resolve inside the resolved root and outside its `.git/`. "
+        "Otherwise, stop and tell the user."
         in before,
     )
     check(

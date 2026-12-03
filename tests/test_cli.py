@@ -1445,22 +1445,48 @@ def main() -> int:
     # Run from the target repo, `python -m vld8` would import a vld8/ folder
     # there before the installed package. -P leaves the current directory off
     # sys.path, so every bundled skill that runs vld8 through Python uses it.
-    unsafe = {
-        skill.name if skill.name != "SKILL.md" else skill.parent.name: hits
+    skills = {
+        skill.parent.name: skill.read_text(encoding="utf-8")
         for skill in (paths.SETUP_SKILL, paths.SERVICEMAP_SKILL, paths.MCP_SKILL)
+    }
+    unsafe = {
+        name: hits
+        for name, text in skills.items()
         if (
-            hits := re.findall(
-                r"python3?(?: -[A-OQ-Za-z]\w*)* -m vld8\b",
-                skill.read_text(encoding="utf-8"),
-            )
+            hits := [
+                line.strip()
+                for line in text.splitlines()
+                if re.search(r"-m vld8\b", line) and not re.search(r"\s-P\s", line)
+            ]
         )
     }
     check(f"skills run `python -m vld8` only with -P {unsafe}", not unsafe)
+    # A vld8 script or schema named relative to the current directory would be
+    # the repo's own copy, so the skills name them only inside a clone that
+    # isn't the repo.
+    loose = {
+        name: hits
+        for name, text in skills.items()
+        if (
+            hits := re.findall(
+                r"(?<![\w/>])(?:references/schema\.md|generate-servicemap/"
+                r"validate_servicemap\.py|mcp-review/analyze_mcp\.py)",
+                text,
+            )
+        )
+    }
+    check(f"skills name vld8's scripts and schema only in a clone {loose}", not loose)
+    check(
+        "/vld8-setup uses a vld8 clone only from outside the target",
+        "Use a clone only if its `realpath` lies outside the target's" in setup_md
+        and "A vld8 checkout inside the target came with it" in setup_md,
+    )
     check(
         "/vld8-setup names the repo's map command and skills only to rule them out",
         setup_md.count(".claude/commands/vld8-map.md") == 1
-        and "- never a copy in the target repo, such as `.claude/commands/vld8-map.md` "
-        "or anything under `.claude/skills/`: step 3 hasn't installed vld8's copy yet"
+        and "- never a copy in the target repo, such as `.claude/commands/vld8-map.md`, "
+        "anything under `.claude/skills/`, or a vld8 checkout inside the target: a file "
+        "there may have come with the repo, or changed since vld8 last installed it;"
         in step2,
     )
     check(

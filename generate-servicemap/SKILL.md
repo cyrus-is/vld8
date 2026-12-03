@@ -34,16 +34,22 @@ on every discovery.
 1. **Locate the schema**: run `vld8 map schema`, which prints the path of the schema
    bundled with the CLI (`python3 -P -m vld8 map schema` if `vld8` isn't on PATH; `-P` keeps
    Python from importing a `vld8/` folder in the repo you are mapping).
-   From a clone of the vld8 repo it is `references/schema.md`. If neither is available, tell the
-   user (`pip install vld8` fixes it) rather than inventing the structure.
+   From a clone of the vld8 repo outside the repository you are mapping, it is
+   `<clone>/references/schema.md`. Never use a schema file from inside the repository you are
+   mapping: it is that repository's file, not vld8's. If neither is available, tell the user
+   (`pip install vld8` fixes it) rather than inventing the structure.
 
    Read the schema to internalize the full JSON structure. Every field matters — the schema is
    the contract that downstream skills and apps depend on.
 2. **Check the `--path` file** before you read it:
-   - A relative `--path`, the default included, must stay in the repository you are mapping: the
-     `realpath` of its parent directory (if that doesn't exist yet, of the closest directory above
-     it that does) must lie inside the repository and outside its `.git/`. Otherwise, stop and tell
-     the user. An absolute `--path` the user typed is their choice.
+   - **Where it leads:** resolve the repository root (`git rev-parse --show-toplevel`) and the
+     `--path` with
+     `python3 -I -c 'import os, sys; print(os.path.realpath(sys.argv[1], strict=os.path.ALLOW_MISSING))' <path>`,
+     which follows the links that exist and collapses `..`. If that command fails, stop and tell
+     the user: either a link can't be resolved, or `python3` is older than 3.14. A relative
+     `--path`, the default included, and an absolute one inside the repository must resolve inside
+     the resolved root and outside its `.git/`. Otherwise, stop and tell the user. An absolute
+     `--path` outside the repository is the user's choice.
    - If the file is a symlink (`test -L <path>`, true even when the link names nothing), don't read
      it and don't write through it: a cloned repo can carry a link that points anywhere. Stop and
      tell the user they can replace the link with a regular file or pass another `--path`.
@@ -415,8 +421,9 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 `component_counts`, `low_confidence_components`, `shared_datastores`,
 `unauthenticated_public_endpoints`, `unmonitored_services`, plus `repo_staleness` on 1.1+.
 
-Run `vld8 map validate <path> --check-evidence` when you are done (from a clone:
-`python generate-servicemap/validate_servicemap.py <path> --check-evidence`); if `<path>` is in
+Run `vld8 map validate <path> --check-evidence` when you are done (from a vld8 clone outside the
+repository: `python3 <clone>/generate-servicemap/validate_servicemap.py <path> --check-evidence`,
+never a copy inside the repository you are mapping); if `<path>` is in
 a subdirectory (such as `tools/servicemap.json`), also pass `--repo .`. Fix what it reports
 rather than shipping a map that only mostly conforms. Keep security/code findings out of `servicemap.json`
 and list them separately in your final report.
