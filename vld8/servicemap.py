@@ -20,8 +20,11 @@ installer via ``service_map=``.
 """
 
 import os
+import shlex
 import shutil
+import stat
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -174,18 +177,102 @@ CRAWL_ARGV = (
 )
 
 
+def _names_root(typed: Path, root: Path) -> bool:
+    """True if ``typed``, or a directory above it as typed, is the directory ``root``.
+
+    Compared by file identity, so any spelling of the root counts: one through
+    a symlinked parent directory, or in another case.
+    """
+    for candidate in (typed, *typed.parents):
+        try:
+            if os.path.samefile(candidate, root):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def check_map_path(raw: str, repo: Path) -> tuple[Path, bool]:
+    """Where a map at ``raw`` would be read and written; ValueError to refuse it.
+
+    The rule `vld8 install` holds the repo's own servicemap.json to, for a
+    path /vld8-map is about to use. ``raw`` may not be a symlink, dangling or
+    not, nor anything but a regular file. A relative path, and an absolute one
+    inside ``repo``, must resolve inside ``repo`` and outside its .git/. An
+    absolute path outside ``repo`` is the user's choice.
+
+    Returns the resolved location, and whether it is an outside path that a
+    symlink sends somewhere other than what was typed, which the skill then
+    confirms with the user.
+    """
+    shown = checks.safe_error_text(raw)
+    try:
+        root = checks.resolve_links(Path(repo))
+    except OSError as exc:
+        raise ValueError(
+            f"cannot resolve the repository {checks.safe_error_text(str(repo))}: "
+            f"{checks.safe_error_text(exc.strerror or exc)}"
+        ) from None
+    if not root.is_dir():
+        raise ValueError(
+            f"the repository {checks.safe_error_text(str(repo))} is not a directory"
+        )
+    path = Path(raw)
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError, NotADirectoryError:
+        mode = None
+    except OSError as exc:
+        raise ValueError(
+            f"cannot check {shown}: {checks.safe_error_text(exc.strerror or exc)}"
+        ) from None
+    if mode is not None and stat.S_ISLNK(mode):
+        raise ValueError(
+            f"{shown} is a symlink, and vld8 does not read or write through one; "
+            "replace it with a regular file or pass another path"
+        )
+    if mode is not None and not stat.S_ISREG(mode):
+        raise ValueError(f"{shown} is not a regular file")
+    try:
+        resolved = checks.resolve_links(path)
+    except OSError as exc:
+        raise ValueError(
+            f"{shown} can't be resolved: {checks.safe_error_text(exc.strerror or exc)}"
+        ) from None
+    typed = Path(os.path.abspath(path))
+    inside = not path.is_absolute() or _names_root(typed, root)
+    if inside and not checks.in_repo_tree(resolved, root):
+        where = (
+            "into .git/" if resolved.is_relative_to(root) else "outside the repository"
+        )
+        raise ValueError(
+            f"{shown} leads {where}, to {checks.safe_error_text(str(resolved))}"
+        )
+    return resolved, not inside and resolved != typed
+
+
+def _vld8_command() -> str:
+    """This vld8, as a command a crawl can run without it being on PATH."""
+    root = Path(__file__).resolve().parent.parent
+    return (
+        f"PYTHONPATH={shlex.quote(str(root))} {shlex.quote(sys.executable)} -P -m vld8"
+    )
+
+
 def _crawl_prompt() -> str:
     """vld8's own ``/vld8-map`` skill as one prompt, with the crawl's arguments.
 
     The frontmatter goes, and the arguments are filled in as Claude Code fills
     them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
-    no such placeholder.
+    no such placeholder. Each `vld8 map …` command names the vld8 running the
+    crawl, which a clone run with ``python -m vld8`` doesn't put on PATH.
     """
     text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
     if text.startswith("---\n"):
         end = text.find("\n---\n", 4)
         if end != -1:
             text = text[end + len("\n---\n") :]
+    text = text.replace("`vld8 map ", f"`{_vld8_command()} map ")
     args = f"--path {SERVICEMAP_FILE}"
     if "$ARGUMENTS" in text:
         return text.replace("$ARGUMENTS", args)

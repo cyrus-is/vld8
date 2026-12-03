@@ -183,7 +183,7 @@ The regenerated commands end with a comment naming the `vld8` version and previe
 
 ### From Claude Code
 
-`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. Re-run it whenever you want a fresh map and regenerated reviews. It takes `--no-servicemap`, `--force`, and `--preview MILESTONE` too.
+`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it whenever you want a fresh map and regenerated reviews. It takes `--no-servicemap`, `--force`, and `--preview MILESTONE` too.
 
 ### Commands the skills use
 
@@ -193,6 +193,8 @@ The installed skills reach vld8's bundled scripts through the CLI, so they work 
 vld8 mcp analyze|fetch|validate|capture [args]             # the MCP review scripts
 vld8 map validate servicemap.json [--check-evidence]       # check a map (and optional evidence hashes)
 vld8 map schema                                            # print the schema's path
+vld8 map skill                                             # print the path of vld8's own /vld8-map skill
+vld8 map check-path PATH [--repo DIR]                      # check where a map path leads, as /vld8-map does
 vld8 checks (--changed PATH... | --diff RANGE) [--lens code|security|both] [--repo PATH]  # select guidance checks
 vld8 review prepare (--diff RANGE | --pr NUMBER | --component NAME | --deep) [--lens code|security] [--tier fast|deep] [--base-ref REF] [--config FILE] [--service-map FILE] [--spec FILE] [--evidence FILE]... [--fetch-issues] [--budget CHARS] [--untrusted] [--state-dir DIR] [--run-id ID] [--repo PATH]  # write prepare.json and prompt.md
 vld8 review size (--diff RANGE | --pr NUMBER) [--repo PATH] [--service-map PATH]          # size a diff or PR

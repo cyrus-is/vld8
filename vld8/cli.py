@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__, checks, installer, paths, prepare, report
+from . import __version__, checks, installer, paths, prepare, report, servicemap
 
 
 def _run_script(script: Path, args: list[str]) -> int:
@@ -56,9 +56,11 @@ def _add_mcp_parser(sub: argparse._SubParsersAction) -> None:
 def _add_map_parser(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
         "map",
-        help="Service-map helpers (used by /vld8-map).",
+        help="Service-map helpers (used by /vld8-map and /vld8-setup).",
         description=(
-            "`validate PATH` checks a service map; `schema` prints the schema's path."
+            "`validate PATH` checks a service map; `schema` prints the schema's path; "
+            "`skill` prints the path of vld8's own /vld8-map skill; `check-path PATH` "
+            "checks where a map path leads."
         ),
     )
     actions = p.add_subparsers(dest="action", required=True)
@@ -68,14 +70,46 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
     )
     v.set_defaults(func=lambda a: _run_script(paths.SERVICEMAP_VALIDATOR, a.args))
     s = actions.add_parser("schema", help="Print the path of the service-map schema.")
-    s.set_defaults(func=_cmd_schema)
+    s.set_defaults(func=lambda a: _print_asset("schema", paths.SERVICEMAP_SCHEMA))
+    k = actions.add_parser(
+        "skill", help="Print the path of vld8's own /vld8-map skill."
+    )
+    k.set_defaults(func=lambda a: _print_asset("map skill", paths.SERVICEMAP_SKILL))
+    c = actions.add_parser(
+        "check-path",
+        help="Check a service map's --path, as /vld8-map does before reading or "
+        "writing it, and print where it leads.",
+    )
+    c.add_argument("path", help="The map path, relative to the current directory.")
+    c.add_argument(
+        "--repo",
+        default=".",
+        help="The repository being mapped (default: the current directory).",
+    )
+    c.set_defaults(func=_cmd_check_path)
 
 
-def _cmd_schema(args: argparse.Namespace) -> int:
-    if not paths.SERVICEMAP_SCHEMA.exists():
-        print(f"ERROR: schema is missing: {paths.SERVICEMAP_SCHEMA}", file=sys.stderr)
+def _cmd_check_path(args: argparse.Namespace) -> int:
+    try:
+        where, redirected = servicemap.check_map_path(args.path, Path(args.repo))
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    print(paths.SERVICEMAP_SCHEMA)
+    print(checks.safe_error_text(str(where), max_len=4096))
+    if redirected:
+        print(
+            "note: this path is outside the repository, and a symlink sends it here "
+            "rather than where it was given; confirm it with the user"
+        )
+    return 0
+
+
+def _print_asset(label: str, path: Path) -> int:
+    """Print the path of a bundled file a skill reads, or fail if it is missing."""
+    if not path.exists():
+        print(f"ERROR: {label} is missing: {path}", file=sys.stderr)
+        return 1
+    print(path)
     return 0
 
 
