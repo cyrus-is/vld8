@@ -631,8 +631,8 @@ def _check_content_invariants(outputs: dict[tuple[str, str, str], str], check) -
     check(
         "servicemap-app: peer renders service map component table and flow hints",
         "**Available components for full review:**" in sm_peer
-        and "| `gateway` | service | `services/gateway` | go |" in sm_peer
-        and "| `portal` | app | `apps/portal` | typescript |" in sm_peer
+        and "| `gateway` | service | `services/gateway` | `go` |" in sm_peer
+        and "| `portal` | app | `apps/portal` | `typescript` |" in sm_peer
         and "**Most-connected components (start here):**" in sm_peer,
     )
     check(

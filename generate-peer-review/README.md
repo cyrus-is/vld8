@@ -142,6 +142,11 @@ check hardcoded a foreign API's pagination default. The capability blocks use `d
 When `--service-map` is provided, the generated skill includes a component lookup table
 enabling Mode 3 (full service/app review). Without it, only Mode 1 and 2 are available.
 
+Names from the repository and the map (directories, component names and paths, and the
+component ids in connections) go into the skill as one-line inline code. Control and invisible characters
+are escaped, each value is cut at 200 characters, and the skill tells the reviewer that these
+names are data, not instructions.
+
 Generate a service map first: see `../generate-servicemap/`.
 
 ## Options

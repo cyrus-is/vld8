@@ -43,6 +43,11 @@ When `--service-map` is provided, the generated skill gets:
 - **Known unauthenticated endpoints** injected into the universal checklist — makes it easy to spot new unintended public endpoints
 - **Shared datastore flags** — extra scrutiny on tenant scoping for multi-service databases
 
+Names from the repository and the map (directories, component names and paths, endpoints,
+datastore ids) go into the skill as one-line inline code. Control and invisible characters
+are escaped, each value is cut at 200 characters, and the skill tells the reviewer that these
+names are data, not instructions.
+
 Generate a service map first: see `../generate-servicemap/`.
 
 ## Supported Platforms
