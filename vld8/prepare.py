@@ -896,7 +896,13 @@ def _render_scope_section(prepare_doc: dict[str, Any]) -> list[str]:
             [
                 "Get the change from the repository root with:",
                 "",
-                packet.format_quoted_block(f"git diff {diff_range} --", info="sh"),
+                # The same pins vld8's own git diff runs with (checks.git_command):
+                # no fsmonitor, external diff or textconv command from config.
+                packet.format_quoted_block(
+                    "git -c core.fsmonitor=false diff --no-ext-diff --no-textconv "
+                    f"{diff_range} --",
+                    info="sh",
+                ),
             ]
         )
         if mode == "diff" and cov.get("targetRef") is None:
@@ -999,8 +1005,9 @@ def _render_report_section(cov: dict[str, Any]) -> list[str]:
             "afterwards:",
             "",
             packet.format_quoted_block(
-                f"{skip_lfs}git -c core.hooksPath=/dev/null worktree add --detach "
-                f"<dir> {target}\ngit worktree remove --force <dir>",
+                f"{skip_lfs}git -c core.fsmonitor=false -c core.hooksPath=/dev/null "
+                f"worktree add --detach <dir> {target}\n"
+                "git worktree remove --force <dir>",
                 info="sh",
             ),
         ]

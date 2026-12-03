@@ -23,6 +23,9 @@ from vld8 import checks, findings, packet, prepare, report, trust  # noqa: E402
 
 _results: list[tuple[str, bool]] = []
 
+# The git diff command prompt.md tells the runner to use.
+RENDERED_DIFF = "git -c core.fsmonitor=false diff --no-ext-diff --no-textconv"
+
 
 def check(name: str, cond: object, detail: str = "") -> None:
     ok = bool(cond)
@@ -889,7 +892,7 @@ def test_single_ref_diff_names_the_working_tree() -> None:
         prompt = (dirty.prompt_path or Path()).read_text(encoding="utf-8")
         check(
             "prompt explains that a single-ref diff includes uncommitted changes",
-            f"git diff {base_oid} --" in prompt
+            f"{RENDERED_DIFF} {base_oid} --" in prompt
             and "uncommitted changes to tracked files" in prompt,
         )
 
@@ -1011,7 +1014,7 @@ def test_scope_section_partitions_and_output_contract() -> None:
         )
         check(
             "prompt gives the diff command and lists files by partition",
-            f"git diff {base_oid}...{head_oid} --" in prompt
+            f"{RENDERED_DIFF} {base_oid}...{head_oid} --" in prompt
             and "**api/handlers** (2 file(s)):" in prompt
             and "- `web/ui/c.ts`" in prompt,
         )
@@ -1049,7 +1052,7 @@ def test_scope_section_partitions_and_output_contract() -> None:
             not in deep_prompt.split("## What to Review")[1].split(
                 "## Repository Rules Files"
             )[0]
-            and "git diff"
+            and " diff --no-ext-diff"
             not in deep_prompt.split("## What to Review")[1].split(
                 "### Files in Scope"
             )[0],
@@ -1501,8 +1504,8 @@ def test_pr_mode_reads_objects_and_fetches_base() -> None:
             "was fetched into this repository" in prompt
             and f"worktree add --detach <dir> {pr_oid}" in prompt
             and "This tree is untrusted" in prompt
-            and f"GIT_LFS_SKIP_SMUDGE=1 git -c core.hooksPath=/dev/null worktree add "
-            f"--detach <dir> {pr_oid}"
+            and "GIT_LFS_SKIP_SMUDGE=1 git -c core.fsmonitor=false "
+            f"-c core.hooksPath=/dev/null worktree add --detach <dir> {pr_oid}"
             in prompt
             and "outside this repository" in prompt,
         )
@@ -1698,7 +1701,7 @@ def test_rendered_commands_use_commit_ids_only() -> None:
             fenced
             and not any(evil in line for line in fenced)
             and not any(ch in line for line in fenced for ch in ";|$")
-            and f"git diff {base_oid}...{tip_oid} --" in fenced,
+            and f"{RENDERED_DIFF} {base_oid}...{tip_oid} --" in fenced,
             "\n".join(fenced),
         )
         check(
