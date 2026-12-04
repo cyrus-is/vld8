@@ -413,6 +413,7 @@ def install(
     force: bool = False,
     previews: list[str] | tuple[str, ...] = (),
     follow_claude_link: bool = False,
+    run_build_tools: bool = False,
     log=_default_log,
 ) -> InstallResult:
     """Install the full vld8 skill set into ``target``.
@@ -438,6 +439,10 @@ def install(
         the repo, such as into the user's dotfiles. Without it such a link is
         refused, since a cloned repo can bring one. A link into ``.git/`` is
         refused either way.
+    run_build_tools
+        Let the ``crawl`` run the repo's build tools, which run code from the
+        repo, to read its module graph. Only with ``crawl``; without it the
+        crawl reads the build manifests as text and those tools are denied.
     """
     target = Path(target).resolve()
     if not target.is_dir():
@@ -473,6 +478,7 @@ def install(
         crawl=crawl,
         service_map=Path(service_map) if service_map is not None else None,
         no_service_map=no_service_map,
+        run_build_tools=run_build_tools,
         log=log,
     )
     result.service_map_note = sm.note

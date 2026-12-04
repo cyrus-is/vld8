@@ -157,6 +157,7 @@ pip install vld8                                      # or pipx install vld8 / u
 vld8 install /path/to/your-repo                       # reuse servicemap.json if present, else skip it
 vld8 install /path/to/your-repo --no-service-map      # ignore any existing servicemap.json (map-less)
 vld8 install /path/to/your-repo --crawl               # also crawl a service map with a headless `claude -p`
+vld8 install /path/to/your-repo --crawl --run-build-tools  # let that crawl run the repo's build tools
 vld8 install /path/to/your-repo --service-map m.json  # use an existing map
 vld8 install /path/to/your-repo --force               # overwrite existing commands (e.g. to regenerate)
 vld8 install /path/to/your-repo --follow-claude-link  # write through your own .claude link out of the repo
@@ -170,6 +171,7 @@ A repo you install into may come from someone else, and `git clone` recreates th
 - A command file that is a symlink is reported and left alone, and the install exits non-zero.
 - A `servicemap.json` at the root may be a symlink to a file elsewhere in the repo, but one that leads out of the repo or into `.git/` stops the install before it writes anything. So does one that names nothing when you pass `--crawl`, since the crawl would write the map where it points. A map you name with `--service-map` is used wherever it is.
 - `--crawl` hands `claude -p` the text of vld8's own map skill, not a `/vld8-map` command the repo could supply as a command or project skill, and runs it with the repo's project settings (hooks, permissions), skills, commands and MCP servers turned off. Tool permissions come from your user settings.
+- `--crawl` runs with `swift`, `xcodebuild`, `xcrun`, `npm`, `pnpm` and `cargo` denied, since they run code from the repo, and the crawl reads the repo's build manifests (`Package.swift`, Xcode projects, `package.json` workspaces, `Cargo.toml`) as text instead. For a repo you trust, such as your own, `--run-build-tools` lets the crawl run them, which gives an exact module graph when a manifest computes its targets. For Go, the crawl runs `go list` either way, with `GOTOOLCHAIN=local` and `GOPROXY=off`, so it downloads nothing and runs none of the repo's code.
 
 ### Preview output
 

@@ -22,6 +22,7 @@ import re
 import shlex
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import tomllib
 from pathlib import Path
@@ -1379,20 +1380,45 @@ def main() -> int:
             return made, *calls[0]
 
         made, argv, kwargs = crawl_once()
+        isolated = [
+            "claude",
+            "-p",
+            "--setting-sources",
+            "user",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+        ]
         check(
-            "the crawl runs claude -p without project settings, skills, commands or MCP",
+            "the crawl runs claude -p without project settings, skills, commands or MCP, "
+            "and with the build tools the map skill names denied",
             argv
             == [
-                "claude",
-                "-p",
-                "--setting-sources",
-                "user",
-                "--disable-slash-commands",
-                "--strict-mcp-config",
+                *isolated,
+                "--disallowedTools",
+                "Bash(swift:*)",
+                "Bash(xcodebuild:*)",
+                "Bash(xcrun:*)",
+                "Bash(npm:*)",
+                "Bash(pnpm:*)",
+                "Bash(cargo:*)",
             ]
             and kwargs.get("cwd") == str(repo)
             and kwargs.get("check") is True
             and made == made_map,
+        )
+        calls.clear()
+        made_map.unlink()
+        with mock.patch.object(servicemap.subprocess, "run", side_effect=fake_claude):
+            servicemap._crawl(repo, run_build_tools=True, log=lambda *_: None)
+        tools_argv, tools_kwargs = calls[0]
+        check(
+            "with --run-build-tools the crawl denies no build tool and tells the skill",
+            tools_argv == isolated
+            and tools_kwargs.get("input")
+            == expected.replace(
+                "ARGUMENTS: --path servicemap.json\n",
+                "ARGUMENTS: --path servicemap.json --run-build-tools\n",
+            ).encode("utf-8"),
         )
         check(
             "the crawl's stdin is vld8's map skill with its arguments, not a slash command",
@@ -1432,6 +1458,133 @@ def main() -> int:
                 "Map it.\n\nARGUMENTS: --path servicemap.json\n",
             ],
         )
+
+    # --run-build-tools reaches the crawl, and only a crawl.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-buildtools-") as tmp:
+        target = Path(tmp).resolve() / "repo"
+        target.mkdir()
+        refusals = []
+        for kwargs in (
+            {},
+            {"service_map": target / "m.json"},
+            {"no_service_map": True},
+        ):
+            try:
+                servicemap.acquire(target, crawl=False, run_build_tools=True, **kwargs)
+                refusals.append("")
+            except (OSError, ValueError) as exc:
+                refusals.append(str(exc))
+        check(
+            "--run-build-tools without --crawl is refused",
+            refusals == ["--run-build-tools only applies with --crawl"] * 3,
+        )
+        crawled = []
+        with (
+            mock.patch.object(servicemap, "claude_available", return_value=True),
+            mock.patch.object(
+                servicemap,
+                "_crawl",
+                side_effect=lambda t, **kw: crawled.append(kw) or t / "m.json",
+            ),
+        ):
+            for flag in (False, True):
+                servicemap.acquire(target, crawl=True, run_build_tools=flag)
+        check(
+            "acquire hands --run-build-tools to the crawl",
+            [kw.get("run_build_tools") for kw in crawled] == [False, True],
+        )
+
+        acquired = []
+
+        def fake_acquire(_target, **kw):
+            acquired.append(kw)
+            return servicemap.ServiceMapResult(None, "skip", "stub")
+
+        with mock.patch.object(servicemap, "acquire", side_effect=fake_acquire):
+            for extra in ([], ["--run-build-tools"]):
+                run_cli_inproc("install", str(target), "--crawl", *extra)
+        check(
+            "vld8 install --crawl hands --run-build-tools to the map step",
+            [kw.get("run_build_tools") for kw in acquired] == [False, True]
+            and all(kw.get("crawl") is True for kw in acquired),
+        )
+        cmd_dir = target / ".claude" / "commands"
+        written = {p: p.stat().st_mtime_ns for p in cmd_dir.iterdir()}
+        proc = run_cli("install", str(target), "--force", "--run-build-tools")
+        check(
+            "vld8 install refuses --run-build-tools without --crawl, before writing",
+            proc.returncode == 1
+            and "ERROR: --run-build-tools only applies with --crawl" in proc.stderr
+            and {p: p.stat().st_mtime_ns for p in cmd_dir.iterdir()} == written,
+        )
+        help_text = " ".join(run_cli("install", "--help").stdout.split())
+        check(
+            "vld8 install --help says --run-build-tools runs the repo's code",
+            "--run-build-tools With --crawl, let the crawl run the repo's build tools"
+            in help_text
+            and "They run code from the repo, so pass it only for a repo you trust."
+            in help_text,
+        )
+
+    # The crawl's `vld8 map` commands name the vld8 running it. A clone needs
+    # PYTHONPATH; an installed vld8 mustn't get it, since site-packages would
+    # then come before the standard library, and is plain `vld8`, which a
+    # user's allow rule can match, when that is this installation's script.
+    root = Path(servicemap.__file__).resolve().parent.parent
+    python = shlex.quote(sys.executable)
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-vld8cmd-") as tmp:
+        bin_dir = Path(tmp).resolve()
+
+        def script(name: str, first_line: bytes) -> str:
+            path = bin_dir / name
+            path.write_bytes(first_line + b"\nfrom vld8.cli import main\n")
+            return str(path)
+
+        exe = os.fsencode(sys.executable)
+        mine = script("mine", b"#!" + exe)
+        others = [
+            None,
+            script("other", b"#!/no/such/python3"),
+            script("via-env", b"#!/usr/bin/env " + exe),
+            script("flagged", b"#!" + exe + b" -E"),
+            script("binary", b"\x7fELF\x02"),
+            str(bin_dir / "missing"),
+        ]
+
+        def command(*, installed: bool, which: str | None) -> str:
+            site_dirs = [str(root)] if installed else [str(bin_dir)]
+            with (
+                mock.patch.object(servicemap, "_site_dirs", return_value=site_dirs),
+                mock.patch.object(servicemap.shutil, "which", return_value=which),
+            ):
+                return servicemap._vld8_command()
+
+        check(
+            "from a clone, the crawl runs vld8 with the clone on PYTHONPATH",
+            command(installed=False, which=mine)
+            == f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8",
+        )
+        check(
+            "an installed vld8 whose script is first on PATH runs as `vld8`",
+            command(installed=True, which=mine) == "vld8",
+        )
+        check(
+            "an installed vld8 otherwise runs as this Python with -P, without PYTHONPATH",
+            [command(installed=True, which=w) for w in others]
+            == [f"{python} -P -m vld8"] * len(others),
+        )
+        with mock.patch.object(servicemap, "_site_dirs", return_value=[str(root)]):
+            with mock.patch.object(servicemap.shutil, "which", return_value=mine):
+                installed_prompt = servicemap._crawl_prompt()
+        check(
+            "the crawl prompt keeps `vld8 map …` as written for an installed `vld8`",
+            "`vld8 map check-path -- <path>`" in installed_prompt
+            and "PYTHONPATH=" not in installed_prompt.split("python3 -P -m vld8")[0],
+        )
+    check(
+        "the site directories include this Python's own",
+        sysconfig.get_path("purelib") in servicemap._site_dirs(),
+    )
 
     # /vld8-setup crawls inline before step 3 installs vld8's /vld8-map, so it
     # reads the map process from vld8's own copy, never from the target repo,
@@ -1501,6 +1654,16 @@ def main() -> int:
         "/vld8-setup runs the map skill's vld8 commands from a clone when there's no CLI",
         "run that skill's `vld8 map …` commands as "
         "`PYTHONPATH=<toolkit> python3 -P -m vld8 map …`" in step2,
+    )
+    check(
+        "/vld8-setup lets the crawl run build tools only when the user passed the flag",
+        "/vld8-setup [--no-servicemap] [--force] [--run-build-tools] [--preview "
+        "<milestone>]"
+        in setup_md
+        and "Follow it with `--run-build-tools` among its arguments only when the user "
+        "passed `--run-build-tools` to this skill; otherwise its Phase 1a reads the "
+        "build manifests as text and runs no build tool."
+        in step2,
     )
     check(
         "/vld8-setup compares a clone with the target directory when it isn't in git",
@@ -1765,7 +1928,7 @@ def main() -> int:
         # again after it. The crawl is stubbed.
         swapped = dir_repo("swapped")
 
-        def crawl_swaps(target: Path, log=print) -> Path:
+        def crawl_swaps(target: Path, run_build_tools=False, log=print) -> Path:
             (target / ".claude").mkdir(exist_ok=True)
             (target / ".claude" / "commands").symlink_to(user_claude / "commands")
             made = target / paths.SERVICEMAP_FILE

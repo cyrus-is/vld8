@@ -8,7 +8,9 @@ resolves a map by the best method available to the caller:
 * ``crawl``    — run the crawl headlessly with ``claude -p``, handing it the
                  text of vld8's own servicemap skill rather than a slash
                  command, with the target's project settings, skills and
-                 commands turned off. Requires the ``claude`` CLI on PATH.
+                 commands turned off, and the repo's build tools denied
+                 unless --run-build-tools is passed. Requires the ``claude``
+                 CLI on PATH.
 * ``disabled`` — ``--no-service-map`` was passed; ignore any existing map and
                  run the generators with ``--no-service-map``.
 * ``skip``     — no map found and crawl not requested; generators run with
@@ -22,9 +24,11 @@ installer via ``service_map=``.
 import os
 import shlex
 import shutil
+import site
 import stat
 import subprocess
 import sys
+import sysconfig
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -92,6 +96,7 @@ def acquire(
     crawl: bool,
     service_map: Path | None = None,
     no_service_map: bool = False,
+    run_build_tools: bool = False,
     log=print,
 ) -> ServiceMapResult:
     """Resolve a service map for ``target``.
@@ -100,11 +105,15 @@ def acquire(
     which crawls first and passes the result straight through).
     ``no_service_map`` — ignore any existing map and generate map-less skills.
     ``crawl`` — when True and no map exists, run the headless ``claude -p`` crawl.
+    ``run_build_tools`` — let that crawl run the repo's build tools (see
+    :data:`BUILD_TOOLS`); only with ``crawl``.
     """
     if no_service_map and (service_map is not None or crawl):
         raise ValueError(
             "--no-service-map cannot be combined with --service-map or --crawl"
         )
+    if run_build_tools and not crawl:
+        raise ValueError(f"{RUN_BUILD_TOOLS_ARG} only applies with --crawl")
     if no_service_map:
         return ServiceMapResult(
             None,
@@ -155,7 +164,7 @@ def acquire(
             "Install Claude Code, omit --crawl to skip the map, or pass --service-map."
         )
 
-    produced = _crawl(target, log=log)
+    produced = _crawl(target, run_build_tools=run_build_tools, log=log)
     return ServiceMapResult(
         produced, "crawl", f"crawled service map via `claude -p` -> {produced}"
     )
@@ -175,6 +184,34 @@ CRAWL_ARGV = (
     "--disable-slash-commands",
     "--strict-mcp-config",
 )
+
+# The build tools the map skill's Phase 1a names, which run code from the
+# repository they read: `swift package dump-package` builds and runs
+# Package.swift, `xcodebuild -list` resolves a project's Swift packages by
+# running their manifests, and npm, pnpm and cargo read configuration in the
+# repository that can name programs to run. `xcrun` reaches swift and
+# xcodebuild under another name. The skill runs none of them unless its
+# arguments include --run-build-tools, and a crawl started without it runs
+# with these denied, so that rule doesn't rest on the model alone. The skill's
+# rule covers every build tool; this list is a backstop for the ones it names,
+# not a sandbox. `go list` stays allowed: the skill runs it with
+# GOTOOLCHAIN=local, and it doesn't run the repository's code.
+BUILD_TOOLS = ("swift", "xcodebuild", "xcrun", "npm", "pnpm", "cargo")
+RUN_BUILD_TOOLS_ARG = "--run-build-tools"
+
+
+def _crawl_argv(run_build_tools: bool) -> list[str]:
+    """The ``claude`` command line for a crawl."""
+    argv = list(CRAWL_ARGV)
+    if not run_build_tools:
+        argv += ["--disallowedTools", *(f"Bash({tool}:*)" for tool in BUILD_TOOLS)]
+    return argv
+
+
+def _crawl_args(run_build_tools: bool) -> str:
+    """The arguments the crawl hands vld8's map skill."""
+    args = f"--path {SERVICEMAP_FILE}"
+    return f"{args} {RUN_BUILD_TOOLS_ARG}" if run_build_tools else args
 
 
 def _names_root(typed: Path, root: Path) -> bool:
@@ -251,21 +288,59 @@ def check_map_path(raw: str, repo: Path) -> tuple[Path, bool]:
     return resolved, not inside and resolved != typed
 
 
+def _same_file(a: str | Path, b: str | Path) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _site_dirs() -> list[str]:
+    """The directories this Python installs packages into."""
+    dirs = [sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
+    dirs += getattr(site, "getsitepackages", list)()
+    dirs.append(site.getusersitepackages())
+    return [d for d in dirs if d]
+
+
+def _runs_this_python(script: str) -> bool:
+    """True if ``script``'s ``#!`` line names the Python running vld8, alone."""
+    try:
+        with open(script, "rb") as fh:
+            first = fh.readline(4096)
+    except OSError:
+        return False
+    words = first[2:].split() if first.startswith(b"#!") else []
+    return len(words) == 1 and _same_file(os.fsdecode(words[0]), sys.executable)
+
+
 def _vld8_command() -> str:
-    """This vld8, as a command a crawl can run without it being on PATH."""
+    """This vld8, as a command a crawl can run.
+
+    From a clone, this Python with the clone on PYTHONPATH, since nothing else
+    puts it on the path. An installed vld8 is already on its Python's path, and
+    PYTHONPATH would put site-packages ahead of the standard library, so it is
+    ``vld8`` when the ``vld8`` on PATH is this installation's script, which a
+    user's allow rule for ``vld8 map`` then matches, and otherwise this Python
+    with ``-P -m vld8``.
+    """
     root = Path(__file__).resolve().parent.parent
-    return (
-        f"PYTHONPATH={shlex.quote(str(root))} {shlex.quote(sys.executable)} -P -m vld8"
-    )
+    python = shlex.quote(sys.executable)
+    if not any(_same_file(root, d) for d in _site_dirs()):
+        return f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8"
+    script = shutil.which("vld8")
+    if script and _runs_this_python(script):
+        return "vld8"
+    return f"{python} -P -m vld8"
 
 
-def _crawl_prompt() -> str:
+def _crawl_prompt(run_build_tools: bool = False) -> str:
     """vld8's own ``/vld8-map`` skill as one prompt, with the crawl's arguments.
 
     The frontmatter goes, and the arguments are filled in as Claude Code fills
     them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
     no such placeholder. Each `vld8 map …` command names the vld8 running the
-    crawl, which a clone run with ``python -m vld8`` doesn't put on PATH.
+    crawl (see :func:`_vld8_command`).
     """
     text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
     if text.startswith("---\n"):
@@ -273,28 +348,30 @@ def _crawl_prompt() -> str:
         if end != -1:
             text = text[end + len("\n---\n") :]
     text = text.replace("`vld8 map ", f"`{_vld8_command()} map ")
-    args = f"--path {SERVICEMAP_FILE}"
+    args = _crawl_args(run_build_tools)
     if "$ARGUMENTS" in text:
         return text.replace("$ARGUMENTS", args)
     return f"{text.rstrip()}\n\nARGUMENTS: {args}\n"
 
 
-def _crawl(target: Path, *, log=print) -> Path:
+def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     """Run vld8's servicemap skill headlessly with ``claude -p`` in ``target``.
 
     No slash command is used, and the target's project settings, skills and
-    commands aren't loaded (see :data:`CRAWL_ARGV`). The map the crawl leaves
-    is held to :func:`_existing_map`'s rule.
+    commands aren't loaded (see :data:`CRAWL_ARGV`). Unless ``run_build_tools``
+    is set, the build tools in :data:`BUILD_TOOLS` are denied. The map the
+    crawl leaves is held to :func:`_existing_map`'s rule.
     """
     out = target / SERVICEMAP_FILE
+    argv = _crawl_argv(run_build_tools)
     log(
-        f"  running headless crawl: {' '.join(CRAWL_ARGV)} with vld8's map skill "
-        f"(--path {SERVICEMAP_FILE}; this can take a while)…"
+        f"  running headless crawl: {shlex.join(argv)} with vld8's map skill "
+        f"({_crawl_args(run_build_tools)}; this can take a while)…"
     )
     try:
         subprocess.run(
-            list(CRAWL_ARGV),
-            input=_crawl_prompt().encode("utf-8"),
+            argv,
+            input=_crawl_prompt(run_build_tools).encode("utf-8"),
             cwd=str(target),
             check=True,
         )
