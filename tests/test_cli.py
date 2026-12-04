@@ -1553,6 +1553,9 @@ def main() -> int:
             "--run-build-tools With --crawl, let the crawl run the repo's build tools"
             in help_text
             and "They run code from the repo, so pass it only for a repo you trust."
+            in help_text
+            and "make, Gradle, Maven, Bazel, MSBuild and the go subcommands that run "
+            "code are denied either way."
             in help_text,
         )
 

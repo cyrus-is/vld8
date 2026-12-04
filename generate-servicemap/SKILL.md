@@ -134,7 +134,11 @@ read the manifest as text instead.
 | `Package.swift` | `Package.swift`: the targets (`.target`, `.executableTarget`, `.testTarget`, `.macro`, `.plugin`, `.binaryTarget`, `.systemLibrary`), each target's `dependencies:`, the `products:`, the package `dependencies:` and the `platforms:` floors | `swift package dump-package`: the same as JSON, including anything the manifest computes |
 | `*.xcodeproj` / `*.xcworkspace` | `project.pbxproj` inside each `.xcodeproj`: each `PBXNativeTarget`'s `name`, `productType` and `packageProductDependencies`; shared scheme names under `xcshareddata/xcschemes/`; a workspace's projects in its `contents.xcworkspacedata` | `xcodebuild -list -json`: scheme and target names |
 | `package.json` workspaces | the root `package.json`'s `workspaces`, or `pnpm-workspace.yaml`'s `packages`, with the globs expanded by listing directories; each member's `package.json` `name`, and its dependencies that name another member | `npm query .workspace` / `pnpm -r list --json` |
-| `Cargo.toml` workspace | the root `Cargo.toml`'s `[workspace]` `members` (globs expanded) and `exclude`; each member's `[package]` `name`, and its dependencies that have a `path` | `cargo metadata --format-version 1` |
+| `Cargo.toml` workspace | the root `Cargo.toml`'s `[workspace]` `members` (globs expanded) and `exclude`; each member's `[package]` `name`, and its dependencies that have a `path`, directly or through `workspace = true` on a root `[workspace.dependencies]` entry that has one (a dependency renamed with `package` names that package) | `cargo metadata --format-version 1` |
+
+Expand a manifest's globs with your file tools, never by putting text from a manifest into a shell
+command. Skip a member, path or directory that is absolute or leads outside the repository: don't
+read it.
 
 **Go is the exception:** `go list` reads the package graph without running the repository's code, so
 run it in every crawl, from each directory that holds a `go.mod`, exactly as:
@@ -152,8 +156,8 @@ GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none go list -buildvcs=false -e -f '{{.I
   the package that imports it, and `-e` keeps the listing going.
 - Never run `go run`, `go test`, `go generate` or `go tool` in a crawl: they run the repository's
   code.
-- If `go` isn't installed, or the command exits non-zero (for example, because `go.mod` needs a newer
-  Go than this machine has), read `go.mod` (the module path, `require`, and any `replace` that names a
+- If `go` isn't installed, the command is denied, or it exits non-zero (for example, because `go.mod`
+  needs a newer Go than this machine has), read `go.mod` (the module path, `require`, and any `replace` that names a
   local directory) and each package's `import` block as text.
 
 Record each Swift target as a **library** component (or **app** for an `.executableTarget`), with its

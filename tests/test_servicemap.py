@@ -1068,7 +1068,7 @@ def test_phase_1a_build_tools() -> None:
         ),
     )
     check(
-        "Phase 1a runs go list only with GOTOOLCHAIN=local and GOPROXY=off",
+        "Phase 1a's go line is exact, with its guards explained",
         f"```\n{GO_LIST}\n```" in phase
         and phase.count("go list") == 2
         and "Never run `go run`, `go test`, `go generate` or `go tool` in a crawl"
@@ -1082,9 +1082,20 @@ def test_phase_1a_build_tools() -> None:
     )
     check(
         "Phase 1a reads go.mod as text when go is missing or go list fails",
-        "If `go` isn't installed, or the command exits non-zero (for example, "
-        "because `go.mod` needs a newer Go than this machine has), read `go.mod`"
-        in flat,
+        "If `go` isn't installed, the command is denied, or it exits non-zero (for "
+        "example, because `go.mod` needs a newer Go than this machine has), read "
+        "`go.mod`" in flat,
+    )
+    check(
+        "Phase 1a follows Cargo dependencies inherited from the workspace",
+        "its dependencies that have a `path`, directly or through `workspace = true` "
+        "on a root `[workspace.dependencies]` entry that has one" in rows[3][1],
+    )
+    check(
+        "Phase 1a expands manifest globs without a shell, and stays in the repository",
+        "Expand a manifest's globs with your file tools, never by putting text from "
+        "a manifest into a shell command. Skip a member, path or directory that is "
+        "absolute or leads outside the repository: don't read it." in flat,
     )
 
     go = shutil.which("go")
