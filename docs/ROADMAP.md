@@ -63,7 +63,7 @@ Every item below traces to one of these:
 | **2.1** | The verbs (`prepare`, the lens prompt, `report`) and precision without a spec | Scan: structured, accounted findings | The held-out test passes its pre-registered rule |
 | **2.2** | Code analysis and the fast tier: facts, code findings, repo rule packs | Scan: code and model together | No regression on the 2.1 eval; fast-tier precision and wall time |
 | **2.3** | Validation and re-review | Triage and validation | A paired run on fresh seeds: precision rises, and recall stays within 2 of the unvalidated arm |
-| **2.4** | Terrain: the crawl accounts for code's edge and component candidates; business rules as implemented | Scan: system context | Rule-change and cross-module seeds are caught; no regression elsewhere |
+| **2.4** | Terrain: the crawl accounts for code's edge and listener candidates; business rules as implemented | Scan: system context | Rule-change and cross-module seeds are caught; no regression elsewhere |
 | **2.5–2.7** | Coverage for the 90% set: extractors, framework models, checks, ladders | Scan: breadth | Detection snapshots, plus one live review per new block |
 | **2.8+** | MCP as its own tool; measure and prune | All | Per item |
 | **Later** | Suggested fixes; onfire; the improvement pipeline; other agents; vld8.ai; new tools (repo health #116, pentest #117, cvm #119, smartci #121); the test lens; the review in CI (#146) | Suggested fix, and more | After 2.3's validation is measured (#146: set by its design discussion) |
@@ -243,7 +243,7 @@ The service map becomes the system's known terrain, and the reviews read it. Des
 
 | Item | Source |
 |---|---|
-| **The crawl accounts for code's candidate edges and components** (#141): each one is recorded, or explained, and the crawl adds what code can't see. Candidate components come from `listener` facts (bind, listen and serve calls) | Design §6, §7 |
+| **The crawl accounts for code's candidate edges and listeners** (#141): each one is recorded, or explained, and the crawl adds what code can't see. Listeners come from `listener` facts (network bind, listen and serve calls), with an owner code proposes. Map schema 1.3 adds `listeners[]` to components | Design §6, §7 |
 | **Business rules as implemented in the map:** <br>• authorization (who can do what to which resource), including capability grants such as sudoers rules, tool allow-lists and command allow-lists; <br>• tenancy; trust translation points; identifier properties; data classifications. <br>Each comes with evidence and a confidence. Accepted risks are *not* in the map; they're triage decisions | Cyrus, CTX, design §7 |
 | **`vld8 map rules`:** reports the rules as implemented and asks yes / no, bug / not sure for each. Yes is confirmed terrain in the checked-in map. A bug is a finding, stored like findings and never in the map. Not sure stays a hint | Cyrus |
 | **Rule-change detection in reviews:** compare the rules as implemented before and after the diff. A change to a confirmed rule is an ISSUE; a change to an unconfirmed rule is a question | Cyrus |
@@ -252,7 +252,7 @@ The service map becomes the system's known terrain, and the reviews read it. Des
 | **Intent capture,** opt-in: a Claude Code hook that writes the approved plan into the PR description; an experimental reader for local session prompts. **Leak risk:** plans and prompts can name private projects, and a PR description is public in a public repo. The hook shows the text before writing, redacts secrets, and is off by default for public repos | Cyrus |
 | **Intra-component contracts layer:** the map records contracts between modules inside one deployable, which is where the study's cross-module bugs lived | SP (map granularity) |
 | **Terrain eval:** seeded authorization changes and cross-module defects, with expected findings | Gate support |
-| **Map issues** from the old backlog: background and hosted services and job schedulers (#4), transactional outbox and messaging (#5), shared source includes (#6), a documentation / schema-spec component type (#19), cloud provider coverage (#3) | Backlog |
+| **Map issues** from the old backlog: background and hosted services and job schedulers (#4; see also #209 and #141), transactional outbox and messaging (#5), shared source includes (#6), a documentation / schema-spec component type (#19), cloud provider coverage (#3) | Backlog |
 
 **Gate:**
 - seeded authorization changes are caught as rule changes;

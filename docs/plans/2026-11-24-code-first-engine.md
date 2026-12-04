@@ -3,7 +3,7 @@
 **Status:** v2 (2026-11-24), approved by Cyrus when #122 merged on 2026-11-25. Approving it was the design review, per `ENGINEERING.md`. Its §17 recommendations still need decisions and records (#174).
 - v1 went through an independent design review, with the verdict "adopt with changes". This version takes those changes and Cyrus's answers to the review's questions.
 - It builds on the restructure plan (`docs/plans/2026-11-23-restructure.md`) and replaces the shape of roadmap releases 2.1–2.4. §15 has the new order.
-- **Revised 2026-12-04, approved by Cyrus:** a `listener` fact kind (§6), so code hands the crawl candidate components as well as candidate edges (§7, §15).
+- **Revised 2026-12-04, approved by Cyrus:** a `listener` fact kind (§6), so code hands the crawl candidate listeners as well as candidate edges, and map schema 1.3's `listeners[]` on components to record them in (§7, §15).
 
 **What this supersedes in the restructure plan:**
 - `vld8 context` (plan §4, §7) becomes part of `vld8 review prepare`.
@@ -162,11 +162,13 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 | `db_access` | driver call, DSN source expression | mode, store |
 | `spawn` | call, argv expression, literal program if any | program, as_user, via (sudo, launchd, shell) |
 | `ipc` | socket, stdio or pipe calls, signal sends and handlers | channel role |
-| `listener` | bind, listen or serve call; literal address and port, if any | exposure (loopback or all interfaces), protocol |
+| `listener` | a network bind, listen or serve call (TCP, UDP, or an HTTP or gRPC server on one); the address and port as literals, or the expression they're read from | exposure (`loopback`, `all`, `specific`, `unknown`), protocol |
 | `env_read` | name | sensitivity |
 | `import` / `call` | module, symbol, call site | callers of a changed export |
 | `test_double` | double construction, assertions on it | ignores_args |
 | `tool_result` | tool, rule, status, scope, **tree id** | — |
+
+**`listener` and `ipc`:** a network listener is a `listener` fact. A local server (a unix socket, a named pipe, an `NSXPCListener`) is an `ipc` fact with a server role, and reaches the crawl as a candidate edge. A listener's signature in its key is its address expression plus its ordinal within the enclosing symbol, so two listen calls in one `main` stay two facts.
 
 **Comparing the facts before and after a change** (base against head) gives the change's risk list: what it adds, removes or alters in each kind. It feeds both the code findings and the model's open-ended pass.
 
@@ -191,11 +193,26 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
   - A crawl of a private repo already cited file and line for 31 of 80 edges, and every citation resolved.
 - **Findings never go in the map.** The crawl skill writes observations to the findings JSON, and `vld8 map validate` warns when notes look like findings.
 
-**Using facts in the crawl (2.4):** code hands the crawl two candidate lists:
-- **Candidate edges,** from the facts above.
-- **Candidate components,** from `listener` facts. A listener in a file that no mapped component's `path` covers is a candidate component. One inside a mapped component is a candidate for that component's record: a second port or a debug server belongs there. A metrics port, a debug server or a worker that nothing declares is a trust boundary the map should show.
+**Schema 1.3 (2.4, additive):** a `service` or `app` component can carry `listeners[]`. Each entry holds the protocol, the address and port as written (or the expression they're read from), the exposure (`loopback`, `all`, `specific` or `unknown`) and `evidence[]`. Today the only port field is `container.exposed_ports`, read from a Dockerfile.
 
-The crawl must account for each candidate (record it, or say why not) and can add edges and components code can't see. Process-manager files (`Procfile`s, systemd units, launchd plists, crontabs) and Apple extension points stay the crawl's to find from text (#209) until an extractor reads them.
+**Using facts in the crawl (2.4):** code hands the crawl two candidate lists. The crawl must account for each candidate (record it, or say why not), and can add edges and components code can't see.
+- **Candidate edges,** from §6's `call_out`, `db_access`, `spawn` and `ipc` facts.
+- **Candidate listeners,** from `listener` facts. A metrics port, a debug server or a worker that serves a port is a trust boundary the map should show, even when nothing declares it.
+
+**How code splits the listeners:**
+- **When:** after the crawl's Phase 1, against the components that crawl found. The checked-in map may be missing (on a first crawl) or stale. The crawl hands its Phase 1 list to a `vld8 map` command, which 2.4 names.
+- **The proposed owner** of a listener is the `service` or `app` component in the same `source_repo` whose `path` is the longest path-segment prefix of the listener's file. A component at `.` covers its whole repo. Stubs, externals and components with no `path` own nothing.
+- **A listener with no owner** is a candidate component. **One with an owner** is a candidate for that component's `listeners[]`.
+- **The owner is a proposal,** like code's grouping in §5. A directory isn't a process boundary, so the crawl may record a listener as its own component, such as a second binary under its owner's `cmd/debug/`, and say why.
+- **Listeners in test, fixture, example or vendored files** come already dismissed, with the file's role (§6) as the reason. The crawl can reinstate one.
+- **Recorded** means code can check it: a `listeners[]` entry, or a new component, whose `evidence[]` covers the listen call's file and line.
+
+**What the listener list can't see,** for the coverage table (§8's `blind_spots`):
+- anything that runs without a bind, listen or serve call: queue workers (Celery, Sidekiq, RQ), scheduled jobs (crontabs, systemd timers), serverless and convention-defined functions (Next.js `app/api/`, Vercel, Netlify, Firebase), and infrastructure defined in code (CDK, Pulumi, SST);
+- process-manager files (`Procfile`s, systemd units, launchd plists, supervisord programs), and Apple extension points and XPC services;
+- files in a language with no extractor (§12).
+
+These are the crawl's to find from text; #209 adds that to the map skill.
 
 ## 8. Checks
 
@@ -314,6 +331,7 @@ Three private loops each wrote their own version of these, so they're vld8's fir
 - **The deep tier:** the held-out gates (plan §6).
 - **G2:** the replay, then sites per class and class recurrence in consumer loops.
 - **Edges:** recall against a labelled set, starting with a private crawl whose edges were checked by hand.
+- **Listeners:** recall of undeclared listeners against a labelled set, once 2.4's listener list exists.
 
 ## 14. What stays with the model
 
@@ -321,7 +339,7 @@ Three private loops each wrote their own version of these, so they're vld8's fir
 - Severity by need.
 - Absence.
 - Naming a class and choosing its fix site.
-- Edges code can't resolve.
+- Edges code can't resolve, and components code can't see (§7's blind spots).
 - Rulings on candidates, including departures from a followed pattern and the change's effects on the system.
 - The open-ended pass.
 - Validation.
@@ -374,7 +392,8 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 - **Gate:** a paired run on fresh seeds.
 
 **Phase 4: terrain (2.4).**
-- The crawl accounts for code's candidate edges, and for the candidate components from `listener` facts.
+- The crawl accounts for code's candidate edges and candidate listeners (§7).
+- Map schema 1.3: `listeners[]` on components.
 - Business rules and `vld8 map rules`, including capability grants.
 - The terrain slice in the packet.
 
