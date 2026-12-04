@@ -160,6 +160,19 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         help="Overwrite existing command files.",
     )
     p.add_argument(
+        "--run-build-tools",
+        action="store_true",
+        help=(
+            "With --crawl, let the crawl run the repo's build tools (swift "
+            "package dump-package, xcodebuild -list, npm, pnpm, cargo) to read "
+            "its module graph exactly. They run code from the repo, so pass it "
+            "only for a repo you trust. Without it the crawl reads the build "
+            "manifests as text and those tools are denied. make, Gradle, Maven, "
+            "Bazel, MSBuild and the go subcommands that run code are denied "
+            "either way."
+        ),
+    )
+    p.add_argument(
         "--follow-claude-link",
         action="store_true",
         help=(
@@ -199,6 +212,7 @@ def _cmd_install(args: argparse.Namespace) -> int:
             force=args.force,
             previews=args.preview,
             follow_claude_link=args.follow_claude_link,
+            run_build_tools=args.run_build_tools,
         )
     except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError) as exc:
         print(f"\nERROR: {exc}", file=sys.stderr)

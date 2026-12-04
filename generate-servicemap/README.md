@@ -33,6 +33,18 @@ without the CLI: `PYTHONPATH=<clone> python3 -P -m vld8 map check-path`). A rela
 `--path`, or an absolute one inside the repo, must stay inside the repo, outside `.git/`. A `--path`
 that is a symlink is refused; replace the link with a regular file or pass another `--path`.
 
+The crawl reads the repo's build manifests (`Package.swift`, Xcode projects, `package.json`
+workspaces, `Cargo.toml`) as text. Running build tools such as `swift package dump-package` runs
+code from the repo, so it does that only when you pass `--run-build-tools`, for a repo you trust:
+
+```
+/vld8-map --run-build-tools
+```
+
+For Go it always runs `go list`, with `GOTOOLCHAIN=local`, `GOPROXY=off`, `GONOPROXY=none` and
+`-buildvcs=false`, so it downloads nothing and runs none of the repo's code or version-control
+configuration.
+
 ## What it produces
 
 A `servicemap.json` (schema v1.2.0) containing:
