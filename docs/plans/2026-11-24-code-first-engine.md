@@ -3,6 +3,7 @@
 **Status:** v2 (2026-11-24), approved by Cyrus when #122 merged on 2026-11-25. Approving it was the design review, per `ENGINEERING.md`. Its §17 recommendations still need decisions and records (#174).
 - v1 went through an independent design review, with the verdict "adopt with changes". This version takes those changes and Cyrus's answers to the review's questions.
 - It builds on the restructure plan (`docs/plans/2026-11-23-restructure.md`) and replaces the shape of roadmap releases 2.1–2.4. §15 has the new order.
+- **Revised 2026-12-04, approved by Cyrus:** a `listener` fact kind (§6), so code hands the crawl candidate components as well as candidate edges (§7, §15).
 
 **What this supersedes in the restructure plan:**
 - `vld8 context` (plan §4, §7) becomes part of `vld8 review prepare`.
@@ -161,6 +162,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 | `db_access` | driver call, DSN source expression | mode, store |
 | `spawn` | call, argv expression, literal program if any | program, as_user, via (sudo, launchd, shell) |
 | `ipc` | socket, stdio or pipe calls, signal sends and handlers | channel role |
+| `listener` | bind, listen or serve call; literal address and port, if any | exposure (loopback or all interfaces), protocol |
 | `env_read` | name | sensitivity |
 | `import` / `call` | module, symbol, call site | callers of a changed export |
 | `test_double` | double construction, assertions on it | ignores_args |
@@ -189,7 +191,11 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
   - A crawl of a private repo already cited file and line for 31 of 80 edges, and every citation resolved.
 - **Findings never go in the map.** The crawl skill writes observations to the findings JSON, and `vld8 map validate` warns when notes look like findings.
 
-**Using facts in the crawl (2.4):** code hands the crawl a candidate edge list. The crawl must account for each candidate (record it, or say why not) and can add edges code can't see.
+**Using facts in the crawl (2.4):** code hands the crawl two candidate lists:
+- **Candidate edges,** from the facts above.
+- **Candidate components,** from `listener` facts. A listener in a file that no mapped component's `path` covers is a candidate component. One inside a mapped component is a candidate for that component's record: a second port or a debug server belongs there. A metrics port, a debug server or a worker that nothing declares is a trust boundary the map should show.
+
+The crawl must account for each candidate (record it, or say why not) and can add edges and components code can't see. Process-manager files (`Procfile`s, systemd units, launchd plists, crontabs) and Apple extension points stay the crawl's to find from text (#209) until an extractor reads them.
 
 ## 8. Checks
 
@@ -368,7 +374,7 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 - **Gate:** a paired run on fresh seeds.
 
 **Phase 4: terrain (2.4).**
-- The crawl accounts for code's candidate edges.
+- The crawl accounts for code's candidate edges, and for the candidate components from `listener` facts.
 - Business rules and `vld8 map rules`, including capability grants.
 - The terrain slice in the packet.
 
