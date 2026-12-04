@@ -106,7 +106,7 @@ def acquire(
     ``no_service_map`` — ignore any existing map and generate map-less skills.
     ``crawl`` — when True and no map exists, run the headless ``claude -p`` crawl.
     ``run_build_tools`` — let that crawl run the repo's build tools (see
-    :data:`BUILD_TOOLS`); only with ``crawl``.
+    :data:`BUILD_COMMANDS`); only with ``crawl``.
     """
     if no_service_map and (service_map is not None or crawl):
         raise ValueError(
@@ -185,18 +185,52 @@ CRAWL_ARGV = (
     "--strict-mcp-config",
 )
 
-# The build tools the map skill's Phase 1a names, which run code from the
-# repository they read: `swift package dump-package` builds and runs
-# Package.swift, `xcodebuild -list` resolves a project's Swift packages by
-# running their manifests, and npm, pnpm and cargo read configuration in the
-# repository that can name programs to run. `xcrun` reaches swift and
-# xcodebuild under another name. The skill runs none of them unless its
-# arguments include --run-build-tools, and a crawl started without it runs
-# with these denied, so that rule doesn't rest on the model alone. The skill's
-# rule covers every build tool; this list is a backstop for the ones it names,
-# not a sandbox. `go list` stays allowed: the skill runs it with
+# The commands the map skill's Phase 1a names as running the repository's
+# code, and other names for them. A crawl started without --run-build-tools
+# runs with each denied, so the skill's rule doesn't rest on the model alone.
+# - Its table's tools: `swift package dump-package` builds and runs
+#   Package.swift, `xcodebuild -list` resolves a project's Swift packages by
+#   running their manifests, and npm, pnpm and cargo read configuration in the
+#   repository that can name programs to run.
+# - The go subcommands it says never to run, and the build tools it names
+#   (make, Gradle, Maven, Bazel, MSBuild), with the wrappers a repository
+#   ships (`./gradlew`, `./mvnw`).
+# - Other names: `xcrun` reaches swift and xcodebuild; `swift-build` and its
+#   siblings are swift's subcommands as programs; `npx`, `yarn` and `corepack`
+#   reach the npm ecosystem, and yarn runs a repository's `yarnPath`; `rustup
+#   run` reaches cargo; `bazelisk` is bazel; `dotnet` runs MSBuild.
+# A backstop for the commands the skill names, not a sandbox: the skill's rule
+# covers every build tool. `go list` stays allowed: the skill runs it with
 # GOTOOLCHAIN=local, and it doesn't run the repository's code.
-BUILD_TOOLS = ("swift", "xcodebuild", "xcrun", "npm", "pnpm", "cargo")
+BUILD_COMMANDS = (
+    "swift",
+    "swift-build",
+    "swift-package",
+    "swift-run",
+    "swift-test",
+    "xcodebuild",
+    "xcrun",
+    "npm",
+    "npx",
+    "pnpm",
+    "yarn",
+    "corepack",
+    "cargo",
+    "rustup",
+    "go run",
+    "go test",
+    "go generate",
+    "go tool",
+    "make",
+    "gradle",
+    "./gradlew",
+    "mvn",
+    "./mvnw",
+    "bazel",
+    "bazelisk",
+    "msbuild",
+    "dotnet",
+)
 RUN_BUILD_TOOLS_ARG = "--run-build-tools"
 
 
@@ -204,7 +238,7 @@ def _crawl_argv(run_build_tools: bool) -> list[str]:
     """The ``claude`` command line for a crawl."""
     argv = list(CRAWL_ARGV)
     if not run_build_tools:
-        argv += ["--disallowedTools", *(f"Bash({tool}:*)" for tool in BUILD_TOOLS)]
+        argv += ["--disallowedTools", *(f"Bash({cmd}:*)" for cmd in BUILD_COMMANDS)]
     return argv
 
 
@@ -298,40 +332,26 @@ def _same_file(a: str | Path, b: str | Path) -> bool:
 def _site_dirs() -> list[str]:
     """The directories this Python installs packages into."""
     dirs = [sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
-    dirs += getattr(site, "getsitepackages", list)()
+    dirs += site.getsitepackages()
     dirs.append(site.getusersitepackages())
     return [d for d in dirs if d]
-
-
-def _runs_this_python(script: str) -> bool:
-    """True if ``script``'s ``#!`` line names the Python running vld8, alone."""
-    try:
-        with open(script, "rb") as fh:
-            first = fh.readline(4096)
-    except OSError:
-        return False
-    words = first[2:].split() if first.startswith(b"#!") else []
-    return len(words) == 1 and _same_file(os.fsdecode(words[0]), sys.executable)
 
 
 def _vld8_command() -> str:
     """This vld8, as a command a crawl can run.
 
-    From a clone, this Python with the clone on PYTHONPATH, since nothing else
-    puts it on the path. An installed vld8 is already on its Python's path, and
-    PYTHONPATH would put site-packages ahead of the standard library, so it is
-    ``vld8`` when the ``vld8`` on PATH is this installation's script, which a
-    user's allow rule for ``vld8 map`` then matches, and otherwise this Python
-    with ``-P -m vld8``.
+    It names this Python by its path, never a bare ``vld8``: the crawl's shell
+    looks a bare name up on its own PATH, in the target's directory, where it
+    can find another installation or a file the repo ships. From a clone, the
+    clone goes on PYTHONPATH, since nothing else puts it on the path. An
+    installed vld8 is already on its Python's path, and PYTHONPATH would put
+    site-packages ahead of the standard library.
     """
     root = Path(__file__).resolve().parent.parent
     python = shlex.quote(sys.executable)
-    if not any(_same_file(root, d) for d in _site_dirs()):
-        return f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8"
-    script = shutil.which("vld8")
-    if script and _runs_this_python(script):
-        return "vld8"
-    return f"{python} -P -m vld8"
+    if any(_same_file(root, d) for d in _site_dirs()):
+        return f"{python} -P -m vld8"
+    return f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8"
 
 
 def _crawl_prompt(run_build_tools: bool = False) -> str:
@@ -359,14 +379,15 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
 
     No slash command is used, and the target's project settings, skills and
     commands aren't loaded (see :data:`CRAWL_ARGV`). Unless ``run_build_tools``
-    is set, the build tools in :data:`BUILD_TOOLS` are denied. The map the
+    is set, the commands in :data:`BUILD_COMMANDS` are denied. The map the
     crawl leaves is held to :func:`_existing_map`'s rule.
     """
     out = target / SERVICEMAP_FILE
     argv = _crawl_argv(run_build_tools)
     log(
         f"  running headless crawl: {shlex.join(argv)} with vld8's map skill "
-        f"({_crawl_args(run_build_tools)}; this can take a while)…"
+        f"({_crawl_args(run_build_tools)}), whose vld8 commands run as "
+        f"{_vld8_command()} (this can take a while)…"
     )
     try:
         subprocess.run(

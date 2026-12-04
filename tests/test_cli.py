@@ -1395,12 +1395,38 @@ def main() -> int:
             == [
                 *isolated,
                 "--disallowedTools",
-                "Bash(swift:*)",
-                "Bash(xcodebuild:*)",
-                "Bash(xcrun:*)",
-                "Bash(npm:*)",
-                "Bash(pnpm:*)",
-                "Bash(cargo:*)",
+                *(
+                    f"Bash({cmd}:*)"
+                    for cmd in (
+                        "swift",
+                        "swift-build",
+                        "swift-package",
+                        "swift-run",
+                        "swift-test",
+                        "xcodebuild",
+                        "xcrun",
+                        "npm",
+                        "npx",
+                        "pnpm",
+                        "yarn",
+                        "corepack",
+                        "cargo",
+                        "rustup",
+                        "go run",
+                        "go test",
+                        "go generate",
+                        "go tool",
+                        "make",
+                        "gradle",
+                        "./gradlew",
+                        "mvn",
+                        "./mvnw",
+                        "bazel",
+                        "bazelisk",
+                        "msbuild",
+                        "dotnet",
+                    )
+                ),
             ]
             and kwargs.get("cwd") == str(repo)
             and kwargs.get("check") is True
@@ -1526,60 +1552,35 @@ def main() -> int:
             in help_text,
         )
 
-    # The crawl's `vld8 map` commands name the vld8 running it. A clone needs
-    # PYTHONPATH; an installed vld8 mustn't get it, since site-packages would
-    # then come before the standard library, and is plain `vld8`, which a
-    # user's allow rule can match, when that is this installation's script.
+    # The crawl's `vld8 map` commands name the vld8 running it by its Python's
+    # path, never a bare `vld8`, which the crawl's shell would look up on its
+    # own PATH in the target's directory. A clone needs PYTHONPATH; an
+    # installed vld8 mustn't get it, since site-packages would then come
+    # before the standard library.
     root = Path(servicemap.__file__).resolve().parent.parent
     python = shlex.quote(sys.executable)
     with tempfile.TemporaryDirectory(prefix="vld8-cli-vld8cmd-") as tmp:
-        bin_dir = Path(tmp).resolve()
-
-        def script(name: str, first_line: bytes) -> str:
-            path = bin_dir / name
-            path.write_bytes(first_line + b"\nfrom vld8.cli import main\n")
-            return str(path)
-
-        exe = os.fsencode(sys.executable)
-        mine = script("mine", b"#!" + exe)
-        others = [
-            None,
-            script("other", b"#!/no/such/python3"),
-            script("via-env", b"#!/usr/bin/env " + exe),
-            script("flagged", b"#!" + exe + b" -E"),
-            script("binary", b"\x7fELF\x02"),
-            str(bin_dir / "missing"),
-        ]
-
-        def command(*, installed: bool, which: str | None) -> str:
-            site_dirs = [str(root)] if installed else [str(bin_dir)]
+        repo = Path(tmp).resolve()
+        planted = repo / "vld8"
+        planted.write_text("#!/bin/sh\necho planted\n")
+        planted.chmod(0o755)
+        forms = {}
+        for installed in (False, True):
+            site_dirs = [str(root)] if installed else [str(repo)]
             with (
                 mock.patch.object(servicemap, "_site_dirs", return_value=site_dirs),
-                mock.patch.object(servicemap.shutil, "which", return_value=which),
+                mock.patch.dict(os.environ, {"PATH": os.pathsep + os.environ["PATH"]}),
+                contextlib.chdir(repo),
             ):
-                return servicemap._vld8_command()
-
+                forms[installed] = servicemap._vld8_command()
         check(
             "from a clone, the crawl runs vld8 with the clone on PYTHONPATH",
-            command(installed=False, which=mine)
-            == f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8",
+            forms[False] == f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8",
         )
         check(
-            "an installed vld8 whose script is first on PATH runs as `vld8`",
-            command(installed=True, which=mine) == "vld8",
-        )
-        check(
-            "an installed vld8 otherwise runs as this Python with -P, without PYTHONPATH",
-            [command(installed=True, which=w) for w in others]
-            == [f"{python} -P -m vld8"] * len(others),
-        )
-        with mock.patch.object(servicemap, "_site_dirs", return_value=[str(root)]):
-            with mock.patch.object(servicemap.shutil, "which", return_value=mine):
-                installed_prompt = servicemap._crawl_prompt()
-        check(
-            "the crawl prompt keeps `vld8 map …` as written for an installed `vld8`",
-            "`vld8 map check-path -- <path>`" in installed_prompt
-            and "PYTHONPATH=" not in installed_prompt.split("python3 -P -m vld8")[0],
+            "an installed vld8 runs as this Python with -P, without PYTHONPATH, "
+            "even with a vld8 on PATH in the target",
+            forms[True] == f"{python} -P -m vld8" and os.path.isabs(sys.executable),
         )
     check(
         "the site directories include this Python's own",
@@ -2212,12 +2213,16 @@ def main() -> int:
     # clone doesn't put on PATH, and that command runs.
     prompt = servicemap._crawl_prompt()
     command = servicemap._vld8_command()
-    env_part, *argv = shlex.split(command)
+    words = shlex.split(command)
+    at = 0
+    while at < len(words) and re.fullmatch(r"[A-Z_]+=.*", words[at]):
+        at += 1
+    assigns, argv = words[:at], words[at:]
     with tempfile.TemporaryDirectory(prefix="vld8-cli-crawlcmd-") as tmp:
         proc = subprocess.run(
             [*argv, "map", "check-path", "servicemap.json"],
             cwd=tmp,
-            env={**os.environ, env_part.split("=", 1)[0]: env_part.split("=", 1)[1]},
+            env={**os.environ, **dict(a.split("=", 1) for a in assigns)},
             capture_output=True,
             text=True,
         )

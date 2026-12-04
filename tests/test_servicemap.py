@@ -16,6 +16,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -974,7 +975,7 @@ def test_docs_and_skill_alignment() -> None:
 
 
 GO_LIST = (
-    "GOTOOLCHAIN=local GOPROXY=off go list -e -f "
+    "GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none go list -e -f "
     "'{{.ImportPath}}: {{join .Imports \" \"}}' ./..."
 )
 
@@ -1041,8 +1042,18 @@ def test_phase_1a_build_tools() -> None:
     check(
         "every command the table gates is one a headless crawl denies",
         len(commands) == len(rows)
-        and all(cmd.split()[0] in servicemap.BUILD_TOOLS for cmd in commands)
+        and all(cmd.split()[0] in servicemap.BUILD_COMMANDS for cmd in commands)
         and "pnpm -r list --json" in rows[2][2],
+    )
+    others = flat.split("nor any other build tool, such as ", 1)[1].split(". ", 1)[0]
+    never_go = flat.split("Never run ", 1)[1].split(" in a crawl", 1)[0]
+    named = re.findall(r"`([^`]+)`", others) + re.findall(r"`([^`]+)`", never_go)
+    check(
+        "every other build command Phase 1a names is one a headless crawl denies",
+        named
+        == ["make", "gradle", "./gradlew", "mvn", "./mvnw", "bazel", "msbuild"]
+        + ["dotnet", "go run", "go test", "go generate", "go tool"]
+        and set(named) <= set(servicemap.BUILD_COMMANDS),
     )
     outside = skill_md.replace(phase, "").replace(invocation, "")
     check(
@@ -1058,6 +1069,15 @@ def test_phase_1a_build_tools() -> None:
         f"```\n{GO_LIST}\n```" in phase
         and phase.count("go list") == 2
         and "Never run `go run`, `go test`, `go generate` or `go tool` in a crawl"
+        in flat
+        and "`GOPROXY=off GONOPROXY=none` downloads nothing, not even a module that "
+        "a `GOPRIVATE` setting would otherwise fetch from its host."
+        in flat,
+    )
+    check(
+        "Phase 1a reads go.mod as text when go is missing or go list fails",
+        "If `go` isn't installed, or the command exits non-zero (for example, "
+        "because `go.mod` needs a newer Go than this machine has), read `go.mod`"
         in flat,
     )
 
@@ -1068,9 +1088,16 @@ def test_phase_1a_build_tools() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-golist-") as tmp:
         mod = Path(tmp)
         # A toolchain this machine can't have, a cgo pkg-config line, a
-        # go:generate line and an import of a module that isn't downloaded.
+        # go:generate line, and an import of a module that isn't downloaded,
+        # which the GOPRIVATE setting below would fetch straight from its host.
         (mod / "go.mod").write_text(
-            "module example.com/m\n\ngo 1.21\n\ntoolchain go1.999.1\n"
+            "module example.com/m\n\ngo 1.21\n\ntoolchain go1.999.1\n\n"
+            "require example.invalid/x v1.0.0\n"
+        )
+        digest = "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+        (mod / "go.sum").write_text(
+            f"example.invalid/x v1.0.0 {digest}\n"
+            f"example.invalid/x v1.0.0/go.mod {digest}\n"
         )
         (mod / "a").mkdir()
         (mod / "b").mkdir()
@@ -1080,13 +1107,14 @@ def test_phase_1a_build_tools() -> None:
         )
         (mod / "b" / "b.go").write_text(
             "package b\n\n//go:generate touch generated\n"
-            'import _ "example.invalid/zz"\n\nconst X = 1\n'
+            'import _ "example.invalid/x"\n\nconst X = 1\n'
         )
         env = {k: v for k, v in os.environ.items() if not k.startswith(("GO", "CGO_"))}
         env.update(
             GOFLAGS="-x",  # print every command go runs
             GOPATH=str(mod / ".gopath"),
             GOCACHE=str(mod / ".gocache"),
+            GOPRIVATE="example.invalid",
             CGO_ENABLED="1",
         )
         # Run the skill's line as written: its variables, then go's arguments.
@@ -1104,9 +1132,11 @@ def test_phase_1a_build_tools() -> None:
             and listed
             == [
                 "example.com/m/a: C example.com/m/b",
-                "example.com/m/b: example.invalid/zz",
+                "example.com/m/b: example.invalid/x",
             ]
-            and "downloading" not in proc.stderr
+            and "downloading go1" not in proc.stderr
+            and "# get " not in proc.stderr
+            and "https://" not in proc.stderr
             and "pkg-config" not in proc.stderr
             and not (mod / "b" / "generated").exists()
             and not (mod / ".gopath" / "pkg" / "mod" / "golang.org").exists(),

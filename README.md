@@ -171,7 +171,7 @@ A repo you install into may come from someone else, and `git clone` recreates th
 - A command file that is a symlink is reported and left alone, and the install exits non-zero.
 - A `servicemap.json` at the root may be a symlink to a file elsewhere in the repo, but one that leads out of the repo or into `.git/` stops the install before it writes anything. So does one that names nothing when you pass `--crawl`, since the crawl would write the map where it points. A map you name with `--service-map` is used wherever it is.
 - `--crawl` hands `claude -p` the text of vld8's own map skill, not a `/vld8-map` command the repo could supply as a command or project skill, and runs it with the repo's project settings (hooks, permissions), skills, commands and MCP servers turned off. Tool permissions come from your user settings.
-- `--crawl` runs with `swift`, `xcodebuild`, `xcrun`, `npm`, `pnpm` and `cargo` denied, since they run code from the repo, and the crawl reads the repo's build manifests (`Package.swift`, Xcode projects, `package.json` workspaces, `Cargo.toml`) as text instead. For a repo you trust, such as your own, `--run-build-tools` lets the crawl run them, which gives an exact module graph when a manifest computes its targets. For Go, the crawl runs `go list` either way, with `GOTOOLCHAIN=local` and `GOPROXY=off`, so it downloads nothing and runs none of the repo's code.
+- `--crawl` runs with the repo's build tools denied, since they run code from the repo: `swift`, `xcodebuild`, `npm`, `pnpm`, `yarn`, `cargo`, `make`, Gradle, Maven, Bazel, MSBuild, `go run`, `go test`, `go generate` and `go tool`, and other names for them. The crawl reads the repo's build manifests (`Package.swift`, Xcode projects, `package.json` workspaces, `Cargo.toml`) as text instead. For a repo you trust, such as your own, `--run-build-tools` lets the crawl run them, which gives an exact module graph when a manifest computes its targets. For Go, the crawl runs `go list` either way, with `GOTOOLCHAIN=local`, `GOPROXY=off` and `GONOPROXY=none`, so it downloads nothing and runs none of the repo's code.
 
 ### Preview output
 
@@ -185,7 +185,7 @@ The regenerated commands end with a comment naming the `vld8` version and previe
 
 ### From Claude Code
 
-`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it whenever you want a fresh map and regenerated reviews. It takes `--no-servicemap`, `--force`, and `--preview MILESTONE` too.
+`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it whenever you want a fresh map and regenerated reviews. It takes `--no-servicemap`, `--force`, `--run-build-tools` and `--preview MILESTONE` too.
 
 ### Commands the skills use
 

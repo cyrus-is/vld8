@@ -41,8 +41,8 @@ code from the repo, so it does that only when you pass `--run-build-tools`, for 
 /vld8-map --run-build-tools
 ```
 
-For Go it always runs `go list`, with `GOTOOLCHAIN=local` and `GOPROXY=off`, so it downloads
-nothing and runs none of the repo's code.
+For Go it always runs `go list`, with `GOTOOLCHAIN=local`, `GOPROXY=off` and `GONOPROXY=none`, so
+it downloads nothing and runs none of the repo's code.
 
 ## What it produces
 
