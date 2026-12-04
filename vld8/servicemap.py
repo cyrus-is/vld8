@@ -106,7 +106,7 @@ def acquire(
     ``no_service_map`` — ignore any existing map and generate map-less skills.
     ``crawl`` — when True and no map exists, run the headless ``claude -p`` crawl.
     ``run_build_tools`` — let that crawl run the repo's build tools (see
-    :data:`BUILD_COMMANDS`); only with ``crawl``.
+    :data:`BUILD_TOOL_COMMANDS`); only with ``crawl``.
     """
     if no_service_map and (service_map is not None or crawl):
         raise ValueError(
@@ -186,23 +186,21 @@ CRAWL_ARGV = (
 )
 
 # The commands the map skill's Phase 1a names as running the repository's
-# code, and other names for them. A crawl started without --run-build-tools
-# runs with each denied, so the skill's rule doesn't rest on the model alone.
-# - Its table's tools: `swift package dump-package` builds and runs
-#   Package.swift, `xcodebuild -list` resolves a project's Swift packages by
-#   running their manifests, and npm, pnpm and cargo read configuration in the
-#   repository that can name programs to run.
-# - The go subcommands it says never to run, and the build tools it names
-#   (make, Gradle, Maven, Bazel, MSBuild), with the wrappers a repository
-#   ships (`./gradlew`, `./mvnw`).
-# - Other names: `xcrun` reaches swift and xcodebuild; `swift-build` and its
-#   siblings are swift's subcommands as programs; `npx`, `yarn` and `corepack`
-#   reach the npm ecosystem, and yarn runs a repository's `yarnPath`; `rustup
-#   run` reaches cargo; `bazelisk` is bazel; `dotnet` runs MSBuild.
-# A backstop for the commands the skill names, not a sandbox: the skill's rule
-# covers every build tool. `go list` stays allowed: the skill runs it with
-# GOTOOLCHAIN=local, and it doesn't run the repository's code.
-BUILD_COMMANDS = (
+# code, and other names for them. The crawl runs with them denied, so the
+# skill's rule doesn't rest on the model alone. It is a backstop for the
+# commands the skill names, not a sandbox: the skill's rule covers every build
+# tool. `go list` stays allowed: the skill runs it in a form that runs none of
+# the repository's code.
+#
+# The table's tools, which --run-build-tools lets the crawl run:
+# `swift package dump-package` builds and runs Package.swift, `xcodebuild
+# -list` resolves a project's Swift packages by running their manifests, and
+# npm, pnpm and cargo read configuration in the repository that can name
+# programs to run. Other names for them: `swift-build` and its siblings are
+# swift's subcommands as programs; `xcrun` reaches swift and xcodebuild;
+# `npx`, `pnpx`, `yarn` and `corepack` reach the npm ecosystem, and yarn runs a
+# repository's `yarnPath`; `rustup run` reaches cargo.
+BUILD_TOOL_COMMANDS = (
     "swift",
     "swift-build",
     "swift-package",
@@ -213,14 +211,22 @@ BUILD_COMMANDS = (
     "npm",
     "npx",
     "pnpm",
+    "pnpx",
     "yarn",
     "corepack",
     "cargo",
     "rustup",
+)
+# What the skill never runs, flag or not: the go subcommands that run the
+# repository's code (and `go -C`, which reaches them from another directory),
+# and the other build tools it names, with the wrappers a repository ships.
+# `bazelisk` is bazel, and `dotnet` runs MSBuild.
+NEVER_RUN_COMMANDS = (
     "go run",
     "go test",
     "go generate",
     "go tool",
+    "go -C",
     "make",
     "gradle",
     "./gradlew",
@@ -236,10 +242,10 @@ RUN_BUILD_TOOLS_ARG = "--run-build-tools"
 
 def _crawl_argv(run_build_tools: bool) -> list[str]:
     """The ``claude`` command line for a crawl."""
-    argv = list(CRAWL_ARGV)
+    denied = NEVER_RUN_COMMANDS
     if not run_build_tools:
-        argv += ["--disallowedTools", *(f"Bash({cmd}:*)" for cmd in BUILD_COMMANDS)]
-    return argv
+        denied = BUILD_TOOL_COMMANDS + NEVER_RUN_COMMANDS
+    return [*CRAWL_ARGV, "--disallowedTools", *(f"Bash({cmd}:*)" for cmd in denied)]
 
 
 def _crawl_args(run_build_tools: bool) -> str:
@@ -378,9 +384,9 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     """Run vld8's servicemap skill headlessly with ``claude -p`` in ``target``.
 
     No slash command is used, and the target's project settings, skills and
-    commands aren't loaded (see :data:`CRAWL_ARGV`). Unless ``run_build_tools``
-    is set, the commands in :data:`BUILD_COMMANDS` are denied. The map the
-    crawl leaves is held to :func:`_existing_map`'s rule.
+    commands aren't loaded (see :data:`CRAWL_ARGV`). :data:`NEVER_RUN_COMMANDS`
+    are denied, and so are :data:`BUILD_TOOL_COMMANDS` unless ``run_build_tools``
+    is set. The map the crawl leaves is held to :func:`_existing_map`'s rule.
     """
     out = target / SERVICEMAP_FILE
     argv = _crawl_argv(run_build_tools)

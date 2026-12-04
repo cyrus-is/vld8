@@ -1380,6 +1380,39 @@ def main() -> int:
             return made, *calls[0]
 
         made, argv, kwargs = crawl_once()
+        build_tools = (
+            "swift",
+            "swift-build",
+            "swift-package",
+            "swift-run",
+            "swift-test",
+            "xcodebuild",
+            "xcrun",
+            "npm",
+            "npx",
+            "pnpm",
+            "pnpx",
+            "yarn",
+            "corepack",
+            "cargo",
+            "rustup",
+        )
+        never_run = (
+            "go run",
+            "go test",
+            "go generate",
+            "go tool",
+            "go -C",
+            "make",
+            "gradle",
+            "./gradlew",
+            "mvn",
+            "./mvnw",
+            "bazel",
+            "bazelisk",
+            "msbuild",
+            "dotnet",
+        )
         isolated = [
             "claude",
             "-p",
@@ -1395,38 +1428,7 @@ def main() -> int:
             == [
                 *isolated,
                 "--disallowedTools",
-                *(
-                    f"Bash({cmd}:*)"
-                    for cmd in (
-                        "swift",
-                        "swift-build",
-                        "swift-package",
-                        "swift-run",
-                        "swift-test",
-                        "xcodebuild",
-                        "xcrun",
-                        "npm",
-                        "npx",
-                        "pnpm",
-                        "yarn",
-                        "corepack",
-                        "cargo",
-                        "rustup",
-                        "go run",
-                        "go test",
-                        "go generate",
-                        "go tool",
-                        "make",
-                        "gradle",
-                        "./gradlew",
-                        "mvn",
-                        "./mvnw",
-                        "bazel",
-                        "bazelisk",
-                        "msbuild",
-                        "dotnet",
-                    )
-                ),
+                *(f"Bash({cmd}:*)" for cmd in build_tools + never_run),
             ]
             and kwargs.get("cwd") == str(repo)
             and kwargs.get("check") is True
@@ -1438,8 +1440,10 @@ def main() -> int:
             servicemap._crawl(repo, run_build_tools=True, log=lambda *_: None)
         tools_argv, tools_kwargs = calls[0]
         check(
-            "with --run-build-tools the crawl denies no build tool and tells the skill",
-            tools_argv == isolated
+            "with --run-build-tools the crawl denies only what the skill never runs, "
+            "and tells the skill",
+            tools_argv
+            == [*isolated, "--disallowedTools", *(f"Bash({c}:*)" for c in never_run)]
             and tools_kwargs.get("input")
             == expected.replace(
                 "ARGUMENTS: --path servicemap.json\n",
@@ -1664,7 +1668,10 @@ def main() -> int:
         and "Follow it with `--run-build-tools` among its arguments only when the user "
         "passed `--run-build-tools` to this skill; otherwise its Phase 1a reads the "
         "build manifests as text and runs no build tool."
-        in step2,
+        in step2
+        and "Don't pass `--run-build-tools` to the installer: it applies only to the "
+        "crawl in step 2"
+        in " ".join(setup_md.split()),
     )
     check(
         "/vld8-setup compares a clone with the target directory when it isn't in git",

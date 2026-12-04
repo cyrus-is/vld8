@@ -167,7 +167,8 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             "package dump-package, xcodebuild -list, npm, pnpm, cargo) to read "
             "its module graph exactly. They run code from the repo, so pass it "
             "only for a repo you trust. Without it the crawl reads the build "
-            "manifests as text, and those tools and other build tools are denied."
+            "manifests as text and those tools are denied. Other build tools are "
+            "denied either way."
         ),
     )
     p.add_argument(

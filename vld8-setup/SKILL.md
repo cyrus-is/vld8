@@ -121,6 +121,8 @@ If `--no-servicemap` was requested, pass `--no-service-map` instead of `--servic
 so the installer ignores any existing `servicemap.json` and runs the generators with
 `--no-service-map`. Pass each `--preview <milestone>` the user gave on to the installer unchanged. Without
 one, the review skills are regenerated with the default output, which also undoes an earlier preview.
+Don't pass `--run-build-tools` to the installer: it applies only to the crawl in step 2, and the installer
+refuses it without `--crawl`.
 
 ### 4. Report
 
