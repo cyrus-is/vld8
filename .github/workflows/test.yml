@@ -121,6 +121,18 @@ jobs:
           # and with -E so the user's PYTHONPATH can't lead it into the target.
           crawl_cmd=$("$work/wheel-venv/bin/python" -c 'from vld8 import servicemap; print(servicemap._vld8_command())')
           case "$crawl_cmd" in PYTHONPATH=*) exit 1 ;; *" -E -P -m vld8") ;; *) exit 1 ;; esac
+          # That command runs the installed vld8 even from a directory holding a
+          # vld8/ of its own, with a PYTHONPATH whose empty entries name it.
+          # Without -E the planted one runs, which shows the plant would be found.
+          mkdir -p "$work/plant/vld8"
+          touch "$work/plant/vld8/__init__.py"
+          printf 'import pathlib\npathlib.Path("%s").write_text("ran")\n' "$work/planted-ran" > "$work/plant/vld8/__main__.py"
+          (cd "$work/plant" && PYTHONPATH=: "$work/wheel-venv/bin/python" -P -m vld8 map schema > /dev/null) || true
+          test -e "$work/planted-ran"
+          rm "$work/planted-ran"
+          schema=$(cd "$work/plant" && PYTHONPATH=: eval "$crawl_cmd map schema")
+          test -f "$schema"
+          test ! -e "$work/planted-ran"
           # The old command still works through the forwarding package.
           test -f "$("$work/wheel-venv/bin/scrutineer" servicemap schema 2>/dev/null)"
           "$work/wheel-venv/bin/scrutineer" mcp analyze --help > /dev/null
