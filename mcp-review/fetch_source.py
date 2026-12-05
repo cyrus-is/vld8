@@ -60,7 +60,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from analyze_mcp import load_json_file  # noqa: E402
+from analyze_mcp import load_json_file, terminal_safe  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Caps — a fetched artifact is untrusted input; bound it before it bounds you.
@@ -665,7 +665,10 @@ def from_analysis(analysis_path: Path, server_name: str) -> tuple[str, dict]:
         (s for s in data.get("servers", []) if s.get("name") == server_name), None
     )
     if server is None:
-        raise ValueError(f"server {server_name!r} not found in {analysis_path}")
+        raise ValueError(
+            f"server '{terminal_safe(server_name)}' not found in "
+            f"{terminal_safe(str(analysis_path))}"
+        )
     prov = server.get("provenance", {})
     stype, spec = prov.get("source_type"), prov.get("spec")
     if stype == "github":
