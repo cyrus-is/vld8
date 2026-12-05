@@ -2892,9 +2892,42 @@ def test_map_hash() -> None:
             "--repo-name",
             "sample-repo",
         )
+        drift_errors = [
+            ln.strip() for ln in drift_check.stdout.splitlines() if "ERROR:" in ln
+        ]
         check(
-            "`--check-evidence` still reports the drift `map hash` left alone",
-            "verified=7 moved=0 changed=1 missing=2" in drift_check.stdout,
+            "`--check-evidence` still reports the drift `map hash` left alone, and "
+            "refuses the entries left alone with no valid sha256",
+            drift_check.returncode == 1
+            and "verified=7 moved=0 changed=1 missing=2" in drift_check.stdout
+            and drift_errors
+            == [
+                "ERROR: component 'svc-api'.evidence[5].sha256 must be a "
+                "64-character lowercase hex digest",
+                "ERROR: component 'app-worker'.evidence[1].sha256 must be a "
+                "64-character lowercase hex digest",
+            ],
+        )
+        # The skill deletes those two, another repository's and a stale
+        # component's, which have no baseline to keep; the drift stays.
+        del drift_map["components"][0]["evidence"][5]
+        del drift_map["components"][1]["evidence"][1]
+        drift_file.write_text(json.dumps(drift_map), encoding="utf-8")
+        cleaned = run_validate_cli(
+            str(drift_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+        )
+        check(
+            "with the unhashable entries deleted, the map validates and the drift "
+            "is still reported",
+            cleaned.returncode == 0
+            and "ERROR:" not in cleaned.stdout
+            and "verified=7 moved=0 changed=1 missing=2" in cleaned.stdout
+            and cleaned.stdout.count("WARN: ") == 3,
         )
 
         # Bad entries: one escaped ERROR line naming the entry, nothing on
@@ -3381,9 +3414,18 @@ def test_map_hash() -> None:
         "found, such as one the validator reports as changed or moved, fix its "
         "`file` or `lines`, delete its `sha256`, and run `vld8 map hash` again."
         in phase3
-        and "Leave the evidence of a stale component, and of another repository's "
-        "components and connections, exactly as it is, `sha256` included, even "
-        "when `--check-evidence` reports it missing, changed or moved"
+        and "A component this crawl found isn't stale: drop its `stale` and "
+        "`stale_since` before you run `vld8 map hash`."
+        in phase3
+        and "An entry's `repo` field decides whose evidence it is. Leave the evidence "
+        "of a stale component, and every entry whose `repo` is another repository, "
+        "exactly as it is, `sha256` included, even when `--check-evidence` reports "
+        "it missing, changed or moved"
+        in phase3
+        and "The one exception is such an entry with no valid `sha256`, which "
+        "`vld8 map hash` can't supply: it has no baseline to keep, so delete it and "
+        "say so in your report, adding, for another repository's entry, that the "
+        "repository needs a re-crawl."
         in phase3
         and "this crawl wrote" not in phase3
         and "add `--repo-name '<name>'` with this repository's name from "
@@ -3394,7 +3436,9 @@ def test_map_hash() -> None:
         in phase3
         and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it "
         "reports, except drift in a stale component's evidence (see Phase 3), "
-        "rather than shipping a map that only mostly conforms."
+        "rather than shipping a map that only mostly conforms. A missing `sha256` "
+        "on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, "
+        "as Phase 3 says."
         in flat_skill
         and "Never compute a hash yourself, and never put a file name into a shell "
         "command to hash it"
@@ -3419,6 +3463,9 @@ def test_map_hash() -> None:
         "the READMEs list `vld8 map hash --map`, and the schema gives the decode step",
         "vld8 map hash --repo DIR --map PATH [--repo-name NAME]" in readme_md
         and "vld8 map hash --repo <repo root> --map <map location>" in sm_readme
+        and "An entry left alone with no valid hash has no baseline to keep, so the "
+        "skill deletes it and says so."
+        in " ".join(sm_readme.split())
         and '`.decode("utf-8", errors="replace")` and then split with `.splitlines()`'
         in schema_md,
     )

@@ -526,11 +526,16 @@ For each connection:
   into a shell command. Never compute a hash yourself, and never put a file name into a shell
   command to hash it (`shasum`, `sha256sum`, `openssl`, a Python one-liner).
 
-  When you correct an entry on a component or connection this crawl found, such as one the
-  validator reports as changed or moved, fix its `file` or `lines`, delete its `sha256`, and run
-  `vld8 map hash` again. Leave the evidence of a stale component, and of another repository's
-  components and connections, exactly as it is, `sha256` included, even when `--check-evidence`
-  reports it missing, changed or moved: that report is how its drift stays visible.
+  A component this crawl found isn't stale: drop its `stale` and `stale_since` before you run
+  `vld8 map hash`. When you correct an entry on a component or connection this crawl found, such
+  as one the validator reports as changed or moved, fix its `file` or `lines`, delete its
+  `sha256`, and run `vld8 map hash` again. An entry's `repo` field decides whose evidence it is.
+  Leave the evidence of a stale component, and every entry whose `repo` is another repository,
+  exactly as it is, `sha256` included, even when `--check-evidence` reports it missing, changed or
+  moved: that report is how its drift stays visible. The one exception is such an entry with no
+  valid `sha256`, which `vld8 map hash` can't supply: it has no baseline to keep, so delete it and
+  say so in your report, adding, for another repository's entry, that the repository needs a
+  re-crawl.
 
 **Never put findings or security observations in the map.** Do not write vulnerabilities,
 missing-auth findings, CVE/CWE callouts, or severity tags into `notes` or `description` fields in
@@ -681,7 +686,7 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 
 Run `vld8 map validate '<location>' --check-evidence --repo '<repository root>'` when you are done,
 where `<location>` is what `vld8 map check-path` printed and the repository root is the one Before
-You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it reports, except drift in a stale component's evidence (see Phase 3), rather than shipping a map that only mostly conforms. Keep security/code findings out of `servicemap.json`
+You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it reports, except drift in a stale component's evidence (see Phase 3), rather than shipping a map that only mostly conforms. A missing `sha256` on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, as Phase 3 says. Keep security/code findings out of `servicemap.json`
 and list them separately in your final report.
 
 ## Output

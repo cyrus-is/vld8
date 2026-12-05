@@ -90,8 +90,8 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
     h = actions.add_parser(
         "hash",
         help="Print the sha256 of each evidence[] citation a map makes in this "
-        "repository that has none yet, as `validate --check-evidence` recomputes "
-        "it (used by /vld8-map).",
+        "repository that has no valid sha256 yet, outside stale components, as "
+        "`validate --check-evidence` recomputes it (used by /vld8-map).",
         description=(
             "For each evidence[] entry of the map at --map that belongs to this "
             "repository and has no valid sha256 yet (64 lowercase hex digits), "
