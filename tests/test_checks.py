@@ -1949,45 +1949,8 @@ def test_git_command_isolation() -> None:
             cached == 1 and len(scans) == 3,
         )
 
-        # What a hand-run checkout needs, in -c options safe to print.
-        _git(repo, "config", "filter.evil.smudge", "repo-smudge")
-        safe = checks.checkout_config_args(repo)
-        _git(repo, "config", "credential.helper", "repo-helper")
-        with_helper = checks.checkout_config_args(repo)
-        _git(repo, "config", "filter.a=b.smudge", "repo-smudge")
-        check(
-            "checkout_config_args renders hook and filter pins for safe names",
-            safe is not None
-            and "hook.lint.enabled=false" in safe[0]
-            and "filter.evil.smudge=" in safe[0]
-            and "filter.evil.required=false" in safe[0]
-            and safe[1] is False
-            and with_helper is not None
-            and with_helper[1] is True,
-        )
-        check(
-            "checkout_config_args refuses a name -c can't carry",
-            checks.checkout_config_args(repo) is None,
-        )
-        _git(repo, "config", "--unset", "filter.a=b.smudge")
-        _git(repo, "config", "includeIf.gitdir:elsewhere/.path", "/dev/null")
-        check(
-            "checkout_config_args refuses a repo with conditional includes",
-            checks.checkout_config_args(repo) is None,
-        )
-
         many = Path(tmp) / "many-hooks"
         _init_git_repo(many)
-        for i in range(checks._MAX_CHECKOUT_PINS):
-            _git(many, "config", f"hook.h{i}.command", "repo-hook")
-        at_cap = checks.checkout_config_args(many)
-        _git(many, "config", "hook.one-more.command", "repo-hook")
-        check(
-            "a printed checkout carries at most _MAX_CHECKOUT_PINS -c options",
-            at_cap is not None
-            and len(at_cap[0]) == checks._MAX_CHECKOUT_PINS
-            and checks.checkout_config_args(many) is None,
-        )
 
         # A caller's GIT_ALLOW_PROTOCOL can narrow vld8's list, never widen it.
         narrowed = [

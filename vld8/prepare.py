@@ -942,7 +942,11 @@ def _render_scope_section(
                     "",
                     "The second id is the reviewed tree: HEAD's content plus "
                     "uncommitted changes to tracked files, saved when vld8 ran. "
-                    "Read files from the working tree.",
+                    "Read files from it with "
+                    f"`{git_show} {prepare_doc['treeId']}:<path>`, not from the "
+                    "working tree: `vld8 review report` checks quotes against "
+                    "those stored contents, which a checkout filter such as "
+                    "`ident` or Git LFS can make differ from the files on disk.",
                 ]
             )
         elif mode == "pr":
@@ -1020,67 +1024,18 @@ def _render_scope_section(
     return lines
 
 
-def _render_report_section(
-    cov: dict[str, Any], checkout: tuple[list[str], bool] | None
-) -> list[str]:
-    """Say which checkout ``vld8 review report --repo`` must point at.
-
-    ``checkout`` is what checks.checkout_config_args returned for the repo.
-    """
-    lines = [
+def _render_report_section() -> list[str]:
+    """Say how ``vld8 review report`` checks the findings' citations."""
+    return [
         "",
         "## Checking Your Findings",
         "",
-        "`vld8 review report` checks each citation against the files on disk "
-        "under `--repo`, so run it on a checkout of the reviewed tree. Quotes "
-        "copied from another version of a file fail as bad citations.",
+        "Run `vld8 review report` with this run's `prepare.json` as `--prepare` "
+        "and this repository as `--repo`. It reads each cited file from the "
+        "repository's git objects at the reviewed tree, so no checkout is "
+        "needed. Quotes copied from another version of a file fail as bad "
+        "citations.",
     ]
-    if cov["mode"] == "diff" and cov.get("targetRef") is None:
-        lines.append("- Use this repository as `--repo`, before making further edits.")
-        return lines
-    target = cov["targetRef"]
-    lines.append(
-        "- If this repository's working tree is a clean checkout of "
-        f"{report._md_code_span(target)}, use it as `--repo`."
-    )
-    if checkout is None:
-        lines.append(
-            "- Otherwise a checkout of it may run hooks, filters or fetch commands "
-            "this repository's own git config names, which vld8 can't switch off "
-            "in a shell command. Check it out only if you trust this repository's "
-            "`.git` directory."
-        )
-        return lines
-    pins, downloads_run_repo_commands = checkout
-    skip_lfs = (
-        "GIT_LFS_SKIP_SMUDGE=1 "
-        if downloads_run_repo_commands or not cov["trusted"]
-        else ""
-    )
-    git_c = "".join(f" -c {pin}" for pin in pins)
-    lines.extend(
-        [
-            "- Otherwise check the target out into a new temporary directory "
-            "outside this repository, pass it as `--repo`, and remove it "
-            "afterwards:",
-            "",
-            packet.format_quoted_block(
-                f"{skip_lfs}{_RENDERED_GIT}{git_c} worktree add --detach <dir> "
-                f"{target}\ngit {_RENDERED_GIT_OPTIONS} worktree remove --force <dir>",
-                info="sh",
-            ),
-        ]
-    )
-    if not cov["trusted"]:
-        lines.extend(
-            [
-                "",
-                "This tree is untrusted. The checkout writes its files to disk and "
-                "applies its `.gitattributes` with your git configuration (Git LFS "
-                "downloads are skipped); don't run anything from it.",
-            ]
-        )
-    return lines
 
 
 def _render_output_contract(lens: str, tree_id: str) -> list[str]:
@@ -1519,7 +1474,7 @@ def render_prompt_markdown(
         )
 
     lines.extend(_render_output_contract(lens, tree_id))
-    lines.extend(_render_report_section(cov, meta.get("checkout")))
+    lines.extend(_render_report_section())
 
     warnings = cov.get("warnings", [])
     if warnings:
@@ -1763,11 +1718,6 @@ def _compute_run_outputs(
     prompt_md: str | None = None
     if tier == "deep":
         try:
-            checkout = (
-                checks.checkout_config_args(resolved_repo)
-                if target_ref is not None
-                else None
-            )
             partial_clone = checks.is_partial_clone(resolved_repo)
         except checks.ChecksError as exc:
             raise PrepareError(str(exc)) from exc
@@ -1777,7 +1727,6 @@ def _compute_run_outputs(
             meta={
                 "baseRef": clean_base,
                 "targetRef": target_ref,
-                "checkout": checkout,
                 "partialClone": partial_clone,
             },
         )
