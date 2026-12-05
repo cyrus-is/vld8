@@ -161,8 +161,8 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 | `call_out` | client call (including a raw socket connect or dial, and a connect call whose callee serves both network and local families), target expression | resolved target, channel |
 | `db_access` | driver call, DSN source expression | mode, store |
 | `spawn` | call, argv expression, literal program if any | program, as_user, via (sudo, launchd, shell) |
-| `ipc` | connection calls whose callee is local only (a unix-domain socket, named pipe or XPC API), stdio, signal sends and handlers | channel (`unix_socket`, `pipe`, `xpc`, `stdio`, `signal`), channel role |
-| `listener` | the call that opens a listening endpoint (a TCP or UDP socket, an HTTP or gRPC server, a unix-domain socket, a named pipe or an XPC listener), and the source text of its address, port, socket-family and socket-type arguments | protocol (`tcp`, `udp`, `http`, `grpc`, `unix_socket`, `fifo`, `named_pipe`, `xpc`, `unknown`); readings of the address, port and family, each a literal with its source (`literal`, `embedded`, `linked`, `default`); bind scope as written (`loopback`, `all`, `specific`, `local`, `unknown`) |
+| `ipc` | connection calls whose callee is local only (a unix-domain socket, FIFO or XPC API), stdio, signal sends and handlers | channel (`unix_socket`, `pipe`, `xpc`, `stdio`, `signal`), channel role |
+| `listener` | the call that opens a listening endpoint (a TCP or UDP socket, an HTTP or gRPC server, a unix-domain socket, a named pipe or an XPC listener), and the source text of its address, port, socket-family and socket-type arguments | protocol; readings of the address, port and socket family, each a literal with its source (`literal`, `embedded`, `linked`, `default`); bind scope as written (`loopback`, `all`, `specific`, `local`, `unknown`) |
 | `env_read` | name | sensitivity |
 | `import` / `call` | module, symbol, call site | callers of a changed export |
 | `test_double` | double construction, assertions on it | ignores_args |
@@ -170,20 +170,25 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 
 **Listeners:**
 - **A `listener` fact records what the code says, never what runs.** The address a socket binds at runtime can depend on config, the environment, a command line, another write to the same variable, or a server started some other way (`flask run` skips `app.run`). Syntax can't settle that, so no column claims it. The crawl rules on it (§7).
-- **One fact per call that opens a listening endpoint,** network or local. A call that binds, listens or accepts on a named endpoint is a `listener`; `ipc` keeps the connecting side, stdio and signals. The anchor is the call that carries the address or name, such as `net.Listen("tcp", addr)` or `sock.bind((host, port))`. When no call carries it, because it's set through a struct or config field or left to a framework's default, the anchor is the call that starts serving, or for a local server the call that creates it. A later listen, serve or start call folds into the fact when code can link the two.
-- **Observed: the call, and its address, port, socket-family and socket-type arguments as source text,** whether that's `"127.0.0.1:8080"`, `os.getenv("HOST", "127.0.0.1")`, `cfg.addr` or `AF_UNIX`.
-- **Derived: readings.** A reading is a literal host, port, endpoint name or socket family that code found for the listener, labelled by where it sits. A named constant the model lists (`AF_UNIX`, `INADDR_ANY`) counts as a literal:
-  - `literal`: the part of the argument that supplies the value is only literals, as in `"127.0.0.1:8080"`, or the host in `sock.bind(("0.0.0.0", port))`;
-  - `embedded`: a literal in a fallback or choice form inside the argument, such as an environment default (`os.getenv("HOST", "127.0.0.1")`), an `or`, `||` or `??` operand, a conditional's branches, or a property beside a spread (`{host: "127.0.0.1", ...opts}`);
-  - `linked`: a literal outside the argument, in an assignment or a struct or settings field that syntax links to it;
-  - `default`: a framework model's default, when the code sets no value.
-- **Code records every reading and doesn't choose between them.** A variable assigned in two branches gives two `linked` readings. Code doesn't work out which write reaches the call, or whether a decoder or a settings loader replaces a field.
-- **Models name what code reads, and anything else gets a safe default.** A framework or language model lists the calls that open a listener, the argument shapes that isolate one value (a separate argument, a tuple element, a property of an object literal with no spread), and the forms whose literals are readings. In any other shape, the whole argument supplies the value. A literal in any other position gives no reading: `"HOST"` in `os.getenv("HOST", "127.0.0.1")` is a name, not an address. A call no model lists isn't a fact; §7 reports it as a blind spot. Each model has fixture tests (§13).
-- **Bind scope as written** comes from the readings. Each literal host reads `loopback`, `all` or `specific`, and the fact takes the widest (`all`, then `specific`, then `loopback`), or `unknown` when no reading is a host. A listener whose protocol is local (`unix_socket`, `fifo` or `xpc`) reads `local`. A Windows named pipe (`named_pipe`) reads `unknown`, since it can accept remote clients. Every other protocol, `unknown` included, is a network protocol. Scope is about the interfaces the code names, not whether a deployment publishes the port.
-- **Protocol** comes from the callee where the model fixes it (an HTTP server, `NSXPCListener`), otherwise from the family readings, which combine the family and the socket type (`"tcp"`, `"unix"`, `AF_UNIX` with `SOCK_DGRAM`). It's `unknown` when there's no family reading or the readings conflict, as in `net.Listen(network, addr)`, `AF_UNIX if x else AF_INET`, or a socket a service manager hands over. The fact is a `listener` either way.
-- **A reading's method is its source.** Each source has one fixed confidence, below 1, and no rule adjusts it case by case. A bind scope carries the confidence of the reading it comes from, and a protocol or a `local` scope that rests on a family reading carries that reading's; a protocol the callee fixes is read from the call itself, so it counts as a `literal` reading and carries that confidence. When readings from different sources give the same widest scope, it carries the highest of their confidences. `unknown` carries none.
+- **One fact per call that opens a listening endpoint,** network or local. The callee decides the kind: a call that binds, listens or accepts on a named endpoint is a `listener`, and `ipc` keeps connections from callees that are local only, stdio and signals. The anchor is the call that carries the address or name, or else the call that starts serving or creates the server.
+- **Observed: the call and its arguments as source text:** the address, port, socket family and socket type, whether that's `"127.0.0.1:8080"`, `os.getenv("HOST", "127.0.0.1")` or `cfg.addr`.
+- **Derived: readings.** Each literal code finds for the listener's host, port, endpoint name or socket family is a reading, labelled by where it sits:
+  - `literal`: the argument is only literals;
+  - `embedded`: a fallback or choice form inside the argument, such as `os.getenv("HOST", "127.0.0.1")`;
+  - `linked`: an assignment or field that syntax links to the argument;
+  - `default`: a framework or language model's default.
+
+  Code records every reading and never chooses between them.
+- **Protocol and bind scope as written** are derived from the readings. They're `unknown` when there's no reading to rest on or the readings conflict. A local protocol reads `local`; an endpoint that can accept remote clients never does.
+- **Models name what code reads, and anything else gets a safe default.** A framework or language model lists the calls that open a listener, the argument shapes that isolate one value, and the forms whose literals are readings. An unlisted call isn't a fact (§7 reports it as a blind spot), an unlisted shape means the whole argument supplies the value, and a literal in an unlisted position gives no reading. Each model has fixture tests (§13).
+- **Each source has one fixed confidence, below 1,** and every derived value carries the confidence of what it rests on.
 - **Keys leave out the argument text and the readings,** so a rebinding from `127.0.0.1` to `0.0.0.0` reads as one altered listener, not as one removed and one added. A listener is altered when its argument text, protocol or readings differ.
-- **#131 drafts the exact rules** for anchors, linking, keys and before-and-after pairing. They're settled when the extractors are built.
+- **Four invariants** hold for listener facts and for the map entries made from them (§7), and reviews check against them:
+  1. observed columns hold only text;
+  2. every derived value has a source from a closed list, with a fixed confidence;
+  3. every list has a stated default;
+  4. the map entry shows each value's source and text.
+- **#131 holds the exact rules,** with fixtures: anchors and linking, the protocol values and which are local, how family and type combine, the confidence values and ties, and keys and before-and-after pairing. They're settled when the extractors are built. A new API shape becomes a fixture, not a change to these principles.
 
 **Comparing the facts before and after a change** (base against head) gives the change's risk list: what it adds, removes or alters in each kind. It feeds both the code findings and the model's open-ended pass.
 
@@ -209,16 +214,17 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 - **Findings never go in the map.** The crawl skill writes observations to the findings JSON, and `vld8 map validate` warns when notes look like findings.
 
 **2.4's map schema revision (additive)** gives `service` and `app` components `listeners[]` (D17), and adds `xpc` to the `ipc` edge's `channel` values, which the map validator checks. Today the only port field is `container.exposed_ports`, read from a Dockerfile. Each `listeners[]` entry is the crawl's ruling on one listener, and it shows what each value rests on:
-- `protocol` (required): the most specific known, from §6's list (`tcp`, `udp`, `http`, `grpc`, `unix_socket`, `fifo`, `named_pipe`, `xpc` or `unknown`). `unix_socket`, `fifo` and `xpc` are local; every other value is a network protocol;
-- `bind_scope` (required): `loopback`, `all`, `specific`, `local` or `unknown`. When the repo's evidence supports more than one, such as a loopback fallback in code and `0.0.0.0` in a compose file, it's the widest, and `evidence[]` cites both. It rests on `address`: the scope is what `address` reads, or `local` for a local protocol, or `unknown` when `address` has no value;
-- `address` (required for every protocol that isn't local, `unknown` included) and `port` (optional), each an object. `address` holds the value that sets `bind_scope`, the widest when values disagree, so the scope rests on that value's source and text:
-  - `value` (optional): the host or interface address (`0.0.0.0`), or the port number. A local server's address is its socket path, pipe name or service name;
-  - `source` (required): what the value rests on. `literal`, `embedded` and `linked` mean what they mean on a fact's readings (§6). `default` is a framework's or tool's documented default when nothing in the repo sets the value, such as gunicorn with no `--bind`, which covers a framework model's default. `config` is a config or deployment file, an environment setting or a command line in the repo. `unknown` is the default for anything that fits none of these: a value that rests on none of them is kept, with its `expr`, and `value` is left out when there is none;
-  - `expr` (optional): the source text the value was read from: the call's argument text for `literal` and `embedded`, the linked assignment or field (`Addr: "0.0.0.0:8080"`, `HOST = os.getenv("HOST", "0.0.0.0")`) plus the call's argument text when there is one for `linked`, the config line for `config`, and the command or call that relies on it for `default`. It's required for every source except `literal` and `unknown`, so the map reads alone: `127.0.0.1` beside `os.getenv("HOST", "127.0.0.1")`, or `0.0.0.0` beside `${HOST:-0.0.0.0}`, isn't a fixed address;
-  - When values disagree, `port` comes from the same source as `address` if it has one, otherwise from the highest-confidence source. When two sources give the same value, the field carries the higher-confidence source;
-- `confidence` (required), as on endpoints and connections: the crawl's confidence in the entry, by its scoring guide. `source` says what each value rests on, so the number doesn't have to;
+- `protocol` (required): `tcp`, `udp`, `http`, `grpc`, `unix_socket`, `fifo`, `named_pipe`, `xpc` or `unknown`. `unix_socket`, `fifo` and `xpc` are local;
+- `bind_scope` (required): `loopback`, `all`, `specific`, `local` or `unknown`. It rests on `address`: the scope `address` reads, `local` for a local protocol, or `unknown` when `address` has no value. When the repo supports more than one value, it's the widest, and `evidence[]` cites each;
+- `address` (required unless the protocol is local) and `port` (optional), each `{value, source, expr}`:
+  - `value` (optional): the host, interface, socket path, pipe name or service name, or the port number;
+  - `source` (required): `literal`, `embedded`, `linked` or `default` as in §6, where `default` also covers a tool's documented default when nothing in the repo sets the value (gunicorn with no `--bind`); `config` for a config or deployment file, an environment setting or a command line in the repo; or `unknown`, the default for anything else;
+  - `expr`: the source text the value rests on, required for every source except `literal` whenever there is text, so the map reads alone. `127.0.0.1` beside `os.getenv("HOST", "127.0.0.1")` isn't a fixed address;
+- `confidence` (required), as on endpoints and connections: the crawl's confidence in the entry, by its scoring guide;
 - `evidence[]` (required): where the listener was found, whether code, config or a process file;
 - `tls` (optional): when known.
+
+#141 holds the exact rules for the ruling: which value `address` and `port` hold when values disagree, the order of sources for ties, and how pipe names read.
 
 **Using facts in the crawl (2.4):** code hands the crawl two candidate lists. The crawl must account for each candidate (record it, or say why not), and can add edges, components and listeners code can't see.
 - **Candidate edges,** from §6's `call_out`, `db_access`, `spawn` and `ipc` facts.
