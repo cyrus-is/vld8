@@ -1,12 +1,12 @@
 # Plan: a library and crypto inventory by component (D18)
 
-**Status:** decided by Cyrus on 2026-12-04 as D18, in the reduced form that #232's research-desk sizing recommended. This plan records the decision. Each step's exact rules are settled in its implementation issue, when it's built.
+**Status:** decided by Cyrus on 2026-12-04 as D18, in the reduced form that #232's research-desk sizing recommended. This plan is D18's record; there's no `decisions/` file, since D18 is additive and reversible. Each step's exact rules are settled in its implementation issue, when it's built.
 - It builds on 2.2's facts and checks in the code-first engine design (`docs/plans/2026-11-24-code-first-engine.md`), whose §6 lists the new fact kind and whose §17 lists D18.
-- `docs/ROADMAP.md` lists both steps under 2.2.
+- `docs/ROADMAP.md` lists both steps under 2.2, and the held export under Later.
 
 ## Goal
 
-**Say which component uses which library and which algorithm, and how exposed that component is.** A dependency scanner says *that* a repository depends on a crypto library. vld8 can say which component calls which algorithm, and whether that component faces the internet or sits on a trust boundary. A migration needs that to set its order: the internet-facing payment service before an internal batch job. "Where do we use library X?" is also the first question in every supply-chain incident (log4j, xz), crypto or not.
+**Say which component uses which library and which algorithm, and how exposed that component is.** A dependency scanner says *that* a repository depends on a crypto library. vld8 can say which component calls which algorithm, and what the map records about that component's exposure: in 2.2, its ingress, public endpoints and exposed ports; trust boundaries once 2.4's terrain records them. A migration needs that to set its order: the internet-facing payment service before an internal batch job. "Where do we use library X?" is also the first question in every supply-chain incident (log4j, xz), crypto or not.
 
 ## Why now
 
@@ -14,7 +14,7 @@ From primary sources, as read on 2026-12-04 (#232):
 - **NIST IR 8547** (final, October 2026) deprecates ECDSA, EdDSA, RSA, and DH or ECDH key establishment after 2030, P-256 included, and disallows them after 2035.
 - **The NSA advisory of 2026-12-02,** for national security systems, says to inventory elliptic curves other than P-384 or P-521.
 - **EO 14412** (2026-06-22): §5(d) has CISA and NIST publish minimum elements for a CBOM, due about 2027-03-19. §6 starts a FAR rule for contractors to meet NIST FIPS, post-quantum included, by 2030.
-- **OMB M-26-15** (2026-06-24) asks agencies for cryptographic inventories built with SCA, SAST and network scanning, feeding a central CBOM and prioritised by exposure.
+- **OMB M-26-15** (2026-06-24) asks agencies for cryptographic inventories built with SCA, SAST and network scanning, feeding a central CBOM, and asks agencies to prioritise migration by risk: high-impact systems, HVAs, and systems whose data stays sensitive past 2030.
 - **Format:** CycloneDX standardises CBOM (1.6), and 1.7 adds an algorithm registry.
 
 **What this doesn't claim:**
@@ -29,33 +29,34 @@ From primary sources, as read on 2026-12-04 (#232):
 - Each library is joined to the map's components through their `path`s, so the map answers "where do we use library X?". The join happens at map or report time, since component is not a fact (design §6). How a lockfile shared by several components is attributed is settled in the step's issue.
 
 **2. A `crypto_use` fact (2.2, #239, about one or two PRs per language).**
-- **It rides on 2.2's import and call extractors** (#131), one language at a time, once each exists: Python first (stdlib `ast`: `hashlib`, pyca/cryptography, PyJWT and jose, `ssl`), then Swift (CryptoKit, Security, CommonCrypto), then TypeScript (`node:crypto`, jose, WebCrypto). Cyrus chose this order because the sizing found no open tool that covers Swift or TypeScript source.
-- **Observed columns are source text:** the library call and its call site, and the text that gives its algorithm, curve or key size, and mode. Under §6's split of columns by kind, a literal is observed as text, and whether it's the value in effect is a derived reading.
-- **Derived columns:** whether the use is weak, and whether it's quantum-vulnerable, each with its method and a confidence.
-- **Exposure is a join, not a fact.** The component, and whether it sits on an internet-facing or trust-boundary edge, come from the map at map or report time.
-- **Named blind spots,** listed in the coverage table (design §8's `blind_spots`): TLS and server config, cloud KMS key specs in infrastructure code, JWT library defaults, crypto supplied at runtime, and crypto inside transitive libraries.
-- **Review flags, behind the 2.2 preview:** a change that adds ECB, a static IV, a hard-coded key, MD5 or SHA-1 used for security, or new RSA, ECDSA or ECDH key generation. They come from comparing facts before and after the change (design §6), as candidates the model rules on (design §5), since whether a hash protects anything or a key is a test vector takes judgment.
+- **It rides on 2.2's import and call extractors** (#131), language by language as each exists: Python (stdlib `ast`: `hashlib`, pyca/cryptography, PyJWT and jose, `ssl`), Swift (CryptoKit, Security, CommonCrypto) and TypeScript (`node:crypto`, jose, WebCrypto). Cyrus chose the order Python, Swift, TypeScript (#232). The sizing included Swift and TypeScript because no open tool covers their source. Whether a language's step waits for the one before it is settled in #239.
+- **Observed columns are source text:** the library call and its call site, and the text that gives its algorithm, curve or key size, and mode. It follows the readings model Cyrus chose on 2026-12-04 (#131, #210): a literal is observed as text, and the value in effect is a derived reading, labelled by where the literal sits. #239 settles how `crypto_use` adopts #210's reading sources.
+- **Derived columns:** those readings, whether the algorithm or its parameters are weak, and whether they're quantum-vulnerable, each with its method and a confidence.
+- **Exposure is a join, not a fact.** At map or report time, each use is joined to its component and to the exposure schema 1.2 records for it: `kubernetes.ingress`, endpoints marked `public`, and `container.exposed_ports`. Trust boundaries join when 2.4's trust translation points land, and listeners when D17's `listeners[]` does.
+- **Named blind spots,** listed in the coverage table (the `blind_spots` field, #138): TLS and server config, cloud KMS key specs in infrastructure code, JWT library defaults, crypto supplied at runtime, and crypto inside transitive libraries.
+- **Review flags, behind the 2.2 preview:** a change that adds ECB, a static IV, a hard-coded key, MD5 or SHA-1 used for security, or new RSA, ECDSA or ECDH key generation. They come from comparing facts before and after the change (#132), as candidates the model rules on (design §5), since whether a hash protects anything or a key is a test vector takes judgment. Like every 2.2 candidate list, they're subject to the replay (#125).
 - **A small seeded fixture corpus** per language measures recall.
 
-**Held: the CycloneDX CBOM export (#240, Later).** It waits until CISA publishes the CBOM minimum elements under EO 14412 §5(d), due about 2027-03-19. Then vld8 emits CycloneDX 1.7, with component, trust boundary and exposure as properties.
+**Held: the CBOM export (#240, Later).** It waits until CISA publishes the CBOM minimum elements under EO 14412 §5(d), due about 2027-03-19. When they publish, the export is planned against them; CycloneDX 1.7 is today's candidate.
 
 ## Alternatives considered
 
-- **Leave it to specialist tools.** That loses the component and trust-boundary context, which is what vld8 adds.
+- **Leave it to specialist tools.** That loses the component and exposure context, which is what vld8 adds.
+- **Run an existing crypto scanner through 2.2's SARIF orchestration (#135)** and join its results to components. A complement, not a replacement: where a repo already runs one, its results can join to components the same way, but the sizing found none that covers Swift or TypeScript source.
 - **Libraries only, no crypto facts.** Cheap and broadly useful, but it misses where an algorithm is actually chosen.
 - **A separate tool.** It would duplicate the facts and the map.
 - **#232's first shape, with the CBOM export after 2.4.** Held instead: the minimum elements that set its content aren't published yet.
 
 ## How to back out
 
-Each step is additive: a join over the map, then a fact kind and its review flags behind the 2.2 preview. Either can be dropped without touching the review engine. The export isn't built.
+Each step is additive: a join over the map, then a fact kind and its review flags. Either can be dropped without touching the review engine while the flags sit behind the 2.2 preview; once 2.2's default flips, dropping them changes review output. If step 1 built the shared lockfile parser, it stays, since #237's OSV findings use it. The export isn't built.
 
 ## Risks
 
 | Risk | Mitigation |
 |---|---|
 | Static detection misses crypto chosen in TLS config, JWT libraries, cloud key services or at runtime | Named blind spots in the coverage table; derived columns carry a confidence |
-| It delays the 2.1–2.4 main line | Both steps reuse machinery 2.2 builds anyway and land after it; the export is held |
+| It delays the 2.1–2.4 main line | Both steps reuse machinery 2.2 builds anyway and land after it; the export is held. Whether #238 and #239 must land before 2.2's default flip is an open call for Cyrus |
 | The replay (#125) drops candidate lists from 2.2 | The review flags follow its outcome; the inventory still ships |
 | Noisy flags, such as MD5 for a cache key | Flags are candidates the model rules on, not findings |
 | The guidance behind "weak" or "quantum-vulnerable" moves | Each derived column names its method, so a revision changes the method, not the observed facts |

@@ -66,7 +66,7 @@ Every item below traces to one of these:
 | **2.4** | Terrain: the crawl accounts for code's edge candidates; business rules as implemented | Scan: system context | Rule-change and cross-module seeds are caught; no regression elsewhere |
 | **2.5–2.7** | Coverage for the 90% set: extractors, framework models, checks, ladders | Scan: breadth | Detection snapshots, plus one live review per new block |
 | **2.8+** | MCP as its own tool; measure and prune | All | Per item |
-| **Later** | Suggested fixes; onfire; the improvement pipeline; other agents; vld8.ai; new tools (repo health #116, pentest #117, cvm #119, smartci #121); the test lens; the review in CI (#146) | Suggested fix, and more | After 2.3's validation is measured (#146: set by its design discussion) |
+| **Later** | Suggested fixes; onfire; the improvement pipeline; other agents; vld8.ai; new tools (repo health #116, pentest #117, cvm #119, smartci #121); the test lens; the review in CI (#146); the CBOM export (#240) | Suggested fix, and more | After 2.3's validation is measured (#146: set by its design discussion; #240: when CISA publishes the CBOM minimum elements) |
 
 **The order:**
 1. **Prove first.** The replay (2.0.x) decides how much of 2.2's candidate machinery gets built.
@@ -216,7 +216,7 @@ vld8's code starts finding issues itself, and listing the sites the model must r
 | **Bring the security lens to parity** (#62): Phase 0, diff sizing, Check Performance | CR-5 |
 | **Security eval set** (#85), so changes to the security lens have a gate | Gate support |
 | **Libraries by component** (#238; D18, step 1; plan `docs/plans/2026-12-04-crypto-inventory.md`): reuse the lockfile parsing the OSV code findings need (#237), and join each library to the map's components through their paths, so the map answers "where do we use library X?". About one PR | Cyrus, 2026-12-04 (#232) |
-| **A `crypto_use` fact** (#239; D18, step 2): <br>• observed as source text: the library call, its call site, and its algorithm, curve or key size, and mode; derived: weak and quantum-vulnerable, each with a method and a confidence; <br>• exposure joined from the map at map or report time, never stored in facts; blind spots named in the coverage table; <br>• Python first, then Swift, then TypeScript, each once its extractor exists (#131), with a seeded fixture corpus for recall; <br>• review flags behind the 2.2 preview for an added ECB, static IV, hard-coded key, MD5 or SHA-1 used for security, or new RSA, ECDSA or ECDH key generation. <br>About one or two PRs per language | Cyrus, 2026-12-04 (#232) |
+| **A `crypto_use` fact** (#239; D18, step 2): <br>• observed as source text: the library call, its call site, and its algorithm, curve or key size, and mode; derived: readings of those values, and whether the algorithm or its parameters are weak or quantum-vulnerable, each with a method and a confidence; <br>• exposure joined from the map at map or report time, never stored in facts; blind spots named in the coverage table; <br>• Python first, then Swift, then TypeScript, each once its extractor exists (#131), with a seeded fixture corpus for recall; <br>• review flags behind the 2.2 preview, as candidates subject to the replay (#125), for an added ECB, static IV, hard-coded key, MD5 or SHA-1 used for security, or new RSA, ECDSA or ECDH key generation. <br>About one or two PRs per language | Cyrus, 2026-12-04 (#232) |
 
 **Gate:**
 - CI and the snapshot harness;
@@ -291,7 +291,7 @@ Since the code-first conversion, each Tier 1 entry also gets an extractor and fr
 
 ## Later
 
-Most of these are in the plan's future-features list. They wait until validation (2.3) is measured, because each one builds on findings someone can trust. The review in CI (#146) is the exception: a design discussion sets its timing.
+Most of these are in the plan's future-features list. They wait until validation (2.3) is measured, because each one builds on findings someone can trust. Two are exceptions: a design discussion sets the timing of the review in CI (#146), and CISA's CBOM minimum elements set the CBOM export's (#240).
 
 - **Suggested fixes,** if at all: the original pipeline's last stage. First-party tools already apply fixes (plan §3). A patch per validated finding, verified by re-running the lens. It comes last on purpose: a fix generator on top of unvalidated findings multiplies the noise.
 - **`vld8 onfire day|week`:** checks new CISA KEV entries (48-hour and 8-day windows) for exposure. It has triage states, and false-positive submissions are encrypted.
@@ -306,6 +306,7 @@ Most of these are in the plan's future-features list. They wait until validation
   - `vld8 smartci`, which measures and restructures CI (#121).
 - **The test lens:** a third lens for test quality (design D13).
 - **The review in CI** (#146): a review a pipeline can call. It builds on the 2.1 verbs and 2.2's fast tier rather than on 2.3, so its timing is set by a design discussion first: the runner, credentials, fork-PR trust, output, and carrying `--prior` across pushes.
+- **The CBOM export** (#240; D18, step 3): held until CISA publishes the minimum elements, about 2027-03-19. It builds on D18's 2.2 inventory rather than on 2.3, so it doesn't wait for validation. Plan: `docs/plans/2026-12-04-crypto-inventory.md`.
 
 ## Release train
 
