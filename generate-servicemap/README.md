@@ -100,7 +100,7 @@ From a clone of the vld8 repo, `python3 generate-servicemap/validate_servicemap.
 arguments.
 
 The skill writes each `evidence[]` entry without its hash, then runs
-`vld8 map hash --repo . --map path/to/servicemap.json`. That reads the map's citations for this repo
+`vld8 map hash --repo <repo root> --map <map location>`. That reads the map's citations for this repo
 and prints each one's hash, computed with the validator's own code, so no file name passes through
 a shell command. It reads only files relative to the repo root, follows a symlink only within the
 repo and outside `.git` (as `--check-evidence` now does too), reads a file only up to the

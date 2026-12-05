@@ -83,6 +83,24 @@ def _load_map(validator, location: Path) -> object:
     return data
 
 
+def _origin_repo_name(validator, root: Path) -> str | None:
+    """The repository name ``root``'s origin remote points at, or None.
+
+    The validator's own lookup, but with git run through
+    :func:`checks.git_command`, as vld8's other commands run it in a
+    repository it doesn't trust. None when there is no ``.git``, no origin, or
+    git refuses or fails, as the validator's lookup returns.
+    """
+    if not (root / ".git").exists():
+        return None
+    try:
+        argv, env = checks.git_command(root, "remote", "get-url", "origin")
+        out = checks._run_command(argv, cwd=root, env=env, timeout=5)
+    except checks.ChecksError:
+        return None
+    return validator._repo_name_from_url(out.decode("utf-8", "replace"))
+
+
 def _map_citations(
     validator, data: object, root: Path, repo_name: str | None
 ) -> list[tuple[str, str, int, int]]:
@@ -99,7 +117,11 @@ def _map_citations(
     parsed = validator._parse_schema_version(data.get("schema_version", ""))
     is_v1_1_plus = parsed is not None and (parsed[0], parsed[1]) >= (1, 1)
     current = validator.resolve_repo_name(
-        data, is_v1_1_plus, root, explicit_name=repo_name
+        data,
+        is_v1_1_plus,
+        root,
+        explicit_name=repo_name,
+        origin_lookup=functools.partial(_origin_repo_name, validator),
     )
     declared = validator._declared_repos(data, is_v1_1_plus)
     if repo_name is not None and declared and current not in declared:

@@ -511,16 +511,18 @@ For each connection:
   supporting the edge (also attach `evidence[]` on components). Write each entry with your file
   tools and leave `sha256` out: vld8 computes it, exactly as `vld8 map validate --check-evidence`
   checks it. Once Phase 4 has written the map, and before you validate it, run
-  `vld8 map hash --repo . --map '<path>'` from the repository root. It prints
+  `vld8 map hash --repo '<repository root>' --map '<location>'` from the directory this skill
+  started in, where `<location>` is what `vld8 map check-path` printed. It prints
   `<sha256>  <entry>  <file>:<start>-<end>` for each of this repository's evidence entries, where
   `<entry>` is the entry's position, such as `components[2].evidence[0]`; copy each hash into that
-  entry's `sha256` with your file tools. If it refuses an entry, it prints one `ERROR:` line naming
-  it and no hashes: fix or remove that entry, then run it again. If it can't tell which of the
-  map's repositories this is, add `--repo-name '<name>'` with this repository's name from
-  `repositories[]`. Never compute a hash yourself, and never put a file name into a shell command
-  to hash it (`shasum`, `sha256sum`, `openssl`, a Python one-liner), not even to fix a citation the
-  validator reports as changed or moved: correct the entry in the map and run `vld8 map hash`
-  again.
+  entry's `sha256` with your file tools, at that location. If it refuses an entry, it prints one
+  `ERROR:` line naming it and no hashes: fix or remove that entry, then run it again. If it can't
+  tell which of the map's repositories this is, add `--repo-name '<name>'` with this repository's
+  name from `repositories[]`. The command reads the cited files itself, so no file name the map
+  cites ever goes into a shell command. Never compute a hash yourself, and never put a file name
+  into a shell command to hash it (`shasum`, `sha256sum`, `openssl`, a Python one-liner), not even
+  to fix a citation the validator reports as changed or moved: correct the entry in the map and
+  run `vld8 map hash` again.
 
 **Never put findings or security observations in the map.** Do not write vulnerabilities,
 missing-auth findings, CVE/CWE callouts, or severity tags into `notes` or `description` fields in

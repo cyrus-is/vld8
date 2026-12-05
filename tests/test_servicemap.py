@@ -3039,6 +3039,72 @@ def test_map_hash() -> None:
             and blank_name[0] == 1
             and "--repo-name is empty" in blank_name[2],
         )
+        # A checkout whose directory name isn't in the map is named by its
+        # origin remote, as --check-evidence names it, but with git run through
+        # vld8's hardened runner rather than the validator's plain call.
+        origin_repo = tmp_path / "checkout"
+        (origin_repo / "src").mkdir(parents=True)
+        (origin_repo / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=origin_repo, check=True)
+        subprocess.run(
+            [
+                "git",
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/acme/sample-repo.git",
+            ],
+            cwd=origin_repo,
+            check=True,
+        )
+        (origin_repo / "servicemap.json").write_text(
+            json.dumps(_evidence_map([_cite("src/a.py", 1, 1)])), encoding="utf-8"
+        )
+        git_calls: list[tuple[str, ...]] = []
+        plain_calls: list[object] = []
+        real_git_command = evidence.checks.git_command
+
+        def recording_git_command(repo_dir, *args, **kwargs):
+            git_calls.append(args)
+            return real_git_command(repo_dir, *args, **kwargs)
+
+        class PlainSubprocess:
+            SubprocessError = subprocess.SubprocessError
+
+            @staticmethod
+            def run(*args, **kwargs):
+                plain_calls.append(args)
+                return subprocess.CompletedProcess(args, 1, "", "")
+
+        validator_mod = evidence._map_validator()
+        real_subprocess = validator_mod.subprocess
+        evidence.checks.git_command = recording_git_command
+        validator_mod.subprocess = PlainSubprocess
+        try:
+            by_origin = _run_hash(
+                "--repo",
+                str(origin_repo),
+                "--map",
+                str(origin_repo / "servicemap.json"),
+            )
+        finally:
+            evidence.checks.git_command = real_git_command
+            validator_mod.subprocess = real_subprocess
+        check(
+            "`vld8 map hash` names the checkout by its origin with vld8's own git "
+            "runner, never the validator's plain git call",
+            by_origin[0] == 0
+            and by_origin[1].endswith("  components[0].evidence[0]  src/a.py:1-1\n")
+            and ("remote", "get-url", "origin") in git_calls
+            and plain_calls == [],
+        )
+        check(
+            "the validator's own lookup reads the same name from the origin URL",
+            SM._git_origin_repo_name(origin_repo) == "sample-repo"
+            and evidence._origin_repo_name(validator_mod, origin_repo / "src") is None
+            and SM._repo_name_from_url("git@example.invalid:acme/x.git\n") == "x"
+            and SM._repo_name_from_url("  ") is None,
+        )
         check(
             "`vld8 map hash` prints nothing for a map with no evidence of this repo",
             hash_map(_evidence_map([]))[:2] == (0, ""),
@@ -3165,6 +3231,13 @@ def test_map_hash() -> None:
             and SM._safe_read_evidence_lines(repo, "gitlink/config", {})
             == ("gitdir", None),
         )
+        (repo / "dangle.py").symlink_to("nowhere.py")
+        check(
+            "the evidence reader reports an in-repo link to nothing as missing, and "
+            "a link loop as unreadable",
+            SM._safe_read_evidence_lines(repo, "dangle.py", {}) == ("missing", None)
+            and SM._safe_read_evidence_lines(repo, "loop", {}) == ("unreadable", None),
+        )
 
         real_validator = evidence.paths.SERVICEMAP_VALIDATOR
         evidence._map_validator.cache_clear()
@@ -3212,9 +3285,16 @@ def test_map_hash() -> None:
         "it, exactly as `vld8 map validate --check-evidence` checks it."
         in phase3
         and "Once Phase 4 has written the map, and before you validate it, run "
-        "`vld8 map hash --repo . --map '<path>'` from the repository root."
+        "`vld8 map hash --repo '<repository root>' --map '<location>'` from the "
+        "directory this skill started in, where `<location>` is what "
+        "`vld8 map check-path` printed."
         in phase3
-        and "copy each hash into that entry's `sha256` with your file tools." in phase3
+        and "copy each hash into that entry's `sha256` with your file tools, at that "
+        "location."
+        in phase3
+        and "The command reads the cited files itself, so no file name the map cites "
+        "ever goes into a shell command."
+        in phase3
         and "If it refuses an entry, it prints one `ERROR:` line naming it and no "
         "hashes"
         in phase3
@@ -3231,7 +3311,7 @@ def test_map_hash() -> None:
     command = servicemap._vld8_command()
     check(
         "the headless crawl's prompt runs `map hash` by the vld8 running it",
-        f"`{command} map hash --repo . --map '<path>'`" in prompt
+        f"`{command} map hash --repo '<repository root>' --map '<location>'`" in prompt
         and "`vld8 map hash" not in prompt,
     )
     readme_md = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -3240,7 +3320,7 @@ def test_map_hash() -> None:
     check(
         "the READMEs list `vld8 map hash --map`, and the schema gives the decode step",
         "vld8 map hash --repo DIR --map PATH [--repo-name NAME]" in readme_md
-        and "vld8 map hash --repo . --map path/to/servicemap.json" in sm_readme
+        and "vld8 map hash --repo <repo root> --map <map location>" in sm_readme
         and '`.decode("utf-8", errors="replace")` and then split with `.splitlines()`'
         in schema_md,
     )
