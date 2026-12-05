@@ -26,7 +26,15 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from vld8 import checks, findings, packet, prepare, report, trust  # noqa: E402
+from vld8 import (  # noqa: E402
+    checks,
+    findings,
+    packet,
+    paths,
+    prepare,
+    report,
+    trust,
+)
 
 _results: list[tuple[str, bool]] = []
 
@@ -1305,6 +1313,65 @@ def test_config_service_map_and_component_branches() -> None:
             deep.prepare_doc["coverage"]["scopedPaths"] == ["src/a.py"]
             and deep.prepare_doc["coverage"]["skippedVendoredFiles"] == 3,
             json.dumps(deep.prepare_doc["coverage"]["scopedPaths"]),
+        )
+
+
+def test_unsafe_paths_are_counted_not_fatal() -> None:
+    """#168: a name vld8 won't print is left out and counted as unruled."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-unsafe-") as tmp:
+        root = Path(tmp)
+        state_dir = root / "state"
+        repo = root / "repo"
+        _init_git_repo(repo)
+        base = _commit_files(
+            repo,
+            {
+                "src/a.py": "A = 1\n",
+                "gone\tname.py": "g = 1\n",
+                paths.SERVICEMAP_FILE: json.dumps(
+                    {"components": [{"id": "everything", "path": "."}]}
+                ),
+            },
+        )
+        (repo / "gone\tname.py").unlink()
+        _commit_files(
+            repo,
+            {"src/a.py": "A = 2\n", "tab\there.py": "t = 1\n", "back\\slash.py": "b\n"},
+        )
+
+        diff = prepare.prepare_review(
+            repo=repo, diff_range=f"{base}..HEAD", state_dir=state_dir, run_id="u-d"
+        ).prepare_doc
+        unsafe = [u for u in diff["unruled"] if u["kind"] == "unsafe-path"]
+        check(
+            "a diff with unsafe names is prepared, and they are counted as unruled",
+            diff["coverage"]["scopedPaths"] == ["src/a.py"]
+            and diff["coverage"]["deletedPaths"] == []
+            and diff["coverage"]["sizing"]["unsafePaths"] == 3
+            and diff["coverage"]["sizing"]["additions"] == 3
+            and len(unsafe) == 1
+            and unsafe[0]["omittedCount"] == 3
+            and diff["partial"] is True
+            and any("left out 3 path(s)" in w for w in diff["coverage"]["warnings"]),
+            json.dumps(diff["unruled"]),
+        )
+        deep = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=state_dir, run_id="u-deep"
+        ).prepare_doc
+        check(
+            "deep mode counts tracked paths with unsafe names",
+            deep["coverage"]["scopedPaths"] == [paths.SERVICEMAP_FILE, "src/a.py"]
+            and deep["coverage"]["sizing"]["unsafePaths"] == 2,
+            json.dumps(deep["coverage"]["sizing"]),
+        )
+        comp = prepare.prepare_review(
+            repo=repo, component="everything", state_dir=state_dir, run_id="u-comp"
+        ).prepare_doc
+        check(
+            "a component whose path is '.' scopes the whole tree",
+            comp["coverage"]["scopedPaths"] == [paths.SERVICEMAP_FILE, "src/a.py"]
+            and comp["coverage"]["sizing"]["unsafePaths"] == 2,
+            json.dumps(comp["coverage"]["scopedPaths"]),
         )
 
 
@@ -3014,6 +3081,7 @@ def main() -> int:
     test_skipped_context_marks_partial()
     test_run_dir_reuse_and_internal_errors()
     test_config_service_map_and_component_branches()
+    test_unsafe_paths_are_counted_not_fatal()
     test_pr_mode_reads_objects_and_fetches_base()
     test_report_verifies_quotes_from_a_checkout_of_the_target()
     test_working_tree_id_branches_and_contract_constants()
