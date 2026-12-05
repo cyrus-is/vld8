@@ -1680,8 +1680,16 @@ def main() -> int:
         (inner_bin / "claude").write_text("#!/bin/sh\n")
         (inner_bin / "claude").chmod(0o755)
         (Path(tmp) / "linked-bin").symlink_to(inner_bin)
+        # An entry that can't be resolved is left out too.
+        (Path(tmp) / "loop-bin").symlink_to("loop-bin")
         absent = Path(tmp) / "absent"
-        entries = [inner_bin, Path(tmp) / "linked-bin", bin_dir, absent]
+        entries = [
+            inner_bin,
+            Path(tmp) / "linked-bin",
+            Path(tmp) / "loop-bin",
+            bin_dir,
+            absent,
+        ]
         with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(map(str, entries))}):
             searched = servicemap._search_path(repo)
             claude_in = servicemap._claude_path(repo)
@@ -1709,8 +1717,8 @@ def main() -> int:
         shims = Path(tmp) / "shims"
         shims.mkdir()
 
-        def go_says(body: str) -> tuple[str | None, bool]:
-            (shims / "go").write_text(f"#!/bin/sh\n{body}\n")
+        def go_says(body: str, shebang: str = "/bin/sh") -> tuple[str | None, bool]:
+            (shims / "go").write_text(f"#!{shebang}\n{body}\n")
             (shims / "go").chmod(0o755)
             with mock.patch.dict(os.environ, {"PATH": str(shims)}):
                 return real_crawl_go(repo)
@@ -1725,6 +1733,7 @@ def main() -> int:
             go_says("exit 3"),
             go_says("echo relative/root"),
             go_says(f"echo {shlex.quote(str(absent))}"),
+            go_says("", shebang=str(absent / "sh")),
         ]
         with mock.patch.dict(os.environ, {"PATH": str(bin_dir)}):
             no_go_at_all = real_crawl_go(repo)
@@ -1732,7 +1741,7 @@ def main() -> int:
             "the crawl asks the go on PATH from / where its Go is, and denies a go "
             "that names one in the target, fails, or names none",
             asked == (str(goroot / "bin"), False)
-            and refusals == [(None, True)] * 4
+            and refusals == [(None, True)] * 5
             and no_go_at_all == (None, False),
         )
         with mock.patch.object(
