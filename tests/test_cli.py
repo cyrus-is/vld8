@@ -1654,6 +1654,21 @@ def main() -> int:
         )
     }
     check(f"skills run `python -m vld8` only with -P {unsafe}", not unsafe)
+    # The MCP skill runs vld8 the way the map and setup skills do: from an
+    # absolute path outside the repository, with no PYTHONPATH that leads into it.
+    mcp_md = " ".join(paths.MCP_SKILL.read_text(encoding="utf-8").split())
+    check(
+        "/vld8-mcp runs vld8 by an absolute path, with an empty PYTHONPATH or -E, "
+        "and quotes the paths it fills in",
+        "the `vld8` CLI, when `command -v vld8` prints an absolute path that lies "
+        "outside the current repository, as its `realpath` does: `PYTHONPATH= "
+        "'<vld8>' mcp analyze --help` should print its options"
+        in mcp_md
+        and "otherwise `'<python>' -E -P -m vld8 mcp analyze --help`" in mcp_md
+        and "`'<python>' -E '<clone>/mcp-review/analyze_mcp.py' --help`" in mcp_md
+        and "(cd / && '<that path>' -c 'import sys; print(sys.executable)')" in mcp_md
+        and "python3 -P" not in mcp_md,
+    )
     # A vld8 script or schema named relative to the current directory would be
     # the repo's own copy, so the skills name them only inside a clone that
     # isn't the repo.
@@ -1705,8 +1720,8 @@ def main() -> int:
     check(
         "/vld8-setup uses a vld8 CLI only at an absolute path outside the target, "
         "with an empty PYTHONPATH",
-        "Run `command -v vld8`. If it prints an absolute path whose `realpath` lies "
-        "outside `<target>`, use that CLI"
+        "Run `command -v vld8`. If it prints an absolute path that lies outside "
+        "`<target>`, as its `realpath` does, use that CLI"
         in step1
         and "run it as `PYTHONPATH= '<vld8>' …`, with that path, wherever this skill "
         "says `vld8`"
@@ -1721,12 +1736,13 @@ def main() -> int:
         "/vld8-setup finds Python 3.14 by an absolute path outside the target, asks "
         "a version manager's shim from outside it, before it changes directory, and "
         "runs it by that path",
-        "Take the path `command -v python3.14`, or else `command -v python3`, prints. "
-        "A version manager's shim there picks its interpreter from files in the "
-        "current directory, so ask it from outside the target: `(cd / && '<that "
-        "path>' -c 'import sys; print(sys.executable)')`. Use the path that prints "
-        "only when it is absolute, its `realpath` lies outside `<target>`, and "
-        "`'<python>' --version` says 3.14 or later."
+        "Take the path `command -v python3.14`, or else `command -v python3`, prints, "
+        "and check it before you run it: it must be absolute, and it and its "
+        "`realpath` must both lie outside `<target>`. A version manager's shim there "
+        "picks its interpreter from files in the current directory, so then ask it "
+        "from outside the target: `(cd / && '<that path>' -c 'import sys; "
+        "print(sys.executable)')`. Use the path that prints only when it passes the "
+        "same two checks and `'<python>' --version` says 3.14 or later."
         in step1
         and "found now, before step 2 changes directory" in step1
         and not re.search(r"(?<![\w.'-])python3 (?!--)", setup_md)
@@ -2343,50 +2359,78 @@ def main() -> int:
             and (via_rc, via_out) == (0, out),
         )
         ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii", newline="\n")
-        with contextlib.redirect_stdout(ascii_out):
+        ascii_err = io.StringIO()
+        with (
+            contextlib.redirect_stdout(ascii_out),
+            contextlib.redirect_stderr(ascii_err),
+        ):
             ascii_rc = cli.main(["map", "links", "--repo", str(repo)])
             ascii_out.flush()
-        ascii_text = ascii_out.buffer.getvalue().decode("ascii")
         check(
-            "vld8 map links still ends with its count when stdout can't encode a name",
-            ascii_rc == 0
-            and "caf\\xe9/l\n" in ascii_text
-            and ascii_text.endswith("complete: 8 paths\n"),
+            "vld8 map links refuses, listing nothing, a name its output's encoding "
+            "can't carry, rather than escape it",
+            ascii_rc == 1
+            and ascii_out.buffer.getvalue() == b""
+            and ascii_err.getvalue()
+            == "ERROR: café/l can't be written in this output's encoding, ascii, so "
+            "the links can't be listed as plain text; run with a UTF-8 locale\n",
         )
 
-        # A directory full of links is listed once, and not walked.
-        modules = repo / "node_modules"
-        (modules / ".pnpm" / "pkg").mkdir(parents=True)
-        (modules / ".pnpm" / "pkg" / "dep").symlink_to(base / "outside")
-        for n in range(servicemap.LINKS_PER_DIRECTORY):
-            (modules / f"p{n}").symlink_to(Path(".pnpm", "pkg"))
-        full_rc, full_out, _ = run_cli_inproc("map", "links", "--repo", str(repo))
+        # Every node_modules is listed whole and not walked: pnpm spreads its
+        # links over a directory per package, a few in each.
+        store = repo / "node_modules" / ".pnpm"
+        for n in range(400):
+            pkg = store / f"p{n}@1.0.0" / "node_modules"
+            pkg.mkdir(parents=True)
+            (pkg / f"p{n}").symlink_to(base / "outside")
+            (pkg / "dep").symlink_to(Path("..", "..", "p0@1.0.0"))
+        (repo / "web" / "node_modules").mkdir(parents=True)
+        pnpm_rc, pnpm_out, _ = run_cli_inproc("map", "links", "--repo", str(repo))
         check(
-            "vld8 map links lists a directory that holds many links once, with a /",
-            full_rc == 0
-            and full_out.splitlines()
-            == sorted([*listed, "node_modules/"]) + ["complete: 9 paths"],
+            "vld8 map links lists every node_modules once, with a /, and nothing in it",
+            pnpm_rc == 0
+            and pnpm_out.splitlines()
+            == sorted([*listed, "node_modules/", "web/node_modules/"])
+            + ["complete: 10 paths"],
         )
-        links, complete = servicemap.list_links(repo, budget=30)
-        with mock.patch.object(servicemap, "MAX_LISTED_CHARS", 30):
-            cap_rc, cap_out, _ = run_cli_inproc("map", "links", "--repo", str(repo))
-        cap_lines = cap_out.splitlines()
+        shutil.rmtree(repo / "node_modules")
+        shutil.rmtree(repo / "web")
+
+        # Over the budget, links give way to their ancestor directories, a level
+        # at a time from the deepest, and the root itself is never collapsed.
+        flat = base / "node_modules"
+        for d in ("w/a", "w/b"):
+            (flat / d).mkdir(parents=True)
+        (flat / "top").symlink_to(base / "outside")
+        for d in ("w/a", "w/b"):
+            for name in ("l1", "l2"):
+                (flat / d / name).symlink_to(base / "outside")
+        fits = {
+            budget: servicemap.list_links(flat, budget=budget)
+            for budget in (40, 25, 10, 5)
+        }
         check(
-            "vld8 map links stops at its character budget, says the list is "
-            "incomplete and exits 1",
-            complete is False
-            and links == sorted(links)
-            and sum(len(line) + 1 for line in links) <= 30
-            and cap_rc == 1
-            and cap_lines[:-1] == links
-            and cap_lines[-1]
-            == f"INCOMPLETE: the list passes 30 characters, more than the crawl can be "
-            f"sure to see; {len(links)} paths are above",
+            "over its budget, vld8 map links lists ancestor directories, a level at "
+            "a time, never the root, and says incomplete when none fits",
+            fits[40] == (["top", "w/a/l1", "w/a/l2", "w/b/l1", "w/b/l2"], True)
+            and fits[25] == (["top", "w/a/", "w/b/"], True)
+            and fits[10] == (["top", "w/"], True)
+            and fits[5] == ([], False)
+            and servicemap.list_links(flat, limit=4) == ([], False),
         )
-        shutil.rmtree(modules)
+        with mock.patch.object(servicemap, "MAX_LISTED_CHARS", 5):
+            cap_rc, cap_out, _ = run_cli_inproc("map", "links", "--repo", str(flat))
+        check(
+            "vld8 map links prints only INCOMPLETE, and exits 1, when nothing fits",
+            cap_rc == 1
+            and cap_out
+            == "INCOMPLETE: the repository's symlinks don't fit in 5 characters, even "
+            "listed by their top-level directories, so none are listed\n",
+        )
 
         # A name the output would have to escape stops the listing: escaped, it
-        # could pass for another path, or hide part of the output.
+        # could pass for another path, or hide part of the output. The walk is
+        # sorted, so the first such name is the one named.
         odd_names = {"esc": "cfg\x1b[0m.yml", "newline": "odd\nname", "bidi": "a‮b"}
         refused = {}
         for label, name in odd_names.items():
@@ -2394,11 +2438,14 @@ def main() -> int:
             refused[label] = run_cli_inproc("map", "links", "--repo", str(repo))
             (repo / name).unlink()
         (repo / "dir\x07bell").mkdir()
+        (repo / "zz\x07late").symlink_to("src")
         refused["dir"] = run_cli_inproc("map", "links", "--repo", str(repo))
         (repo / "dir\x07bell").rmdir()
+        (repo / "zz\x07late").unlink()
         check(
             "vld8 map links refuses, with one error line and no list, a name holding "
-            "a control or formatting character, on a link or a directory",
+            "a control or formatting character, on a link or a directory, naming the "
+            "first in sorted order",
             all(
                 odd_rc == 1
                 and odd_out == ""
@@ -2407,8 +2454,27 @@ def main() -> int:
                 and "has a name with a control or formatting character" in odd_err
                 and "\x1b" not in odd_err
                 for odd_rc, odd_out, odd_err in refused.values()
-            ),
+            )
+            and refused["dir"][2].startswith("ERROR: dir\\x07bell in "),
         )
+        try:
+            os.symlink(b"/x", os.fsencode(repo) + b"/bad\xff")
+            undecodable = True
+        except OSError:
+            undecodable = False
+        if undecodable:
+            bad_rc, bad_out, bad_err = run_cli_inproc(
+                "map", "links", "--repo", str(repo)
+            )
+            os.unlink(os.fsencode(repo) + b"/bad\xff")
+            check(
+                "vld8 map links refuses a name that isn't valid in the file system's "
+                "encoding",
+                (bad_rc, bad_out) == (1, "")
+                and "has a name with a control or formatting character" in bad_err,
+            )
+        else:
+            print("SKIP undecodable name: this file system refuses one")
         missing_rc, missing_out, missing_err = run_cli_inproc(
             "map", "links", "--repo", str(base / "absent")
         )

@@ -49,8 +49,8 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
   a `.git/config` chooses. Put each path you fill into a command in single quotes, writing a `'`
   inside it as `'\''`.
 - Find the vld8 **toolkit** (the clone holding the generators). In order:
-  1. Run `command -v vld8`. If it prints an absolute path whose `realpath` lies outside `<target>`,
-     use that CLI, which embeds everything, and run it as `PYTHONPATH= '<vld8>' …`, with that
+  1. Run `command -v vld8`. If it prints an absolute path that lies outside `<target>`, as its
+     `realpath` does, use that CLI, which embeds everything, and run it as `PYTHONPATH= '<vld8>' …`, with that
      path, wherever this skill says `vld8`: the empty `PYTHONPATH` keeps one from leading it into
      the target. A relative path, or one inside `<target>`, is a file the target ships, found
      through PATH: don't run it, and go on to the next option.
@@ -61,11 +61,13 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 
      A clone runs as `PYTHONPATH='<toolkit>' '<python>' -P -m vld8 …`. `<python>` is Python 3.14
      or later, which vld8 needs, found now, before step 2 changes directory. Take the path
-     `command -v python3.14`, or else `command -v python3`, prints. A version manager's shim there
-     picks its interpreter from files in the current directory, so ask it from outside the target:
+     `command -v python3.14`, or else `command -v python3`, prints, and check it before you run
+     it: it must be absolute, and it and its `realpath` must both lie outside `<target>`. A
+     version manager's shim there picks its interpreter from files in the current directory, so
+     then ask it from outside the target:
      `(cd / && '<that path>' -c 'import sys; print(sys.executable)')`. Use the path that prints
-     only when it is absolute, its `realpath` lies outside `<target>`, and `'<python>' --version`
-     says 3.14 or later. Run it by that path wherever this skill says `<python>`.
+     only when it passes the same two checks and `'<python>' --version` says 3.14 or later. Run it
+     by that path wherever this skill says `<python>`.
 - Confirm target and toolkit paths with the user before writing anything outside the target's
   `.claude/commands/`.
 

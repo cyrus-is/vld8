@@ -197,7 +197,7 @@ vld8 map validate servicemap.json [--check-evidence]       # check a map (and op
 vld8 map schema                                            # print the schema's path
 vld8 map skill                                             # print the path of vld8's own /vld8-map skill
 vld8 map check-path PATH [--repo DIR]                      # check where a map path leads, as /vld8-map does
-vld8 map links --repo DIR                                  # list every symlink in a repo, which /vld8-map leaves unread
+vld8 map links --repo DIR                                  # list a repo's symlinks, which /vld8-map leaves unread; a dir/ (every node_modules, or links that don't fit) stands for all beneath it; exits 1 on an unprintable name or INCOMPLETE
 vld8 checks (--changed PATH... | --diff RANGE) [--lens code|security|both] [--repo PATH]  # select guidance checks
 vld8 review prepare (--diff RANGE | --pr NUMBER | --component NAME | --deep) [--lens code|security] [--tier fast|deep] [--base-ref REF] [--config FILE] [--service-map FILE] [--spec FILE] [--evidence FILE]... [--fetch-issues] [--budget CHARS] [--untrusted] [--state-dir DIR] [--run-id ID] [--repo PATH]  # write prepare.json and prompt.md
 vld8 review size (--diff RANGE | --pr NUMBER) [--repo PATH] [--service-map PATH]          # size a diff or PR

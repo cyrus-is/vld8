@@ -965,8 +965,8 @@ def test_docs_and_skill_alignment() -> None:
         "absolute path outside the repository and with no PYTHONPATH into it",
         skill_md.count("<!-- vld8-command: start -->\n") == 1
         and skill_md.count("<!-- vld8-command: end -->\n") == 1
-        and "the `vld8` CLI, when `command -v vld8` prints an absolute path whose "
-        "`realpath` lies outside the repository root: run it as `PYTHONPATH= "
+        and "the `vld8` CLI, when `command -v vld8` prints an absolute path that lies "
+        "outside the repository root, as its `realpath` does: run it as `PYTHONPATH= "
         "'<vld8>' …`, with that path;"
         in flat_run
         and "otherwise `'<python>' -E -P -m vld8 …` when vld8 is installed for that "
@@ -975,12 +975,13 @@ def test_docs_and_skill_alignment() -> None:
         "inside the clone."
         in flat_run
         and "`<python>` is Python 3.14 or later, which vld8 needs. Take the path "
-        "`command -v python3.14`, or else `command -v python3`, prints. A version "
-        "manager's shim there picks its interpreter from files in the current "
-        "directory, so ask it from outside the repository: `(cd / && '<that path>' "
-        "-c 'import sys; print(sys.executable)')`. Use the path that prints only "
-        "when it is absolute, its `realpath` lies outside the repository root, and "
-        "`'<python>' --version` says 3.14 or later."
+        "`command -v python3.14`, or else `command -v python3`, prints, and check it "
+        "before you run it: it must be absolute, and it and its `realpath` must both "
+        "lie outside the repository root. A version manager's shim there picks its "
+        "interpreter from files in the current directory, so then ask it from "
+        "outside the repository: `(cd / && '<that path>' -c 'import sys; "
+        "print(sys.executable)')`. Use the path that prints only when it passes the "
+        "same two checks and `'<python>' --version` says 3.14 or later."
         in flat_run
         and "python3" not in skill_md.replace(run_vld8, ""),
     )
@@ -1029,16 +1030,20 @@ def test_docs_and_skill_alignment() -> None:
         in philosophy
         and "Before Phase 1, run `vld8 map links --repo '<repository root>'`. It "
         "prints the repository's symlinks, one path per line relative to the root, "
-        "with a directory that holds many of them printed once, ending in `/`, then "
-        "`complete: N paths`. If the command fails, its last line isn't `complete: "
-        "…`, or you can't see every line of its output, stop and tell the user what "
-        "it printed; don't look for links another way."
+        "then `complete: N paths`. A path ending in `/` is a directory that stands "
+        "for everything beneath it: every `node_modules`, and any directory whose "
+        "links wouldn't otherwise fit in the output. If the command fails, its last "
+        "line isn't `complete: …`, or you can't see every line of its output, stop "
+        "and tell the user what it printed; don't look for links another way."
         in philosophy
         and "Never read or list a path it prints, or any path beneath one, wherever "
         "the link leads"
         in philosophy
-        and "Compare paths after collapsing `.`, `..` and repeated `/`, and ignore "
-        "case and Unicode normalisation"
+        and "A path is beneath a printed path when any leading part of it, as written "
+        "and before any `..` is applied, is a printed path: `v/l/../key` goes "
+        "through a printed `v/l`, since the link is followed first. Only then "
+        "collapse `.`, `..` and repeated `/`, and compare again, ignoring case and "
+        "Unicode normalisation"
         in philosophy
         and "A command reads everything it expands or walks to. So don't use a shell "
         "glob that a printed path could match, never use a search or listing that "
@@ -1073,6 +1078,16 @@ def test_docs_and_skill_alignment() -> None:
     check(
         "servicemap README locates the schema with `vld8 map schema`",
         "`vld8 map schema`" in sm_readme,
+    )
+    flat_readme = " ".join(sm_readme.split())
+    check(
+        "servicemap README says the read rule is defence in depth, and when the crawl "
+        "stops",
+        "defence in depth, not a sandbox. #230 tracks" in flat_readme
+        and "**A name it won't print:**" in flat_readme
+        and "**`INCOMPLETE`:**" in flat_readme
+        and "**An encoding error:**" in flat_readme
+        and "run `vld8 install` without `--crawl`" in flat_readme,
     )
     check(
         "servicemap README no longer asks for a schema copy beside the output",

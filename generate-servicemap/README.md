@@ -43,6 +43,17 @@ The skill tells the crawl to read only inside the repo, apart from vld8's schema
 an instruction to the model, and defence in depth, not a sandbox. #230 tracks crawling a copy of
 the tree that holds no symlinks, which would make it structural.
 
+`vld8 map links` lists every `node_modules` as one directory, and when the repo's links don't fit in
+its output, it lists their directories instead. The crawl stops, and tells you why, in three cases:
+- **A name it won't print:** a file or directory name holds a control or formatting character, or
+  bytes that aren't text. Rename it, or map the repo without the crawl.
+- **`INCOMPLETE`:** the links don't fit even when listed by their top-level directories. Remove
+  generated trees full of links from the checkout, or map the repo without the crawl.
+- **An encoding error:** the output's encoding can't carry a name. Run with a UTF-8 locale.
+
+To map without the crawl, run `vld8 install` without `--crawl`; the review skills are then made
+without a map, and you can add one later.
+
 The crawl reads the repo's build manifests (`Package.swift`, Xcode projects, `package.json`
 workspaces, `Cargo.toml`) as text. Running build tools such as `swift package dump-package` runs
 code from the repo, so it does that only when you pass `--run-build-tools`, for a repo you trust:

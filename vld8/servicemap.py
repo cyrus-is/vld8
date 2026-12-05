@@ -262,29 +262,32 @@ def _crawl_args(run_build_tools: bool, target: Path | None = None) -> str:
 
 # `vld8 map links` output beyond this many characters wouldn't all reach the
 # crawl: Claude Code shows about 30,000 characters of a command's output and
-# previews the rest. Past it the listing stops and says it is incomplete.
+# previews the rest.
 MAX_LISTED_CHARS = 20_000
-# A directory that directly holds this many symlinks, such as a node_modules
-# a package manager fills with links, is listed once, as a whole, rather than
-# link by link: the crawl reads nothing beneath a listed path either way.
-LINKS_PER_DIRECTORY = 50
+# How many paths `vld8 map links` gathers before it gives up and says the list
+# is incomplete, which bounds its memory on a tree full of links.
+MAX_GATHERED_LINKS = 100_000
+# Directories listed whole and not walked: a package manager fills them with
+# links (pnpm spreads them over thousands of directories, a few in each), and a
+# map of the repository needs nothing beneath them.
+COLLAPSED_DIRECTORIES = frozenset({"node_modules"})
 
 
 def list_links(
-    repo: Path,
-    *,
-    budget: int = MAX_LISTED_CHARS,
-    per_directory: int = LINKS_PER_DIRECTORY,
+    repo: Path, *, budget: int = MAX_LISTED_CHARS, limit: int = MAX_GATHERED_LINKS
 ) -> tuple[list[str], bool]:
-    """Every symlink under ``repo``, and whether that is all of them.
+    """The symlinks under ``repo``, as lines that fit in ``budget``; whether they do.
 
-    The paths are relative to ``repo``, sorted. Symlinked directories are
-    listed, not followed. A directory below the root that directly holds
-    ``per_directory`` or more symlinks is listed instead, with a trailing
-    ``/``, and not walked. Nothing else is skipped but ``repo``'s own
-    ``.git``. Once the lines, each with its newline, pass ``budget``
-    characters, the walk stops, and the list comes back cut to the budget
-    and marked incomplete.
+    The tree is walked in sorted order, so the result doesn't depend on the
+    file system's. Each line is a path relative to ``repo``: a symlink, which
+    isn't followed, or a directory ending in ``/``, which stands for everything
+    beneath it. A directory named in :data:`COLLAPSED_DIRECTORIES`, below the
+    root, is such a line and isn't walked. Nothing else is skipped but
+    ``repo``'s own ``.git``. When the lines, each with its newline, pass
+    ``budget`` characters, links are replaced by their ancestor directories,
+    one level at a time from the deepest, until they fit; nothing beneath a
+    listed path is read, so that only hides more. When no level fits, or more
+    than ``limit`` paths are gathered, the result is no lines and False.
 
     ValueError when ``repo`` isn't a directory, part of the tree can't be
     read, or a name holds a character that :func:`checks.safe_error_text`
@@ -301,51 +304,54 @@ def list_links(
         ) from None
     if not root.is_dir():
         raise ValueError(f"the repository {shown} is not a directory")
-    found: list[str] = []
-    used = 0
+    found: list[tuple[tuple[str, ...], bool]] = []  # (parts, is a directory)
     pending = [root]
     while pending:
         here = pending.pop()
+        subdirs = []
         try:
             with os.scandir(here) as scan:
-                entries = list(scan)
-            links, dirs = [], []
+                entries = sorted(scan, key=lambda entry: entry.name)
             for entry in entries:
                 if here == root and entry.name == ".git":
                     continue
-                rel = os.path.relpath(entry.path, root)
+                parts = Path(entry.path).relative_to(root).parts
                 if checks.safe_error_text(entry.name, max_len=1 << 16) != entry.name:
                     raise ValueError(
-                        f"{checks.safe_error_text(rel)} in {shown} has a name with a "
-                        "control or formatting character, so its links can't be "
-                        "listed as plain text; rename it, or map the repository "
-                        "without the crawl"
+                        f"{checks.safe_error_text('/'.join(parts))} in {shown} has a "
+                        "name with a control or formatting character, or bytes that "
+                        "aren't text, so its links can't be listed as plain text; "
+                        "rename it, or map the repository without the crawl"
                     )
                 if entry.is_symlink():
-                    links.append(rel)
+                    found.append((parts, False))
                 elif entry.is_dir(follow_symlinks=False):
-                    dirs.append(Path(entry.path))
+                    if entry.name in COLLAPSED_DIRECTORIES:
+                        found.append((parts, True))
+                    else:
+                        subdirs.append(Path(entry.path))
+                if len(found) > limit:
+                    return [], False
         except OSError as exc:
             where = checks.safe_error_text(os.path.relpath(here, root))
             raise ValueError(
                 f"cannot list {where} in {shown}: "
                 f"{checks.safe_error_text(exc.strerror or exc)}"
             ) from None
-        if here != root and len(links) >= per_directory:
-            links = [f"{os.path.relpath(here, root)}/"]
-        else:
-            pending.extend(dirs)
-        for line in links:
-            found.append(line)
-            used += len(line) + 1
-        if used > budget:
-            listed, used = [], 0
-            for line in sorted(found):
-                used += len(line) + 1
-                if used > budget:
-                    return listed, False
-                listed.append(line)
-    return sorted(found), True
+        pending.extend(reversed(subdirs))
+    deepest = max((len(parts) for parts, _ in found), default=1)
+    for depth in range(deepest, 0, -1):
+        lines = sorted(
+            {
+                "/".join(parts[:depth]) + "/"
+                if len(parts) > depth or is_dir
+                else "/".join(parts)
+                for parts, is_dir in found
+            }
+        )
+        if sum(len(line) + 1 for line in lines) <= budget:
+            return lines, True
+    return [], False
 
 
 def _names_root(typed: Path, root: Path) -> bool:

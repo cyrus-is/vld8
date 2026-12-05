@@ -92,7 +92,9 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         "links",
         help="List every symlink in a repository, as /vld8-map does before it "
         "reads anything, so the crawl can leave them all unread. A directory "
-        "full of links is listed once, with a trailing /.",
+        "ending in / stands for everything beneath it: every node_modules, and "
+        "directories whose links don't fit otherwise. A name with a control or "
+        "formatting character, or a list that won't fit, exits 1.",
     )
     links.add_argument("--repo", required=True, help="The repository being mapped.")
     links.set_defaults(func=_cmd_links)
@@ -103,26 +105,37 @@ def _cmd_links(args: argparse.Namespace) -> int:
         links, complete = servicemap.list_links(
             Path(args.repo),
             budget=servicemap.MAX_LISTED_CHARS,
-            per_directory=servicemap.LINKS_PER_DIRECTORY,
+            limit=servicemap.MAX_GATHERED_LINKS,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    # The paths go out as they are: list_links refuses a name that would need
-    # escaping. backslashreplace keeps an encoding error from ending the
-    # output early, before the last line.
-    lines = list(links)
-    if complete:
-        lines.append(f"complete: {len(links)} paths")
-    else:
-        lines.append(
-            f"INCOMPLETE: the list passes {servicemap.MAX_LISTED_CHARS} characters, "
-            f"more than the crawl can be sure to see; {len(links)} paths are above"
+    if not complete:
+        print(
+            "INCOMPLETE: the repository's symlinks don't fit in "
+            f"{servicemap.MAX_LISTED_CHARS} characters, even listed by their "
+            "top-level directories, so none are listed"
         )
-    text = "".join(f"{line}\n" for line in lines)
+        return 1
+    # The paths go out as they are, and must reach the reader that way:
+    # list_links refuses a name that would need escaping, and a name this
+    # stdout can't encode is refused here rather than escaped, which could make
+    # it read as another path.
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    sys.stdout.write(text.encode(encoding, "backslashreplace").decode(encoding))
-    return 0 if complete else 1
+    for link in links:
+        try:
+            link.encode(encoding)
+        except UnicodeEncodeError:
+            print(
+                f"ERROR: {checks.safe_error_text(link)} can't be written in this "
+                f"output's encoding, {encoding}, so the links can't be listed as "
+                "plain text; run with a UTF-8 locale",
+                file=sys.stderr,
+            )
+            return 1
+    sys.stdout.write("".join(f"{line}\n" for line in links))
+    print(f"complete: {len(links)} paths")
+    return 0
 
 
 def _cmd_check_path(args: argparse.Namespace) -> int:
