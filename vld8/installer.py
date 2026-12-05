@@ -342,7 +342,9 @@ def _run_generator(
     # accepted a link out of the repo, so the generator gets the absolute
     # path, which it takes as the user's choice.
     output = str(target / output_rel) if follow_link else output_rel
-    cmd = [sys.executable, str(generator), str(target), "--output", output]
+    # -E keeps the user's PYTHONPATH out: an empty or relative entry would put
+    # the current directory, often the target, ahead of the standard library.
+    cmd = [sys.executable, "-E", str(generator), str(target), "--output", output]
     for milestone in previews:
         cmd += ["--preview", milestone]
     if sm.path is not None:

@@ -1818,7 +1818,8 @@ def main() -> int:
 
         # An empty PYTHONPATH entry puts the current directory, the target in a
         # crawl, ahead of the standard library, and -P doesn't stop that. -E
-        # does, for the crawl's command and for the scripts vld8 runs.
+        # does, for the crawl's command, the scripts vld8 runs and the
+        # generators the installer runs.
         work = repo / "work"
         (work / "vld8").mkdir(parents=True)
         marker = repo / "ran"
@@ -1848,12 +1849,31 @@ def main() -> int:
             script_rc, script_ran = planted_ran(
                 lambda: cli._run_script(paths.SERVICEMAP_VALIDATOR, ["--help"])
             )
+        generated = repo / "generated"
+        generated.mkdir()
+        (generated / "index.ts").write_text("export const x = 1;\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            gen_outcome, gen_ran = planted_ran(
+                lambda: installer._run_generator(
+                    paths.PEER_GENERATOR,
+                    generated,
+                    f".claude/commands/{paths.PEER_COMMAND}",
+                    servicemap.ServiceMapResult(None, "disabled", ""),
+                    force=False,
+                    previews=[],
+                    follow_link=False,
+                    log=lambda *_: None,
+                )
+            )
         check(
-            "with an empty PYTHONPATH entry, neither the crawl's installed command nor "
-            "a script vld8 runs imports a module from the current directory",
+            "with an empty PYTHONPATH entry, neither the crawl's installed command, "
+            "a script vld8 runs, nor a generator the installer runs imports a module "
+            "from the current directory",
             unguarded == "__main__.py"
             and guarded == ""
-            and (script_rc, script_ran) == (0, ""),
+            and (script_rc, script_ran) == (0, "")
+            and (gen_outcome, gen_ran) == ("installed", "")
+            and (generated / ".claude" / "commands" / paths.PEER_COMMAND).is_file(),
         )
     check(
         "the site directories include this Python's own",
