@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
@@ -508,6 +509,11 @@ def test_checks_changed() -> None:
             jwt_block["matchedPaths"] == ["auth.py"]
             and all(m["path"] == "auth.py" for m in jwt_block["matchedContent"]),
         )
+        check(
+            "a file too large to scan is reported in oversizedPaths",
+            res_content["oversizedPaths"] == ["big.py"]
+            and res_content["unsafePathCount"] == 0,
+        )
 
         # #98 & #104: C/C++/Vue/Svelte sources and PyJWT usage match; lookalikes do not.
         (repo / "src").mkdir()
@@ -673,7 +679,7 @@ def test_checks_diff_and_subproc_errors() -> None:
 
         # Subprocess error cases via mock.
         with mock.patch(
-            "subprocess.run",
+            "vld8.checks._run_bounded",
             side_effect=FileNotFoundError("no git"),
         ):
             _expect_error(
@@ -684,7 +690,7 @@ def test_checks_diff_and_subproc_errors() -> None:
                 needle="required command not found",
             )
         with mock.patch(
-            "subprocess.run",
+            "vld8.checks._run_bounded",
             side_effect=subprocess.TimeoutExpired(["git"], 60),
         ):
             _expect_error(
@@ -695,7 +701,7 @@ def test_checks_diff_and_subproc_errors() -> None:
                 needle="timed out",
             )
         with mock.patch(
-            "subprocess.run",
+            "vld8.checks._run_bounded",
             return_value=subprocess.CompletedProcess(
                 ["git"], 128, b"", b"\x1b[31mfatal error\x1b[0m\n"
             ),
@@ -710,10 +716,14 @@ def test_checks_diff_and_subproc_errors() -> None:
                     "\x1b" not in msg and "fatal error" in msg,
                 )
 
-        with mock.patch(
-            "subprocess.run",
-            return_value=subprocess.CompletedProcess(["git"], 0, "a.py\x00", None),
-        ):
+        real_run = checks._run_bounded
+
+        def str_stdout(argv, **kwargs):
+            if "diff" in argv:
+                return subprocess.CompletedProcess(argv, 0, "a.py\x00", None)
+            return real_run(argv, **kwargs)
+
+        with mock.patch("vld8.checks._run_bounded", side_effect=str_stdout):
             str_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=repo)
             check(
                 "subprocess str stdout handled cleanly",
@@ -721,7 +731,7 @@ def test_checks_diff_and_subproc_errors() -> None:
             )
 
         with mock.patch(
-            "subprocess.run",
+            "vld8.checks._run_bounded",
             return_value=subprocess.CompletedProcess(
                 ["git"], 0, b"x" * (checks.MAX_COMMAND_STDOUT_BYTES + 1), b""
             ),
@@ -733,6 +743,459 @@ def test_checks_diff_and_subproc_errors() -> None:
                 repo=repo,
                 needle="exceeds max",
             )
+
+
+def test_run_command_bounds_output() -> None:
+    """_run_command reads output as it arrives and stops at the cap."""
+
+    def py(code: str) -> list[str]:
+        return [sys.executable, "-c", code]
+
+    # Without the cap this prints until the timeout, holding all of it.
+    _expect_error(
+        "endless stdout stops at the cap, not at the timeout",
+        checks._run_command,
+        py("import sys\nwhile True: sys.stdout.buffer.write(b'x' * 65536)"),
+        cwd=ROOT,
+        max_stdout_bytes=1000,
+        timeout=30,
+        needle="output exceeds max 1000 bytes",
+    )
+    # More stderr than a pipe holds, past the cap: it is drained, not left to
+    # block the command, and the error keeps only the start.
+    try:
+        checks._run_command(
+            py("import sys\nsys.stderr.buffer.write(b'e' * 300000); sys.exit(3)"),
+            cwd=ROOT,
+            max_stderr_bytes=100,
+            timeout=30,
+        )
+        check("stderr past its cap is drained and cut", False)
+    except checks.ChecksError as exc:
+        check(
+            "stderr past its cap is drained and cut",
+            "exited with status 3" in str(exc) and len(str(exc)) < 400,
+        )
+    big = bytes(range(256)) * 2000
+    check(
+        "stdin larger than a pipe is written while stdout is read",
+        checks._run_command(
+            py("import sys\nsys.stdout.buffer.write(sys.stdin.buffer.read())"),
+            cwd=ROOT,
+            stdin=big,
+        )
+        == big,
+    )
+    check(
+        "a command that ignores its stdin still succeeds",
+        checks._run_command(py("print('ok')"), cwd=ROOT, stdin=b"x" * 300000)
+        == b"ok\n",
+    )
+    # Blocks on an event nothing sets, so it only ends when killed.
+    hang = py("import threading\nthreading.Event().wait()")
+    spawned: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def spy_popen(*args, **kwargs):
+        spawned.append(real_popen(*args, **kwargs))
+        return spawned[-1]
+
+    with mock.patch("vld8.checks.subprocess.Popen", spy_popen):
+        _expect_error(
+            "a command that never exits times out",
+            checks._run_command,
+            hang,
+            cwd=ROOT,
+            timeout=0.2,
+            needle="timed out",
+        )
+    check(
+        "a timed-out command is killed and reaped",
+        len(spawned) == 1 and spawned[0].poll() is not None,
+    )
+    # A reader thread that can't start must not leave the command running.
+    real_start = threading.Thread.start
+    starts: list[threading.Thread] = []
+
+    def second_start_fails(self):
+        starts.append(self)
+        if len(starts) == 2:
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    spawned.clear()
+    with (
+        mock.patch("vld8.checks.subprocess.Popen", spy_popen),
+        mock.patch.object(threading.Thread, "start", second_start_fails),
+    ):
+        _expect_error(
+            "a thread that can't start is a ChecksError, not a traceback",
+            checks._run_command,
+            hang,
+            cwd=ROOT,
+            timeout=30,
+            needle="can't start new thread",
+        )
+    check(
+        "a thread that can't start leaves the command killed and reaped",
+        len(spawned) == 1
+        and spawned[0].poll() is not None
+        and spawned[0].stderr is not None
+        and spawned[0].stderr.closed,
+    )
+    _expect_error(
+        "an exit after closing stdout early still reports its status",
+        checks._run_command,
+        py("import os\nos.close(1); os._exit(5)"),
+        cwd=ROOT,
+        needle="exited with status 5",
+    )
+    _expect_error(
+        "a missing command is reported by name",
+        checks._run_command,
+        ["vld8-no-such-command-x"],
+        cwd=ROOT,
+        needle="required command not found",
+    )
+    _expect_error(
+        "a cwd that isn't a directory fails cleanly",
+        checks._run_command,
+        py("print(1)"),
+        cwd=ROOT / "README.md",
+        needle="failed",
+    )
+
+
+def test_unsafe_paths_and_root_component() -> None:
+    """#168: names vld8 won't print are counted, and '.' is the root component."""
+    with tempfile.TemporaryDirectory(prefix="vld8-unsafe-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(
+            repo,
+            {
+                "app/auth.py": "x = 1\n",
+                "old\tname.py": "z = 1\n" * 5,
+                paths.SERVICEMAP_FILE: json.dumps(
+                    {
+                        "components": [
+                            {"name": "root", "path": "."},
+                            {"name": "app", "path": "app"},
+                        ]
+                    }
+                ),
+            },
+            "base",
+        )
+        _git(repo, "mv", "old\tname.py", "renamed.py")
+        _commit_files(
+            repo,
+            {
+                "app/auth.py": "def v(t, k):\n    return jwt.verify(t, k)\n",
+                "tab\there.py": "t = 1\nt = 2\n",
+                "back\\slash.py": "b = 1\n",
+            },
+            "unsafe names",
+        )
+
+        diff_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "names git allows but vld8 won't print are counted, not fatal",
+            diff_res["changedPaths"] == ["app/auth.py", "renamed.py"]
+            and diff_res["unsafePathCount"] == 2,
+        )
+        size_res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "size counts unsafe files and their lines but doesn't list them",
+            size_res["files"] == 4
+            and size_res["listedFiles"] == 2
+            and size_res["unsafePathCount"] == 2
+            and size_res["additions"] == 2 + 2 + 1
+            and {p["name"] for p in size_res["partitions"]} == {"app", "renamed.py"},
+        )
+        renamed = next(p for p in size_res["partitions"] if p["name"] == "renamed.py")
+        check(
+            "a rename from an unsafe name to a safe one is listed",
+            renamed["files"] == 1 and renamed["additions"] == 0,
+        )
+        stats, unsafe = checks._parse_git_numstat_z(
+            b"1\t2\tok.py\x003\t4\tbad\x1bname.py\x00-\t-\tbin\\ary\x00"
+        )
+        check(
+            "numstat keeps lines of an unsafe file in the unsafe totals",
+            [e.path for e in stats] == ["ok.py"]
+            and unsafe
+            == checks._UnsafeStats(files=2, additions=3, deletions=4, binary=1),
+        )
+        check(
+            "a '.' component path is the root, which holds every path",
+            checks._extract_component_prefixes(
+                {"components": [{"name": "r", "path": "./"}]}
+            )
+            == [("", "r")]
+            and checks.in_component("any/file.py", "")
+            and checks.in_component("app/x.py", "app")
+            and not checks.in_component("apps/x.py", "app"),
+        )
+
+        # A map of one root component, which the map skill writes for a
+        # one-app repository, still splits a large diff by directory.
+        (repo / paths.SERVICEMAP_FILE).write_text(
+            json.dumps({"components": [{"name": "app", "path": "."}]}),
+            encoding="utf-8",
+        )
+        _commit_files(
+            repo,
+            {
+                f"{top}/{sub}/f{i}.py": f"V = {i}\n"
+                for top, sub in (("src", "a"), ("src", "b"), ("lib", "c"))
+                for i in range(40)
+            }
+            | {f"tests/d/t{i}.py": "T = 1\n" for i in range(40)},
+            "many files",
+        )
+        wide = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "one root component still partitions a large diff by directory",
+            wide["tier"] == "large"
+            and wide["partitionRecommended"] is True
+            and [(p["name"], p["files"]) for p in wide["partitions"]]
+            == [
+                ("lib/c", 40),
+                ("src/a", 40),
+                ("src/b", 40),
+                ("tests/d", 40),
+                (paths.SERVICEMAP_FILE, 1),
+            ],
+        )
+        _commit_files(repo, {"bin\\ary.dat": b"\x00\x01\x02"}, "unsafe binary")
+        unsafe_bin = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "an unsafe binary file counts in binaryFiles",
+            unsafe_bin["binaryFiles"] == 1
+            and unsafe_bin["listedFiles"] == 0
+            and unsafe_bin["unsafePathCount"] == 1,
+        )
+
+
+def test_toplevel_and_pinned_refs() -> None:
+    """#162 and #168: --repo at the top level, refs pinned, strict reads."""
+    oid_re = re.compile(r"^[0-9a-f]{40,64}\Z")
+    with tempfile.TemporaryDirectory(prefix="vld8-pinned-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(
+            repo,
+            {
+                "app/auth.py": "x = 1\n",
+                "sub/keep.txt": "k\n",
+                paths.SERVICEMAP_FILE: json.dumps(
+                    {
+                        "components": [
+                            {"name": "root", "path": "."},
+                            {"name": "app", "path": "app"},
+                        ]
+                    }
+                ),
+            },
+            "base",
+        )
+        _commit_files(
+            repo,
+            {
+                "app/auth.py": "def v(t, k):\n    return jwt.verify(t, k)\n",
+                "top.py": "t = 1\n",
+            },
+            "second",
+        )
+
+        # --repo naming a subdirectory works from the top level: working-tree
+        # content is read at the path git printed, and the map is found.
+        (repo / "app" / "auth.py").write_text(
+            "def v(t, k):\n    return jwt.verify(t, k) or 1\n", encoding="utf-8"
+        )
+        sub_res = checks.select_checks(diff_range="HEAD", repo=repo / "sub")
+        check(
+            "a subdirectory --repo reads working-tree files from the top level",
+            sub_res["changedPaths"] == ["app/auth.py"]
+            and any(
+                b["lens"] == "security" and b["key"] == "jwt" for b in sub_res["blocks"]
+            )
+            and sub_res["repo"] == repo.name,
+        )
+        sub_size = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo / "sub")
+        check(
+            "a subdirectory --repo finds the service map at the top level",
+            {p["name"] for p in sub_size["partitions"]} == {"app", "top.py"},
+        )
+        top, _ = checks.resolve_repo_root(repo / "sub", toplevel=True)
+        check(
+            "resolve_repo_root(toplevel=True) is the top level", top == repo.resolve()
+        )
+        outside, _ = checks.resolve_repo_root(Path(tmp), toplevel=True)
+        check(
+            "a directory in no working tree is used as given",
+            outside == Path(tmp).resolve(),
+        )
+        bare = Path(tmp) / "bare.git"
+        _git(Path(tmp), "clone", "-q", "--bare", str(repo), str(bare))
+        bare_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=bare)
+        check(
+            "a range diff in a bare repository still works",
+            bare_res["changedPaths"] == ["app/auth.py", "top.py"]
+            and bare_res["repo"] == "bare.git",
+        )
+
+        # Both sides of a range are commit ids before the diff runs, and every
+        # command for one diff names the same ones.
+        ran: list[list[str]] = []
+        real_cmd = checks._run_command
+
+        def record(argv, **kwargs):
+            ran.append(argv)
+            return real_cmd(argv, **kwargs)
+
+        with mock.patch("vld8.checks._run_command", record):
+            checks.select_checks(diff_range="HEAD~1..HEAD", repo=repo)
+            checks.size_review(diff_range="HEAD~1...HEAD", repo=repo)
+        ranges = [
+            argv[argv.index("--") - 1]
+            for argv in ran
+            if ("diff" in argv or "rev-list" in argv) and "--" in argv
+        ]
+        check(
+            "diffs and commit counts run on pinned commit ids, not ref names",
+            len(ranges) == 3
+            and all(
+                re.fullmatch(r"[0-9a-f]{40,64}\.\.\.?[0-9a-f]{40,64}", r)
+                for r in ranges
+            ),
+        )
+        _expect_error(
+            "a range with two separators is refused",
+            checks.select_checks,
+            diff_range="HEAD~2..HEAD~1..HEAD",
+            repo=repo,
+            needle="invalid git diff range",
+        )
+        spaced_map = Path(tmp) / "spaced.json"
+        spaced_map.write_text(
+            "\n  "
+            + json.dumps({"components": [{"name": "app", "path": "app"}]})
+            + "\n\n",
+            encoding="utf-8",
+        )
+        check(
+            "a service map with leading and trailing whitespace is accepted",
+            "app"
+            in {
+                p["name"]
+                for p in checks.size_review(
+                    diff_range="HEAD~1..HEAD", repo=repo, service_map=spaced_map
+                )["partitions"]
+            },
+        )
+
+        for kwargs, label in [
+            ({"changed": ["app/auth.py"], "tree_ref": "HEAD:app"}, "tree_ref"),
+            ({"diff_range": "HEAD~1..HEAD:app"}, "range target"),
+            ({"diff_range": "HEAD:app"}, "single ref"),
+        ]:
+            _expect_error(
+                f"a <rev>:<path> {label} is refused",
+                checks.select_checks,
+                repo=repo,
+                needle="':' is not allowed",
+                **kwargs,
+            )
+        _expect_error(
+            "an unknown ref doesn't resolve to a commit",
+            checks._resolve_commit,
+            repo,
+            "no-such-ref",
+            needle="cannot resolve no-such-ref to a commit",
+        )
+
+        # Every content read uses the commit id the ref named at the start.
+        read_refs: list[str] = []
+        real_read = checks._read_git_tree_regular_file
+
+        def spy_read(repo_root, tree_ref, rel_path, **kwargs):
+            read_refs.append(tree_ref)
+            return real_read(repo_root, tree_ref, rel_path, **kwargs)
+
+        with mock.patch("vld8.checks._read_git_tree_regular_file", spy_read):
+            pinned = checks.select_checks(
+                changed=["app/auth.py"], repo=repo, tree_ref="HEAD"
+            )
+        check(
+            "tree reads use the pinned commit id, not the ref name",
+            read_refs
+            and all(oid_re.match(ref) for ref in read_refs)
+            and any(b["key"] == "jwt" for b in pinned["blocks"]),
+        )
+        seen: list[list[str]] = []
+        real_run = checks._run_command
+
+        def spy_run(argv, **kwargs):
+            seen.append(argv)
+            return real_run(argv, **kwargs)
+
+        with mock.patch("vld8.checks._run_command", spy_run):
+            _, commits, _ = checks._git_diff_stats(repo, "HEAD~1")
+            tree_dir = checks._read_git_tree_regular_file(
+                repo, "HEAD", "app", max_bytes=1024
+            )
+        rev_list = next(argv for argv in seen if "rev-list" in argv)
+        check(
+            "a single-ref commit count runs to a pinned HEAD",
+            commits == 1
+            and any(
+                a.startswith("HEAD~1..") and oid_re.match(a.split("..", 1)[1])
+                for a in rev_list
+            ),
+        )
+        ls_tree = next(argv for argv in seen if "ls-tree" in argv)
+        check(
+            "ls-tree lists a directory as one entry, without -r",
+            tree_dir is None and "-r" not in ls_tree,
+        )
+
+        with mock.patch.object(checks, "MAX_CONTENT_FILE_BYTES", 8):
+            big_tree = checks.select_checks(
+                changed=["app/auth.py"], repo=repo, tree_ref="HEAD"
+            )
+        check(
+            "a git blob too large to scan is reported, not fatal",
+            big_tree["oversizedPaths"] == ["app/auth.py"]
+            and not any(b["key"] == "jwt" for b in big_tree["blocks"]),
+        )
+        with mock.patch.object(checks, "MAX_SERVICEMAP_BYTES", 8):
+            _expect_error(
+                "an oversized in-repo service map is an error, not ignored",
+                checks.size_review,
+                diff_range="HEAD~1..HEAD",
+                repo=repo,
+                needle="exceeds max 8 bytes",
+            )
+        dup_map = Path(tmp) / "dup.json"
+        dup_map.write_text('{"components": [], "components": []}', encoding="utf-8")
+        _expect_error(
+            "a service map with a duplicate key is refused",
+            checks.size_review,
+            diff_range="HEAD~1..HEAD",
+            repo=repo,
+            service_map=dup_map,
+            needle="duplicate JSON key",
+        )
+        _expect_error(
+            "a NUL byte in an explicit file path is a ChecksError",
+            checks._read_explicit_regular_file,
+            Path("a\x00b.json"),
+            max_bytes=10,
+            label="service map",
+            needle="cannot access service map",
+        )
 
 
 def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
@@ -997,9 +1460,18 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
         id_only_res = checks.size_review(
             diff_range="main...feat", repo=repo, service_map=id_only_sm
         )
+        id_only_names = {p["name"] for p in id_only_res["partitions"]}
         check(
-            "component without name falls back to id and '.' prefix is skipped",
-            {"svc-only-id", "other"} == {p["name"] for p in id_only_res["partitions"]},
+            "component without name falls back to id; files only the root "
+            "component holds are partitioned by directory",
+            "svc-only-id" in id_only_names
+            and not id_only_names & {"root", "other"}
+            and id_only_names - {"svc-only-id"}
+            == {
+                checks._default_partition_key(e.path)
+                for e in checks._git_diff_stats(repo, "main...feat")[0]
+                if not e.path.startswith("apps/worker/")
+            },
         )
         single_ref_res = checks.size_review(diff_range="HEAD~1", repo=repo)
         check(
@@ -1091,20 +1563,28 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
 def test_size_pr_mocked_gh() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-size-pr-") as tmp:
         repo = Path(tmp) / "pr-repo"
-        repo.mkdir()
+        _init_git_repo(repo)
+        real_run = checks._run_bounded
+        gh_envs: list[dict[str, str] | None] = []
 
         def make_gh_mock(
             view_obj: object,
             files_bytes: bytes,
             rc_view: int = 0,
             rc_files: int = 0,
+            view_bytes: bytes | None = None,
         ):
             def fake_run(argv, **kwargs):
+                if argv[0] == "git":
+                    return real_run(argv, **kwargs)
+                gh_envs.append(kwargs.get("env"))
                 if argv[:3] == ["gh", "pr", "view"]:
                     return subprocess.CompletedProcess(
                         argv,
                         rc_view,
-                        json.dumps(view_obj).encode("utf-8"),
+                        json.dumps(view_obj).encode("utf-8")
+                        if view_bytes is None
+                        else view_bytes,
                         b"pr view err\n" if rc_view else b"",
                     )
                 if argv[:3] == ["gh", "api", "--paginate"]:
@@ -1129,19 +1609,27 @@ def test_size_pr_mocked_gh() -> None:
             [{"filename": "apps/web/index.ts", "additions": 120, "deletions": 0}]
         ).encode("utf-8")
 
-        with mock.patch(
-            "subprocess.run",
-            side_effect=make_gh_mock(
-                {
-                    "changedFiles": 3200,
-                    "additions": 5000,
-                    "deletions": 400,
-                    "commits": [{"oid": "1"}, {"oid": "2"}],
-                },
-                page1 + page2,
+        with (
+            mock.patch.dict(os.environ, {"GIT_DIR": str(Path(tmp) / "elsewhere")}),
+            mock.patch(
+                "vld8.checks._run_bounded",
+                side_effect=make_gh_mock(
+                    {
+                        "changedFiles": 3200,
+                        "additions": 5000,
+                        "deletions": 400,
+                        "commits": [{"oid": "1"}, {"oid": "2"}],
+                    },
+                    page1 + page2,
+                ),
             ),
         ):
             res = checks.size_review(pr_number=123, repo=repo)
+        check(
+            "gh runs without the caller's GIT_DIR, which would aim its git elsewhere",
+            len(gh_envs) == 2
+            and all(env is not None and "GIT_DIR" not in env for env in gh_envs),
+        )
 
         check(
             "PR mode handles concatenated paginated arrays and filesTruncated",
@@ -1174,7 +1662,7 @@ def test_size_pr_mocked_gh() -> None:
 
         # Medium PR with integer commits.
         with mock.patch(
-            "subprocess.run",
+            "vld8.checks._run_bounded",
             side_effect=make_gh_mock(
                 {"changedFiles": 75, "additions": 300, "deletions": 50, "commits": 21},
                 b"[]\n",
@@ -1190,7 +1678,7 @@ def test_size_pr_mocked_gh() -> None:
 
         # Empty PR.
         with mock.patch(
-            "subprocess.run",
+            "vld8.checks._run_bounded",
             side_effect=make_gh_mock(
                 {"changedFiles": 0, "additions": 0, "deletions": 0, "commits": []},
                 b"[]",
@@ -1207,7 +1695,7 @@ def test_size_pr_mocked_gh() -> None:
 
         # Failing gh / bad JSON / unsafe path from API / item limit.
         with mock.patch(
-            "subprocess.run",
+            "vld8.checks._run_bounded",
             side_effect=make_gh_mock({}, b"[]", rc_view=1),
         ):
             _expect_error(
@@ -1217,7 +1705,7 @@ def test_size_pr_mocked_gh() -> None:
                 repo=repo,
             )
         with mock.patch(
-            "subprocess.run",
+            "vld8.checks._run_bounded",
             side_effect=make_gh_mock(
                 {"changedFiles": 1, "additions": 1, "deletions": 0, "commits": []},
                 b"{not an array}",
@@ -1252,7 +1740,7 @@ def test_size_pr_mocked_gh() -> None:
             ),
         ]:
             with mock.patch(
-                "subprocess.run",
+                "vld8.checks._run_bounded",
                 side_effect=make_gh_mock(bad_view, b"[]"),
             ):
                 _expect_error(
@@ -1268,7 +1756,7 @@ def test_size_pr_mocked_gh() -> None:
             (b"not json", "invalid api json"),
         ]:
             with mock.patch(
-                "subprocess.run",
+                "vld8.checks._run_bounded",
                 side_effect=make_gh_mock(
                     {"changedFiles": 1, "additions": 1, "deletions": 0, "commits": []},
                     bad_api,
@@ -1281,26 +1769,88 @@ def test_size_pr_mocked_gh() -> None:
                     repo=repo,
                 )
         bad_pr_files = json.dumps(
-            [{"filename": "../escape.py", "additions": 1, "deletions": 0}]
+            [
+                {"filename": "../escape.py", "additions": 1, "deletions": 0},
+                {"filename": "tab\there.py", "additions": 2, "deletions": 0},
+                {"filename": "ok.py", "additions": 3, "deletions": 1},
+            ]
         ).encode()
         with mock.patch(
-            "subprocess.run",
+            "vld8.checks._run_bounded",
             side_effect=make_gh_mock(
-                {"changedFiles": 1, "additions": 1, "deletions": 0, "commits": []},
+                {"changedFiles": 3, "additions": 6, "deletions": 1, "commits": []},
                 bad_pr_files,
             ),
         ):
+            unsafe_pr = checks.size_review(pr_number=9, repo=repo)
+        check(
+            "gh api unsafe filenames are counted, not listed, and don't stop sizing",
+            unsafe_pr["files"] == 3
+            and unsafe_pr["listedFiles"] == 1
+            and unsafe_pr["unsafePathCount"] == 2
+            and unsafe_pr["filesTruncated"] is False
+            and [p["name"] for p in unsafe_pr["partitions"]] == ["ok.py"],
+        )
+        with mock.patch(
+            "vld8.checks._run_bounded",
+            side_effect=make_gh_mock(
+                {"changedFiles": 1, "additions": 1, "deletions": 0, "commits": []},
+                b'[{"filename": 5, "additions": 1, "deletions": 0}]',
+            ),
+        ):
             _expect_error(
-                "gh api unsafe filename rejected",
+                "gh api entry without a filename string rejected",
                 checks.size_review,
                 pr_number=9,
                 repo=repo,
+                needle="no filename string",
+            )
+        for view_bytes, label in [
+            (
+                b'{"changedFiles": 1, "changedFiles": 9, "additions": 0,'
+                b' "deletions": 0, "commits": []}',
+                "a duplicate key",
+            ),
+            (
+                b'{"changedFiles": 1, "additions": NaN, "deletions": 0, "commits": []}',
+                "NaN",
+            ),
+            (b'{"changedFiles": 1} {"x": 1}', "trailing data"),
+            (
+                b'{"changedFiles": 1}\u2028'.decode("unicode_escape").encode(),
+                "U+2028 after it",
+            ),
+        ]:
+            with mock.patch(
+                "vld8.checks._run_bounded",
+                side_effect=make_gh_mock({}, b"[]", view_bytes=view_bytes),
+            ):
+                _expect_error(
+                    f"gh pr view JSON with {label} rejected",
+                    checks.size_review,
+                    pr_number=9,
+                    repo=repo,
+                    needle="invalid JSON from gh pr view",
+                )
+        with mock.patch(
+            "vld8.checks._run_bounded",
+            side_effect=make_gh_mock(
+                {"changedFiles": 1, "additions": 1, "deletions": 0, "commits": []},
+                b'[{"filename": "a.py", "filename": "b.py"}]',
+            ),
+        ):
+            _expect_error(
+                "gh api JSON with a duplicate key rejected",
+                checks.size_review,
+                pr_number=9,
+                repo=repo,
+                needle="invalid JSON from gh api",
             )
         too_many = json.dumps(
             [{"filename": "a.py", "additions": 0, "deletions": 0}] * 3501
         ).encode("utf-8")
         with mock.patch(
-            "subprocess.run",
+            "vld8.checks._run_bounded",
             side_effect=make_gh_mock(
                 {"changedFiles": 3501, "additions": 0, "deletions": 0, "commits": []},
                 too_many,
@@ -1694,6 +2244,10 @@ def test_git_command_isolation() -> None:
             "GIT_NO_LAZY_FETCH" not in env
             and env["GIT_ALLOW_PROTOCOL"] == "file:https:ssh"
             and env["GIT_LFS_SKIP_SMUDGE"] == "1",
+        )
+        check(
+            "git_command turns off credential prompts, so none waits out the timeout",
+            env["GIT_TERMINAL_PROMPT"] == "0" and env["GCM_INTERACTIVE"] == "never",
         )
         clean_env = checks.git_command(repo, "diff", "HEAD")[1]
         check(
@@ -2116,8 +2670,11 @@ def main() -> int:
     test_globs_and_previews()
     test_checks_changed()
     test_checks_diff_and_subproc_errors()
+    test_run_command_bounds_output()
     test_size_diff_tiers_renames_binary_and_servicemap()
     test_size_pr_mocked_gh()
+    test_unsafe_paths_and_root_component()
+    test_toplevel_and_pinned_refs()
     test_cli_integration()
     test_round1_review_regressions()
     test_git_command_isolation()
