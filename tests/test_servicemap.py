@@ -1024,7 +1024,7 @@ def test_phase_1_service_signals() -> None:
         "Infrastructure defined in code": (
             "CDK, Pulumi or SST",
             "TypeScript, Python, Go, Java or C# rather than YAML",
-            "resolved to a path relative to the repository root",
+            "or evidence on the recorded component whose program it deploys",
         ),
         "Functions defined by convention": (
             "Next.js `app/api/`",
@@ -1091,7 +1091,8 @@ def test_phase_1_service_signals() -> None:
         in flat_fallback
         and "Where step 2 classifies a component the scan already recorded, record "
         "it once: keep the higher of the two confidences and the scan's `evidence[]`, "
-        "and add this note to the scan's `discovery_method`."
+        "add this note to the scan's `discovery_method`, and use step 2's directory "
+        "as `path`."
         in flat_fallback
         and "if step 3 flagged any components" in flat_fallback,
     )
@@ -1116,8 +1117,9 @@ def test_phase_1_service_signals() -> None:
     ranges = list(zip(bounds[::2], bounds[1::2], strict=False))
     check(
         "Phase 1 records a signal's component with its signal and an evidence[] entry",
-        "A component that only the service signals find gets: - a `discovery_method` "
-        "that names the signal and where it is"
+        "A separate program, or a signal that no rule above places in a recorded "
+        "component, is a new component, which gets: - a `discovery_method` that names "
+        "the signal and where it is"
         in record
         and "an `evidence[]` entry for the file and lines" in record,
     )
@@ -1149,19 +1151,22 @@ def test_phase_1_service_signals() -> None:
         and not any(accepted(bad) for bad in examples[0][1:]),
     )
     check(
-        "Phase 1 gives a signal's component a repo-relative path in the checkout",
-        "a `path`: the file or directory the signal names, resolved from where it is "
-        "named (a stack names paths relative to its own file or to the app's root) "
-        "and written in the form above."
+        "Phase 1 gives a new component a repo-relative path in the checkout",
+        "a `path`, written in the form above: - where the signal names a path in the "
+        "checkout (a `Procfile` command, a unit's `ExecStart`, a handler or asset "
+        "path), that file or directory, resolved from where it is named"
         in record
-        and "If that path is absolute, leads outside the repository, or isn't in the "
-        "checkout (a build output such as `dist/`, or a unit whose `ExecStart` names "
-        "an installed program), use the file that holds the signal"
+        and "- where it names no path (a `listen` call, `uvicorn.run`, an entry-point "
+        "file such as `cmd/<name>/main.go`), the file that holds it, or that file's "
+        "directory when the directory holds only this program;"
         in record
-        and "A function whose code is inline in a stack has no path of its own: add an "
-        "`evidence[]` entry for it to the stack's component instead of recording a "
-        "new one"
-        in record,
+        and "- where the named path is absolute, leads outside the repository, or "
+        "isn't in the checkout (a build output such as `dist/`, or a unit whose "
+        "`ExecStart` names an installed program), or the function's code is inline in "
+        "a stack, the file that holds the signal"
+        in record
+        and "that is accepted." in record
+        and "has no path of its own" not in record,
     )
     check(
         "Phase 1 gives a signal's component a confidence below 1.0, by directness",
@@ -1174,32 +1179,66 @@ def test_phase_1_service_signals() -> None:
         and "a `listen` call in library code that no recorded component is seen to call"
         in tiers,
     )
-    fold_in = between(record, "First match each signal", "A component that only")
+    rules = between(
+        record,
+        "taking the first of these rules that applies:",
+        "A separate program, or a signal that no rule above",
+    )
+    rule_text = dict(re.findall(r"(\d)\. (\*\*.+?)(?= \d\. \*\*|$)", rules))
+    headings = re.findall(r"(?:^| )\d\. \*\*(.+?)\*\*", rules)
     check(
-        "Phase 1 folds a signal inside a recorded component into that component",
-        "A signal inside a recorded component belongs to that component, not to a "
-        "new one: - a listener: add an `evidence[]` entry for the listen call to "
-        "that component; - a route: it is one of the component's endpoints, which "
-        "Phase 2 traces; - an entry-point file: there is nothing more to record."
-        in fold_in
-        and "A listen call outside every recorded component, in code a recorded "
-        "component is seen to call, belongs to the components that call it: add the "
-        "`evidence[]` entry to each of them."
-        in fold_in,
+        "Phase 1 takes the first of four recording rules that applies, in order",
+        headings
+        == [
+            "It runs or deploys the program a recorded component already is,",
+            "It is a separate program:",
+            "It sits inside a recorded component,",
+            "It is a listen call outside every recorded component, in code a recorded "
+            "component is seen to call.",
+        ],
     )
     check(
-        "Phase 1 makes a separate process its own component, but not a framework route",
-        "The test is the process. A separate process is a component of its own, even "
-        "inside a recorded component: a second binary (`cmd/<name>/main.go`), another "
-        "`Procfile` process type"
-        in fold_in
+        "Phase 1 folds a signal that deploys a recorded program into that component",
+        "a build output built from it (such as `services/worker/dist`), or the binary "
+        "it builds"
+        in rule_text.get("1", "")
+        and "Add an `evidence[]` entry for the signal to that component. Another "
+        "program from the same code, such as a second binary or another `Procfile` "
+        "process type, falls under rule 2."
+        in rule_text.get("1", ""),
+    )
+    check(
+        "Phase 1 makes a separate program its own component, but not a route or fork",
+        "one built or started on its own, with its own entry point, target or "
+        "process-manager entry, that no recorded component already is."
+        in rule_text.get("2", "")
+        and "a second binary (`cmd/<name>/main.go`), a `Procfile` process type other "
+        "than the one a recorded component runs as"
+        in rule_text.get("2", "")
+        and "a function a stack defines, with its code inline or elsewhere"
+        in rule_text.get("2", "")
         and "an app extension, XPC service or helper, which runs as its own process "
         "even inside the app's bundle."
-        in fold_in
+        in rule_text.get("2", "")
+        and "A thread, worker or child that a component forks from its own code is "
+        "not a separate program"
+        in rule_text.get("2", "")
         and "Next.js `app/api/` and `pages/api/` routes inside a recorded app are that "
         "app's endpoints, even where the platform deploys each route as its own "
         "function."
-        in fold_in,
+        in rule_text.get("2", ""),
+    )
+    check(
+        "Phase 1 folds a signal inside a recorded component into the innermost one",
+        "the innermost one where components nest. A listener there gets an "
+        "`evidence[]` entry for the listen call; a route is one of the component's "
+        "endpoints, which Phase 2 traces; an entry-point file adds nothing more."
+        in rule_text.get("3", ""),
+    )
+    check(
+        "Phase 1 puts a listen call in called code on each component that calls it",
+        "Add the `evidence[]` entry to each component that calls it."
+        in rule_text.get("4", ""),
     )
     check(
         "Phase 1 adds no port field to schema 1.2",

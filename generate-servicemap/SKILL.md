@@ -122,9 +122,9 @@ the manifests:
 - **Infrastructure defined in code:** CDK, Pulumi or SST code, in a language such as TypeScript,
   Python, Go, Java or C# rather than YAML, that defines a function, a container service, a queue
   consumer or a scheduled job (`cdk.json`, `Pulumi.yaml` and `sst.config.ts` lead to it). Each
-  function or service it defines is a component at the file or directory it names, resolved to a
-  path relative to the repository root, as the `path` rule below says; the stack itself is
-  infrastructure, as above.
+  function or service it defines is a component, or evidence on the recorded component whose
+  program it deploys, as the recording rules below say; the stack itself is infrastructure, as
+  above.
 - **Functions defined by convention:** where a folder or an export is the declaration: Next.js
   `app/api/` routes (`route.*` files) and `pages/api/`, a Vercel `api/` directory where a
   `vercel.json` shows the project deploys to Vercel, Netlify functions (`netlify/functions/`, or
@@ -160,32 +160,45 @@ For each component discovered, record:
 - `discovery_method`: What heuristic identified it (e.g., "Dockerfile present", "Kubernetes Deployment manifest")
 
 **Recording what the service signals find.** First match each signal against the components
-already recorded. A signal inside a recorded component belongs to that component, not to a new one:
-- a listener: add an `evidence[]` entry for the listen call to that component;
-- a route: it is one of the component's endpoints, which Phase 2 traces;
-- an entry-point file: there is nothing more to record.
+already recorded, taking the first of these rules that applies:
+1. **It runs or deploys the program a recorded component already is,** as shown by a path inside
+   that component, a build output built from it (such as `services/worker/dist`), or the binary it
+   builds (a unit's `ExecStart=/usr/local/bin/api` for a recorded `cmd/api`). Add an `evidence[]`
+   entry for the signal to that component. Another program from the same code, such as a second
+   binary or another `Procfile` process type, falls under rule 2.
+2. **It is a separate program:** one built or started on its own, with its own entry point, target
+   or process-manager entry, that no recorded component already is. That includes a second binary
+   (`cmd/<name>/main.go`), a `Procfile` process type other than the one a recorded component runs
+   as, a functions directory with its own handlers (a Vercel `api/` directory, Netlify or Firebase
+   functions), a function a stack defines, with its code inline or elsewhere, and an app
+   extension, XPC service or helper, which runs as its own process even inside the app's bundle.
+   It is a component of its own, even inside a recorded component. A thread, worker or child that
+   a component forks from its own code is not a separate program, and neither is a framework's
+   route: Next.js `app/api/` and `pages/api/` routes inside a recorded app are that app's
+   endpoints, even where the platform deploys each route as its own function.
+3. **It sits inside a recorded component,** the innermost one where components nest. A listener
+   there gets an `evidence[]` entry for the listen call; a route is one of the component's
+   endpoints, which Phase 2 traces; an entry-point file adds nothing more.
+4. **It is a listen call outside every recorded component, in code a recorded component is seen to
+   call.** Add the `evidence[]` entry to each component that calls it.
 
-A listen call outside every recorded component, in code a recorded component is seen to call,
-belongs to the components that call it: add the `evidence[]` entry to each of them.
-
-The test is the process. A separate process is a component of its own, even inside a recorded
-component: a second binary (`cmd/<name>/main.go`), another `Procfile` process type, a functions
-directory with its own handlers (a Vercel `api/` directory, Netlify or Firebase functions), or an
-app extension, XPC service or helper, which runs as its own process even inside the app's bundle.
-A framework's routes are not: Next.js `app/api/` and `pages/api/` routes inside a recorded app are
-that app's endpoints, even where the platform deploys each route as its own function.
-
-A component that only the service signals find gets:
+A separate program, or a signal that no rule above places in a recorded component, is a new
+component, which gets:
 - a `discovery_method` that names the signal and where it is, such as `"Procfile: worker"` or
   `"uvicorn.run in metrics/server.py"`;
 - an `evidence[]` entry for the file and lines, with `lines` and `sha256` as Phase 3 describes;
-- a `path`: the file or directory the signal names, resolved from where it is named (a stack names
-  paths relative to its own file or to the app's root) and written in the form above. If that path
-  is absolute, leads outside the repository, or isn't in the checkout (a build output such as
-  `dist/`, or a unit whose `ExecStart` names an installed program), use the file that holds the
-  signal, such as the stack file or the unit, and say so in `discovery_method`. A function whose
-  code is inline in a stack has no path of its own: add an `evidence[]` entry for it to the
-  stack's component instead of recording a new one;
+- a `path`, written in the form above:
+  - where the signal names a path in the checkout (a `Procfile` command, a unit's `ExecStart`, a
+    handler or asset path), that file or directory, resolved from where it is named (a stack names
+    paths relative to its own file or to the app's root);
+  - where it names no path (a `listen` call, `uvicorn.run`, an entry-point file such as
+    `cmd/<name>/main.go`), the file that holds it, or that file's directory when the directory
+    holds only this program;
+  - where the named path is absolute, leads outside the repository, or isn't in the checkout (a
+    build output such as `dist/`, or a unit whose `ExecStart` names an installed program), or the
+    function's code is inline in a stack, the file that holds the signal, such as the stack file
+    or the unit. Say so in `discovery_method`. `vld8 checks` then attributes changes to that file
+    to this component, or to one of several that share it; that is accepted.
 - a confidence below 1.0 that reflects how direct the signal is: 0.8–0.9 for a signal close to a
   declaration, one that names a program or function to run (a process-manager entry, a function
   defined in infrastructure code or by convention, an Apple extension, XPC or helper target);
@@ -286,7 +299,8 @@ uses a stack not covered by the heuristics above, run a fallback discovery pass:
    ```
    This helps downstream consumers know where the map is less certain. Where step 2 classifies a
    component the scan already recorded, record it once: keep the higher of the two confidences and
-   the scan's `evidence[]`, and add this note to the scan's `discovery_method`.
+   the scan's `evidence[]`, add this note to the scan's `discovery_method`, and use step 2's
+   directory as `path`.
 
 4. **Self-heal suggestion**: At the end of the crawl, if step 3 flagged any components, include
    a message to the user:
