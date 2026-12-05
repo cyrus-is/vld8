@@ -2217,7 +2217,7 @@ def run_prepare(
     except Exception as exc:  # noqa: BLE001 - exit 1 means blocking findings
         print(
             f"ERROR: internal error ({type(exc).__name__}): "
-            f"{checks.safe_error_text(str(exc), escape_backslash=False)}",
+            f"{checks.safe_error_text(str(exc))}",
             file=sys.stderr,
         )
         return 2

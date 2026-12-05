@@ -1401,6 +1401,44 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             and "validation" in json.loads(_rreal.read_text(encoding="utf-8"))
             and stat.S_IMODE(_rreal.stat().st_mode) == 0o640,
         )
+        # A trailing separator names a directory: refused, nothing created.
+        _vcode, _vout, _verr = _vmain(
+            "--analysis",
+            str(_ranalysis),
+            "--run",
+            "--out",
+            str(_rdir / "newname") + "/",
+        )
+        check(
+            "validator CLI: --out ending in a separator is refused",
+            _vcode == 1
+            and _verr == "Error: cannot write --out file: path ends in a separator\n"
+            and not (_rdir / "newname").exists(),
+        )
+        # /dev/stdout redirected to a file with >> stats as a regular file. It
+        # is written to, not renamed over, so the earlier content stays.
+        _rredir = _rdir / "redirected.json"
+        _rredir.write_text("earlier\n", encoding="utf-8")
+        _rinode = _rredir.stat().st_ino
+        sys.stdout.flush()
+        _saved_fd1 = os.dup(1)
+        with open(_rredir, "ab") as _rfh:
+            os.dup2(_rfh.fileno(), 1)
+        try:
+            _vcode, _vout, _verr = _vmain(
+                "--analysis", str(_ranalysis), "--run", "--out", "/dev/stdout"
+            )
+        finally:
+            os.dup2(_saved_fd1, 1)
+            os.close(_saved_fd1)
+        _rredir_text = _rredir.read_text(encoding="utf-8")
+        check(
+            "validator CLI: --out /dev/stdout redirected with >> appends to it",
+            _vcode == 0
+            and _rredir.stat().st_ino == _rinode
+            and _rredir_text.startswith("earlier\n")
+            and '"validation"' in _rredir_text,
+        )
         # The temp name is short, so a name at NAME_MAX still works.
         _rlong = _rdir / ("v" * 250 + ".json")
         _vcode, _vout, _verr = _vmain(
@@ -1538,13 +1576,30 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-in-") as _atmp:
             "a: " + "[" * 300 + "]" * 300,
             f"nests YAML too deeply (over {A.MAX_JSON_DEPTH} levels)",
         ),
+        # SafeLoader raises a plain ValueError building these values.
+        (
+            "config_smells: {}\nreviewed: 2001-02-30\n",
+            "has a value YAML can't construct",
+        ),
+        ("n: " + "9" * 5000 + "\n", "has a value YAML can't construct"),
+        # Aliases are refused, so nested ones can't blow up the depth walk.
+        ("a: &x [1]\nb: *x\n", "uses a YAML alias at line 2 column 4"),
+        (
+            "".join(
+                f"l{i}: &l{i} [" + ", ".join([f"*l{i - 1}"] * 10) + "]\n"
+                if i
+                else "l0: &l0 [1]\n"
+                for i in range(12)
+            ),
+            "uses a YAML alias at line 2 column 10",
+        ),
     ):
         _aguide.write_text(_yaml_text, encoding="utf-8")
         _acode, _aout, _aerr = _amain(
             "--tools-list", _tools, "--guidance", str(_aguide)
         )
         check(
-            f"analyzer CLI: guidance that {_expected.split(' (')[0]} is one line",
+            f"analyzer CLI: guidance that {_expected.split(' (')[0][:40]} is one line",
             _acode == 1
             and _aerr == f"Error: guidance file {_expected}\n"
             and "SEKRET" not in _aerr,

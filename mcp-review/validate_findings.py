@@ -38,6 +38,7 @@ Usage:
 """
 
 import argparse
+import errno
 import json
 import os
 import re
@@ -353,15 +354,23 @@ def write_atomic(path: str, text: str) -> None:
     A regular file, or a new one, is written to a temp file beside it and
     renamed into place, so a reader never sees a half-written file. A symlink
     is followed to the file it names, and an existing file keeps its mode.
-    Anything else that exists, such as /dev/stdout or a FIFO, is written to
-    directly, and a directory fails as it would for open().
+    A path under /dev/ or /proc/, and anything else that exists, such as a
+    FIFO, is written to directly. A directory, or a path ending in a separator,
+    is refused.
     """
+    if path.endswith(("/", os.sep)):
+        raise IsADirectoryError(errno.EISDIR, "path ends in a separator")
+    # /dev/stdout redirected to a file stats as that regular file, but renaming
+    # over it would detach the redirect, so these paths are always written to.
+    special = os.path.abspath(path).startswith(("/dev/", "/proc/"))
     try:
         st = os.stat(path)
     except FileNotFoundError:
         st = None
-    if st is not None and not stat.S_ISREG(st.st_mode):
-        with open(path, "w", encoding="utf-8") as fh:
+    if special or (st is not None and not stat.S_ISREG(st.st_mode)):
+        # Append rather than truncate: on Linux, /dev/stdout reopens the file
+        # a `>>` redirect points at. For a device or FIFO it's the same write.
+        with open(path, "a", encoding="utf-8") as fh:
             fh.write(text)
         return
     target = Path(os.path.realpath(path))
