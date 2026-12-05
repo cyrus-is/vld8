@@ -135,7 +135,9 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         help=(
             "If no servicemap.json exists, create one with a headless `claude -p` "
             "crawl that runs vld8's own map skill, with the repo's project "
-            "settings, skills and commands turned off."
+            "settings, skills and commands turned off. A crawl still running "
+            f"after {servicemap.CRAWL_TIMEOUT_HOURS} hours is stopped, and no map "
+            "is used."
         ),
     )
     sm.add_argument(

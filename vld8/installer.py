@@ -113,7 +113,7 @@ def _claude_dir_problem(root: Path, *, follow_link: bool) -> str | None:
             return f"{shown} is a symlink that can't be resolved"
         if not checks.in_repo_tree(dest, root):
             link = f"{shown} is a symlink to {checks.safe_error_text(str(dest))}"
-            if dest.is_relative_to(root):
+            if checks.repo_relative(dest, root) is not None:
                 return f"{link}, inside .git/"
             if not follow_link:
                 return (
@@ -129,6 +129,18 @@ def _refuse_claude_dirs(target: Path, follow_link: bool) -> None:
     problem = _claude_dir_problem(target, follow_link=follow_link)
     if problem is not None:
         raise ValueError(f"not installing into {target}: {problem}")
+
+
+def _claude_dir_dests(target: Path) -> tuple[Path, Path] | None:
+    """Where ``.claude`` and ``.claude/commands`` lead.
+
+    None when either can't be resolved.
+    """
+    claude = target / ".claude"
+    try:
+        return checks.resolve_links(claude), checks.resolve_links(claude / "commands")
+    except OSError:
+        return None
 
 
 def _command_file_mode(dest: Path) -> int | None:
@@ -438,7 +450,8 @@ def install(
         Follow a ``.claude`` or ``.claude/commands`` symlink that leads outside
         the repo, such as into the user's dotfiles. Without it such a link is
         refused, since a cloned repo can bring one. A link into ``.git/`` is
-        refused either way.
+        refused either way, and so is a ``crawl`` that changes where either
+        leads.
     run_build_tools
         Let the ``crawl`` run the repo's build tools, which run code from the
         repo, to read its module graph. Only with ``crawl``; without it the
@@ -465,6 +478,7 @@ def install(
     # Every write below goes under .claude/, so its directories are checked
     # before anything is written.
     _refuse_claude_dirs(target, follow_claude_link)
+    claude_dests = _claude_dir_dests(target)
 
     result = InstallResult(target=target, previews=sorted(set(previews)))
     cmd_dir = _commands_dir(target)
@@ -484,10 +498,14 @@ def install(
     result.service_map_note = sm.note
     result.skipped_crawl = sm.method == "skip"
     log(f"  {sm.note}")
-    if sm.method == "crawl":
+    if sm.method == "crawl" and _claude_dir_dests(target) != claude_dests:
         # The crawl ran in the repo and could have changed .claude/ since the
-        # check above, so check again before writing.
-        _refuse_claude_dirs(target, follow_claude_link)
+        # check above. Any change is refused, --follow-claude-link or not: the
+        # user approved the link they made, not one the crawl made.
+        raise ValueError(
+            f"not installing into {target}: .claude or .claude/commands changed "
+            "during the crawl; check what changed there, then re-run"
+        )
 
     # 2. Copy the static skills.
     log("Copying static skills…")

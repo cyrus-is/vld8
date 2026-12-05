@@ -36,6 +36,9 @@ from vld8 import checks, cli, installer, paths, servicemap  # noqa: E402
 
 _results: list[tuple[str, bool]] = []
 
+# Where tests that stub the crawl's subprocess say `claude` is.
+FAKE_CLAUDE = "/opt/fake bin/claude"
+
 # Git here must not see the host's config, hooks or repository variables, as in
 # tests/test_generators.py: a global core.hooksPath, commit.gpgsign or excludes
 # file, or a GIT_DIR exported by a hook running this suite, would change the
@@ -1321,7 +1324,10 @@ def main() -> int:
                 make()
                 return subprocess.CompletedProcess(argv, 0)
 
-            with mock.patch.object(servicemap.subprocess, "run", side_effect=fake_run):
+            with (
+                mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+                mock.patch.object(servicemap.subprocess, "run", side_effect=fake_run),
+            ):
                 try:
                     return "", servicemap._crawl(target, log=lambda *_: None)
                 except (RuntimeError, ValueError) as exc:
@@ -1370,13 +1376,18 @@ def main() -> int:
             made_map.write_text("{}")
             return subprocess.CompletedProcess(argv, 0)
 
-        def crawl_once() -> tuple[Path, list[str], dict]:
+        def crawl_once(run_build_tools=False) -> tuple[Path, list[str], dict]:
             calls.clear()
             made_map.unlink(missing_ok=True)
-            with mock.patch.object(
-                servicemap.subprocess, "run", side_effect=fake_claude
+            with (
+                mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+                mock.patch.object(
+                    servicemap.subprocess, "run", side_effect=fake_claude
+                ),
             ):
-                made = servicemap._crawl(repo, log=lambda *_: None)
+                made = servicemap._crawl(
+                    repo, run_build_tools=run_build_tools, log=lambda *_: None
+                )
             return made, *calls[0]
 
         made, argv, kwargs = crawl_once()
@@ -1397,53 +1408,69 @@ def main() -> int:
             "cargo",
             "rustup",
         )
+        # Go takes -C as --C too, and either joined to its directory with =,
+        # which `:*` doesn't match. A wrapper's rule also covers one in a
+        # subdirectory, such as android/gradlew.
         never_run = (
             "go run",
             "go test",
             "go generate",
             "go tool",
             "go -C",
+            "go --C",
             "make",
             "gradle",
+            "gradlew",
             "./gradlew",
             "mvn",
+            "mvnw",
             "./mvnw",
             "bazel",
             "bazelisk",
             "msbuild",
             "dotnet",
         )
+        never_rules = [
+            *(f"Bash({cmd}:*)" for cmd in never_run[:6]),
+            "Bash(go -C=*)",
+            "Bash(go --C=*)",
+            *(f"Bash({cmd}:*)" for cmd in never_run[6:]),
+        ]
         isolated = [
-            "claude",
+            FAKE_CLAUDE,
             "-p",
             "--setting-sources",
             "user",
             "--disable-slash-commands",
             "--strict-mcp-config",
+            "--allowedTools",
+            f"Bash({servicemap._vld8_command()} map:*)",
         ]
         check(
-            "the crawl runs claude -p without project settings, skills, commands or MCP, "
-            "and with the build tools the map skill names denied",
+            "the crawl runs claude -p by its path, without project settings, skills, "
+            "commands or MCP, with the skill's vld8 commands allowed and the build "
+            "tools it names denied",
             argv
             == [
                 *isolated,
                 "--disallowedTools",
-                *(f"Bash({cmd}:*)" for cmd in build_tools + never_run),
+                *(f"Bash({cmd}:*)" for cmd in build_tools),
+                *never_rules,
             ]
             and kwargs.get("cwd") == str(repo)
             and kwargs.get("check") is True
             and made == made_map,
         )
-        calls.clear()
-        made_map.unlink()
-        with mock.patch.object(servicemap.subprocess, "run", side_effect=fake_claude):
-            servicemap._crawl(repo, run_build_tools=True, log=lambda *_: None)
-        tools_argv, tools_kwargs = calls[0]
+        check(
+            "the crawl is stopped after a few hours",
+            servicemap.CRAWL_TIMEOUT_HOURS == 2
+            and kwargs.get("timeout") == servicemap.CRAWL_TIMEOUT_HOURS * 3600,
+        )
+        _made, tools_argv, tools_kwargs = crawl_once(run_build_tools=True)
         check(
             "with --run-build-tools the crawl denies only what the skill never runs, "
             "and tells the skill",
-            tools_argv
-            == [*isolated, "--disallowedTools", *(f"Bash({c}:*)" for c in never_run)]
+            tools_argv == [*isolated, "--disallowedTools", *never_rules]
             and tools_kwargs.get("input")
             == expected.replace(
                 "ARGUMENTS: --path servicemap.json\n",
@@ -1455,7 +1482,7 @@ def main() -> int:
             kwargs.get("input") == expected.encode("utf-8")
             and not expected.lstrip().startswith("/")
             and "name: vld8-map" not in expected
-            and not any(arg.startswith("/") for arg in argv),
+            and not any(arg.startswith("/") for arg in argv[1:]),
         )
         skill_dir = repo / ".claude" / "skills" / "vld8-map"
         skill_dir.mkdir(parents=True)
@@ -1487,6 +1514,88 @@ def main() -> int:
                 "Map it to --path servicemap.json now.\n",
                 "Map it.\n\nARGUMENTS: --path servicemap.json\n",
             ],
+        )
+
+        # The crawl runs in the target, so an empty or relative PATH entry
+        # would find a `claude` or `go` the repo ships. Neither reaches it.
+        bin_dir = Path(tmp) / "bin"
+        bin_dir.mkdir()
+        for where in (bin_dir, repo):
+            (where / "claude").write_text("#!/bin/sh\n")
+            (where / "claude").chmod(0o755)
+        relative = os.pathsep.join(["", ".", "bin"])
+        with (
+            mock.patch.dict(os.environ, {"PATH": f"{relative}{os.pathsep}{bin_dir}"}),
+            contextlib.chdir(repo),
+        ):
+            found = servicemap._claude_path()
+            _made, _argv, path_kwargs = crawl_once()
+        with (
+            mock.patch.dict(os.environ, {"PATH": relative}),
+            contextlib.chdir(repo),
+        ):
+            missing = servicemap.claude_available()
+        check(
+            "the crawl finds claude and its tools in PATH's absolute entries only",
+            found == str(bin_dir / "claude")
+            and path_kwargs["env"]["PATH"] == str(bin_dir)
+            and missing is False,
+        )
+
+        def crawl_raising(exc: Exception, partial: bool) -> str:
+            def fake_run(argv, **_kwargs):
+                if partial:
+                    made_map.write_text("{")
+                raise exc
+
+            made_map.unlink(missing_ok=True)
+            with (
+                mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+                mock.patch.object(servicemap.subprocess, "run", side_effect=fake_run),
+            ):
+                try:
+                    servicemap._crawl(repo, log=lambda *_: None)
+                except RuntimeError as err:
+                    return str(err)
+            return ""
+
+        timed_out = subprocess.TimeoutExpired(FAKE_CLAUDE, 7200)
+        stopped = "`claude -p` crawl was stopped after 2 hours without finishing"
+        check(
+            "a crawl that runs too long is stopped with a one-line error, its map unused",
+            crawl_raising(timed_out, partial=False)
+            == f"{stopped}, and no map was used."
+            and crawl_raising(timed_out, partial=True)
+            == f"{stopped}, and no map was used; delete the servicemap.json it left "
+            "before you re-run, since vld8 install would reuse it.",
+        )
+        check(
+            "a crawl that fails says with what exit code",
+            crawl_raising(subprocess.CalledProcessError(3, FAKE_CLAUDE), False)
+            == "`claude -p` crawl failed (exit 3).",
+        )
+        with mock.patch.object(servicemap, "_claude_path", return_value=None):
+            try:
+                servicemap._crawl(repo, log=lambda *_: None)
+                gone = ""
+            except RuntimeError as err:
+                gone = str(err)
+        check(
+            "the crawl refuses to start when claude is gone from PATH",
+            gone.startswith("--crawl needs the `claude` CLI on PATH"),
+        )
+        made_map.unlink(missing_ok=True)
+        with (
+            mock.patch.object(servicemap, "claude_available", return_value=True),
+            mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+            mock.patch.object(servicemap.subprocess, "run", side_effect=timed_out),
+        ):
+            rc, _out, err = run_cli_inproc("install", str(repo), "--crawl")
+        check(
+            "vld8 install --crawl reports a stopped crawl on one line and writes nothing",
+            rc == 1
+            and err.strip().splitlines() == [f"ERROR: {stopped}, and no map was used."]
+            and not (repo / ".claude" / "commands" / paths.PEER_COMMAND).exists(),
         )
 
     # --run-build-tools reaches the crawl, and only a crawl.
@@ -1556,6 +1665,11 @@ def main() -> int:
             in help_text
             and "make, Gradle, Maven, Bazel, MSBuild and the go subcommands that run "
             "code are denied either way."
+            in help_text,
+        )
+        check(
+            "vld8 install --help says when a crawl is stopped",
+            "A crawl still running after 2 hours is stopped, and no map is used."
             in help_text,
         )
 
@@ -1758,6 +1872,26 @@ def main() -> int:
             "inside .git/"
             in (installer._claude_dir_problem(gitlink, follow_link=True) or ""),
         )
+        commands_link = gitlink / ".claude" / "commands"
+        commands_link.unlink()
+        commands_link.symlink_to(Path("..") / "vendor" / "lib" / ".git" / "vld8")
+        check(
+            "a link into a nested repository's .git/ is refused too",
+            "inside .git/"
+            in (installer._claude_dir_problem(gitlink, follow_link=True) or ""),
+        )
+        variant = gitlink.parent / gitlink.name.upper()
+        if variant.exists():
+            commands_link.unlink()
+            commands_link.symlink_to(variant / ".git" / "vld8")
+            check(
+                "a link into .git/ through a case variant of the repo's path is "
+                "refused, not followed as outside",
+                "inside .git/"
+                in (installer._claude_dir_problem(gitlink, follow_link=True) or ""),
+            )
+        else:
+            print("SKIP case-variant repo path: this filesystem is case-sensitive")
 
         nested = dir_repo("nested")
         (nested / "cfg").mkdir()
@@ -1935,31 +2069,74 @@ def main() -> int:
             ),
         )
 
-        # The crawl runs in the repo before any write, so .claude/ is checked
-        # again after it. The crawl is stubbed.
-        swapped = dir_repo("swapped")
+        # The crawl runs in the repo before any write, so where .claude/ leads
+        # is compared after it. Any change is refused, --follow-claude-link or
+        # not: the user approved the link they made, not one the crawl made.
+        # The crawl is stubbed.
+        def install_crawling(repo: Path, change, follow: bool = False) -> str:
+            def crawl(target: Path, run_build_tools=False, log=print) -> Path:
+                change(target)
+                made = target / paths.SERVICEMAP_FILE
+                made.write_text('{"schema_version": "1.2", "components": []}')
+                return made.resolve()
 
-        def crawl_swaps(target: Path, run_build_tools=False, log=print) -> Path:
+            with (
+                mock.patch.object(servicemap, "claude_available", return_value=True),
+                mock.patch.object(servicemap, "_crawl", side_effect=crawl),
+            ):
+                try:
+                    installer.install(
+                        repo, crawl=True, follow_claude_link=follow, log=lambda *_: None
+                    )
+                except ValueError as exc:
+                    return str(exc)
+            return ""
+
+        def link_commands_out(target: Path) -> None:
             (target / ".claude").mkdir(exist_ok=True)
             (target / ".claude" / "commands").symlink_to(user_claude / "commands")
-            made = target / paths.SERVICEMAP_FILE
-            made.write_text("{}")
-            return made.resolve()
 
-        with (
-            mock.patch.object(servicemap, "claude_available", return_value=True),
-            mock.patch.object(servicemap, "_crawl", side_effect=crawl_swaps),
-        ):
-            try:
-                installer.install(swapped, crawl=True, log=lambda *_: None)
-                raised = ""
-            except ValueError as exc:
-                raised = str(exc)
+        changed = ".claude or .claude/commands changed during the crawl"
+        swapped = dir_repo("swapped")
+        raised = install_crawling(swapped, link_commands_out)
         check(
-            "a crawl that swaps .claude/commands for a link out is refused before writing",
-            ".claude/commands is a symlink to" in raised
-            and opt_in in raised
+            "a crawl that swaps .claude/commands for a link out is refused before "
+            "writing, as a change during the crawl",
+            raised
+            == f"not installing into {swapped}: {changed}; check what changed there, "
+            "then re-run"
             and user_state() == state_before,
+        )
+
+        approved = base / "approved-claude"
+        (approved / "commands").mkdir(parents=True)
+        elsewhere = base / "elsewhere-claude"
+        (elsewhere / "commands").mkdir(parents=True)
+        kept = dir_repo("kept")
+        (kept / ".claude").symlink_to(approved)
+        raised = install_crawling(kept, lambda _target: None, follow=True)
+        check(
+            "install --crawl --follow-claude-link writes through an approved link the "
+            "crawl leaves alone",
+            raised == ""
+            and all(
+                (approved / "commands" / f).is_file()
+                for f in (paths.SERVICEMAP_COMMAND, paths.PEER_COMMAND)
+            ),
+        )
+
+        def repoint(target: Path) -> None:
+            (target / ".claude").unlink()
+            (target / ".claude").symlink_to(elsewhere)
+
+        moved = dir_repo("moved")
+        (moved / ".claude").symlink_to(approved)
+        raised = install_crawling(moved, repoint, follow=True)
+        check(
+            "with --follow-claude-link, a crawl that re-points the approved link is "
+            "refused before writing",
+            raised.startswith(f"not installing into {moved}: {changed}")
+            and not any((elsewhere / "commands").iterdir()),
         )
 
         # With the opt-in, a second hop out of the outside .claude is followed
@@ -2171,6 +2348,8 @@ def main() -> int:
             "`vld8 map check-path` refuses with exit 1 and one error line",
             rc == 1
             and out == ""
+            and len(err.splitlines()) == 1
+            and err.endswith("\n")
             and err.startswith(
                 "ERROR: out/servicemap.json leads outside the repository"
             ),

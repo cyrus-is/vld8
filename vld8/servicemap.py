@@ -43,9 +43,24 @@ class ServiceMapResult:
     note: str  # human-readable explanation for the install summary
 
 
+def _search_path() -> str:
+    """PATH without its empty or relative entries.
+
+    Such an entry names a directory relative to wherever a lookup runs. The
+    crawl runs in the target, so through one, a ``claude``, ``go`` or other
+    tool the repo ships would run in place of the real one.
+    """
+    return os.pathsep.join(d for d in os.get_exec_path() if os.path.isabs(d))
+
+
+def _claude_path() -> str | None:
+    """The ``claude`` CLI's absolute path, from PATH's absolute entries."""
+    return shutil.which("claude", path=_search_path())
+
+
 def claude_available() -> bool:
     """True if the ``claude`` CLI is on PATH (needed for a headless crawl)."""
-    return shutil.which("claude") is not None
+    return _claude_path() is not None
 
 
 def _existing_map(target: Path) -> Path | None:
@@ -73,7 +88,9 @@ def _existing_map(target: Path) -> Path | None:
         ) from None
     if not checks.in_repo_tree(resolved, root):
         where = (
-            "into .git/" if resolved.is_relative_to(root) else "outside the repository"
+            "into .git/"
+            if checks.repo_relative(resolved, root) is not None
+            else "outside the repository"
         )
         # The link's text comes from the repo, so it is escaped for the terminal.
         raise ValueError(
@@ -175,9 +192,9 @@ def acquire(
 # precedence; and project settings can add hooks and grant tool permissions.
 # So the skill's text goes in on stdin, project and local settings aren't
 # loaded, no skill or command can be invoked, and only MCP servers named on
-# the command line (none) start. Tool permissions come from user settings.
-CRAWL_ARGV = (
-    "claude",
+# the command line (none) start. Tool permissions come from user settings,
+# and the rules :func:`_crawl_argv` adds.
+CRAWL_OPTIONS = (
     "-p",
     "--setting-sources",
     "user",
@@ -218,19 +235,26 @@ BUILD_TOOL_COMMANDS = (
     "rustup",
 )
 # What the skill never runs, flag or not: the go subcommands that run the
-# repository's code (and `go -C`, which reaches them from another directory),
-# and the other build tools it names, with the wrappers a repository ships.
-# `bazelisk` is bazel, and `dotnet` runs MSBuild.
+# repository's code (and `go -C` in each spelling go takes, which reaches them
+# from another directory), and the other build tools it names, with the
+# wrappers a repository ships. A rule for a program also matches a path that
+# ends in it, so `gradlew` covers a wrapper in a subdirectory, such as
+# `android/gradlew`. `bazelisk` is bazel, and `dotnet` runs MSBuild.
 NEVER_RUN_COMMANDS = (
     "go run",
     "go test",
     "go generate",
     "go tool",
     "go -C",
+    "go --C",
+    "go -C=",
+    "go --C=",
     "make",
     "gradle",
+    "gradlew",
     "./gradlew",
     "mvn",
+    "mvnw",
     "./mvnw",
     "bazel",
     "bazelisk",
@@ -239,13 +263,37 @@ NEVER_RUN_COMMANDS = (
 )
 RUN_BUILD_TOOLS_ARG = "--run-build-tools"
 
+# A deep crawl of a large repo can take an hour or more. One still running
+# after this long has stalled, and is stopped.
+CRAWL_TIMEOUT_HOURS = 2
 
-def _crawl_argv(run_build_tools: bool) -> list[str]:
-    """The ``claude`` command line for a crawl."""
+
+def _deny_rule(cmd: str) -> str:
+    """The rule that denies the crawl ``cmd``, with or without arguments.
+
+    ``:*`` matches whole words, so ``go -C:*`` misses ``go -C=dir``: a
+    command ending in ``=`` takes a plain wildcard instead.
+    """
+    return f"Bash({cmd}*)" if cmd.endswith("=") else f"Bash({cmd}:*)"
+
+
+def _crawl_argv(claude: str, run_build_tools: bool) -> list[str]:
+    """The command line for a crawl, with ``claude`` the CLI's path.
+
+    The skill's ``vld8 map`` commands are allowed, so the crawl needs no user
+    rule naming this vld8's path for them.
+    """
     denied = NEVER_RUN_COMMANDS
     if not run_build_tools:
         denied = BUILD_TOOL_COMMANDS + NEVER_RUN_COMMANDS
-    return [*CRAWL_ARGV, "--disallowedTools", *(f"Bash({cmd}:*)" for cmd in denied)]
+    return [
+        claude,
+        *CRAWL_OPTIONS,
+        "--allowedTools",
+        f"Bash({_vld8_command()} map:*)",
+        "--disallowedTools",
+        *(_deny_rule(cmd) for cmd in denied),
+    ]
 
 
 def _crawl_args(run_build_tools: bool) -> str:
@@ -320,7 +368,9 @@ def check_map_path(raw: str, repo: Path) -> tuple[Path, bool]:
     inside = not path.is_absolute() or _names_root(typed, root)
     if inside and not checks.in_repo_tree(resolved, root):
         where = (
-            "into .git/" if resolved.is_relative_to(root) else "outside the repository"
+            "into .git/"
+            if checks.repo_relative(resolved, root) is not None
+            else "outside the repository"
         )
         raise ValueError(
             f"{shown} leads {where}, to {checks.safe_error_text(str(resolved))}"
@@ -384,25 +434,47 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     """Run vld8's servicemap skill headlessly with ``claude -p`` in ``target``.
 
     No slash command is used, and the target's project settings, skills and
-    commands aren't loaded (see :data:`CRAWL_ARGV`). :data:`NEVER_RUN_COMMANDS`
+    commands aren't loaded (see :data:`CRAWL_OPTIONS`). :data:`NEVER_RUN_COMMANDS`
     are denied, and so are :data:`BUILD_TOOL_COMMANDS` unless ``run_build_tools``
-    is set. The map the crawl leaves is held to :func:`_existing_map`'s rule.
+    is set. ``claude`` and the tools the crawl runs are looked up in PATH's
+    absolute entries only. A crawl still running after
+    :data:`CRAWL_TIMEOUT_HOURS` is stopped, and any map it left is not used.
+    The map the crawl leaves is held to :func:`_existing_map`'s rule.
     """
     out = target / SERVICEMAP_FILE
-    argv = _crawl_argv(run_build_tools)
+    claude = _claude_path()
+    if claude is None:
+        raise RuntimeError(
+            "--crawl needs the `claude` CLI on PATH, which was not found."
+        )
+    argv = _crawl_argv(claude, run_build_tools)
     log(
         f"  running headless crawl: {shlex.join(argv)} with vld8's map skill "
         f"({_crawl_args(run_build_tools)}), whose vld8 commands run as "
-        f"{_vld8_command()} (this can take a while)…"
+        f"{_vld8_command()} (this can take a while, and stops after "
+        f"{CRAWL_TIMEOUT_HOURS} hours)…"
     )
     try:
         subprocess.run(
             argv,
             input=_crawl_prompt(run_build_tools).encode("utf-8"),
             cwd=str(target),
+            env={**os.environ, "PATH": _search_path()},
             check=True,
+            timeout=CRAWL_TIMEOUT_HOURS * 3600,
         )
-    except subprocess.CalledProcessError as exc:  # pragma: no cover - depends on CLI
+    except subprocess.TimeoutExpired:
+        left = (
+            f"; delete the {SERVICEMAP_FILE} it left before you re-run, since "
+            "vld8 install would reuse it"
+            if os.path.lexists(out)
+            else ""
+        )
+        raise RuntimeError(
+            f"`claude -p` crawl was stopped after {CRAWL_TIMEOUT_HOURS} hours "
+            f"without finishing, and no map was used{left}."
+        ) from None
+    except subprocess.CalledProcessError as exc:
         raise RuntimeError(
             f"`claude -p` crawl failed (exit {exc.returncode})."
         ) from exc
