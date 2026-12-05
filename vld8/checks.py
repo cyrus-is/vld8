@@ -132,6 +132,7 @@ class _UnsafeStats:
     files: int = 0
     additions: int = 0
     deletions: int = 0
+    binary: int = 0
 
 
 # Characters that hide text or change how it reads: controls, format
@@ -195,10 +196,11 @@ def validate_repo_relative_path(path_str: Any) -> str:
 def _is_safe_repo_path(path_str: str) -> bool:
     """Whether validate_repo_relative_path accepts a path git listed.
 
-    git allows names it refuses: a control or hidden character, a backslash,
-    more than findings.MAX_PATH_LENGTH characters, bytes that aren't UTF-8.
-    Listings skip and count such a path, so one name in a pull request can't
-    stop its review.
+    git allows names it refuses: names vld8 won't print, or that aren't plain
+    repo-relative paths, such as one with a control character, a backslash, a
+    drive prefix, bytes that aren't UTF-8, or more than
+    findings.MAX_PATH_LENGTH characters. Listings skip and count such a path,
+    so one name in a pull request can't stop its review.
     """
     return findings._validate_repo_relative_path(path_str, "path", [])
 
@@ -1557,7 +1559,7 @@ def select_checks(
         "changedPaths": changed_paths,
         "unmatchedPaths": unmatched_paths,
         # Changed paths left out because their names aren't safe to print.
-        "unsafePaths": unsafe_paths,
+        "unsafePathCount": unsafe_paths,
         "blocks": blocks,
     }
 
@@ -1626,6 +1628,7 @@ def _parse_git_numstat_z(raw: bytes) -> tuple[list[_FileStat], _UnsafeStats]:
                 files=unsafe.files + 1,
                 additions=unsafe.additions + stat_entry.additions,
                 deletions=unsafe.deletions + stat_entry.deletions,
+                binary=unsafe.binary + stat_entry.binary,
             )
     return entries, unsafe
 
@@ -1895,6 +1898,12 @@ def _match_component(
     rel_path: str,
     prefixes: list[tuple[str, str]],
 ) -> str | None:
+    """The label of the longest prefix holding ``rel_path``; None outside all.
+
+    A path only a root component ("") holds is partitioned by directory, as
+    if no component held it, so a map of one root component still splits a
+    large diff: its label isn't returned for that path.
+    """
     best_len = -1
     best_label: str | None = None
     for prefix, label in prefixes:
@@ -1905,7 +1914,7 @@ def _match_component(
             ):
                 best_len = plen
                 best_label = label
-    return best_label
+    return best_label if best_len > 0 else None
 
 
 def _default_partition_key(rel_path: str) -> str:
@@ -1926,6 +1935,7 @@ def _build_partitions(
         [_match_component(e.path, prefixes) for e in entries] if prefixes else []
     )
     use_service_map = any(m is not None for m in matched_components)
+    has_root = any(not prefix for prefix, _ in prefixes)
     matched_names = {m for m in matched_components if m is not None}
     fallback_name = "other"
     if fallback_name in matched_names:
@@ -1937,9 +1947,13 @@ def _build_partitions(
 
     buckets: dict[str, dict[str, Any]] = {}
     for idx, entry in enumerate(entries):
-        if use_service_map:
-            name = matched_components[idx] or fallback_name
+        if use_service_map and matched_components[idx] is not None:
+            name = matched_components[idx]
+        elif use_service_map and not has_root:
+            name = fallback_name
         else:
+            # Outside every component's prefix but under the root component,
+            # or no component matched at all: split by directory.
             name = _default_partition_key(entry.path)
         bucket = buckets.get(name)
         if bucket is None:
@@ -1999,7 +2013,7 @@ def size_review(
         listed_files = len(entries)
         files = listed_files + unsafe_paths
         files_truncated = False
-        binary_files = sum(1 for e in entries if e.binary)
+        binary_files = sum(1 for e in entries if e.binary) + unsafe.binary
         additions = sum(e.additions for e in entries) + unsafe.additions
         deletions = sum(e.deletions for e in entries) + unsafe.deletions
     else:
@@ -2025,7 +2039,7 @@ def size_review(
         "listedFiles": listed_files,
         "filesTruncated": files_truncated,
         # Files counted but not listed: their names aren't safe to print.
-        "unsafePaths": unsafe_paths,
+        "unsafePathCount": unsafe_paths,
         "binaryFiles": binary_files,
         "additions": additions,
         "deletions": deletions,

@@ -712,9 +712,9 @@ def _build_risk_list(
         )
     if sizing.get("partitionRecommended"):
         counts = (
-            f"{sizing['filesTotal']} files, {sizing['commits']} commits"
+            f"{_files_counted(sizing)}, {sizing['commits']} commits"
             if mode in ("diff", "pr")
-            else f"{sizing['filesTotal']} files"
+            else _files_counted(sizing)
         )
         subject = "Diff" if mode in ("diff", "pr") else "Scope"
         risks.append(
@@ -778,10 +778,18 @@ def _build_risk_list(
 
 def _unsafe_paths_reason(count: int) -> str:
     return (
-        f"left out {count} path(s) whose names vld8 won't print: a control or "
-        "invisible character, a backslash, bytes that aren't UTF-8, or over "
+        f"left out {count} path(s) with a name vld8 won't print, or that isn't a "
+        "plain repo-relative path: a control character, a backslash, a drive "
+        "prefix, bytes that aren't UTF-8, or more than "
         f"{findings.MAX_PATH_LENGTH} characters"
     )
+
+
+def _files_counted(sizing: dict[str, Any]) -> str:
+    """The file count a size tier was set from, naming any left out of scope."""
+    unsafe = sizing.get("unsafePathCount", 0)
+    total = sizing["filesTotal"] + unsafe
+    return f"{total} files" + (f" ({unsafe} with unsafe names)" if unsafe else "")
 
 
 def _build_unruled_entries(
@@ -1206,7 +1214,7 @@ def render_prompt_markdown(
         f"- **Trust posture:** {trust_note}",
         (
             f"- **Size & strategy:** `{sizing['tier']}` (`{sizing['strategy']}`), "
-            f"{sizing['filesTotal']} file(s) total ({sizing['scopedFiles']} scoped)"
+            f"{_files_counted(sizing)} total ({sizing['scopedFiles']} scoped)"
             + (
                 f", +{sizing['additions']}/-{sizing['deletions']} lines, "
                 f"{sizing['commits']} commit(s)"
@@ -1688,7 +1696,7 @@ def _compute_run_outputs(
         "filesTotal": total_files,
         "scopedFiles": len(scoped_paths),
         "filesTruncated": files_truncated,
-        "unsafePaths": unsafe_paths,
+        "unsafePathCount": unsafe_paths,
         "listedFiles": len(file_stats),
         "additions": additions,
         "deletions": deletions,
@@ -2133,11 +2141,18 @@ def prepare_review(
                 vendored_skipped += 1
             elif in_scope:
                 all_scoped_paths.append(rel)
-        unsafe_paths = sum(1 for rel in unsafe_tracked if scoped(rel))
+        unsafe_scope = [scoped(rel) for rel in unsafe_tracked]
+        unsafe_paths = sum(1 for in_scope in unsafe_scope if in_scope)
+        vendored_skipped += sum(1 for in_scope in unsafe_scope if in_scope is None)
         if mode == "component" and not all_scoped_paths:
             raise PrepareError(
-                f"component matched no tracked files: "
-                f"{checks.safe_error_text(target_label)}"
+                "component matched no tracked files"
+                + (
+                    f" with a name vld8 will print ({unsafe_paths} have unsafe names)"
+                    if unsafe_paths
+                    else ""
+                )
+                + f": {checks.safe_error_text(target_label)}"
             )
         file_stats = [
             checks._FileStat(path=rel, additions=0, deletions=0, binary=False)

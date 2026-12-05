@@ -1328,8 +1328,15 @@ def test_unsafe_paths_are_counted_not_fatal() -> None:
             {
                 "src/a.py": "A = 1\n",
                 "gone\tname.py": "g = 1\n",
+                "vendor/a\tb.py": "v = 1\n",
+                "odd/x\ty.py": "o = 1\n",
                 paths.SERVICEMAP_FILE: json.dumps(
-                    {"components": [{"id": "everything", "path": "."}]}
+                    {
+                        "components": [
+                            {"id": "everything", "path": "."},
+                            {"id": "odd", "path": "odd"},
+                        ]
+                    }
                 ),
             },
         )
@@ -1339,15 +1346,15 @@ def test_unsafe_paths_are_counted_not_fatal() -> None:
             {"src/a.py": "A = 2\n", "tab\there.py": "t = 1\n", "back\\slash.py": "b\n"},
         )
 
-        diff = prepare.prepare_review(
+        res = prepare.prepare_review(
             repo=repo, diff_range=f"{base}..HEAD", state_dir=state_dir, run_id="u-d"
-        ).prepare_doc
+        )
+        diff = res.prepare_doc
         unsafe = [u for u in diff["unruled"] if u["kind"] == "unsafe-path"]
         check(
             "a diff with unsafe names is prepared, and they are counted as unruled",
             diff["coverage"]["scopedPaths"] == ["src/a.py"]
-            and diff["coverage"]["deletedPaths"] == []
-            and diff["coverage"]["sizing"]["unsafePaths"] == 3
+            and diff["coverage"]["sizing"]["unsafePathCount"] == 3
             and diff["coverage"]["sizing"]["additions"] == 3
             and len(unsafe) == 1
             and unsafe[0]["omittedCount"] == 3
@@ -1355,13 +1362,46 @@ def test_unsafe_paths_are_counted_not_fatal() -> None:
             and any("left out 3 path(s)" in w for w in diff["coverage"]["warnings"]),
             json.dumps(diff["unruled"]),
         )
+        check(
+            "an unsafe deleted name is never marked deleted",
+            prepare._deleted_paths(repo, f"{base}..HEAD", env=trust._scrubbed_git_env())
+            == set(),
+        )
+        check(
+            "the prompt's size line counts the files left out",
+            res.prompt_markdown is not None
+            and "4 files (3 with unsafe names) total (1 scoped)" in res.prompt_markdown,
+        )
+        risks = prepare._build_risk_list(
+            lens="code",
+            mode="diff",
+            routing={"blocks": [], "unmatchedPaths": []},
+            sizing={
+                **diff["coverage"]["sizing"],
+                "partitionRecommended": True,
+                "tier": "large",
+                "strategy": "partition",
+            },
+            trusted=True,
+            scoped_paths=["src/a.py"],
+        )
+        check(
+            "the large-change note counts the files left out",
+            any(
+                r["kind"] == "large-change"
+                and "(4 files (3 with unsafe names), 1 commits)" in r["note"]
+                for r in risks
+            ),
+            json.dumps(risks),
+        )
         deep = prepare.prepare_review(
             repo=repo, deep=True, state_dir=state_dir, run_id="u-deep"
         ).prepare_doc
         check(
-            "deep mode counts tracked paths with unsafe names",
+            "deep mode counts unsafe tracked names, and vendored ones as vendored",
             deep["coverage"]["scopedPaths"] == [paths.SERVICEMAP_FILE, "src/a.py"]
-            and deep["coverage"]["sizing"]["unsafePaths"] == 2,
+            and deep["coverage"]["sizing"]["unsafePathCount"] == 3
+            and deep["coverage"]["skippedVendoredFiles"] == 1,
             json.dumps(deep["coverage"]["sizing"]),
         )
         comp = prepare.prepare_review(
@@ -1370,8 +1410,16 @@ def test_unsafe_paths_are_counted_not_fatal() -> None:
         check(
             "a component whose path is '.' scopes the whole tree",
             comp["coverage"]["scopedPaths"] == [paths.SERVICEMAP_FILE, "src/a.py"]
-            and comp["coverage"]["sizing"]["unsafePaths"] == 2,
+            and comp["coverage"]["sizing"]["unsafePathCount"] == 3,
             json.dumps(comp["coverage"]["scopedPaths"]),
+        )
+        _expect_error(
+            "a component whose files all have unsafe names says so",
+            prepare.prepare_review,
+            repo=repo,
+            component="odd",
+            state_dir=state_dir,
+            needle="no tracked files with a name vld8 will print (1 have unsafe names)",
         )
 
 
