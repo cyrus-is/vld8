@@ -3,7 +3,7 @@
 **Status:** v2 (2026-11-24), approved by Cyrus when #122 merged on 2026-11-25. Approving it was the design review, per `ENGINEERING.md`. Its §17 recommendations still need decisions and records (#174).
 - v1 went through an independent design review, with the verdict "adopt with changes". This version takes those changes and Cyrus's answers to the review's questions.
 - It builds on the restructure plan (`docs/plans/2026-11-23-restructure.md`) and replaces the shape of roadmap releases 2.1–2.4. §15 has the new order.
-- **Revised 2026-12-04:** Cyrus approved a `listener` fact kind (§6) and candidate listeners in the crawl (§7, §15). The map field that records them, `listeners[]` (§7), is recommended as D17 (§17).
+- **Revised 2026-12-04:** Cyrus approved a `listener` fact kind (§6) and candidate listeners in the crawl (§7, §15). After a design review he chose its model: a fact observes only an address's source text, every literal is a derived reading labelled by its source, local servers are listeners too, and the crawl rules on what binds. The map field that records them, `listeners[]` (§7), is recommended as D17 (§17).
 
 **What this supersedes in the restructure plan:**
 - `vld8 context` (plan §4, §7) becomes part of `vld8 review prepare`.
@@ -149,7 +149,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 - **Every run output lives there too:** `prepare.json`, `prompt.md` and the findings JSON go under `<git-common-dir>/vld8/runs/<tree id>/<run id>/`. This supersedes plan §4's `.vld8/findings.json` in the worktree. `triage.json`, which holds a person's decisions, stays checked in.
 - **Concurrency:** parallel runs from several worktrees share the cache. SQLite runs in WAL mode with a busy timeout, each run writes in its own transaction, and runs never share an output directory.
 - **What it holds:** only `source: code` rows, rebuildable from the code. Human and model content stays in `servicemap.json`.
-- **Columns are split by kind.** *Observed* columns (file, line, the call, its literal arguments) are certain. *Derived* columns are labelled with their method and confidence, never 1.0 by default: sensitivity from a name, `public`, `auth_mechanism`, whether a double `ignores_args`, the file's role.
+- **Columns are split by kind.** *Observed* columns (file, line, the call, its literal arguments) are certain. *Derived* columns are labelled with their method and confidence, never 1.0 by default: sensitivity from a name, `public`, `auth_mechanism`, whether a double `ignores_args`, the file's role. A literal in the code is observed as text; that it is the value in effect at runtime is a derived reading, since config, the environment or a later write can replace it.
 - **Component is not a fact.** It's an interpretation, so it lives in the map, and facts don't carry it.
 - **Fact keys:** `(extractor id, file path, a normalized anchor such as the enclosing symbol plus a kind-specific signature)`. The file hash goes in the cache key, not the identity, so an unrelated edit in a file doesn't make every fact in it new.
 
@@ -161,21 +161,29 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 | `call_out` | client call (including a raw socket connect or dial), target expression | resolved target |
 | `db_access` | driver call, DSN source expression | mode, store |
 | `spawn` | call, argv expression, literal program if any | program, as_user, via (sudo, launchd, shell) |
-| `ipc` | unix-domain socket, named pipe and XPC listener or connection calls, stdio, signal sends and handlers | channel (`unix_socket`, `pipe`, `xpc`, `stdio`, `signal`), channel role, and for servers bind scope (`local`, `unknown`) |
-| `listener` | the call that opens a listening network socket (TCP or UDP, or an HTTP or gRPC server on one), with its address and port as literal arguments or as the expression they're read from | protocol, bind scope (`loopback`, `all`, `specific`, `unknown`), a derived address and port (a fallback literal, a linked literal from an assignment or field, or a framework's default) |
+| `ipc` | unix-domain socket, named pipe and XPC connection calls, stdio, signal sends and handlers | channel (`unix_socket`, `pipe`, `xpc`, `stdio`, `signal`), channel role |
+| `listener` | the call that opens a listening endpoint (a TCP or UDP socket, an HTTP or gRPC server, a unix-domain socket, a named pipe or an XPC listener), and the source text of its address and port arguments | protocol; readings of the address and port, each a literal with its source (`literal`, `embedded`, `linked`, `default`); bind scope as written (`loopback`, `all`, `specific`, `local`, `unknown`) |
 | `env_read` | name | sensitivity |
 | `import` / `call` | module, symbol, call site | callers of a changed export |
 | `test_double` | double construction, assertions on it | ignores_args |
 | `tool_result` | tool, rule, status, scope, **tree id** | — |
 
 **Listeners:**
-- **One fact per listening socket,** anchored at the call that carries its address, such as `net.Listen("tcp", addr)` or `sock.bind((host, port))`. When no call carries it, because the server is configured through a struct or config field or runs on a framework's default, the anchor is the call that starts serving. A later listen or serve call on the same server folds into the fact when code can link the two.
-- **The observed address is a literal written as the call's argument,** otherwise the expression it's read from. Any other literal is derived: one inside that expression, such as an environment fallback (`os.getenv("HOST", "127.0.0.1")`), or one code follows from elsewhere, such as a linked assignment, a struct or settings field, or a framework's default. It's labelled with where it came from (`fallback literal`; `linked literal` for an assignment or field; `framework default`) and given a confidence below 1, and so is a bind scope taken from it. The same goes for the port. Config, the environment or a command line can replace such a value at runtime: Vapor defaults to `127.0.0.1`, for example, but deployments often start it with `--hostname 0.0.0.0`.
-- **Bind scope** is the interfaces the call binds, not whether a deployment publishes the port. A container that binds `0.0.0.0` reads `all` whether or not its port is published. A socket whose family code can't tell, such as `net.Listen(network, addr)`, is a `listener` fact with bind scope `unknown`.
-- **Keys leave out the address,** so a rebinding from `127.0.0.1` to `0.0.0.0` reads as one altered listener, not as one removed and one added.
-- **Local servers** (a unix-domain socket, a named pipe, an XPC listener) are `ipc` facts with channel role `server`: the side that binds or accepts on a named endpoint. They're anchored at the call that carries the endpoint's name, or else at the call that creates the server, since `NSXPCListener.service()` names no service. A later call that starts it, such as `resume()`, folds in when code can link the two. Signal and stdio facts are never servers.
-- **Server-role facts join the crawl's candidate listeners** (§7). Their bind scope is `local` when no other machine can connect: unix-domain sockets, XPC, POSIX FIFOs, and Windows named pipes that reject remote clients. Other Windows named pipes accept remote clients by default, so theirs is `unknown`.
-- **#131 drafts the exact rules** for these facts: anchors, linking, keys and before-and-after pairing. They're settled when the extractors are built.
+- **A `listener` fact records what the code says, never what runs.** The address a socket binds at runtime can depend on config, the environment, a command line, another write to the same variable, or a server started some other way (`flask run` skips `app.run`). Syntax can't settle that, so no column claims it. The crawl rules on it (§7).
+- **One fact per call that opens a listening endpoint,** network or local. A call that binds, listens or accepts on a named endpoint is a `listener`; `ipc` keeps the connecting side, stdio and signals. The anchor is the call that carries the address or name, such as `net.Listen("tcp", addr)` or `sock.bind((host, port))`. When no call carries it, because it's set through a struct or config field or left to a framework's default, the anchor is the call that starts serving, or for a local server the call that creates it. A later listen, serve or start call folds into the fact when code can link the two.
+- **Observed: the call, and its address and port arguments as source text,** whether that's `"127.0.0.1:8080"`, `os.getenv("HOST", "127.0.0.1")` or `cfg.addr`.
+- **Derived: readings.** A reading is a literal host, port or endpoint name that code found for the listener, labelled by where it sits:
+  - `literal`: the part of the argument that supplies the value is only literals, as in `"127.0.0.1:8080"`, or the host in `sock.bind(("0.0.0.0", port))`;
+  - `embedded`: a literal in a fallback or choice form inside the argument, such as an environment default (`os.getenv("HOST", "127.0.0.1")`), an `or`, `||` or `??` operand, a conditional's branches, or a property beside a spread (`{host: "127.0.0.1", ...opts}`);
+  - `linked`: a literal outside the argument, in an assignment or a struct or settings field that syntax links to it;
+  - `default`: a framework model's default, when the code sets no value.
+- **Code records every reading and doesn't choose between them.** A variable assigned in two branches gives two `linked` readings. Code doesn't work out which write reaches the call, or whether a decoder or a settings loader replaces a field.
+- **Models name what code reads, and anything else gets a safe default.** A framework or language model lists the calls that open a listener, the argument shapes that isolate one value (a separate argument, a tuple element, a property of an object literal with no spread), and the forms whose literals are readings. In any other shape, the whole argument supplies the value. A literal in any other position gives no reading: `"HOST"` in `os.getenv("HOST", "127.0.0.1")` is a name, not an address. Each model has fixture tests (§13).
+- **Bind scope as written** comes from the readings. Each literal host reads `loopback`, `all` or `specific`, and the fact takes the widest (`all`, then `specific`, then `loopback`), or `unknown` when it has no reading. A unix-domain socket, an XPC listener and a POSIX FIFO read `local`. A Windows named pipe reads `unknown`, since it can accept remote clients. Scope is about the interfaces the code names, not whether a deployment publishes the port.
+- **Protocol is `unknown` when code can't tell the socket's family,** as in `net.Listen(network, addr)` or a socket a service manager hands over. The fact is a `listener` either way.
+- **A reading's method is its source.** Each source has one fixed confidence, below 1, and no rule adjusts it case by case. A bind scope carries the confidence of the reading it comes from.
+- **Keys leave out the argument text and the readings,** so a rebinding from `127.0.0.1` to `0.0.0.0` reads as one altered listener, not as one removed and one added. A listener is altered when its argument text, protocol or readings differ.
+- **#131 drafts the exact rules** for anchors, linking, keys and before-and-after pairing. They're settled when the extractors are built.
 
 **Comparing the facts before and after a change** (base against head) gives the change's risk list: what it adds, removes or alters in each kind. It feeds both the code findings and the model's open-ended pass.
 
@@ -200,18 +208,20 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
   - A crawl of a private repo already cited file and line for 31 of 80 edges, and every citation resolved.
 - **Findings never go in the map.** The crawl skill writes observations to the findings JSON, and `vld8 map validate` warns when notes look like findings.
 
-**2.4's map schema revision (additive)** gives `service` and `app` components `listeners[]` (D17), and adds `xpc` to the `ipc` edge's `channel` values, which the map validator checks. Today the only port field is `container.exposed_ports`, read from a Dockerfile. Each `listeners[]` entry has:
+**2.4's map schema revision (additive)** gives `service` and `app` components `listeners[]` (D17), and adds `xpc` to the `ipc` edge's `channel` values, which the map validator checks. Today the only port field is `container.exposed_ports`, read from a Dockerfile. Each `listeners[]` entry is the crawl's ruling on one listener, and it shows what each value rests on:
 - `protocol` (required): the most specific known, one of `tcp`, `udp`, `http`, `grpc`, `unix_socket`, `pipe`, `xpc` or `unknown`;
-- `bind_scope` (required): `loopback`, `all`, `specific`, `local` or `unknown`;
-- `confidence` (required), as on endpoints and connections. It covers the whole entry, so a bind scope that rests on a derived address lowers it;
+- `bind_scope` (required): `loopback`, `all`, `specific`, `local` or `unknown`. When the repo's evidence supports more than one, such as a loopback fallback in code and `0.0.0.0` in a compose file, it's the widest, and `evidence[]` cites both;
+- `address` (optional) and `port` (optional), each an object:
+  - `value` (optional): the host or interface address (`0.0.0.0`), or the port number. A local server's address is its socket path, pipe name or service name;
+  - `source` (required): what the value rests on. `literal`, `embedded`, `linked` and `default` mean what they mean on a fact's readings (§6). `config` is a config or deployment file, an environment setting or a command line in the repo. `unknown` goes with no value;
+  - `expr` (optional): the source text the value was read from. It's required when the source is `embedded` or `linked`, so the map reads alone: `127.0.0.1` beside `os.getenv("HOST", "127.0.0.1")` isn't a fixed address;
+- `confidence` (required), as on endpoints and connections: the crawl's confidence in the entry, by its scoring guide. `source` says what each value rests on, so the number doesn't have to;
 - `evidence[]` (required): where the listener was found, whether code, config or a process file;
-- `bind` (optional): the address (`0.0.0.0:8080`), observed or derived, or else the expression it's read from, or a socket path or service name;
-- `port` (optional): the number, observed or derived;
 - `tls` (optional): when known.
 
 **Using facts in the crawl (2.4):** code hands the crawl two candidate lists. The crawl must account for each candidate (record it, or say why not), and can add edges, components and listeners code can't see.
-- **Candidate edges,** from §6's `call_out`, `db_access` and `spawn` facts, and `ipc` facts other than servers.
-- **Candidate listeners,** from `listener` facts and server-role `ipc` facts. A metrics port, a debug server, a helper daemon's socket or a worker that serves a port is a trust boundary the map should show, even when nothing declares it.
+- **Candidate edges,** from §6's `call_out`, `db_access`, `spawn` and `ipc` facts.
+- **Candidate listeners,** from `listener` facts. Each candidate carries the call, its argument text, its readings and its bind scope as written (§6). A metrics port, a debug server, a helper daemon's socket or a worker that serves a port is a trust boundary the map should show, even when nothing declares it.
 
 **How code builds the listener list:**
 - **When:** after the crawl's Phase 1, including 1a and 1b, against the components that crawl found in the repo it's crawling. The checked-in map may be missing (on a first crawl) or stale. The crawl hands its Phase 1 list to a `vld8 map` command, which 2.4 names. The command first extracts facts for every file in the tree, since the cache may hold only changed files.
@@ -447,5 +457,5 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 | D14 | Model stages: vld8's prompt run by any runner; vld8 renders JSON plus an exit code, and the consumer formats its own protocol | Recommended |
 | D15 | **Python floor: 3.14** (released 2025-10-07). CI tests 3.14 and 3.15 (released 2026-10-09, the newest stable). Config can be TOML through `tomllib`.<br>**Rule (Cyrus, 2026-11-24):** "We should never be partial to old tech for the sake of continuity. We can always adopt newer tech provided it meets our supply chain requirements." Any release over a week old is acceptable.<br>**Dependencies:** PyYAML and tree-sitter publish wheels for both versions, and the grammars ship abi3 wheels.<br>**CI:** the required checks change with this, which is Cyrus's setting | **Decided** |
 | D16 | **Dependency policy.** Adopt a newer dependency or runtime whenever it meets the supply-chain bar: at least a week old; pinned with hashes in the constraints file; published with provenance (Trusted Publishing or attestations) where the ecosystem supports it; actively maintained; licence-compatible; covered by Dependabot. tree-sitter and its grammars are checked against this bar before they move from an extra into the default install | Recommended |
-| D17 | **Listeners in the map:** `listeners[]` on `service` and `app` components, in 2.4's map schema revision (§7), so a listener's port and bind scope are in the map. The alternative records a listener only as an `evidence[]` entry on its component: code can still check the crawl's accounting, but the port and bind scope stay out of the map | Recommended; assumed |
+| D17 | **Listeners in the map:** `listeners[]` on `service` and `app` components, in 2.4's map schema revision (§7), so a listener's address, port and bind scope are in the map, each with what it rests on. The alternative records a listener only as an `evidence[]` entry on its component: code can still check the crawl's accounting, but the port and bind scope stay out of the map | Recommended; assumed |
 | D1 | (existing) One engine, two lenses | Decided 2026-11-25 (#90), with this design's approval: this is that engine |
