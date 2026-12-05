@@ -39,6 +39,58 @@ _results: list[tuple[str, bool]] = []
 # Where tests that stub the crawl's subprocess say `claude` is.
 FAKE_CLAUDE = "/opt/fake bin/claude"
 
+
+class FakeClaude:
+    """Stands in for subprocess.Popen when the crawl starts `claude`.
+
+    It records how each run started, with communicate's input and timeout
+    folded into the keyword arguments. ``act`` runs as the crawl. ``raises``
+    is what communicate raises instead of returning. ``linger`` makes the wait
+    after SIGTERM time out. ``on_terminate`` runs when it gets SIGTERM.
+    ``events`` lists terminate, wait and kill in order.
+    """
+
+    def __init__(
+        self, act=None, *, returncode=0, raises=None, linger=False, on_terminate=None
+    ):
+        self.act, self.returncode, self.raises = act, returncode, raises
+        self.linger, self.on_terminate = linger, on_terminate
+        self.calls: list[tuple[list[str], dict]] = []
+        self.events: list[str] = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def communicate(self, input=None, timeout=None):
+        self.calls[-1][1].update(input=input, timeout=timeout)
+        if self.act:
+            self.act()
+        if self.raises:
+            raise self.raises
+        return None, None
+
+    def terminate(self):
+        self.events.append("terminate")
+        if self.on_terminate:
+            self.on_terminate()
+
+    def kill(self):
+        self.events.append("kill")
+
+    def wait(self, timeout=None):
+        self.events.append(f"wait {timeout}")
+        if self.linger and timeout is not None:
+            raise subprocess.TimeoutExpired(FAKE_CLAUDE, timeout)
+        return self.returncode
+
+
 # Git here must not see the host's config, hooks or repository variables, as in
 # tests/test_generators.py: a global core.hooksPath, commit.gpgsign or excludes
 # file, or a GIT_DIR exported by a hook running this suite, would change the
@@ -1320,13 +1372,9 @@ def main() -> int:
 
         # The map a crawl leaves is held to the same rule. `claude` is stubbed.
         def crawl_leaving(make) -> tuple[str, Path | None]:
-            def fake_run(argv, **_kwargs):
-                make()
-                return subprocess.CompletedProcess(argv, 0)
-
             with (
                 mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
-                mock.patch.object(servicemap.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(servicemap.subprocess, "Popen", FakeClaude(make)),
             ):
                 try:
                     return "", servicemap._crawl(target, log=lambda *_: None)
@@ -1371,23 +1419,17 @@ def main() -> int:
         expected = f"{expected.rstrip()}\n\nARGUMENTS: --path servicemap.json\n"
         calls: list[tuple[list[str], dict]] = []
 
-        def fake_claude(argv, **kwargs):
-            calls.append((argv, kwargs))
-            made_map.write_text("{}")
-            return subprocess.CompletedProcess(argv, 0)
-
         def crawl_once(run_build_tools=False) -> tuple[Path, list[str], dict]:
-            calls.clear()
             made_map.unlink(missing_ok=True)
+            fake = FakeClaude(lambda: made_map.write_text("{}"))
             with (
                 mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
-                mock.patch.object(
-                    servicemap.subprocess, "run", side_effect=fake_claude
-                ),
+                mock.patch.object(servicemap.subprocess, "Popen", fake),
             ):
                 made = servicemap._crawl(
                     repo, run_build_tools=run_build_tools, log=lambda *_: None
                 )
+            calls[:] = fake.calls
             return made, *calls[0]
 
         made, argv, kwargs = crawl_once()
@@ -1443,8 +1485,14 @@ def main() -> int:
             "user",
             "--disable-slash-commands",
             "--strict-mcp-config",
-            "--allowedTools",
-            f"Bash({servicemap._vld8_command()} map:*)",
+            "--settings",
+            json.dumps(
+                {
+                    "permissions": {
+                        "allow": [f"Bash({servicemap._vld8_command()} map:*)"]
+                    }
+                }
+            ),
         ]
         check(
             "the crawl runs claude -p by its path, without project settings, skills, "
@@ -1458,8 +1506,18 @@ def main() -> int:
                 *never_rules,
             ]
             and kwargs.get("cwd") == str(repo)
-            and kwargs.get("check") is True
+            and kwargs.get("stdin") == subprocess.PIPE
             and made == made_map,
+        )
+        odd = "'/opt/fake (x) Bash bin/python' -E -P -m vld8"
+        with mock.patch.object(servicemap, "_vld8_command", return_value=odd):
+            odd_argv = servicemap._crawl_argv(FAKE_CLAUDE, False)
+        check(
+            "the allow rule goes in as JSON settings, whole even when the vld8 "
+            "command holds parentheses",
+            "--allowedTools" not in odd_argv
+            and json.loads(odd_argv[odd_argv.index("--settings") + 1])
+            == {"permissions": {"allow": [f"Bash({odd} map:*)"]}},
         )
         check(
             "the crawl is stopped after a few hours",
@@ -1535,23 +1593,25 @@ def main() -> int:
             contextlib.chdir(repo),
         ):
             missing = servicemap.claude_available()
+        with (
+            mock.patch.dict(os.environ, {"PYTHONPATH": os.pathsep}),
+            mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+        ):
+            _made, _argv, py_kwargs = crawl_once()
         check(
-            "the crawl finds claude and its tools in PATH's absolute entries only",
+            "the crawl finds claude and its tools in PATH's absolute entries only, "
+            "and gets no PYTHONPATH",
             found == str(bin_dir / "claude")
             and path_kwargs["env"]["PATH"] == str(bin_dir)
-            and missing is False,
+            and missing is False
+            and "PYTHONPATH" not in py_kwargs["env"],
         )
 
-        def crawl_raising(exc: Exception, partial: bool) -> str:
-            def fake_run(argv, **_kwargs):
-                if partial:
-                    made_map.write_text("{")
-                raise exc
-
+        def crawl_stopped(fake: FakeClaude) -> str:
             made_map.unlink(missing_ok=True)
             with (
                 mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
-                mock.patch.object(servicemap.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(servicemap.subprocess, "Popen", fake),
             ):
                 try:
                     servicemap._crawl(repo, log=lambda *_: None)
@@ -1561,17 +1621,67 @@ def main() -> int:
 
         timed_out = subprocess.TimeoutExpired(FAKE_CLAUDE, 7200)
         stopped = "`claude -p` crawl was stopped after 2 hours without finishing"
+        prompt_stop = FakeClaude(raises=timed_out)
+        quiet = crawl_stopped(prompt_stop)
+        # claude writes a map while it shuts down, after the timeout.
+        lingering = FakeClaude(
+            raises=timed_out,
+            linger=True,
+            on_terminate=lambda: made_map.write_text("{"),
+        )
+        late = crawl_stopped(lingering)
         check(
-            "a crawl that runs too long is stopped with a one-line error, its map unused",
-            crawl_raising(timed_out, partial=False)
-            == f"{stopped}, and no map was used."
-            and crawl_raising(timed_out, partial=True)
-            == f"{stopped}, and no map was used; delete the servicemap.json it left "
-            "before you re-run, since vld8 install would reuse it.",
+            "a crawl that runs too long gets SIGTERM, and a kill only after the grace "
+            "period",
+            servicemap.CRAWL_STOP_GRACE_SECONDS == 30
+            and prompt_stop.events == ["terminate", "wait 30"]
+            and lingering.events == ["terminate", "wait 30", "kill", "wait None"],
+        )
+        check(
+            "a stopped crawl reports on one line, and the map it left, even one "
+            "written while it stopped, is removed unused",
+            quiet == f"{stopped}, and no map was used."
+            and late
+            == f"{stopped}, and no map was used; the servicemap.json it left was "
+            "removed."
+            and not os.path.lexists(made_map),
+        )
+        outside_key = Path(tmp) / "outside-key"
+        outside_key.write_text("keep\n")
+        linked = crawl_stopped(
+            FakeClaude(lambda: made_map.symlink_to(outside_key), raises=timed_out)
+        )
+        stuck = crawl_stopped(FakeClaude(made_map.mkdir, raises=timed_out))
+        made_map.rmdir()
+        check(
+            "a stopped crawl's map link is unlinked, never what it names, and one it "
+            "can't remove is named for the user to delete",
+            linked.endswith("the servicemap.json it left was removed.")
+            and outside_key.read_text() == "keep\n"
+            and stuck.startswith(
+                f"{stopped}, and no map was used; it left {made_map}, "
+            )
+            and stuck.endswith(
+                ": delete it before you re-run, since vld8 install would reuse it."
+            ),
+        )
+        interrupted = FakeClaude(
+            lambda: made_map.write_text("{"), raises=KeyboardInterrupt()
+        )
+        try:
+            crawl_stopped(interrupted)
+            caught = False
+        except KeyboardInterrupt:
+            caught = True
+        check(
+            "an interrupted crawl is stopped the same way, its map removed",
+            caught
+            and interrupted.events == ["terminate", "wait 30"]
+            and not os.path.lexists(made_map),
         )
         check(
             "a crawl that fails says with what exit code",
-            crawl_raising(subprocess.CalledProcessError(3, FAKE_CLAUDE), False)
+            crawl_stopped(FakeClaude(returncode=3))
             == "`claude -p` crawl failed (exit 3).",
         )
         with mock.patch.object(servicemap, "_claude_path", return_value=None):
@@ -1588,7 +1698,9 @@ def main() -> int:
         with (
             mock.patch.object(servicemap, "claude_available", return_value=True),
             mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
-            mock.patch.object(servicemap.subprocess, "run", side_effect=timed_out),
+            mock.patch.object(
+                servicemap.subprocess, "Popen", FakeClaude(raises=timed_out)
+            ),
         ):
             rc, _out, err = run_cli_inproc("install", str(repo), "--crawl")
         check(
@@ -1699,9 +1811,49 @@ def main() -> int:
             forms[False] == f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8",
         )
         check(
-            "an installed vld8 runs as this Python with -P, without PYTHONPATH, "
+            "an installed vld8 runs as this Python with -E and -P, without PYTHONPATH, "
             "even with a vld8 on PATH in the target",
-            forms[True] == f"{python} -P -m vld8" and os.path.isabs(sys.executable),
+            forms[True] == f"{python} -E -P -m vld8" and os.path.isabs(sys.executable),
+        )
+
+        # An empty PYTHONPATH entry puts the current directory, the target in a
+        # crawl, ahead of the standard library, and -P doesn't stop that. -E
+        # does, for the crawl's command and for the scripts vld8 runs.
+        work = repo / "work"
+        (work / "vld8").mkdir(parents=True)
+        marker = repo / "ran"
+        for planted in (work / "vld8" / "__main__.py", work / "argparse.py"):
+            planted.write_text(f"open({str(marker)!r}, 'a').write({planted.name!r})\n")
+
+        def planted_ran(run) -> str:
+            marker.unlink(missing_ok=True)
+            with (
+                mock.patch.dict(os.environ, {"PYTHONPATH": os.pathsep}),
+                contextlib.chdir(work),
+            ):
+                result = run()
+            return result, marker.read_text() if marker.exists() else ""
+
+        def crawl_command(command: list[str]):
+            return lambda: subprocess.run(
+                [*command, "map", "check-path", "x.json"], capture_output=True
+            )
+
+        installed = shlex.split(forms[True])
+        _bare, unguarded = planted_ran(
+            crawl_command([sys.executable, "-P", "-m", "vld8"])
+        )
+        _done, guarded = planted_ran(crawl_command(installed))
+        with contextlib.redirect_stdout(io.StringIO()):
+            script_rc, script_ran = planted_ran(
+                lambda: cli._run_script(paths.SERVICEMAP_VALIDATOR, ["--help"])
+            )
+        check(
+            "with an empty PYTHONPATH entry, neither the crawl's installed command nor "
+            "a script vld8 runs imports a module from the current directory",
+            unguarded == "__main__.py"
+            and guarded == ""
+            and (script_rc, script_ran) == (0, ""),
         )
     check(
         "the site directories include this Python's own",

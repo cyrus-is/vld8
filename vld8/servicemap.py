@@ -21,6 +21,7 @@ running, so it does the crawl itself and then hands the resulting path to the
 installer via ``service_map=``.
 """
 
+import json
 import os
 import shlex
 import shutil
@@ -281,16 +282,19 @@ def _crawl_argv(claude: str, run_build_tools: bool) -> list[str]:
     """The command line for a crawl, with ``claude`` the CLI's path.
 
     The skill's ``vld8 map`` commands are allowed, so the crawl needs no user
-    rule naming this vld8's path for them.
+    rule naming this vld8's path for them. The rule goes in as JSON settings:
+    on the command line, ``--allowedTools`` ends a rule at its first ``)``,
+    which a path can hold.
     """
     denied = NEVER_RUN_COMMANDS
     if not run_build_tools:
         denied = BUILD_TOOL_COMMANDS + NEVER_RUN_COMMANDS
+    allow = {"permissions": {"allow": [f"Bash({_vld8_command()} map:*)"]}}
     return [
         claude,
         *CRAWL_OPTIONS,
-        "--allowedTools",
-        f"Bash({_vld8_command()} map:*)",
+        "--settings",
+        json.dumps(allow),
         "--disallowedTools",
         *(_deny_rule(cmd) for cmd in denied),
     ]
@@ -399,14 +403,16 @@ def _vld8_command() -> str:
     It names this Python by its path, never a bare ``vld8``: the crawl's shell
     looks a bare name up on its own PATH, in the target's directory, where it
     can find another installation or a file the repo ships. From a clone, the
-    clone goes on PYTHONPATH, since nothing else puts it on the path. An
-    installed vld8 is already on its Python's path, and PYTHONPATH would put
-    site-packages ahead of the standard library.
+    clone goes on PYTHONPATH, since nothing else puts it on the path, and in
+    place of any the user has. An installed vld8 is already on its Python's
+    path; ``-E`` keeps the user's PYTHONPATH, whose empty or relative entry
+    would lead into the target, from coming first. ``-I`` would also drop the
+    user site, where vld8 may be installed.
     """
     root = Path(__file__).resolve().parent.parent
     python = shlex.quote(sys.executable)
     if any(_same_file(root, d) for d in _site_dirs()):
-        return f"{python} -P -m vld8"
+        return f"{python} -E -P -m vld8"
     return f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8"
 
 
@@ -430,6 +436,64 @@ def _crawl_prompt(run_build_tools: bool = False) -> str:
     return f"{text.rstrip()}\n\nARGUMENTS: {args}\n"
 
 
+# How long a stopped crawl has to end the tool shells it started before it is
+# killed. Claude Code puts each in its own process group, so they outlive a
+# kill, and nothing outside it can reach them.
+CRAWL_STOP_GRACE_SECONDS = 30
+
+
+def _crawl_env() -> dict[str, str]:
+    """The crawl's environment: PATH without relative entries, and no PYTHONPATH.
+
+    A shell profile can add PYTHONPATH back, so the vld8 commands don't rest on
+    this: an installed vld8 runs with ``-E``, and a clone sets its own.
+    """
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PATH"] = _search_path()
+    return env
+
+
+def _run_crawl(argv: list[str], *, input: bytes, cwd: str, env, timeout) -> int:
+    """Run the crawl's ``claude`` and return its exit status.
+
+    When it runs past ``timeout``, or the user interrupts, it gets SIGTERM, so
+    it ends the tool shells it started, and a kill only after
+    :data:`CRAWL_STOP_GRACE_SECONDS`. The exception is raised again once it
+    has exited.
+    """
+    with subprocess.Popen(argv, stdin=subprocess.PIPE, cwd=cwd, env=env) as proc:
+        try:
+            proc.communicate(input, timeout=timeout)
+        except subprocess.TimeoutExpired, KeyboardInterrupt:
+            proc.terminate()
+            try:
+                proc.wait(timeout=CRAWL_STOP_GRACE_SECONDS)
+            except subprocess.TimeoutExpired, KeyboardInterrupt:
+                proc.kill()
+                proc.wait()
+            raise
+        return proc.returncode
+
+
+def _drop_left_map(out: Path) -> str:
+    """Remove what a stopped crawl left at ``out``; say what happened.
+
+    Nothing was there before the crawl, so whatever is there now is the
+    crawl's. Unlinking removes a symlink itself, never the file it names.
+    """
+    if not os.path.lexists(out):
+        return ""
+    try:
+        os.unlink(out)
+    except OSError as exc:
+        return (
+            f"; it left {out}, which couldn't be removed "
+            f"({checks.safe_error_text(exc.strerror or exc)}): delete it before you "
+            "re-run, since vld8 install would reuse it"
+        )
+    return f"; the {SERVICEMAP_FILE} it left was removed"
+
+
 def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     """Run vld8's servicemap skill headlessly with ``claude -p`` in ``target``.
 
@@ -437,9 +501,10 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     commands aren't loaded (see :data:`CRAWL_OPTIONS`). :data:`NEVER_RUN_COMMANDS`
     are denied, and so are :data:`BUILD_TOOL_COMMANDS` unless ``run_build_tools``
     is set. ``claude`` and the tools the crawl runs are looked up in PATH's
-    absolute entries only. A crawl still running after
-    :data:`CRAWL_TIMEOUT_HOURS` is stopped, and any map it left is not used.
-    The map the crawl leaves is held to :func:`_existing_map`'s rule.
+    absolute entries only, and PYTHONPATH is dropped. A crawl still running
+    after :data:`CRAWL_TIMEOUT_HOURS`, or one the user interrupts, is stopped
+    (see :func:`_run_crawl`), and any map it left is removed, not used. The
+    map a finished crawl leaves is held to :func:`_existing_map`'s rule.
     """
     out = target / SERVICEMAP_FILE
     claude = _claude_path()
@@ -455,29 +520,23 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
         f"{CRAWL_TIMEOUT_HOURS} hours)…"
     )
     try:
-        subprocess.run(
+        status = _run_crawl(
             argv,
             input=_crawl_prompt(run_build_tools).encode("utf-8"),
             cwd=str(target),
-            env={**os.environ, "PATH": _search_path()},
-            check=True,
+            env=_crawl_env(),
             timeout=CRAWL_TIMEOUT_HOURS * 3600,
         )
+    except KeyboardInterrupt:
+        _drop_left_map(out)
+        raise
     except subprocess.TimeoutExpired:
-        left = (
-            f"; delete the {SERVICEMAP_FILE} it left before you re-run, since "
-            "vld8 install would reuse it"
-            if os.path.lexists(out)
-            else ""
-        )
         raise RuntimeError(
             f"`claude -p` crawl was stopped after {CRAWL_TIMEOUT_HOURS} hours "
-            f"without finishing, and no map was used{left}."
+            f"without finishing, and no map was used{_drop_left_map(out)}."
         ) from None
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(
-            f"`claude -p` crawl failed (exit {exc.returncode})."
-        ) from exc
+    if status != 0:
+        raise RuntimeError(f"`claude -p` crawl failed (exit {status}).")
 
     produced = _existing_map(target)
     if produced is None:

@@ -19,7 +19,13 @@ from . import __version__, checks, installer, paths, prepare, report, servicemap
 
 
 def _run_script(script: Path, args: list[str]) -> int:
-    """Run a bundled script with this interpreter, passing its arguments through."""
+    """Run a bundled script with this interpreter, passing its arguments through.
+
+    ``-E`` keeps the user's PYTHONPATH out: an empty or relative entry would
+    put the current directory, often the repo being reviewed, ahead of the
+    standard library. The scripts need nothing from the environment's Python
+    settings.
+    """
     if not script.exists():
         print(f"ERROR: bundled script is missing: {script}", file=sys.stderr)
         return 1
@@ -27,7 +33,7 @@ def _run_script(script: Path, args: list[str]) -> int:
         print("ERROR: script arguments must not contain NUL bytes", file=sys.stderr)
         return 1
     try:
-        return subprocess.run([sys.executable, str(script), *args]).returncode
+        return subprocess.run([sys.executable, "-E", str(script), *args]).returncode
     except OSError as exc:
         print(
             f"ERROR: cannot run {script.name}: {checks.safe_error_text(str(exc))}",
