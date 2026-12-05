@@ -93,8 +93,8 @@ Scan the repository structure to identify:
   or `*.xcworkspace`, or a `Package.swift` with an `.executableTarget`.
 - **Libraries**: Shared internal packages without their own entrypoint. Look for workspace members,
   internal package references, monorepo package directories.
-- **Infrastructure**: Terraform/OpenTofu/Pulumi/CloudFormation directories. Each module or stack is a
-  component.
+- **Infrastructure**: Terraform/OpenTofu/Pulumi/CloudFormation directories, and CDK or SST apps
+  (`cdk.json`, `sst.config.ts`). Each module, stack or app is a component.
 - **CI/CD Pipelines**: GitHub Actions workflows, GitLab CI, CircleCI, Jenkins, etc. Scan ALL
   workflow files, not just the obvious ones — repos often have 10-20+ workflows for linting,
   security scanning, ephemeral environments, dependency updates, etc.
@@ -160,20 +160,28 @@ For each component discovered, record:
 - `discovery_method`: What heuristic identified it (e.g., "Dockerfile present", "Kubernetes Deployment manifest")
 
 **Recording what the service signals find.** Take the signals in three passes, so that each rule
-finds what it matches already recorded: first the programs' own entry points and targets, with any
-listen call or route in a file that starts a program (a `main` function, an
-`if __name__ == "__main__"` block, or top-level code that starts a server); then the signals that
-run or deploy a program (process-manager files, infrastructure in code, launchd plists,
-`SMAppService`); and last every other listen call and route, which becomes a new component only if
-no rule places it then. Match each signal against the components already recorded, taking the
-first of these rules that applies. Whenever a signal is added to a component the scan recorded,
-keep the higher of that component's confidence and the one the tiers below give the signal.
+finds what it matches already recorded:
+- first, the programs' own entry points and targets, including functions defined by convention,
+  with any listen call or route in a file that starts a program (a `main` function, an
+  `if __name__ == "__main__"` block, or top-level code that starts a server, in a file that is run
+  rather than imported);
+- then, the signals that run or deploy a program: process-manager files, infrastructure in code,
+  launchd plists, `SMAppService`, a Dockerfile's `EXPOSE` and a compose service's `ports:`;
+- last, every other listen call and route, which becomes a new component only if no rule places it
+  then. A top-level listen call in a module that other code imports or preloads waits for this
+  pass, and rule 4 counts importing or preloading it as calling it.
+
+Match each signal against the components already recorded, taking the first of these rules that
+applies. Whenever a signal is added to a component the scan recorded, keep the higher of that
+component's confidence and the one the tiers below give the signal.
 1. **It runs or deploys the program a recorded service or app already is,** as shown by a path to
    that component's own entry point or code, a build output built from it (such as
-   `services/worker/dist`), or the binary it builds (a unit's `ExecStart=/usr/local/bin/api` for a
-   recorded `cmd/api`). Add an `evidence[]` entry for the signal to that component. Another
-   program from the same code, such as a second binary or another `Procfile` process type, falls
-   under rule 2.
+   `services/worker/dist`), the binary it builds (a unit's `ExecStart=/usr/local/bin/api` for a
+   recorded `cmd/api`), or the image it builds (its Dockerfile, or a compose service's `build:`).
+   Add an `evidence[]` entry for the signal to that component. A route that infrastructure code
+   wires to that program (an API Gateway method with a Lambda integration, a Pulumi or SST route
+   map) is one of its endpoints, which Phase 2 traces. Another program from the same code, such as
+   a second binary or another `Procfile` process type, falls under rule 2.
 2. **It is a separate program:** one built or started on its own, with its own entry point, target
    or process-manager entry, that no recorded component already is. That includes a second binary
    (`cmd/<name>/main.go`), a `Procfile` process type other than the one a recorded component runs
@@ -183,18 +191,21 @@ keep the higher of that component's confidence and the one the tiers below give 
    It is a component of its own, even inside a recorded component. A thread, worker or child that
    a component forks from its own code is not a separate program, and neither is a framework's
    route: Next.js `app/api/` and `pages/api/` routes inside a recorded app are that app's
-   endpoints, even where the platform deploys each route as its own function.
-3. **It sits inside a recorded component,** the innermost one where components nest. A listener
-   there gets an `evidence[]` entry for the listen call; a route is one of the component's
-   endpoints, which Phase 2 traces; an entry-point file adds nothing more. Rule 4 applies instead
-   to a route in a library, and to a listen call or route in code that a service or app nested
-   inside this component is seen to call.
+   endpoints, even where the platform deploys each route as its own function. A compose service
+   that only runs a published image, such as `postgres`, is no component of this scan: record it
+   as a data store or external dependency, as the heuristics above and Phase 2 do.
+3. **It sits inside a recorded component,** the innermost one where components nest. In a service
+   or app, a listener gets an `evidence[]` entry for the listen call, and a route is one of its
+   endpoints, which Phase 2 traces. An entry-point file adds nothing more. Rule 4 applies instead
+   to a listen call or route in any other kind of component, such as a library or a stack, and to
+   one in code that a service or app nested inside this component is seen to call.
 4. **It is a listen call or a route that rule 3 doesn't place, in code a recorded service or app
-   is seen to call:** code outside every recorded component, a route in a recorded library, or
-   code that a service or app nested inside the enclosing component calls. Add the `evidence[]`
-   entry, or for a route the endpoint, to each service or app that calls it, directly or through a
-   library. A route in a library that no service or app is seen to call stays an `evidence[]` entry
-   on the library.
+   is seen to call:** code outside every recorded component, code in a component that isn't a
+   service or app, or code that a service or app nested inside the enclosing component calls. Add
+   the `evidence[]` entry, or for a route the endpoint, to each service or app that calls it,
+   directly or through a library. A listen call or route in a component that isn't a service or
+   app, and that no service or app is seen to call, stays an `evidence[]` entry on that
+   component.
 
 A separate program, or a signal that no rule above places in a recorded component, is a new
 component, which gets:

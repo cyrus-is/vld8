@@ -1206,13 +1206,20 @@ def test_phase_1_service_signals() -> None:
     check(
         "Phase 1 takes programs, then what runs or deploys them, then other listeners",
         "Take the signals in three passes, so that each rule finds what it matches "
-        "already recorded: first the programs' own entry points and targets, with any "
-        "listen call or route in a file that starts a program"
+        "already recorded: - first, the programs' own entry points and targets, "
+        "including functions defined by convention, with any listen call or route in a "
+        "file that starts a program (a `main` function, an "
+        '`if __name__ == "__main__"` block, or top-level code that starts a server, in '
+        "a file that is run rather than imported);"
         in record
-        and "then the signals that run or deploy a program (process-manager files, "
-        "infrastructure in code, launchd plists, `SMAppService`); and last every other "
-        "listen call and route, which becomes a new component only if no rule places "
-        "it then."
+        and "- then, the signals that run or deploy a program: process-manager files, "
+        "infrastructure in code, launchd plists, `SMAppService`, a Dockerfile's "
+        "`EXPOSE` and a compose service's `ports:`;"
+        in record
+        and "- last, every other listen call and route, which becomes a new component "
+        "only if no rule places it then. A top-level listen call in a module that "
+        "other code imports or preloads waits for this pass, and rule 4 counts "
+        "importing or preloading it as calling it."
         in record,
     )
     check(
@@ -1224,14 +1231,21 @@ def test_phase_1_service_signals() -> None:
     )
     check(
         "Phase 1 folds a signal that deploys a recorded program into that component",
-        "a build output built from it (such as `services/worker/dist`), or the binary "
-        "it builds"
+        "a build output built from it (such as `services/worker/dist`), the binary it "
+        "builds"
+        in rule_text.get("1", "")
+        and "or the image it builds (its Dockerfile, or a compose service's `build:`)."
+        in rule_text.get("1", "")
+        and "A route that infrastructure code wires to that program (an API Gateway "
+        "method with a Lambda integration, a Pulumi or SST route map) is one of its "
+        "endpoints, which Phase 2 traces."
         in rule_text.get("1", "")
         and "as shown by a path to that component's own entry point or code,"
         in rule_text.get("1", "")
-        and "Add an `evidence[]` entry for the signal to that component. Another "
-        "program from the same code, such as a second binary or another `Procfile` "
-        "process type, falls under rule 2."
+        and "Add an `evidence[]` entry for the signal to that component."
+        in rule_text.get("1", "")
+        and "Another program from the same code, such as a second binary or another "
+        "`Procfile` process type, falls under rule 2."
         in rule_text.get("1", ""),
     )
     check(
@@ -1257,25 +1271,38 @@ def test_phase_1_service_signals() -> None:
     )
     check(
         "Phase 1 folds a signal inside a recorded component into the innermost one",
-        "the innermost one where components nest. A listener there gets an "
-        "`evidence[]` entry for the listen call; a route is one of the component's "
-        "endpoints, which Phase 2 traces; an entry-point file adds nothing more."
+        "the innermost one where components nest. In a service or app, a listener "
+        "gets an `evidence[]` entry for the listen call, and a route is one of its "
+        "endpoints, which Phase 2 traces. An entry-point file adds nothing more."
         in rule_text.get("3", ""),
     )
     check(
-        "Phase 1 hands library routes and code a nested program calls to rule 4",
-        "Rule 4 applies instead to a route in a library, and to a listen call or route "
-        "in code that a service or app nested inside this component is seen to call."
-        in rule_text.get("3", ""),
+        "Phase 1 hands other components' listeners and routes, and nested callers, on",
+        "Rule 4 applies instead to a listen call or route in any other kind of "
+        "component, such as a library or a stack, and to one in code that a service or "
+        "app nested inside this component is seen to call." in rule_text.get("3", ""),
     )
     check(
         "Phase 1 puts a listen call or route in called code on each caller",
-        "code outside every recorded component, a route in a recorded library, or "
-        "code that a service or app nested inside the enclosing component calls. Add "
-        "the `evidence[]` entry, or for a route the endpoint, to each service or app "
-        "that calls it, directly or through a library. A route in a library that no "
-        "service or app is seen to call stays an `evidence[]` entry on the library."
+        "code outside every recorded component, code in a component that isn't a "
+        "service or app, or code that a service or app nested inside the enclosing "
+        "component calls. Add the `evidence[]` entry, or for a route the endpoint, to "
+        "each service or app that calls it, directly or through a library. A listen "
+        "call or route in a component that isn't a service or app, and that no "
+        "service or app is seen to call, stays an `evidence[]` entry on that component."
         in rule_text.get("4", ""),
+    )
+    check(
+        "Phase 1 records a compose service on a published image as a data store",
+        "A compose service that only runs a published image, such as `postgres`, is "
+        "no component of this scan: record it as a data store or external dependency"
+        in rule_text.get("2", ""),
+    )
+    check(
+        "Phase 1's infrastructure heuristic covers CDK and SST apps",
+        "Terraform/OpenTofu/Pulumi/CloudFormation directories, and CDK or SST apps "
+        "(`cdk.json`, `sst.config.ts`). Each module, stack or app is a component."
+        in flat,
     )
     check(
         "Phase 1 adds no port field to schema 1.2",
