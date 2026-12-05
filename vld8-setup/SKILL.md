@@ -43,6 +43,13 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 
 ### 1. Locate the toolkit and confirm the target
 
+- First, before this skill runs anything else, check `PATH`: run `printf '%s\n' "$PATH"`. Every
+  command this skill runs by name is looked up through it, from `realpath` and `command -v` here
+  to `ls`, `grep` and `go` in step 2's crawl. An empty entry, `.`, or any other relative entry is
+  looked up from the current directory, which is often the target and is the target in step 2:
+  through one, a command could run a program the target ships. If any `:`-separated entry is
+  empty or doesn't start with `/`, stop, and tell the user which entry, and that they can take it
+  out of `PATH` and restart Claude Code.
 - The **target repo** is the current working directory unless the user names another path.
   `<target>` in the steps below is that directory resolved with `realpath`. Never take it from git:
   `git rev-parse --show-toplevel` can name a repository that encloses the target, or any directory
@@ -68,12 +75,6 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
      `(cd / && '<that path>' -c 'import sys; print(sys.executable)')`. Use the path that prints
      only when it passes the same two checks and `'<python>' --version` says 3.14 or later. Run it
      by that path wherever this skill says `<python>`.
-- Unless `--no-servicemap` was passed, check `PATH` before step 2 runs anything in `<target>`.
-  The crawl runs commands there by name, such as `ls`, `grep` and `go`, and an empty `PATH`
-  entry, `.`, or any other relative entry is looked up from the current directory, which is then
-  the target: through one, a command could run a program the target ships. Run `printf '%s\n' "$PATH"`. If any `:`-separated entry is
-  empty or doesn't start with `/`, stop, and tell the user which entry, and that they can take it
-  out of `PATH` and restart Claude Code.
 - Find `<go>` now as well, since the map skill runs `go list` in every crawl. Take the path
   `command -v go` prints, if any, and check it before you run it: it must be absolute, and it and
   its `realpath` must both lie outside `<target>`. A version manager's shim picks its Go from files

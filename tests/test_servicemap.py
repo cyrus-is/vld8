@@ -1600,7 +1600,8 @@ def test_phase_1a_build_tools() -> None:
     flags = [f for f in re.findall(r"`(-[^`]+)`", never_pass) if f != "-ldflags"]
     check(
         "every go flag Phase 1a says never to pass is one a headless crawl denies",
-        flags == ["-toolexec", "-vettool", "-fixtool", "-extld", "-extldflags"]
+        flags
+        == ["-toolexec", "-vettool", "-fixtool", "-extld", "-extldflags", "-extar"]
         and all(
             any(f.startswith(denied) for denied in servicemap.NEVER_RUN_FLAGS)
             for f in flags
