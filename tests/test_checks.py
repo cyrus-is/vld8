@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
@@ -511,7 +512,7 @@ def test_checks_changed() -> None:
         check(
             "a file too large to scan is reported in oversizedPaths",
             res_content["oversizedPaths"] == ["big.py"]
-            and res_content["unsafePaths"] == 0,
+            and res_content["unsafePathCount"] == 0,
         )
 
         # #98 & #104: C/C++/Vue/Svelte sources and PyJWT usage match; lookalikes do not.
@@ -791,13 +792,56 @@ def test_run_command_bounds_output() -> None:
         == b"ok\n",
     )
     # Blocks on an event nothing sets, so it only ends when killed.
-    _expect_error(
-        "a command that never exits times out",
-        checks._run_command,
-        py("import threading\nthreading.Event().wait()"),
-        cwd=ROOT,
-        timeout=0.2,
-        needle="timed out",
+    hang = py("import threading\nthreading.Event().wait()")
+    spawned: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def spy_popen(*args, **kwargs):
+        spawned.append(real_popen(*args, **kwargs))
+        return spawned[-1]
+
+    with mock.patch("vld8.checks.subprocess.Popen", spy_popen):
+        _expect_error(
+            "a command that never exits times out",
+            checks._run_command,
+            hang,
+            cwd=ROOT,
+            timeout=0.2,
+            needle="timed out",
+        )
+    check(
+        "a timed-out command is killed and reaped",
+        len(spawned) == 1 and spawned[0].poll() is not None,
+    )
+    # A reader thread that can't start must not leave the command running.
+    real_start = threading.Thread.start
+    starts: list[threading.Thread] = []
+
+    def second_start_fails(self):
+        starts.append(self)
+        if len(starts) == 2:
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    spawned.clear()
+    with (
+        mock.patch("vld8.checks.subprocess.Popen", spy_popen),
+        mock.patch.object(threading.Thread, "start", second_start_fails),
+    ):
+        _expect_error(
+            "a thread that can't start is a ChecksError, not a traceback",
+            checks._run_command,
+            hang,
+            cwd=ROOT,
+            timeout=30,
+            needle="can't start new thread",
+        )
+    check(
+        "a thread that can't start leaves the command killed and reaped",
+        len(spawned) == 1
+        and spawned[0].poll() is not None
+        and spawned[0].stderr is not None
+        and spawned[0].stderr.closed,
     )
     _expect_error(
         "an exit after closing stdout early still reports its status",
@@ -858,21 +902,21 @@ def test_unsafe_paths_and_root_component() -> None:
         check(
             "names git allows but vld8 won't print are counted, not fatal",
             diff_res["changedPaths"] == ["app/auth.py", "renamed.py"]
-            and diff_res["unsafePaths"] == 2,
+            and diff_res["unsafePathCount"] == 2,
         )
         size_res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
         check(
             "size counts unsafe files and their lines but doesn't list them",
             size_res["files"] == 4
             and size_res["listedFiles"] == 2
-            and size_res["unsafePaths"] == 2
+            and size_res["unsafePathCount"] == 2
             and size_res["additions"] == 2 + 2 + 1
-            and {p["name"] for p in size_res["partitions"]} == {"app", "root"},
+            and {p["name"] for p in size_res["partitions"]} == {"app", "renamed.py"},
         )
-        root_part = next(p for p in size_res["partitions"] if p["name"] == "root")
+        renamed = next(p for p in size_res["partitions"] if p["name"] == "renamed.py")
         check(
             "a rename from an unsafe name to a safe one is listed",
-            root_part["files"] == 1 and root_part["additions"] == 0,
+            renamed["files"] == 1 and renamed["additions"] == 0,
         )
         stats, unsafe = checks._parse_git_numstat_z(
             b"1\t2\tok.py\x003\t4\tbad\x1bname.py\x00-\t-\tbin\\ary\x00"
@@ -880,7 +924,8 @@ def test_unsafe_paths_and_root_component() -> None:
         check(
             "numstat keeps lines of an unsafe file in the unsafe totals",
             [e.path for e in stats] == ["ok.py"]
-            and unsafe == checks._UnsafeStats(files=2, additions=3, deletions=4),
+            and unsafe
+            == checks._UnsafeStats(files=2, additions=3, deletions=4, binary=1),
         )
         check(
             "a '.' component path is the root, which holds every path",
@@ -891,6 +936,45 @@ def test_unsafe_paths_and_root_component() -> None:
             and checks.in_component("any/file.py", "")
             and checks.in_component("app/x.py", "app")
             and not checks.in_component("apps/x.py", "app"),
+        )
+
+        # A map of one root component, which the map skill writes for a
+        # one-app repository, still splits a large diff by directory.
+        (repo / paths.SERVICEMAP_FILE).write_text(
+            json.dumps({"components": [{"name": "app", "path": "."}]}),
+            encoding="utf-8",
+        )
+        _commit_files(
+            repo,
+            {
+                f"{top}/{sub}/f{i}.py": f"V = {i}\n"
+                for top, sub in (("src", "a"), ("src", "b"), ("lib", "c"))
+                for i in range(40)
+            }
+            | {f"tests/d/t{i}.py": "T = 1\n" for i in range(40)},
+            "many files",
+        )
+        wide = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "one root component still partitions a large diff by directory",
+            wide["tier"] == "large"
+            and wide["partitionRecommended"] is True
+            and [(p["name"], p["files"]) for p in wide["partitions"]]
+            == [
+                ("lib/c", 40),
+                ("src/a", 40),
+                ("src/b", 40),
+                ("tests/d", 40),
+                (paths.SERVICEMAP_FILE, 1),
+            ],
+        )
+        _commit_files(repo, {"bin\\ary.dat": b"\x00\x01\x02"}, "unsafe binary")
+        unsafe_bin = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "an unsafe binary file counts in binaryFiles",
+            unsafe_bin["binaryFiles"] == 1
+            and unsafe_bin["listedFiles"] == 0
+            and unsafe_bin["unsafePathCount"] == 1,
         )
 
 
@@ -1320,9 +1404,18 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
         id_only_res = checks.size_review(
             diff_range="main...feat", repo=repo, service_map=id_only_sm
         )
+        id_only_names = {p["name"] for p in id_only_res["partitions"]}
         check(
-            "component without name falls back to id; '.' is a root component",
-            {"svc-only-id", "root"} == {p["name"] for p in id_only_res["partitions"]},
+            "component without name falls back to id; files only the root "
+            "component holds are partitioned by directory",
+            "svc-only-id" in id_only_names
+            and not id_only_names & {"root", "other"}
+            and id_only_names - {"svc-only-id"}
+            == {
+                checks._default_partition_key(e.path)
+                for e in checks._git_diff_stats(repo, "main...feat")[0]
+                if not e.path.startswith("apps/worker/")
+            },
         )
         single_ref_res = checks.size_review(diff_range="HEAD~1", repo=repo)
         check(
@@ -1638,7 +1731,7 @@ def test_size_pr_mocked_gh() -> None:
             "gh api unsafe filenames are counted, not listed, and don't stop sizing",
             unsafe_pr["files"] == 3
             and unsafe_pr["listedFiles"] == 1
-            and unsafe_pr["unsafePaths"] == 2
+            and unsafe_pr["unsafePathCount"] == 2
             and unsafe_pr["filesTruncated"] is False
             and [p["name"] for p in unsafe_pr["partitions"]] == ["ok.py"],
         )
