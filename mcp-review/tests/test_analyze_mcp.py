@@ -1159,7 +1159,8 @@ _vdata = {
             "name": "notes",
             "data_categories": [{"category": "health"}, {"tier": "high"}],
         }
-    ]
+    ],
+    "toxic_combinations": [{"id": "exfil_chain"}],
 }
 _vdata_claims = V.extract_claims(_vdata)
 _vdata_res = V.apply_triage(
@@ -1167,9 +1168,10 @@ _vdata_res = V.apply_triage(
 )
 check(
     "validator: data categories without a category are skipped, others marked",
-    [c["id"] for c in _vdata_claims] == ["data::notes::health"]
+    [c["id"] for c in _vdata_claims] == ["data::notes::health", "combo::exfil_chain"]
     and _vdata_res["tools"][0]["data_categories"][0].get("needs_source") is True
-    and _vdata_res["validation"]["counts"]["needs_source"] == 1,
+    and _vdata_res["validation"]["counts"]["needs_source"] == 1
+    and _vdata_res["validation"]["counts"]["unreviewed"] == 1,
 )
 check(
     "validator: a triage that isn't an array reviews nothing",
@@ -1531,6 +1533,11 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-in-") as _atmp:
         ("", "must contain a YAML mapping"),
         ("- 1\n", "must contain a YAML mapping"),
         (_deep_yaml, f"nests YAML too deeply (over {A.MAX_JSON_DEPTH} levels)"),
+        # Deep enough for the cap, shallow enough that PyYAML parses it.
+        (
+            "a: " + "[" * 300 + "]" * 300,
+            f"nests YAML too deeply (over {A.MAX_JSON_DEPTH} levels)",
+        ),
     ):
         _aguide.write_text(_yaml_text, encoding="utf-8")
         _acode, _aout, _aerr = _amain(
