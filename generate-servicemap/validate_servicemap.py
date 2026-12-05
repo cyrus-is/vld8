@@ -25,6 +25,7 @@ import subprocess
 import sys
 import unicodedata
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -350,7 +351,12 @@ def _git_origin_repo_name(repo_root: Path) -> str | None:
         return None
     if proc.returncode != 0:
         return None
-    url = proc.stdout.strip().rstrip("/")
+    return _repo_name_from_url(proc.stdout)
+
+
+def _repo_name_from_url(url: str) -> str | None:
+    """The repository name at the end of a remote URL, without ``.git``."""
+    url = url.strip().rstrip("/")
     if not url:
         return None
     tail = url.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
@@ -364,12 +370,18 @@ def resolve_repo_name(
     is_v1_1_plus: bool,
     repo_root: Path,
     explicit_name: str | None = None,
+    origin_lookup: Callable[[Path], str | None] = _git_origin_repo_name,
 ) -> str | None:
+    """The map's name for the checkout at ``repo_root``, or None if unsure.
+
+    ``origin_lookup`` names the repository its origin remote points at;
+    `vld8 map hash` passes one that runs git as vld8's other commands do.
+    """
     if explicit_name is not None:
         stripped = explicit_name.strip()
         return stripped or None
     declared = _declared_repos(data, is_v1_1_plus)
-    origin_name = _git_origin_repo_name(repo_root)
+    origin_name = origin_lookup(repo_root)
     if origin_name and origin_name in declared:
         return origin_name
     dir_name = repo_root.name
@@ -1035,6 +1047,11 @@ class _Validator:
         return is_v1_1_plus
 
 
+def _in_git_dir(parts: list[str] | tuple[str, ...]) -> bool:
+    """True if a path with these parts lies in a .git directory, in any case."""
+    return any(part.casefold() == ".git" for part in parts)
+
+
 def _safe_read_evidence_lines(
     repo_root: Path,
     rel_posix: str,
@@ -1042,6 +1059,14 @@ def _safe_read_evidence_lines(
 ) -> tuple[str, list[str] | None]:
     if rel_posix in cache:
         return cache[rel_posix]
+
+    # Nothing under a .git directory, the repo's own or a nested one's, is
+    # read: it is git's data, not the repository's code. The test ignores
+    # case, as a case-insensitive filesystem does.
+    if _in_git_dir(rel_posix.split("/")):
+        res = ("gitdir", None)
+        cache[rel_posix] = res
+        return res
 
     cur = repo_root
     for part in rel_posix.split("/"):
@@ -1082,6 +1107,10 @@ def _safe_read_evidence_lines(
 
     if not resolved.is_relative_to(repo_root):
         res = ("escape", None)
+        cache[rel_posix] = res
+        return res
+    if _in_git_dir(resolved.relative_to(repo_root).parts):
+        res = ("gitdir", None)
         cache[rel_posix] = res
         return res
     # A device, socket or FIFO is reported without ever being opened.
@@ -1266,6 +1295,10 @@ def _run_evidence_checks(
             validator.error(
                 f"{ctx}: path '{rel_file}' escapes repository root via symlink"
             )
+            continue
+        if status == "gitdir":
+            counts["error"] += 1
+            validator.error(f"{ctx}: path '{rel_file}' is in a .git directory")
             continue
         if status == "missing":
             counts["missing"] += 1
