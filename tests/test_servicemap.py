@@ -1261,12 +1261,22 @@ def test_phase_1_service_signals() -> None:
         and "fewer components" not in scan
         and manifests.endswith("Then run Phase 1's service-signal scan."),
     )
+    # Phase 1b's second pass hands listen calls and routes back to Phase 1's
+    # rules; apart from it, Phase 1b names none of the scan's signals.
+    fallback_rerun = (
+        "Then apply Phase 1's recording rules 3 and 4 again to each listen call or "
+        "route the scan saw no service or app call or serve, whether it recorded it as "
+        "a component of its own or left it as evidence on a component that isn't a "
+        "service or app: where a component step 2 recorded holds it, calls it or "
+        "serves it, it goes where those rules now say, and a component the scan "
+        "recorded only for it is dropped."
+    )
     check(
         "Phase 1b keeps the unknown-stack pass but not the listen, route and "
         "entry-point scan",
         bool(fallback)
         and not any(
-            token in fallback
+            token in flat_fallback.replace(fallback_rerun, "")
             for token in ("listen", "route", "Entrypoint", "Entry point", "EXPOSE")
             + ("`main.*`", "`index.*`")
         )
@@ -1375,7 +1385,7 @@ def test_phase_1_service_signals() -> None:
         and all(ranges[i][0] > ranges[i + 1][1] for i in range(len(ranges) - 1))
         and "close to a declaration" in tiers
         and "a `listen` call or a route in library code, outside every recorded "
-        "component, that no recorded service or app is seen to call."
+        "component, that no recorded service or app is seen to call or serve."
         in tiers,
     )
     rules = between(
@@ -1440,7 +1450,8 @@ def test_phase_1_service_signals() -> None:
         "`Procfile` process type, or a compose service whose `command:` or "
         "`entrypoint:` runs another program, falls under rule 2. For that compose "
         "service, the `path` rules below read its `command:` or `entrypoint:`, not "
-        "its `build:`."
+        "its `build:`, and resolve a relative path there from the `build:` context, "
+        "where the image's files come from, not from the compose file's directory."
         in rule_text.get("1", ""),
     )
     check(
@@ -1476,20 +1487,30 @@ def test_phase_1_service_signals() -> None:
     check(
         "Phase 1 hands other components' listeners and routes, and nested callers, on",
         "Rule 4 applies instead to a listen call or route in any other kind of "
-        "component, such as a library or a stack, and to one in code that another "
-        "service or app, nested inside this component or outside it, is seen to call."
-        in rule_text.get("3", ""),
+        "component, such as a library or a stack, to a listen call in code that "
+        "another service or app, nested inside this component or outside it, is seen "
+        "to call, and to a route that another serves." in rule_text.get("3", ""),
     )
     check(
         "Phase 1 puts a listen call or route in called code on each caller",
         "doesn't place,** in code outside every recorded component, in a component "
-        "that isn't a service or app, or in a service or app's code that another "
-        "service or app, nested inside it or outside it, is seen to call. Add the "
-        "`evidence[]` entry, or for a route the endpoint, to each service or app that "
-        "calls it, directly or through a library. A listen call or route in a "
-        "component that isn't a service or app, and that no service or app is seen to "
-        "call, stays an `evidence[]` entry on that component."
-        in rule_text.get("4", ""),
+        "that isn't a service or app, or in a service or app's code where another "
+        "service or app, nested inside it or outside it, is seen to call the listen "
+        "call or serve the route. Add the `evidence[]` entry for a listen call to "
+        "each service or app that calls its code, directly or through a library, and "
+        "make a route an endpoint of each service or app that serves it. A listen "
+        "call or route in a component that isn't a service or app, and that no "
+        "service or app is seen to call or serve, stays an `evidence[]` entry on that "
+        "component." in rule_text.get("4", ""),
+    )
+    check(
+        "Phase 1 calls code in-process, and gives a route to each service that serves "
+        "it",
+        "In these rules, a service or app calls code in-process, by importing, "
+        "preloading or invoking it; an HTTP request to a route is a connection, which "
+        "Phases 2 and 3 trace, not a call. A route belongs to each service or app "
+        "that serves it: one that runs the server or app object the route is "
+        "registered on." in record,
     )
     check(
         "Phase 1 records a compose service on a published image as a data store",
@@ -1512,14 +1533,9 @@ def test_phase_1_service_signals() -> None:
         "not a service." in flat,
     )
     check(
-        "Phase 1b places a signal the scan saw no caller for, once step 2 has "
-        "recorded its components",
-        "as `path`. Then apply Phase 1's recording rules 3 and 4 again to each signal "
-        "the scan saw no service or app call, whether it recorded the signal as a "
-        "component of its own or left it as evidence on a component that isn't a "
-        "service or app: where a component step 2 recorded holds the signal or is "
-        "seen to call it, the signal goes where those rules now say, and a component "
-        "the scan recorded only for it is dropped." in flat_fallback,
+        "Phase 1b places a listen call or route the scan saw no caller or server "
+        "for, once step 2 has recorded its components",
+        f"as `path`. {fallback_rerun}" in flat_fallback,
     )
     # The scan's never-run line names the infrastructure and hosting CLIs, and a
     # headless crawl denies each of them, with or without --run-build-tools.
@@ -2741,41 +2757,64 @@ def test_credential_warnings() -> None:
         "credential (see Crawl Philosophy)." in section("\n## Phase 2: Deep Dive"),
     )
 
-    # Fake credentials, put together at run time so this file holds none.
-    secret = "s3cr" + "et-Value9"
-    tokens = {
+    # Fake values, put together at run time so this file holds none. The names
+    # stay neutral, since the map they go into is written to a file below.
+    sample = "s3cr" + "et-Value9"
+    long_run = "Ab1_Cd2Ef3Gh4Ij5Kl6Mn7"
+    jwt_sample = "ey" + "JhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.sig"
+    shape_samples = {
         "GitHub token": ("gh" + "p_" + "A1b2C3d4" * 4, "github" + "_pat_" + "Z9y8" * 5),
         "Slack token": ("xo" + "xb-" + "1234-abcd",),
         "secret key": (
-            "sk" + "-" + "A1b2C3d4E5f6",
-            "sk" + "-proj-" + "Ab1_Cd2-Ef3Gh4" * 3,
-            "sk" + "-ant-api03-" + "Zy9_Xw8-Vu7" * 3,
+            "sk" + "-" + "A1b2C3d4E5f6G7h8I9j0K1l2",
+            "sk" + "-proj-" + "Ab1-" + long_run * 2,
+            "sk" + "-ant-api03-" + long_run + "-Zy9_Xw8",
         ),
         "AWS access key ID": ("AK" + "IA" + "ABCDEFGHIJ234567",),
         "Google API key": ("AI" + "za" + "Sy-abcdefghij",),
-        "JSON Web Token": ("ey" + "JhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.sig",),
+        "JSON Web Token": (jwt_sample,),
     }
+    sk_sample = shape_samples["secret key"][1]
+    # A token right after an attached short option or a percent-escape.
+    attached = (
+        ("secret key", "-k" + sk_sample),
+        ("JSON Web Token", "-t" + jwt_sample),
+        ("secret key", "Bearer%20" + sk_sample),
+        ("secret key", "%22" + sk_sample),
+        ("secret key", "key%3D" + sk_sample),
+    )
     samples = [
-        ("URL with a password", f"postgres://app:{secret}@db.internal:5432/orders"),
-        ("URL with a password", f"redis://:{secret}@cache.internal:6379/0"),
+        ("URL with a password", f"postgres://app:{sample}@db.internal:5432/orders"),
+        ("URL with a password", f"redis://:{sample}@cache.internal:6379/0"),
         (
             "password setting",
-            f"Server=db.internal;Database=orders;User Id=app;Password={secret};",
+            f"Server=db.internal;Database=orders;User Id=app;Password={sample};",
         ),
-        ("password setting", f"compose sets POSTGRES_PASSWORD={secret}"),
-        ("password setting", f"host=db.internal dbname=orders pwd = {secret}"),
-        ("private key", "-----BEGIN " + f"OPENSSH PRIVATE KEY-----\n{secret}"),
+        ("password setting", f"compose sets POSTGRES_PASSWORD={sample}"),
+        ("password setting", f"host=db.internal dbname=orders pwd = {sample}"),
+        ("password setting", f'settings use password="{sample}"'),
+        ("password setting", f"Password='{sample}';Server=db.internal"),
+        ("password setting", f'Server=db.internal;Password="{sample};x";'),
+        ("password setting", f'{{"password": "{sample}"}}'),
+        ("password setting", f"POSTGRES_PASSWORD: {sample}"),
+        ("private key", "-----BEGIN " + f"OPENSSH PRIVATE KEY-----\n{sample}"),
         *(
             (kind, f"reads {text} at start")
-            for kind, texts in tokens.items()
+            for kind, texts in shape_samples.items()
             for text in texts
         ),
+        *attached,
     ]
     check(
         "credential_kind names the kind of each credential shape",
         [SM.credential_kind(text) for _, text in samples] == [k for k, _ in samples],
     )
-    not_credentials = (
+    # Shapes of tokens that aren't tokens. mcp-review's copy must pass these too.
+    token_lookalikes = (
+        "sk-prod-database and sk-payments-gateway",
+        "task-scheduler, --disk-cache-dir and x-eyJa.b.c",
+    )
+    lookalikes = (
         "postgres://app:${DB_PASSWORD}@db.internal:5432/orders",
         "postgres://app@db.internal/orders",
         "https://api.example.com:443/v1/orders?page=2",
@@ -2785,11 +2824,21 @@ def test_credential_warnings() -> None:
         "svc-task-runner, disk-scheduler1 and the tasks_ghs_queue job",
         "reads DATABASE_URL and STRIPE_API_KEY from the environment",
         "-----BEGIN PUBLIC KEY-----",
+        "password=os.environ['DB_PASSWORD']",
+        'password=os.getenv("DB_PASSWORD")',
+        "password=process.env.DB_PASSWORD",
+        "password=settings.DB_PASSWORD",
+        "password=DB_PASSWORD and POSTGRES_PASSWORD=POSTGRES_PASSWORD",
+        "password=%(db_password)s or password=#{db_password}",
+        "checks user.password == hash; reset_password=true",
+        "postgres://%s:%s@%s/%s",
+        "docker://alpine:3.18@sha256:" + "ab12" * 16,
+        'password::text, password: ${DB_PASSWORD} and password=""',
+        *token_lookalikes,
     )
     check(
-        "credential_kind passes placeholders, paths, names and lookalikes",
-        [SM.credential_kind(text) for text in not_credentials]
-        == [None] * len(not_credentials),
+        "credential_kind passes placeholders, references, paths, names and lookalikes",
+        [SM.credential_kind(text) for text in lookalikes] == [None] * len(lookalikes),
     )
     # mcp-review masks the same token shapes: the map validator's copy, split
     # by kind, must not drift from it.
@@ -2803,19 +2852,24 @@ def test_credential_warnings() -> None:
     check(
         "the map validator's token shapes are mcp-review's, split by kind",
         "(" + "|".join(shape for _, shape in SM.TOKEN_SHAPES) + ")" == shapes.pattern
-        and [kind for kind, _ in SM.TOKEN_SHAPES] == list(tokens)
-        and all(shapes.search(text) for texts in tokens.values() for text in texts),
+        and [kind for kind, _ in SM.TOKEN_SHAPES] == list(shape_samples)
+        and all(
+            shapes.search(text) for texts in shape_samples.values() for text in texts
+        )
+        and all(shapes.search(text) for _, text in attached)
+        and not any(shapes.search(text) for text in token_lookalikes),
     )
     by_kind = dict(SM.TOKEN_SHAPES)
     check(
-        "the sk- and JWT shapes start with the word-start guard, in both copies",
-        SM.TOKEN_GUARD == r"(?<![\w-])"
+        "the sk- and JWT shapes start with the token guard, the same in both copies",
+        SM.TOKEN_GUARD == analyze._TOKEN_GUARD
         and by_kind["secret key"].startswith(SM.TOKEN_GUARD)
         and by_kind["JSON Web Token"].startswith(SM.TOKEN_GUARD),
     )
 
-    # About 256 KB of a token's prefix, over and over. The token patterns run
-    # in linear time, so each search takes milliseconds; the bound is generous,
+    # About 256 KB of a token's prefix, over and over, including after an
+    # attached short option or a percent-escape. The token patterns run in
+    # linear time, so each search takes milliseconds; the bound is generous,
     # and a pattern that rescanned the rest of the text from every start would
     # take tens of seconds or more.
     def cpu_seconds(search, text: str) -> float:
@@ -2824,6 +2878,7 @@ def test_credential_warnings() -> None:
         return time.process_time() - start
 
     runs = ("-eyJ", "_eyJ", ".eyJ", "sk-", "-sk-a")
+    runs += ("-keyJ", "-k-eyJ", "%41eyJ", "-ksk-", "%20sk-a")
     check(
         "the token patterns run in linear time, in both copies",
         all(
@@ -2833,14 +2888,33 @@ def test_credential_warnings() -> None:
         ),
     )
 
-    gh_token = tokens["GitHub token"][0]
-    aws_key = tokens["AWS access key ID"][0]
+    # A map field named for a password, checked in this process only.
+    fields = _base_v12_map()
+    fields["components"][0]["config"] = {
+        "db_password": sample,
+        "Pwd": "/app",
+        "admin_passwd": "DB_ADMIN_PASSWORD",
+        "smtp_password": "${SMTP_PASSWORD}",
+        "password_hash": sample,
+        "requires_password": True,
+    }
+    check(
+        "map validate warns about a field named for a password that holds a value",
+        [w for w in SM.validate_map(fields).warnings if "credential" in w]
+        == [
+            "WARN: components[0].config.db_password looks like a credential "
+            f"(password field); {SM.CREDENTIAL_ADVICE}"
+        ],
+    )
+
+    gh_sample = shape_samples["GitHub token"][0]
+    aws_sample = shape_samples["AWS access key ID"][0]
     m = _base_v12_map()
     m["components"][0]["description"] = (
-        f"Orders API on postgres://app:{secret}@db.internal/orders"
+        f"Orders API on postgres://app:{sample}@db.internal/orders"
     )
-    m["components"][1]["notes"] = ["runs nightly", f"Password={secret}"]
-    m["components"][2]["outputs"] = {gh_token: {"dsn": f"pwd={secret}"}}
+    m["components"][1]["notes"] = ["runs nightly", f"Password={sample}"]
+    m["components"][2]["outputs"] = {gh_sample: {"dsn": f"pwd={sample}"}}
     m["connections"].append(
         {
             "id": "conn-api-to-worker-http",
@@ -2850,11 +2924,11 @@ def test_credential_warnings() -> None:
             "async": False,
             "confidence": 0.9,
             "discovery_method": "WORKER_URL in api/config.py",
-            "protocol_details": {"base_url": f"https://ci:{secret}@hooks.example.com"},
+            "protocol_details": {"base_url": f"https://ci:{sample}@hooks.example.com"},
         }
     )
     m["metadata"]["total_connections"] = 1
-    m[aws_key] = True
+    m[aws_sample] = True
     res = SM.validate_map(m)
     advice = SM.CREDENTIAL_ADVICE
     check(
@@ -2881,7 +2955,7 @@ def test_credential_warnings() -> None:
         not any(
             text in warning
             for warning in res.warnings
-            for text in (secret, gh_token, aws_key)
+            for text in (sample, gh_sample, aws_sample)
         ),
     )
     check(
@@ -2894,10 +2968,10 @@ def test_credential_warnings() -> None:
         root = node = {}
         for _ in range(levels - 1):
             node["x"] = node = {}
-        node["dsn"] = f"Password={secret}"
+        node["dsn"] = f"Password={sample}"
         return root
 
-    def credential_paths(data: object) -> list[str]:
+    def warned_paths(data: object) -> list[str]:
         return [
             w.split(" looks like", 1)[0]
             for w in SM.validate_map(data).warnings
@@ -2908,10 +2982,10 @@ def test_credential_warnings() -> None:
     check(
         "map validate checks strings at every depth main() accepts, and no deeper",
         not SM._nests_deeper_than(nested(at_cap), at_cap)
-        and credential_paths(nested(at_cap))
+        and warned_paths(nested(at_cap))
         == ["WARN: " + ".".join(["x"] * (at_cap - 1) + ["dsn"])]
-        and credential_paths(nested(at_cap + 1)) == []
-        and credential_paths(nested(100_000)) == [],
+        and warned_paths(nested(at_cap + 1)) == []
+        and warned_paths(nested(100_000)) == [],
     )
 
     with tempfile.TemporaryDirectory(prefix="vld8-sm-cred-") as tmp:
@@ -2925,7 +2999,7 @@ def test_credential_warnings() -> None:
         and "WARN: components[0].description looks like a credential (URL with a "
         "password)"
         in proc.stdout
-        and not any(text in proc.stdout + proc.stderr for text in (secret, gh_token)),
+        and not any(text in proc.stdout + proc.stderr for text in (sample, gh_sample)),
     )
 
 

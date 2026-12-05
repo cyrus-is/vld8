@@ -156,6 +156,7 @@ check(
     "env: withholding covers key name, value shape, and ${VAR} refs",
     C.withhold_value("API_TOKEN", "anything", G)
     and C.withhold_value("ENDPOINT", "ghp_aaaaaaaaaaaa", G)
+    and C.withhold_value("ARGS", "-k" + "sk-proj-" + "Ab1_Cd2Ef3Gh4Ij5Kl6Mn7", G)
     and C.withhold_value("REGION", "${REGION}", G)
     and not C.withhold_value("REGION", "eu-west-1", G),
 )

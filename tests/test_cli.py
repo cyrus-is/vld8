@@ -1826,8 +1826,9 @@ def main() -> int:
             in help_text
             and "They run code from the repo, so pass it only for a repo you trust."
             in help_text
-            and "make, Gradle, Maven, Bazel, MSBuild and the go subcommands that run "
-            "code are denied either way."
+            and "make, Gradle, Maven, Bazel, MSBuild, the go subcommands that run "
+            "code and the infrastructure and hosting CLIs (cdk, pulumi, sst, "
+            "firebase, netlify, vercel) are denied either way."
             in help_text,
         )
         check(

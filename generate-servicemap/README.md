@@ -99,6 +99,11 @@ vld8 map validate path/to/servicemap.json --check-evidence --repo . [--repo-name
 From a clone of the vld8 repo, `python3 generate-servicemap/validate_servicemap.py` takes the same
 arguments.
 
+It also warns about any string in the map that looks like a credential: a URL with a password, a
+password setting or field, a private key, or a token such as a GitHub or AWS key. The warning names
+the field and the kind of credential, never the value. The map should name a secret by where it is
+read from, such as `DATABASE_URL`.
+
 The skill writes each `evidence[]` entry without its hash, then runs
 `vld8 map hash --repo <repo root> --map <map location>`. That reads the map's citations for this repo
 that have no valid hash yet and prints each one's hash, computed with the validator's own code, so

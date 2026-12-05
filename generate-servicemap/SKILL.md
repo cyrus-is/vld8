@@ -240,7 +240,10 @@ finds what it matches already recorded:
 
 Match each signal against the components already recorded, taking the first of these rules that
 applies. Whenever a signal is added to a component the scan recorded, keep the higher of that
-component's confidence and the one the tiers below give the signal.
+component's confidence and the one the tiers below give the signal. In these rules, a service or
+app calls code in-process, by importing, preloading or invoking it; an HTTP request to a route is a
+connection, which Phases 2 and 3 trace, not a call. A route belongs to each service or app that
+serves it: one that runs the server or app object the route is registered on.
 1. **It runs or deploys the program a recorded service or app already is,** as shown by a path to
    that component's own entry point or code, a build output built from it (such as
    `services/worker/dist`), the binary it builds (a unit's `ExecStart=/usr/local/bin/api` for a
@@ -250,7 +253,9 @@ component's confidence and the one the tiers below give the signal.
    map) is one of its endpoints, which Phase 2 traces. Another program from the same code, such as
    a second binary, another `Procfile` process type, or a compose service whose `command:` or
    `entrypoint:` runs another program, falls under rule 2. For that compose service, the `path`
-   rules below read its `command:` or `entrypoint:`, not its `build:`.
+   rules below read its `command:` or `entrypoint:`, not its `build:`, and resolve a relative path
+   there from the `build:` context, where the image's files come from, not from the compose file's
+   directory.
 2. **It is a separate program:** one built or started on its own, with its own entry point, target
    or process-manager entry, that no recorded component already is. That includes a second binary
    (`cmd/<name>/main.go`), a `Procfile` process type other than the one a recorded component runs
@@ -270,14 +275,15 @@ component's confidence and the one the tiers below give the signal.
    service or app, a listener gets an `evidence[]` entry for the listen call, and a route is one of
    its endpoints, which Phase 2 traces. An entry-point file adds nothing more. Rule 4 applies
    instead to a listen call or route in any other kind of component, such as a library or a stack,
-   and to one in code that another service or app, nested inside this component or outside it, is
-   seen to call.
+   to a listen call in code that another service or app, nested inside this component or outside
+   it, is seen to call, and to a route that another serves.
 4. **It is a listen call or a route that rule 3 doesn't place,** in code outside every recorded
-   component, in a component that isn't a service or app, or in a service or app's code that
-   another service or app, nested inside it or outside it, is seen to call. Add the `evidence[]`
-   entry, or for a route the endpoint, to each service or app that calls it, directly or through a
-   library. A listen call or route in a component that isn't a service or app, and that no service
-   or app is seen to call, stays an `evidence[]` entry on that component.
+   component, in a component that isn't a service or app, or in a service or app's code where
+   another service or app, nested inside it or outside it, is seen to call the listen call or serve
+   the route. Add the `evidence[]` entry for a listen call to each service or app that calls its
+   code, directly or through a library, and make a route an endpoint of each service or app that
+   serves it. A listen call or route in a component that isn't a service or app, and that no
+   service or app is seen to call or serve, stays an `evidence[]` entry on that component.
 
 A separate program, or a signal that no rule above places in a recorded component, is a new
 component, which gets:
@@ -304,7 +310,7 @@ component, which gets:
   defined in infrastructure code or by convention, an Apple extension, XPC or helper target);
   0.5–0.7 for a server a program starts in its own code; 0.3–0.4 for an entry-point file with
   nothing else to show it runs, or a `listen` call or a route in library code, outside every
-  recorded component, that no recorded service or app is seen to call.
+  recorded component, that no recorded service or app is seen to call or serve.
 
 Schema 1.2 has no field for a component's ports beyond `container.exposed_ports`, which holds a
 Dockerfile's `EXPOSE`: don't add one, and don't copy a listen call's port into it. The `evidence[]`
@@ -400,11 +406,11 @@ uses a stack not covered by the heuristics above, run a fallback discovery pass:
    This helps downstream consumers know where the map is less certain. Where step 2 classifies a
    component the scan already recorded, record it once: keep the higher of the two confidences and
    the scan's `evidence[]`, add this note to the scan's `discovery_method`, and use step 2's
-   directory as `path`. Then apply Phase 1's recording rules 3 and 4 again to each signal the scan
-   saw no service or app call, whether it recorded the signal as a component of its own or left it
-   as evidence on a component that isn't a service or app: where a component step 2 recorded holds
-   the signal or is seen to call it, the signal goes where those rules now say, and a component
-   the scan recorded only for it is dropped.
+   directory as `path`. Then apply Phase 1's recording rules 3 and 4 again to each listen call or
+   route the scan saw no service or app call or serve, whether it recorded it as a component of its
+   own or left it as evidence on a component that isn't a service or app: where a component step 2
+   recorded holds it, calls it or serves it, it goes where those rules now say, and a component the
+   scan recorded only for it is dropped.
 
 4. **Self-heal suggestion**: At the end of the crawl, if step 3 flagged any components, include
    a message to the user:
