@@ -24,11 +24,11 @@ From primary sources, as read on 2026-12-04 (#232):
 
 ## What D18 decides
 
-**1. Libraries by component (2.2, about one PR).**
-- It reuses the lockfile parsing that 2.2's OSV code findings need (design §5). Whichever lands first builds the parser.
+**1. Libraries by component (2.2, #238, about one PR).**
+- It reuses the lockfile parsing that 2.2's OSV code findings need (#237, design §5), its one dependency. Whichever lands first builds the parser.
 - Each library is joined to the map's components through their `path`s, so the map answers "where do we use library X?". The join happens at map or report time, since component is not a fact (design §6). How a lockfile shared by several components is attributed is settled in the step's issue.
 
-**2. A `crypto_use` fact (2.2, about one or two PRs per language).**
+**2. A `crypto_use` fact (2.2, #239, about one or two PRs per language).**
 - **It rides on 2.2's import and call extractors** (#131), one language at a time, once each exists: Python first (stdlib `ast`: `hashlib`, pyca/cryptography, PyJWT and jose, `ssl`), then Swift (CryptoKit, Security, CommonCrypto), then TypeScript (`node:crypto`, jose, WebCrypto). Cyrus chose this order because the sizing found no open tool that covers Swift or TypeScript source.
 - **Observed columns are source text:** the library call and its call site, and the text that gives its algorithm, curve or key size, and mode. Under §6's split of columns by kind, a literal is observed as text, and whether it's the value in effect is a derived reading.
 - **Derived columns:** whether the use is weak, and whether it's quantum-vulnerable, each with its method and a confidence.
@@ -37,7 +37,7 @@ From primary sources, as read on 2026-12-04 (#232):
 - **Review flags, behind the 2.2 preview:** a change that adds ECB, a static IV, a hard-coded key, MD5 or SHA-1 used for security, or new RSA, ECDSA or ECDH key generation. They come from comparing facts before and after the change (design §6), as candidates the model rules on (design §5), since whether a hash protects anything or a key is a test vector takes judgment.
 - **A small seeded fixture corpus** per language measures recall.
 
-**Held: the CycloneDX CBOM export.** It waits until CISA publishes the CBOM minimum elements under EO 14412 §5(d), due about 2027-03-19. Then vld8 emits CycloneDX 1.7, with component, trust boundary and exposure as properties.
+**Held: the CycloneDX CBOM export (#240, Later).** It waits until CISA publishes the CBOM minimum elements under EO 14412 §5(d), due about 2027-03-19. Then vld8 emits CycloneDX 1.7, with component, trust boundary and exposure as properties.
 
 ## Alternatives considered
 
