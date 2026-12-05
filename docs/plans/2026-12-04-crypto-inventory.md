@@ -6,7 +6,7 @@
 
 ## Goal
 
-**Say which component uses which library and which algorithm, and how exposed that component is.** A dependency scanner says *that* a repository depends on a crypto library. vld8 can say which component calls which algorithm, and what the map records about that component's exposure. In 2.2 that signal is partial: a component is reachable from outside the cluster only where its ingress or Kubernetes service type records it, and trust boundaries come with 2.4's terrain. #244, which settles what an endpoint's `public` flag means, may make it a reachability signal too. A migration needs that to set its order: the internet-facing payment service before an internal batch job. "Where do we use library X?" is also the first question in every supply-chain incident (log4j, xz), crypto or not.
+**Say which component uses which library and which algorithm, and how exposed that component is.** A dependency scanner says *that* a repository depends on a crypto library. vld8 can say which component calls which algorithm, and what the map records about that component's exposure. In 2.2 that signal is partial: the map shows a component as reachable from outside the cluster only where its ingress or Kubernetes service type records it. An ingress or LoadBalancer can be internal, and schema 1.2 doesn't record which. Trust boundaries come with 2.4's terrain. #244, which settles what an endpoint's `public` flag means, may make it a reachability signal too. A migration needs that to set its order: the internet-facing payment service before an internal batch job. "Where do we use library X?" is also the first question in every supply-chain incident (log4j, xz), crypto or not.
 
 ## Why now
 
@@ -30,9 +30,9 @@ From primary sources, as read on 2026-12-04 (#232):
 
 **2. A `crypto_use` fact (2.2, #239, about one or two PRs per language).**
 - **It rides on 2.2's import and call extractors** (#131), language by language as each exists: Python (stdlib `ast`: `hashlib`, pyca/cryptography, PyJWT and jose, `ssl`), Swift (CryptoKit, Security, CommonCrypto) and TypeScript (`node:crypto`, jose, WebCrypto). Cyrus chose the order Python, Swift, TypeScript (#232). The sizing included Swift and TypeScript because no open crypto-inventory tool covers their source. Whether a language's step waits for the one before it is Cyrus's call, raised in #239.
-- **Observed columns are source text:** the library call and its call site, and the text that gives its algorithm, curve or key size, and mode. It follows the readings model Cyrus chose on 2026-12-04 (#131, #210; design §6): a literal is observed as text, and the value in effect is a derived reading, labelled by where the literal sits. #239 settles how `crypto_use` adopts #210's reading sources.
-- **Derived columns:** those readings, whether the algorithm or its parameters are weak, and whether they're quantum-vulnerable, each with its method and a confidence.
-- **Exposure is a join, not a fact.** At map or report time, each use is joined to its component and to what schema 1.2 records about that component: `kubernetes.ingress`, and a `kubernetes.service_type` of LoadBalancer or NodePort (reachable from outside); endpoints marked `public` (served without authentication, as the field's description reads it; #244 settles its meaning); and `container.exposed_ports` (a port the Dockerfile declares with `EXPOSE`, not necessarily reachable). Trust boundaries join when 2.4's trust translation points land, and listeners when D17's `listeners[]` does.
+- **Observed columns are source text:** the library call and its call site, the text that gives its algorithm, curve or key size, and mode, and the source text of its key and IV or nonce arguments. #239 settles whether a literal key's text is stored or only its reading source, so the inventory doesn't reprint secrets. It follows the readings model Cyrus chose on 2026-12-04 (#131, #210; design §6): a literal is observed as text, and the value in effect is a derived reading, labelled by where the literal sits. #239 settles how `crypto_use` adopts #210's reading sources.
+- **Derived columns:** those readings, including readings of the key and IV (whether each is a literal), whether the algorithm or its parameters are weak, and whether they're quantum-vulnerable, each with its method and a confidence.
+- **Exposure is a join, not a fact.** At map or report time, each use is joined to its component and to what schema 1.2 records about that component: `kubernetes.ingress`, and a `kubernetes.service_type` of LoadBalancer or NodePort (reachable from outside); endpoints marked `public` (served without authentication, as the field's description reads it; #244 settles its meaning); and `container.exposed_ports` (a port the Dockerfile declares with `EXPOSE`, not necessarily reachable). Trust boundaries join when 2.4's trust translation points land, and listeners when D17's `listeners[]` does. A use in a library component, or in no component, is attributed to the components that reach it, as #239 settles.
 - **Named blind spots,** listed with every inventory answer and in the review's coverage table (the `blind_spots` field, #138): TLS and server config, cloud KMS key specs in infrastructure code, JWT library defaults, crypto supplied at runtime, and crypto inside transitive libraries.
 - **Review flags, behind the 2.2 preview:** a change that adds ECB, a static IV, a hard-coded key, MD5 or SHA-1 used for security, or new RSA, ECDSA or ECDH key generation. They come from comparing facts before and after the change (#132), as candidates the model rules on (design §5), since whether a hash protects anything or a key is a test vector takes judgment. Like every 2.2 candidate list, they're subject to the replay (#125).
 - **A small seeded fixture corpus** per language measures recall.
@@ -50,14 +50,14 @@ From primary sources, as read on 2026-12-04 (#232):
 ## How to back out
 
 - **Step 1** is a join computed at map or report time. #238 decides whether it also writes an additive map field. Without one, dropping step 1 touches neither the review engine nor the map. With a map field, the field stays optional and is ignored or dropped in a later schema revision; old maps keep validating. If step 1 built the shared lockfile parser, the parser stays, since #237's OSV findings use it.
-- **Step 2** is a fact kind and its review flags. While the flags sit behind the 2.2 preview, dropping them is clean; once 2.2's default flips, dropping them changes review output.
+- **Step 2** is a fact kind and its review flags. While the flags sit behind the 2.2 preview, dropping them is clean; once 2.2's default flips, dropping them changes review output. If #239 gives the inventory a map field, it backs out as step 1's does.
 - **The export** isn't built.
 
 ## Risks
 
 | Risk | Mitigation |
 |---|---|
-| Static detection misses crypto chosen in TLS config, JWT libraries, cloud key services or at runtime | Named blind spots in the coverage table; derived columns carry a confidence |
+| Static detection misses crypto chosen in TLS config, JWT libraries, cloud key services or at runtime | Named blind spots, with every inventory answer and in the review's coverage table; derived columns carry a confidence |
 | It delays the 2.1–2.4 main line | Both steps reuse machinery 2.2 builds anyway and land after it; the export is held. Whether #238 and #239 must land before 2.2's default flip is an open call for Cyrus |
 | The replay (#125) drops candidate lists from 2.2 | The review flags follow its outcome; the inventory still ships |
 | Noisy flags, such as MD5 for a cache key | Flags are candidates the model rules on, not findings |
