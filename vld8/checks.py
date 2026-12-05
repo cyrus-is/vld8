@@ -128,8 +128,11 @@ class _FileStat:
 # line or paragraph separators, and the rest of Unicode 16's
 # Default_Ignorable_Code_Point ranges, inclusive, such as variation selectors
 # and Hangul fillers, which render as nothing, so two names that differ by one
-# look the same. The standalone generators keep a copy, as _ESCAPED_CATEGORIES
-# and _IGNORABLE_RANGES, which tests/test_generators.py holds equal to these.
+# look the same. Standalone scripts that can't import vld8 keep a copy, as
+# _ESCAPED_CATEGORIES and _IGNORABLE_RANGES, each held equal to these by a test:
+# the generators (tests/test_generators.py), the service-map validator
+# (tests/test_servicemap.py) and mcp-review/analyze_mcp.py
+# (mcp-review/tests/test_analyze_mcp.py).
 HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 IGNORABLE_RANGES = (
     (0x00AD, 0x00AD),
