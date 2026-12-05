@@ -248,10 +248,64 @@ def _crawl_argv(run_build_tools: bool) -> list[str]:
     return [*CRAWL_ARGV, "--disallowedTools", *(f"Bash({cmd}:*)" for cmd in denied)]
 
 
-def _crawl_args(run_build_tools: bool) -> str:
-    """The arguments the crawl hands vld8's map skill."""
+def _crawl_args(run_build_tools: bool, target: Path | None = None) -> str:
+    """The arguments the crawl hands vld8's map skill.
+
+    ``target`` goes in as ``--repo``: the root the skill keeps its reads, and
+    the map, inside, so it never takes one from git.
+    """
     args = f"--path {SERVICEMAP_FILE}"
+    if target is not None:
+        args += f" --repo {shlex.quote(str(target))}"
     return f"{args} {RUN_BUILD_TOOLS_ARG}" if run_build_tools else args
+
+
+# How many symlinks `vld8 map links` lists before it stops and says the list
+# is incomplete. A repository with more is one the crawl can't check.
+MAX_LISTED_LINKS = 10_000
+
+
+def list_links(repo: Path, *, limit: int = MAX_LISTED_LINKS) -> tuple[list[str], bool]:
+    """Every symlink under ``repo``, and whether that is all of them.
+
+    The paths are relative to ``repo``, sorted. Symlinked directories are
+    listed, not followed, and nothing in the tree is skipped but ``repo``'s
+    own ``.git``. The walk stops once more than ``limit`` are found, and the
+    list then holds ``limit`` and comes back marked incomplete. ValueError
+    when ``repo`` isn't a directory or part of the tree can't be read.
+    """
+    shown = checks.safe_error_text(str(repo))
+    try:
+        root = checks.resolve_links(Path(repo))
+    except OSError as exc:
+        raise ValueError(
+            f"cannot resolve the repository {shown}: "
+            f"{checks.safe_error_text(exc.strerror or exc)}"
+        ) from None
+    if not root.is_dir():
+        raise ValueError(f"the repository {shown} is not a directory")
+    links: list[str] = []
+    pending = [root]
+    while pending:
+        here = pending.pop()
+        try:
+            with os.scandir(here) as entries:
+                for entry in entries:
+                    if here == root and entry.name == ".git":
+                        continue
+                    if entry.is_symlink():
+                        links.append(os.path.relpath(entry.path, root))
+                        if len(links) > limit:
+                            return sorted(links)[:limit], False
+                    elif entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+        except OSError as exc:
+            where = checks.safe_error_text(os.path.relpath(here, root))
+            raise ValueError(
+                f"cannot list {where} in {shown}: "
+                f"{checks.safe_error_text(exc.strerror or exc)}"
+            ) from None
+    return sorted(links), True
 
 
 def _names_root(typed: Path, root: Path) -> bool:
@@ -366,32 +420,37 @@ RUN_VLD8_START = "<!-- vld8-command: start -->\n"
 RUN_VLD8_END = "<!-- vld8-command: end -->\n"
 
 
-def _crawl_prompt(run_build_tools: bool = False) -> str:
+def _crawl_prompt(run_build_tools: bool = False, target: Path | None = None) -> str:
     """vld8's own ``/vld8-map`` skill as one prompt, with the crawl's arguments.
 
     The frontmatter goes, and the arguments are filled in as Claude Code fills
     them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
     no such placeholder. Each `vld8 map …` command names the vld8 running the
     crawl (see :func:`_vld8_command`), and the skill's other ways to run vld8
-    give way to a line saying so.
+    give way to a line saying so. RuntimeError if the skill has lost the
+    markers around them.
     """
     text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
     if text.startswith("---\n"):
-        end = text.find("\n---\n", 4)
-        if end != -1:
-            text = text[end + len("\n---\n") :]
+        frontmatter_end = text.find("\n---\n", 4)
+        if frontmatter_end != -1:
+            text = text[frontmatter_end + len("\n---\n") :]
     command = _vld8_command()
     before, start, rest = text.partition(RUN_VLD8_START)
-    _block, end, after = rest.partition(RUN_VLD8_END)
-    if start and end:
-        text = (
-            f"{before}**Running vld8.** This crawl's vld8 commands are written as "
-            f"`{command} …`, which names the vld8 running it. Run each exactly as "
-            "written, never a `vld8` or `python3` found on PATH in its place.\n"
-            f"{after}"
+    _block, close, after = rest.partition(RUN_VLD8_END)
+    if not (start and close):
+        raise RuntimeError(
+            f"vld8's map skill {paths.SERVICEMAP_SKILL} has lost its "
+            f"{RUN_VLD8_START.strip()} and {RUN_VLD8_END.strip()} markers"
         )
+    text = (
+        f"{before}**Running vld8.** This crawl's vld8 commands are written as "
+        f"`{command} …`, which names the vld8 running it. Run each exactly as "
+        "written, never a `vld8` or `python3` found on PATH in its place.\n"
+        f"{after}"
+    )
     text = text.replace("`vld8 map ", f"`{command} map ")
-    args = _crawl_args(run_build_tools)
+    args = _crawl_args(run_build_tools, target)
     if "$ARGUMENTS" in text:
         return text.replace("$ARGUMENTS", args)
     return f"{text.rstrip()}\n\nARGUMENTS: {args}\n"
@@ -415,7 +474,7 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     try:
         subprocess.run(
             argv,
-            input=_crawl_prompt(run_build_tools).encode("utf-8"),
+            input=_crawl_prompt(run_build_tools, target).encode("utf-8"),
             cwd=str(target),
             check=True,
         )

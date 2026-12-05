@@ -22,12 +22,14 @@ on every discovery.
 ## Invocation
 
 ```
-/vld8-map --path <output-path> [--run-build-tools]
+/vld8-map --path <output-path> [--repo <repository-root>] [--run-build-tools]
 ```
 
 - `--path` (optional): Where to write the output file. Defaults to `./servicemap.json` in the current
   working directory. Use a specific path to control where the map lands (e.g.,
   `/vld8-map --path tools/servicemap.json`).
+- `--repo` (optional): the root of the repository to map. Defaults to the current working
+  directory. `vld8 install --crawl` and `/vld8-setup` pass it.
 - `--run-build-tools` (optional): lets Phase 1a run the repository's build tools, such as
   `swift package dump-package`, to read its module graph exactly. Those tools run code from the
   repository, so the user passes this only for a repository they trust, such as their own. Without
@@ -35,14 +37,26 @@ on every discovery.
 
 ## Before You Start
 
+**The repository root** is the `--repo` argument when one is given, and otherwise the directory this
+skill started in. Never take it from git: `git rev-parse --show-toplevel` can name a repository
+that encloses this one, or any directory a `.git/config` chooses. In every command below, put each
+path you fill in, such as the repository root or `<path>`, in single quotes, writing a `'` inside
+it as `'\''`.
+
 <!-- vld8-command: start -->
-**Running vld8.** This skill's commands are written as `vld8 …`, the CLI `pip install vld8` puts on
-PATH. If `vld8` isn't on PATH, use `python3 -P -m vld8 …` when vld8 is installed for that Python, or
-`PYTHONPATH=<clone> python3 -P -m vld8 …` with a clone of the vld8 repo outside the repository you
-are mapping, run from where you are, not from inside the clone. vld8 needs Python 3.14 or later: if
-`python3 --version` is older, put a 3.14 or later interpreter, such as `python3.14`, in its place.
-`-P` keeps Python from importing a `vld8/` folder in the repository. Use the same form for every
-`vld8` command below.
+**Running vld8.** This skill's commands are written as `vld8 …`. Run vld8 from an absolute path
+outside the repository root, never by a name your PATH might find inside it:
+- the `vld8` CLI, when `command -v vld8` prints an absolute path whose `realpath` lies outside the
+  repository root: run it by that path;
+- otherwise `<python> -E -P -m vld8 …` when vld8 is installed for that Python, or
+  `PYTHONPATH=<clone> <python> -P -m vld8 …` with a clone of the vld8 repo outside the repository,
+  run from where you are, not from inside the clone. `<python>` is Python 3.14 or later, which vld8
+  needs: the path `command -v python3.14`, or else `command -v python3`, prints, used only when it
+  is absolute, its `realpath` lies outside the repository root, and `<python> --version` says 3.14
+  or later.
+
+`-P` keeps Python from importing a `vld8/` folder in the current directory, and `-E` from following
+a `PYTHONPATH` into the repository. Use the same form for every `vld8` command below.
 <!-- vld8-command: end -->
 
 1. **Locate the schema**: run `vld8 map schema`, which prints the path of the schema bundled with
@@ -52,12 +66,10 @@ are mapping, run from where you are, not from inside the clone. vld8 needs Pytho
 
    Read the schema to internalize the full JSON structure. Every field matters — the schema is
    the contract that downstream skills and apps depend on.
-2. **Check the `--path` file** before you read it. The repository root is the directory
-   `git rev-parse --show-toplevel` prints, or the current directory when it isn't in a git
-   repository. From the directory this skill started in, without changing directory, run
-   `vld8 map check-path --repo <repository root> -- <path>`, with `<path>` exactly as given
-   (`servicemap.json` by default). Run it from that directory each time this skill says to run it
-   again. A cloned repo can carry links that point anywhere, and this
+2. **Check the `--path` file** before you read it. From the directory this skill started in,
+   without changing directory, run `vld8 map check-path --repo '<repository root>' -- '<path>'`,
+   with `<path>` exactly as given (`servicemap.json` by default). Run it from that directory each
+   time this skill says to run it again. A cloned repo can carry links that point anywhere, and this
    check applies the rule `vld8 install` uses:
    - It refuses a `--path` that is a symlink, even one that names nothing, or isn't a regular file.
    - It refuses a relative `--path`, the default included, or an absolute one inside the
@@ -94,10 +106,13 @@ rather than repeat it.
   read it if it is absolute, starts with `~`, or uses `..` to climb out of the repository.
 - Your file tools follow symlinks, and a cloned repository can carry links to anywhere on this
   machine, such as to your credentials. Before Phase 1, run
-  `find <repository root> -name .git -prune -o -type l -print -exec realpath {} \;`, which prints
-  each symlink outside `.git/` and then where it leads. Treat a link that leads outside the repository, or whose destination isn't
-  printed, as absent: don't read it, list it, or read anything under it. If the command can't run,
-  treat every symlink you meet that way.
+  `vld8 map links --repo '<repository root>'`. It prints every symlink in the repository, one path
+  per line relative to the root, then `complete: N symlinks`. Never read or list a path it prints,
+  or any path beneath one, wherever the link leads: a link to a directory inside the repository
+  can still reach a link out. If the command fails, or its last line isn't `complete: …`, stop
+  and tell the user what it printed; don't look for links another way.
+- Don't read anything under a `.git` directory, the root's or another: `vld8 map links` doesn't
+  look inside the root's.
 - The only files outside the repository you read are vld8's schema, at the path `vld8 map schema`
   printed, and an existing map at the location `vld8 map check-path` printed.
 
@@ -372,7 +387,8 @@ establish a connection.
 5. **Set timestamps**: `last_crawled` on every component and `generated_at` on the root.
 6. **Merge with existing map** if one exists at the target path (see Multi-Repo and Incremental
    Update Strategy below). Before you read it again, run the same `vld8 map check-path` command
-   again, as in Before You Start.
+   again; if it refuses now, or prints another location, don't read it: stop and tell the user, as
+   in Before You Start.
 7. Write to the location `vld8 map check-path` printed. Run the same command again first; if it
    refuses now, or prints another location, don't write: stop and tell the user, as in Before You
    Start.
@@ -493,7 +509,7 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 `component_counts`, `low_confidence_components`, `shared_datastores`,
 `unauthenticated_public_endpoints`, `unmonitored_services`, plus `repo_staleness` on 1.1+.
 
-Run `vld8 map validate <location> --check-evidence --repo <repository root>` when you are done,
+Run `vld8 map validate '<location>' --check-evidence --repo '<repository root>'` when you are done,
 where `<location>` is what `vld8 map check-path` printed and the repository root is the one Before
 You Start found. Fix what it reports rather than shipping a map that only mostly conforms. Keep security/code findings out of `servicemap.json`
 and list them separately in your final report.

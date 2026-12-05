@@ -60,7 +60,8 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         description=(
             "`validate PATH` checks a service map; `schema` prints the schema's path; "
             "`skill` prints the path of vld8's own /vld8-map skill; `check-path PATH` "
-            "checks where a map path leads."
+            "checks where a map path leads; `links --repo DIR` lists the symlinks "
+            "in a repository."
         ),
     )
     actions = p.add_subparsers(dest="action", required=True)
@@ -87,6 +88,34 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         help="The repository being mapped (default: the current directory).",
     )
     c.set_defaults(func=_cmd_check_path)
+    links = actions.add_parser(
+        "links",
+        help="List every symlink in a repository, as /vld8-map does before it "
+        "reads anything, so the crawl can leave them all unread.",
+    )
+    links.add_argument("--repo", required=True, help="The repository being mapped.")
+    links.set_defaults(func=_cmd_links)
+
+
+def _cmd_links(args: argparse.Namespace) -> int:
+    try:
+        links, complete = servicemap.list_links(
+            Path(args.repo), limit=servicemap.MAX_LISTED_LINKS
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    # One line per link: escaping turns a newline in a name into \x0a.
+    for link in links:
+        print(checks.safe_error_text(link, max_len=1 << 16))
+    if not complete:
+        print(
+            f"INCOMPLETE: stopped after {len(links)} symlinks; the repository has "
+            "more, which are not listed"
+        )
+        return 1
+    print(f"complete: {len(links)} symlinks")
+    return 0
 
 
 def _cmd_check_path(args: argparse.Namespace) -> int:

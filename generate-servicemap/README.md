@@ -29,15 +29,17 @@ From Claude Code in your repo:
 ```
 
 The skill checks `--path` with `vld8 map check-path --repo <repo root>`, run from where you started
-`/vld8-map`, before it reads or writes the map, and then uses only the location that prints. From a
-clone without the CLI, it runs `PYTHONPATH=<clone> python3 -P -m vld8 map check-path`, with Python
-3.14 or later. A relative `--path`, or an absolute one inside the repo, must stay inside the repo,
-outside `.git/`. A `--path` that is a symlink is refused; replace the link with a regular file or
-pass another `--path`.
+`/vld8-map`, before it reads or writes the map, and then uses only the location that prints. The repo
+root is `--repo` when you pass it, and otherwise the directory you started in; `vld8 install --crawl`
+and `/vld8-setup` pass it. From a clone without the CLI, the skill runs
+`PYTHONPATH=<clone> <python> -P -m vld8 map check-path`, with Python 3.14 or later. A relative
+`--path`, or an absolute one inside the repo, must stay inside the repo, outside `.git/`. A `--path`
+that is a symlink is refused; replace the link with a regular file or pass another `--path`.
 
-Every file the crawl reads is inside the repo, apart from vld8's schema and the map at `--path`. It
-skips a path from the repo's text that is absolute or climbs out with `..`, and a symlink that leads
-out of the repo.
+The skill tells the crawl to read only inside the repo, apart from vld8's schema and the map at
+`--path`: to skip a path from the repo's text that is absolute, starts with `~` or climbs out with
+`..`, and to read nothing under `.git/` or through any symlink that `vld8 map links` lists. That is
+an instruction to the model, not a sandbox.
 
 The crawl reads the repo's build manifests (`Package.swift`, Xcode projects, `package.json`
 workspaces, `Cargo.toml`) as text. Running build tools such as `swift package dump-package` runs

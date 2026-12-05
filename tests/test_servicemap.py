@@ -926,12 +926,21 @@ def test_docs_and_skill_alignment() -> None:
 
     before = skill_section("Before You Start")
     check(
+        "SKILL.md takes the repository root from --repo or the start directory, "
+        "never from git, and quotes the paths it fills in",
+        "**The repository root** is the `--repo` argument when one is given, and "
+        "otherwise the directory this skill started in. Never take it from git"
+        in before
+        and "put each path you fill in, such as the repository root or `<path>`, in "
+        "single quotes, writing a `'` inside it as `'\\''`."
+        in before
+        and skill_md.count("rev-parse") == 1,
+    )
+    check(
         "SKILL.md checks --path with `vld8 map check-path` before reading it, from "
         "where it started and against the repository root",
-        "The repository root is the directory `git rev-parse --show-toplevel` prints, "
-        "or the current directory when it isn't in a git repository. From the "
-        "directory this skill started in, without changing directory, run "
-        "`vld8 map check-path --repo <repository root> -- <path>`, with `<path>` "
+        "From the directory this skill started in, without changing directory, run "
+        "`vld8 map check-path --repo '<repository root>' -- '<path>'`, with `<path>` "
         "exactly as given (`servicemap.json` by default). Run it from that directory "
         "each time this skill says to run it again."
         in before
@@ -952,17 +961,24 @@ def test_docs_and_skill_alignment() -> None:
     )[0]
     flat_run = " ".join(run_vld8.split())
     check(
-        "SKILL.md says once, in a marked paragraph, how to run vld8 without the CLI",
+        "SKILL.md says once, in a marked paragraph, how to run vld8, each way by an "
+        "absolute path outside the repository",
         skill_md.count("<!-- vld8-command: start -->\n") == 1
         and skill_md.count("<!-- vld8-command: end -->\n") == 1
-        and "use `python3 -P -m vld8 …` when vld8 is installed for that Python, or "
-        "`PYTHONPATH=<clone> python3 -P -m vld8 …` with a clone of the vld8 repo "
-        "outside the repository you are mapping, run from where you are, not from "
-        "inside the clone."
+        and "the `vld8` CLI, when `command -v vld8` prints an absolute path whose "
+        "`realpath` lies outside the repository root: run it by that path;"
         in flat_run
-        and "vld8 needs Python 3.14 or later" in flat_run
-        and "python3" not in skill_md.replace(run_vld8, "")
-        and "isn't on PATH" not in skill_md.replace(run_vld8, ""),
+        and "otherwise `<python> -E -P -m vld8 …` when vld8 is installed for that "
+        "Python, or `PYTHONPATH=<clone> <python> -P -m vld8 …` with a clone of the "
+        "vld8 repo outside the repository, run from where you are, not from inside "
+        "the clone."
+        in flat_run
+        and "`<python>` is Python 3.14 or later, which vld8 needs: the path "
+        "`command -v python3.14`, or else `command -v python3`, prints, used only "
+        "when it is absolute, its `realpath` lies outside the repository root, and "
+        "`<python> --version` says 3.14 or later."
+        in flat_run
+        and "python3" not in skill_md.replace(run_vld8, ""),
     )
     assemble = skill_section("Phase 4: Assemble and Validate")
     check(
@@ -975,15 +991,17 @@ def test_docs_and_skill_alignment() -> None:
         ),
     )
     check(
-        "SKILL.md checks --path again before re-reading the map to merge",
-        "Before you read it again, run the same `vld8 map check-path` command again"
-        in assemble,
+        "SKILL.md checks --path again before re-reading the map to merge, and stops "
+        "if it now refuses or moves",
+        "Before you read it again, run the same `vld8 map check-path` command again; "
+        "if it refuses now, or prints another location, don't read it: stop and tell "
+        "the user" in assemble,
     )
     check(
         "SKILL.md validates the printed location against the repository root",
-        "Run `vld8 map validate <location> --check-evidence --repo <repository root>` "
-        "when you are done, where `<location>` is what `vld8 map check-path` printed"
-        in " ".join(skill_md.split()),
+        "Run `vld8 map validate '<location>' --check-evidence --repo "
+        "'<repository root>'` when you are done, where `<location>` is what "
+        "`vld8 map check-path` printed" in " ".join(skill_md.split()),
     )
     philosophy = skill_section("Crawl Philosophy")
     check(
@@ -1002,12 +1020,17 @@ def test_docs_and_skill_alignment() -> None:
         and "don't read it if it is absolute, starts with `~`, or uses `..` to climb "
         "out of the repository."
         in philosophy
-        and "`find <repository root> -name .git -prune -o -type l -print -exec "
-        "realpath {} \\;`"
+        and "Before Phase 1, run `vld8 map links --repo '<repository root>'`. It "
+        "prints every symlink in the repository, one path per line relative to the "
+        "root, then `complete: N symlinks`. Never read or list a path it prints, or "
+        "any path beneath one, wherever the link leads"
         in philosophy
-        and "Treat a link that leads outside the repository, or whose destination "
-        "isn't printed, as absent"
+        and "If the command fails, or its last line isn't `complete: …`, stop and "
+        "tell the user what it printed; don't look for links another way."
         in philosophy
+        and "Don't read anything under a `.git` directory, the root's or another"
+        in philosophy
+        and "`find " not in skill_md
         and "The only files outside the repository you read are vld8's schema, at "
         "the path `vld8 map schema` printed, and an existing map at the location "
         "`vld8 map check-path` printed."
@@ -1065,7 +1088,8 @@ def test_phase_1a_build_tools() -> None:
 
     check(
         "SKILL.md's invocation offers --run-build-tools for a trusted repository",
-        "/vld8-map --path <output-path> [--run-build-tools]" in invocation
+        "/vld8-map --path <output-path> [--repo <repository-root>] [--run-build-tools]"
+        in invocation
         and "Those tools run code from the repository, so the user passes this only "
         "for a repository they trust"
         in flat_invocation

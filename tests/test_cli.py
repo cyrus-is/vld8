@@ -296,7 +296,7 @@ def main() -> int:
         )
 
         mcp_actions = set(paths.MCP_SCRIPTS)
-        servicemap_actions = {"validate", "schema", "skill", "check-path"}
+        servicemap_actions = {"validate", "schema", "skill", "check-path", "links"}
         for f in sorted(expected):
             text = (cmd_dir / f).read_text()
             check(f"{f}: no clone-only venv path", ".venv/bin/python" not in text)
@@ -1371,7 +1371,10 @@ def main() -> int:
             "`vld8` or `python3` found on PATH in its place.\n"
         )
         expected = f"{head}{run_line}{tail}".replace("`vld8 map ", f"`{command} map ")
-        expected = f"{expected.rstrip()}\n\nARGUMENTS: --path servicemap.json\n"
+        # The crawl names the target as the map skill's repository root.
+        expected = (
+            f"{expected.rstrip()}\n\nARGUMENTS: --path servicemap.json --repo {repo}\n"
+        )
         calls: list[tuple[list[str], dict]] = []
 
         def fake_claude(argv, **kwargs):
@@ -1455,8 +1458,7 @@ def main() -> int:
             == [*isolated, "--disallowedTools", *(f"Bash({c}:*)" for c in never_run)]
             and tools_kwargs.get("input")
             == expected.replace(
-                "ARGUMENTS: --path servicemap.json\n",
-                "ARGUMENTS: --path servicemap.json --run-build-tools\n",
+                f"--repo {repo}\n", f"--repo {repo} --run-build-tools\n"
             ).encode("utf-8"),
         )
         check(
@@ -1481,21 +1483,37 @@ def main() -> int:
             planted_argv == argv and planted_kwargs.get("input") == kwargs.get("input"),
         )
 
+        block = "<!-- vld8-command: start -->\nRun vld8.\n<!-- vld8-command: end -->\n"
         templated = Path(tmp) / "templated.md"
-        templated.write_text("---\nname: x\n---\nMap it to $ARGUMENTS now.\n")
+        templated.write_text(f"---\nname: x\n---\n{block}Map it to $ARGUMENTS now.\n")
         bare = Path(tmp) / "bare.md"
-        bare.write_text("Map it.\n")
+        bare.write_text(f"{block}Map it.\n")
+        unmarked = Path(tmp) / "unmarked.md"
+        unmarked.write_text("Map it.\n")
         prompts = []
-        for skill in (templated, bare):
+        for skill in (templated, bare, unmarked):
             with mock.patch.object(paths, "SERVICEMAP_SKILL", skill):
-                prompts.append(servicemap._crawl_prompt())
+                try:
+                    prompts.append(servicemap._crawl_prompt(target=Path("/r o/it's")))
+                except RuntimeError as exc:
+                    prompts.append(str(exc))
         check(
-            "the crawl fills $ARGUMENTS in place, and a skill without frontmatter whole",
-            prompts
+            "the crawl fills $ARGUMENTS in place, and a skill without frontmatter whole, "
+            "with the root quoted",
+            prompts[:2]
             == [
-                "Map it to --path servicemap.json now.\n",
-                "Map it.\n\nARGUMENTS: --path servicemap.json\n",
+                f"{run_line}Map it to --path servicemap.json --repo '/r o/it'\"'\"'s' now.\n",
+                f"{run_line}Map it.\n\nARGUMENTS: --path servicemap.json "
+                "--repo '/r o/it'\"'\"'s'\n",
             ],
+        )
+        check(
+            "the crawl refuses a map skill that has lost its vld8-command markers",
+            prompts[2].startswith("vld8's map skill ")
+            and prompts[2].endswith(
+                "has lost its <!-- vld8-command: start --> and "
+                "<!-- vld8-command: end --> markers"
+            ),
         )
 
     # --run-build-tools reaches the crawl, and only a crawl.
@@ -1608,6 +1626,7 @@ def main() -> int:
     # and treats the repo's files as data. A model's behaviour can't be tested
     # here; these keep the instructions from being dropped.
     setup_md = paths.SETUP_SKILL.read_text(encoding="utf-8")
+    step1 = " ".join(setup_md.split("\n### 1. ", 1)[1].split("\n### 2. ", 1)[0].split())
     step2 = " ".join(setup_md.split("\n### 2. ", 1)[1].split("\n### 3. ", 1)[0].split())
     check(
         "/vld8-setup step 2 reads the map process from `vld8 map skill` or the clone",
@@ -1651,8 +1670,8 @@ def main() -> int:
     check(f"skills name vld8's scripts and schema only in a clone {loose}", not loose)
     check(
         "/vld8-setup uses a vld8 clone only from outside the target",
-        "Use a clone only if its `realpath` lies outside the target's" in setup_md
-        and "A vld8 checkout inside the target came with it" in setup_md,
+        "Use a clone only if its `realpath` lies outside `<target>`." in step1
+        and "A vld8 checkout inside the target came with it" in step1,
     )
     check(
         "/vld8-setup names the repo's map command and skills only to rule them out",
@@ -1670,39 +1689,55 @@ def main() -> int:
     check(
         "/vld8-setup runs the map skill's vld8 commands with the vld8 step 1 found",
         "Run that skill's `vld8 map …` commands with the vld8 step 1 found: by the "
-        "CLI's path, or from a clone as `PYTHONPATH=<toolkit> python3 -P -m vld8 map …`."
-        in step2,
+        "CLI's path, or from a clone as `PYTHONPATH=<toolkit> <python> -P -m vld8 map "
+        "…`." in step2,
     )
     # A relative PATH entry would find a `vld8` the target ships, and the
     # target may not be the current directory.
-    step1 = " ".join(setup_md.split("\n### 1. ", 1)[1].split("\n### 2. ", 1)[0].split())
+    check(
+        "/vld8-setup takes the target's root from realpath, never from git, and "
+        "quotes the paths it fills in",
+        "`<target>` in the steps below is that directory resolved with `realpath`. "
+        "Never take it from git"
+        in step1
+        and "Put each path you fill into a command in single quotes" in step1
+        and "--show-toplevel` can name a repository that encloses the target" in step1,
+    )
     check(
         "/vld8-setup uses a vld8 CLI only at an absolute path outside the target",
         "Run `command -v vld8`. If it prints an absolute path whose `realpath` lies "
-        "outside the target, use that CLI"
+        "outside `<target>`, use that CLI"
         in step1
         and "run it by that path wherever this skill says `vld8`" in step1
-        and "A relative path, or one inside the target, is a file the target ships, "
+        and "A relative path, or one inside `<target>`, is a file the target ships, "
         "found through PATH: don't run it"
         in step1
-        and "which vld8" not in setup_md,
+        and "Use a clone only if its `realpath` lies outside `<target>`." in step1
+        and "`which vld8`" not in setup_md,
     )
     check(
-        "/vld8-setup says a clone needs Python 3.14 or later",
-        "vld8 needs Python 3.14 or later: if `python3 --version` is older, put a 3.14 "
-        "or later interpreter, such as `python3.14`, in place of `python3` wherever "
-        "this skill names it." in step1,
+        "/vld8-setup finds Python 3.14 by an absolute path outside the target, "
+        "before it changes directory, and runs it by that path",
+        "`<python>` is Python 3.14 or later, which vld8 needs, found now, before step "
+        "2 changes directory: the path `command -v python3.14`, or else `command -v "
+        "python3`, prints, used only when it is absolute, its `realpath` lies outside "
+        "`<target>`, and `<python> --version` says 3.14 or later."
+        in step1
+        and not re.search(r"(?<![\w.-])python3 (?!--)", setup_md),
     )
+    step3 = " ".join(setup_md.split("\n### 3. ", 1)[1].split("\n### 4. ", 1)[0].split())
     check(
-        "/vld8-setup checks, crawls and validates the target's servicemap.json",
-        "(`test -L <target>/servicemap.json`, true even when the link names nothing)"
+        "/vld8-setup checks, crawls, validates and installs the target's "
+        "servicemap.json, naming the target as the map skill's root",
+        "(`test -L '<target>/servicemap.json'`, true even when the link names nothing)"
         in step2
-        and "Follow it from the target directory (`cd <target>` first when the user "
-        "named another path), so its repository root and its default `--path`, "
-        "`servicemap.json`, are the target's."
+        and "Follow it from the target directory (`cd '<target>'` first when the user "
+        "named another path), with `--repo '<target>'` among its arguments"
         in step2
-        and "`vld8 map validate <target>/servicemap.json`" in step2
-        and "validate_servicemap.py <target>/servicemap.json`" in step2
+        and "`vld8 map validate '<target>/servicemap.json'`" in step2
+        and "-P -m vld8 map validate '<target>/servicemap.json'`" in step2
+        and step3.count("--service-map '<target>/servicemap.json' --force") == 2
+        and "--service-map servicemap.json" not in setup_md
         and "test -L servicemap.json" not in setup_md,
     )
     check(
@@ -1717,10 +1752,6 @@ def main() -> int:
         and "Don't pass `--run-build-tools` to the installer: it applies only to the "
         "crawl in step 2"
         in " ".join(setup_md.split()),
-    )
-    check(
-        "/vld8-setup compares a clone with the target directory when it isn't in git",
-        "or the target directory when it isn't a git repository" in setup_md,
     )
     check(
         "/vld8-setup stops when vld8's own map skill can't be found",
@@ -2261,6 +2292,87 @@ def main() -> int:
             == str(plain / "servicemap.json"),
         )
 
+    # `vld8 map links` lists every symlink in the repo, wherever it leads, so
+    # the map skill can leave each one, and everything under it, unread.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-links-") as tmp:
+        base = Path(tmp).resolve()
+        (base / "outside").mkdir()
+        (base / "outside" / "key").write_text("secret\n")
+        repo = base / "repo"
+        for d in ("src", "docs", ".git", "sub/.git", "odd\nname", "deep/er"):
+            (repo / d).mkdir(parents=True)
+        (repo / "src" / "app.py").write_text("x = 1\n")
+        (repo / "loop").symlink_to("loop")
+        (repo / "docs" / "setup.md").symlink_to(Path("..", "..", "outside", "key"))
+        (repo / "alias").symlink_to("src")
+        (repo / "src" / "creds").symlink_to(base / "outside" / "key")
+        (repo / "dangling").symlink_to("missing")
+        (repo / ".git" / "hook").symlink_to(base / "outside" / "key")
+        (repo / "sub" / ".git" / "nested").symlink_to(base / "outside")
+        (repo / "odd\nname" / "l").symlink_to(Path("..", "src"))
+        (repo / "deep" / "er" / "out").symlink_to(base / "outside")
+        rc, out, err = run_cli_inproc("map", "links", "--repo", str(repo))
+        check(
+            "vld8 map links lists every symlink but the root .git's, sorted and "
+            "escaped one per line, then a count",
+            (rc, err) == (0, "")
+            and out.splitlines()
+            == [
+                "alias",
+                "dangling",
+                "deep/er/out",
+                "docs/setup.md",
+                "loop",
+                "odd\\x0aname/l",
+                "src/creds",
+                "sub/.git/nested",
+                "complete: 8 symlinks",
+            ],
+        )
+        links, complete = servicemap.list_links(repo, limit=3)
+        with mock.patch.object(servicemap, "MAX_LISTED_LINKS", 3):
+            cap_rc, cap_out, _ = run_cli_inproc("map", "links", "--repo", str(repo))
+        check(
+            "vld8 map links stops at its cap, says the list is incomplete and exits 1",
+            len(links) == 3
+            and links == sorted(links)
+            and complete is False
+            and cap_rc == 1
+            and len(cap_out.splitlines()) == 4
+            and cap_out.splitlines()[-1]
+            == "INCOMPLETE: stopped after 3 symlinks; the repository has more, which "
+            "are not listed",
+        )
+        missing_rc, missing_out, missing_err = run_cli_inproc(
+            "map", "links", "--repo", str(base / "absent")
+        )
+        loop_rc, _, loop_err = run_cli_inproc(
+            "map", "links", "--repo", str(repo / "loop")
+        )
+        check(
+            "vld8 map links refuses a repository that is missing or can't be resolved",
+            (missing_rc, missing_out) == (1, "")
+            and missing_err.startswith("ERROR: the repository ")
+            and missing_err.rstrip().endswith("is not a directory")
+            and loop_rc == 1
+            and loop_err.startswith("ERROR: cannot resolve the repository "),
+        )
+        if os.geteuid() != 0:
+            (repo / "deep").chmod(0)
+            try:
+                shut_rc, shut_out, shut_err = run_cli_inproc(
+                    "map", "links", "--repo", str(repo)
+                )
+            finally:
+                (repo / "deep").chmod(0o755)
+            check(
+                "vld8 map links fails, listing nothing, on a directory it can't read",
+                (shut_rc, shut_out) == (1, "")
+                and shut_err.startswith(f"ERROR: cannot list deep in {repo}: "),
+            )
+        else:
+            print("SKIP unreadable directory: running as root")
+
     # The crawl's prompt names the vld8 running it, which `python -m vld8` from a
     # clone doesn't put on PATH, and that command runs.
     prompt = servicemap._crawl_prompt()
@@ -2282,7 +2394,9 @@ def main() -> int:
         "the crawl prompt runs vld8 by the command that launched it",
         "`vld8 map " not in prompt
         and "the rule `vld8 install` uses" in prompt
-        and f"`{command} map check-path --repo <repository root> -- <path>`" in prompt
+        and f"`{command} map check-path --repo '<repository root>' -- '<path>'`"
+        in prompt
+        and f"`{command} map links --repo '<repository root>'`" in prompt
         and "python3"
         not in prompt.replace(command, "").replace(
             "never a `vld8` or `python3` found on PATH", ""
