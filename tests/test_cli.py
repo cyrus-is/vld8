@@ -2108,6 +2108,15 @@ def main() -> int:
             and user_state() == state_before,
         )
 
+        looped = dir_repo("looped")
+        raised = install_crawling(
+            looped, lambda target: (target / ".claude").symlink_to(".claude")
+        )
+        check(
+            "a crawl that leaves .claude a link that can't be resolved is refused",
+            raised.startswith(f"not installing into {looped}: {changed}"),
+        )
+
         approved = base / "approved-claude"
         (approved / "commands").mkdir(parents=True)
         elsewhere = base / "elsewhere-claude"
