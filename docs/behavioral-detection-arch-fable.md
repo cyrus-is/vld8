@@ -42,7 +42,7 @@ Every assertion the auditor makes is anchored to one of two evidence bases, both
 
 - **`basis: "declared"`** — signals read out of the server's own metadata. Produced by
   `analyze_mcp.py`:
-  - **Config smells** — `analyze_server()` (`analyze_mcp.py:505`) flags `shell_wrapper`,
+  - **Config smells** — `analyze_server()` flags `shell_wrapper`,
     `package_runner_install`, `unpinned_source`, `non_https_remote`, `credentials_in_url`,
     `sensitive_env_required`, `unredacted_secret_value`, `broad_filesystem_scope`. These are
     *deterministic facts about the config text* (transport, pin strength, credential shape).
@@ -51,13 +51,13 @@ Every assertion the auditor makes is anchored to one of two evidence bases, both
     question, not a behavior question.
   - **Containment** — `containment` block: transport, `network_exposure`, `filesystem_scope`,
     `privilege_notes`. Declared surface, not observed use.
-  - **Tool capabilities** — `analyze_tool()` (`analyze_mcp.py:851`) →
+  - **Tool capabilities** — `analyze_tool()` →
     `Guidance.capability_hits()` returns candidate capabilities each stamped
-    `"basis": "declared"` (`analyze_mcp.py:280`), matched by regex against the tool **name**,
+    `"basis": "declared"`, matched by regex against the tool **name**,
     **param names**, and **descriptions** only. Plus `data_category_hits()`,
     `schema_intent_signals()`, and `injection_hits()` (the tool-poisoning scan over description
     text).
-  - **Toxic combinations** — `toxic_combinations()` (`analyze_mcp.py:977`) composes an attack
+  - **Toxic combinations** — `toxic_combinations()` composes an attack
     primitive (e.g. `exfil_chain`, `read_and_exfil`) from the *declared* capability set. Its
     confidence is explicitly gated on whether the contributing signals matched a **name** vs
     **prose** — i.e. gated on the strength of the *declaration*, never on a runtime observation.
@@ -72,7 +72,7 @@ Every assertion the auditor makes is anchored to one of two evidence bases, both
 
 The verdict layer (`SKILL.md` rubric) then does hard-blockers-first, then a two-axis
 (capability severity × inspection confidence) judgment. **`digest()` / `canonical()`**
-(`analyze_mcp.py:61`) bind every finding to a SHA-256 of the config/manifest fields, so a
+in `analyze_mcp.py` bind every finding to a SHA-256 of the config/manifest fields, so a
 suppression auto-expires when *the reviewed text* changes.
 
 ### 1.2 The design invariant that creates the gap
@@ -170,7 +170,7 @@ rather than pre-install.
 
 ### 2.3 Turning observations into findings that fit the existing model
 
-Behavioral findings reuse the existing `finding()` shape (`analyze_mcp.py:178`) verbatim
+Behavioral findings reuse the existing `finding()` shape in `analyze_mcp.py` verbatim
 (`code`/`severity`/`category`/`title`/`detail`/`recommendation`/`evidence`) so they flow through the
 same summary counts, verdict rubric, and report template with no schema churn. The additions:
 
