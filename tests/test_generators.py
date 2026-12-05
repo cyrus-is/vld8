@@ -1128,7 +1128,8 @@ def check_generator_git_hardening() -> None:
 
 
 # Builds a generator's file index in a fresh interpreter and prints it as JSON.
-# argv: generator, repo, GIT_TIMEOUT_S ("" keeps the default), "select" or "".
+# argv: generator, repo, GIT_TIMEOUT_S, SELECT_PIPES ("1" or "0"); "" keeps the
+# generator's own value.
 _INDEX_CHILD = (
     "import importlib.util, json, sys\n"
     "spec = importlib.util.spec_from_file_location('gen', sys.argv[1])\n"
@@ -1136,21 +1137,28 @@ _INDEX_CHILD = (
     "spec.loader.exec_module(mod)\n"
     "if sys.argv[3]:\n"
     "    mod.GIT_TIMEOUT_S = float(sys.argv[3])\n"
-    "mod.SELECT_PIPES = sys.argv[4] == 'select'\n"
+    "if sys.argv[4]:\n"
+    "    mod.SELECT_PIPES = sys.argv[4] == '1'\n"
     "print(json.dumps(mod.RepoAnalyzer(sys.argv[2]).relative_paths()))\n"
 )
 
 
 def index_in_child(
-    path: Path, repo: Path, env: dict[str, str], timeout_s="", select: bool = True
+    path: Path,
+    repo: Path,
+    env: dict[str, str],
+    timeout_s="",
+    select: bool | None = None,
 ) -> tuple[int, list | str]:
     """A generator's file index, built in a child process in its own session.
 
-    Returns the child's pid, which is also its process group, and the index,
-    or "timed out" after 30 seconds, so a regression fails a check instead of
-    hanging the suite.
+    timeout_s and select override GIT_TIMEOUT_S and SELECT_PIPES; left out,
+    the generator's own values apply. Returns the child's pid, which is also
+    its process group, and the index, or "timed out" after 30 seconds, so a
+    regression fails a check instead of hanging the suite.
     """
-    argv = [str(path), str(repo), str(timeout_s), "select" if select else ""]
+    flag = "" if select is None else str(int(select))
+    argv = [str(path), str(repo), str(timeout_s), flag]
     child = subprocess.Popen(
         [sys.executable, "-c", _INDEX_CHILD, *argv],
         stdout=subprocess.PIPE,
@@ -1173,7 +1181,9 @@ def check_git_timeout_with_wrapper() -> None:
 
     The repo's config includes a FIFO, so the real git blocks reading it. The
     wrapper is killed at the deadline (#191), and the git it started is left
-    to the FIFO, which the cleanup unblocks.
+    to the FIFO, which the cleanup unblocks. It runs with the generator's own
+    SELECT_PIPES: on the timer path the left git would hold the pipe, so a
+    wrong default here would time out.
     """
     real_git = shutil.which("git")
     with tempfile.TemporaryDirectory(prefix="vld8-gen-git-group-") as tmp:
@@ -1239,7 +1249,7 @@ def check_git_deadline() -> None:
         try:
             for g, path in GENERATORS.items():
                 listed = [
-                    index_in_child(path, repo, env, select=s)[1] for s in (True, False)
+                    index_in_child(path, repo, env, select=s)[1] for s in (None, False)
                 ]
                 pid, _ = index_in_child(path, repo, fake_env | {"FAKE_GIT": "group"})
                 recorded = groups.read_text().split() if groups.exists() else []
@@ -1248,7 +1258,7 @@ def check_git_deadline() -> None:
                     mode: index_in_child(
                         path, repo, fake_env | {"FAKE_GIT": mode}, 0.2, select
                     )[1]
-                    for mode, select in (("closed", True), ("open", False))
+                    for mode, select in (("closed", None), ("open", False))
                 }
                 walk = [".gitignore", "debug.log", "main.go"]
                 check(
@@ -1944,8 +1954,8 @@ def check_null_guidance_mappings() -> None:
     """#190: null mappings and missing platform names in guidance aren't a traceback.
 
     A null verification or cross-cutting mapping reads as empty, a platform
-    with a null or missing name is shown by its key, and a name that isn't a
-    string is a one-line error.
+    with a null or missing name is shown by its key, and a name or platform
+    key that isn't a string is a one-line error.
     """
     area = [{"area": "Area", "description": "Desc.", "lens": "correctness"}]
     go = {"detect_files": ["**/*.go"], "focus_areas": area}
@@ -1978,12 +1988,15 @@ def check_null_guidance_mappings() -> None:
             {"peer"},
         ),
         "bad-name": ({"backend": {"go": go | {"name": 7}}}, set(GENERATORS)),
+        # YAML, since a JSON key is always a string.
+        "bad-key": ("backend:\n  1:\n    detect_files: ['**/*.go']\n", set(GENERATORS)),
     }
     with tempfile.TemporaryDirectory(prefix="vld8-gen-null-maps-") as tmp:
         base = Path(tmp)
         repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
         for case, (tree, _) in cases.items():
-            (base / f"{case}.yaml").write_text(json.dumps(tree))
+            text = tree if isinstance(tree, str) else json.dumps(tree)
+            (base / f"{case}.yaml").write_text(text)
         for g, path in GENERATORS.items():
             mod = load_generator(path)
             runs = {}
@@ -2018,6 +2031,13 @@ def check_null_guidance_mappings() -> None:
                 status == 1
                 and err
                 == f"Error: cannot load guidance {base / 'bad-name.yaml'}: backend.go.name must be a string\n",
+            )
+            status, err, _ = runs["bad-key"]
+            check(
+                f"{g}: a platform key that isn't a string is a one-line error [{status} {err!r}]",
+                status == 1
+                and err
+                == f"Error: cannot load guidance {base / 'bad-key.yaml'}: backend: platform key 1 must be a string\n",
             )
             if g != "peer":
                 continue
@@ -3186,7 +3206,8 @@ def main() -> int:
     check(
         "security: Mode 2 fetches the PR's url and names the PR by it",
         "`gh pr view 123 --json number,title,body,url,headRefName,baseRefName`" in sec
-        and "Name the PR by its `url` in the report" in sec,
+        and "Name the PR by its `url` in the report" in sec
+        and sec.count("**PR:** #<number> — <title> (<url>)  (Mode 2 only)") == 2,
     )
     check(
         "security: precedent rule says the description never clears a finding",

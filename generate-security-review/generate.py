@@ -109,13 +109,14 @@ def _git_env() -> dict[str, str]:
 
 
 def _read_pipe(proc: subprocess.Popen, deadline: float) -> Iterator[bytes]:
-    """proc's stdout in chunks up to EOF, raising TimeoutExpired at the deadline.
+    """proc's stdout in chunks up to EOF, ending the read at the deadline.
 
-    The deadline ends the read even when EOF never comes: a `git` on PATH may
-    be a wrapper script that runs git without exec, and that git can hold the
-    pipe open after the wrapper is killed. Without SELECT_PIPES, a timer kills
-    proc at the deadline instead, as before, which ends the read when proc is
-    the pipe's only writer.
+    With SELECT_PIPES, the read raises TimeoutExpired at the deadline even when
+    EOF never comes: a `git` on PATH may be a wrapper script that runs git
+    without exec, and that git can hold the pipe open after the wrapper is
+    killed. Without it, a timer kills proc at the deadline instead, as before.
+    That ends the read at EOF when proc is the pipe's only writer, and proc's
+    exit status shows the kill.
     """
     fd = proc.stdout.fileno()
     if not SELECT_PIPES:
@@ -446,9 +447,9 @@ class RepoAnalyzer:
         def run_git(args: list[str], on_entry: Callable[[str], None]) -> int:
             """Pass each NUL-separated entry git prints to on_entry; return how many.
 
-            Raises TimeoutExpired once GIT_TIMEOUT_S has passed. git runs in
-            this process's group, so a signal sent to the group, as timeout(1)
-            and CI runners send, reaches git as well.
+            A call that outlasts GIT_TIMEOUT_S raises a SubprocessError. git
+            runs in this process's group, so a signal sent to the group, as
+            timeout(1) and CI runners send, reaches git as well.
             """
             count = 0
             deadline = time.monotonic() + GIT_TIMEOUT_S
@@ -1593,6 +1594,7 @@ class SkillGenerator:
             ```
             ## Security Review — `<branch-name or component-name>`
 
+            **PR:** #<number> — <title> (<url>)  (Mode 2 only)
             **Verdict: PASS** — no security-relevant findings.
             ```
 
@@ -1603,6 +1605,7 @@ class SkillGenerator:
             ```
             ## Security Review — `<branch-name or component-name>`
 
+            **PR:** #<number> — <title> (<url>)  (Mode 2 only)
             **Verdict:** PASS / BLOCK
             **Findings:** N total (X CRITICAL, Y HIGH, Z MEDIUM)
 
@@ -1933,10 +1936,11 @@ def check_guidance_patterns(guidance: dict) -> None:
 
     A bad one is then a one-line error rather than a traceback mid-scan, and
     matching stops at the first glob that hits, so one checked only on use
-    could sit behind it and never be checked at all. A platform's `name`, when
-    set, must be a string, since the summary line formats it as one. This runs
-    before apply_previews, so it passes over the `preview` and `replaced_in`
-    gate keys and checks gated-off entries too.
+    could sit behind it and never be checked at all. A platform's key, and its
+    `name` when set, must be strings, since the summary line formats the name,
+    or the key in its place, as one. This runs before apply_previews, so it
+    passes over the `preview` and `replaced_in` gate keys and checks gated-off
+    entries too.
     """
     gate_keys = ("preview", "replaced_in")
     for category, platforms in guidance.items():
@@ -1948,6 +1952,8 @@ def check_guidance_patterns(guidance: dict) -> None:
         if not all(isinstance(data, dict) for data in entries.values()):
             raise ValueError(f"{category} must map platform names to mappings")
         for key, data in entries.items():
+            if not isinstance(key, str):
+                raise ValueError(f"{category}: platform key {key!r} must be a string")
             name = data.get("name")
             if name is not None and not isinstance(name, str):
                 raise ValueError(f"{category}.{key}.name must be a string")
