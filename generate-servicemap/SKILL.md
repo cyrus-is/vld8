@@ -115,19 +115,21 @@ the manifests:
   `Program.cs`, `Startup.cs`, `index.*`); `EXPOSE` in any Dockerfile and `ports:` in a
   docker-compose file; `listen` calls in source; files that register routes, handlers or
   controllers.
-- **Process-manager files:** `Procfile` lines; systemd units and timers (`*.service`, `*.timer`);
-  launchd plists (a `Label` with `ProgramArguments`); crontabs; supervisord `[program:…]`
-  sections; and Celery, Sidekiq or RQ workers, from the command that starts one or the worker's
-  configuration.
-- **Infrastructure defined in code:** CDK, Pulumi or SST code, in TypeScript or Python rather than
-  YAML, that defines a function, a container service, a queue consumer or a scheduled job
-  (`cdk.json`, `Pulumi.yaml` and `sst.config.ts` lead to it). Each function or service it defines
-  is a component at the handler or asset path it names; the stack itself is infrastructure, as
-  above.
+- **Process-manager files:** `Procfile` lines; systemd units, timers and sockets (`*.service`,
+  `*.timer`, and `*.socket` with its `ListenStream=`); launchd plists (a `Label` with
+  `ProgramArguments`); crontabs; supervisord `[program:…]` sections; and Celery, Sidekiq or RQ
+  workers, from the command that starts one or the worker's configuration.
+- **Infrastructure defined in code:** CDK, Pulumi or SST code, in a language such as TypeScript,
+  Python, Go, Java or C# rather than YAML, that defines a function, a container service, a queue
+  consumer or a scheduled job (`cdk.json`, `Pulumi.yaml` and `sst.config.ts` lead to it). Each
+  function or service it defines is a component at the file or directory it names, resolved to a
+  path relative to the repository root, as the `path` rule below says; the stack itself is
+  infrastructure, as above.
 - **Functions defined by convention:** where a folder or an export is the declaration: Next.js
-  `app/api/` routes (`route.*` files) and `pages/api/`, a Vercel `api/` directory, Netlify
-  functions (`netlify/functions/`, or the directory `netlify.toml` names), and Firebase functions
-  (the source directory `firebase.json` names, exporting `onRequest`, `onCall` or a trigger).
+  `app/api/` routes (`route.*` files) and `pages/api/`, a Vercel `api/` directory where a
+  `vercel.json` shows the project deploys to Vercel, Netlify functions (`netlify/functions/`, or
+  the directory `netlify.toml` names), and Firebase functions (the source directory
+  `firebase.json` names, exporting `onRequest`, `onCall` or a trigger).
 - **Servers started inside a program:** a thread or task that opens an HTTP, gRPC, metrics or debug
   server, such as `http.ListenAndServe` or `net.Listen`, Python's `http.server`, `app.listen`,
   `uvicorn.run`, a gRPC server's `add_insecure_port`, `start_http_server`, an import of
@@ -142,35 +144,47 @@ the manifests:
 Skip matches in tests, fixtures, examples and vendored code.
 
 **The scan reads files and runs nothing.** Search file contents with your file tools, and read only
-the lines a match points at and the short files it names, such as a unit or a plist. Don't run a
-build, framework or infrastructure tool, or the program itself, to learn what a signal does;
-`--run-build-tools` doesn't change that, since it covers only Phase 1a's table. Follow a path a
-signal names (a `Procfile` command, a unit's `ExecStart`, a handler or asset path) only with your
-file tools: never put it into a shell command, and don't read it if it is absolute or leads outside
-the repository.
+the lines a match points at and the short files it names, such as a unit or a plist. Run no build,
+framework or infrastructure tool, and not the program itself; `--run-build-tools` doesn't change
+that, since it covers only Phase 1a's table. Follow a path a signal names (a `Procfile` command, a
+unit's `ExecStart`, a handler or asset path) only with your file tools: never put it into a shell
+command, and don't read it if it is absolute or leads outside the repository, through `..` or a
+symlink.
 
 For each component discovered, record:
 - `name`, `type`, `path` (relative to repo root), `language`, `framework`, `platform`
 - `confidence`: How certain you are this is correctly classified (0.0–1.0)
 - `discovery_method`: What heuristic identified it (e.g., "Dockerfile present", "Kubernetes Deployment manifest")
 
-**Recording what the service signals find.** A component that only the service signals find gets:
+**Recording what the service signals find.** First match each signal against the components
+already recorded. A signal inside a recorded component belongs to that component, not to a new one:
+- a listener: add an `evidence[]` entry for the listen call to that component;
+- a route: it is one of the component's endpoints, which Phase 2 traces;
+- an entry-point file: there is nothing more to record.
+
+The exception is a separate process, such as a second binary (`cmd/<name>/main.go`), another
+`Procfile` process type, or a function or extension built and deployed on its own: it is a
+component of its own.
+
+A component that only the service signals find gets:
 - a `discovery_method` that names the signal and where it is, such as `"Procfile: worker"` or
   `"uvicorn.run in metrics/server.py"`;
 - an `evidence[]` entry for the file and lines, with `lines` and `sha256` as Phase 3 describes;
+- a `path` relative to the repository root: the file or directory the signal names, resolved from
+  where it is named (a stack names paths relative to its own file or to the app's root). If that
+  path is absolute, leads outside the repository, or there is none (inline code, or a unit whose
+  `ExecStart` names an installed program), use the file that holds the signal, such as the stack
+  file or the unit, and say so in `discovery_method`;
 - a confidence below 1.0 that reflects how direct the signal is: 0.8–0.9 for a signal close to a
   declaration, one that names a program or function to run (a process-manager entry, a function
   defined in infrastructure code or by convention, an Apple extension, XPC or helper target);
   0.5–0.7 for a server a program starts in its own code; 0.3–0.4 for an entry-point file with
-  nothing else to show it runs, or a `listen` call inside a library or in code nothing is seen to
-  start.
+  nothing else to show it runs, or a `listen` call in library code that no recorded component is
+  seen to call.
 
-A listener inside a component already recorded belongs to that component: add an `evidence[]`
-entry for the listen call to that component rather than a new component, unless it runs as a
-separate process, such as a second binary or another `Procfile` process type. Routes inside a
-recorded component are its endpoints, which Phase 2 traces. Schema 1.2 has no field for a
-component's ports beyond `container.exposed_ports`, which holds a Dockerfile's `EXPOSE`: don't add
-one, and don't copy a listen call's port into it. The `evidence[]` entry is the record.
+Schema 1.2 has no field for a component's ports beyond `container.exposed_ports`, which holds a
+Dockerfile's `EXPOSE`: don't add one, and don't copy a listen call's port into it. The `evidence[]`
+entry is the record.
 
 Write the Phase 1 manifest to memory before proceeding. This is your roadmap for subsequent phases.
 
@@ -200,8 +214,8 @@ read the manifest as text instead.
 | `Cargo.toml` workspace | the root `Cargo.toml`'s `[workspace]` `members` (globs expanded) and `exclude`; each member's `[package]` `name`, and its dependencies that have a `path`, directly or through `workspace = true` on a root `[workspace.dependencies]` entry that has one (a dependency renamed with `package` names that package) | `cargo metadata --format-version 1` |
 
 Expand a manifest's globs with your file tools, never by putting text from a manifest into a shell
-command. Skip a member, path or directory that is absolute or leads outside the repository: don't
-read it.
+command. Skip a member, path or directory that is absolute or leads outside the repository,
+through `..` or a symlink: don't read it.
 
 **Go is the exception:** `go list` reads the package graph without running the repository's code, so
 run it in every crawl, from each directory that holds a `go.mod`, exactly as:
@@ -236,6 +250,8 @@ A target that is depended on by no test target is worth recording as such. That 
 deliberate (a module that links a framework the test host cannot load), and it is exactly the kind
 of architectural fact a service map exists to make visible.
 
+Then run Phase 1's service-signal scan.
+
 ### Phase 1b: Fallback Discovery — Unknown or Sparse Stacks
 
 If Phase 1, with its service-signal scan, discovers fewer components than the repository structure
@@ -251,14 +267,17 @@ uses a stack not covered by the heuristics above, run a fallback discovery pass:
    it with lower confidence (0.4–0.6) and note the discovery method as "inferred from project
    structure."
 
-3. **Flag unknown stacks**: For any component discovered via fallback, add a note in the component's
+3. **Flag unknown stacks**: For any component discovered via fallback, or found by Phase 1's
+   service-signal scan in a stack not in the primary heuristics, add a note in the component's
    `discovery_method` field:
    ```
    "discovery_method": "Fallback: .csproj with Program.cs entrypoint — stack not in primary heuristics"
    ```
-   This helps downstream consumers know where the map is less certain.
+   This helps downstream consumers know where the map is less certain. Where step 2 classifies a
+   component the scan already recorded, record it once, with step 2's confidence in place of the
+   scan's.
 
-4. **Self-heal suggestion**: At the end of the crawl, if fallback discovery found components, include
+4. **Self-heal suggestion**: At the end of the crawl, if step 3 flagged any components, include
    a message to the user:
    ```
    ⚠️ ENRICHMENT AVAILABLE: N components were discovered via fallback heuristics rather than
@@ -552,8 +571,8 @@ After writing the file, report to the user:
 Large repos will challenge context limits. Strategies:
 
 - In Phase 1, use directory listings and file existence checks rather than reading file contents,
-  apart from the build manifests Phase 1a reads and what the service-signal scan reads. You're
-  just building the manifest.
+  apart from the build manifests Phase 1a reads and what the service-signal scan and the search
+  for connection strings and ORM configuration read. You're just building the manifest.
 - In Phase 2, process one component at a time. Read only the files relevant to that component,
   extract what you need, then move on. Don't try to hold the entire repo in context.
 - In Phase 3, work from the structured data you already extracted in Phase 2, not from raw files.

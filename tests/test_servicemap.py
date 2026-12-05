@@ -978,17 +978,29 @@ def test_phase_1_service_signals() -> None:
     """Phase 1 looks for services nothing declares in every crawl.
 
     These keep the rules from being dropped; they can't test what a model does.
+    Sections and markers are cut with partition, so a missing one fails the
+    checks below rather than raising.
     """
-    skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
-    heading = "\n## Phase 1: Discovery — Identify All Components\n"
-    phase = skill_md.split(heading, 1)[1].split("\n### Phase 1a: ", 1)[0]
-    flat = " ".join(phase.split())
-    fallback = skill_md.split("\n### Phase 1b: ", 1)[1].split("\n## ", 1)[0]
-    flat_fallback = " ".join(fallback.split())
 
-    # partition, so a missing marker fails the checks below rather than raising.
-    scan = flat.partition("**Scan for service signals in every crawl.**")[2]
-    scan = scan.partition("Skip matches in tests")[0]
+    def between(text: str, start: str, stop: str) -> str:
+        return text.partition(start)[2].partition(stop)[0]
+
+    def flatten(text: str) -> str:
+        return " ".join(text.split())
+
+    skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
+    phase = between(
+        skill_md,
+        "\n## Phase 1: Discovery — Identify All Components\n",
+        "\n### Phase 1a: ",
+    )
+    flat = flatten(phase)
+    manifests = flatten(between(skill_md, "\n### Phase 1a: ", "\n### "))
+    fallback = between(skill_md, "\n### Phase 1b: ", "\n## ")
+    flat_fallback = flatten(fallback)
+    context = flatten(between(skill_md, "\n## Context Management\n", "\n## "))
+
+    scan = between(flat, "**Scan for service signals in every crawl.**", "Skip matches")
     groups = dict(re.findall(r"- \*\*([^*]+):\*\* (.+?)(?= - \*\*|$)", scan))
     expected = {
         "Entry points, listeners and routes": (
@@ -1002,7 +1014,8 @@ def test_phase_1_service_signals() -> None:
         ),
         "Process-manager files": (
             "`Procfile`",
-            "systemd units and timers",
+            "systemd units, timers and sockets",
+            "`*.socket` with its `ListenStream=`",
             "launchd plists",
             "crontabs",
             "supervisord",
@@ -1010,12 +1023,13 @@ def test_phase_1_service_signals() -> None:
         ),
         "Infrastructure defined in code": (
             "CDK, Pulumi or SST",
-            "TypeScript or Python",
+            "TypeScript, Python, Go, Java or C# rather than YAML",
+            "resolved to a path relative to the repository root",
         ),
         "Functions defined by convention": (
             "Next.js `app/api/`",
             "`pages/api/`",
-            "Vercel `api/`",
+            "Vercel `api/` directory where a `vercel.json` shows",
             "Netlify",
             "Firebase",
         ),
@@ -1044,18 +1058,25 @@ def test_phase_1_service_signals() -> None:
             all(token in groups.get(group, "") for token in tokens),
         )
     check(
+        "Phase 1's signal scan skips tests, fixtures, examples and vendored code",
+        "Skip matches in tests, fixtures, examples and vendored code." in flat,
+    )
+    check(
         "Phase 1's service-signal scan runs in every crawl, not only the fallback",
         "So in every crawl, not only when Phase 1b's fallback runs, search the "
-        "repository for these signals"
+        "repository for these signals once Phase 1a has read the manifests"
         in flat
-        and "fewer components" not in scan,
+        and "fewer components" not in scan
+        and manifests.endswith("Then run Phase 1's service-signal scan."),
     )
     check(
         "Phase 1b keeps the unknown-stack pass but not the listen, route and "
         "entry-point scan",
-        not any(
+        bool(fallback)
+        and not any(
             token in fallback
-            for token in ("listen", "route", "Entrypoint", "`main.*`", "EXPOSE")
+            for token in ("listen", "route", "Entrypoint", "Entry point", "EXPOSE")
+            + ("`main.*`", "`index.*`")
         )
         and "If Phase 1, with its service-signal scan, discovers fewer components"
         in flat_fallback
@@ -1064,46 +1085,73 @@ def test_phase_1_service_signals() -> None:
         and "ENRICHMENT AVAILABLE" in fallback,
     )
     check(
+        "Phase 1b flags a scan-found component of an unknown stack, at one confidence",
+        "For any component discovered via fallback, or found by Phase 1's "
+        "service-signal scan in a stack not in the primary heuristics"
+        in flat_fallback
+        and "Where step 2 classifies a component the scan already recorded, record "
+        "it once, with step 2's confidence in place of the scan's."
+        in flat_fallback
+        and "if step 3 flagged any components" in flat_fallback,
+    )
+    check(
         "Phase 1 looks for connection strings and ORM configuration in every crawl",
         "seed data, connection strings and ORM configuration." in flat,
     )
     check(
         "Phase 1's service-signal scan reads files and runs nothing",
         "**The scan reads files and runs nothing.**" in phase
-        and "Don't run a build, framework or infrastructure tool, or the program "
-        "itself, to learn what a signal does; `--run-build-tools` doesn't change that"
+        and "Run no build, framework or infrastructure tool, and not the program "
+        "itself; `--run-build-tools` doesn't change that"
         in flat
         and "never put it into a shell command, and don't read it if it is absolute "
-        "or leads outside the repository."
+        "or leads outside the repository, through `..` or a symlink."
         in flat,
     )
 
-    record = flat.partition("**Recording what the service signals find.**")[2]
-    record = record.partition("Write the Phase 1 manifest")[0]
-    tiers = record.partition(
-        "a confidence below 1.0 that reflects how direct the signal is:"
-    )[2]
-    tiers = tiers.partition(" A listener inside")[0]
+    record = between(flat, "**Recording what the service signals find.**", "Write the")
+    tiers = between(record, "how direct the signal is:", " Schema 1.2")
     bounds = [float(n) for n in re.findall(r"\b[01]\.\d+\b", tiers)]
     ranges = list(zip(bounds[::2], bounds[1::2], strict=False))
     check(
         "Phase 1 records a signal's component with its signal and an evidence[] entry",
-        "a `discovery_method` that names the signal and where it is" in record
+        "A component that only the service signals find gets: - a `discovery_method` "
+        "that names the signal and where it is"
+        in record
         and "an `evidence[]` entry for the file and lines" in record,
     )
     check(
-        "Phase 1 gives a signal's component a confidence below 1.0, by directness",
-        len(ranges) == 3
-        and all(low <= high < 1.0 for low, high in ranges)
-        and all(ranges[i][0] > ranges[i + 1][1] for i in range(len(ranges) - 1))
-        and "close to a declaration" in tiers
-        and "a `listen` call inside a library" in tiers,
+        "Phase 1 gives a signal's component a repo-relative path",
+        "a `path` relative to the repository root: the file or directory the signal "
+        "names, resolved from where it is named"
+        in record
+        and "If that path is absolute, leads outside the repository, or there is none "
+        "(inline code, or a unit whose `ExecStart` names an installed program), use "
+        "the file that holds the signal"
+        in record,
     )
     check(
-        "Phase 1 records a listener in a recorded component on that component",
-        "A listener inside a component already recorded belongs to that component: "
-        "add an `evidence[]` entry for the listen call to that component rather than "
-        "a new component, unless it runs as a separate process" in record,
+        "Phase 1 gives a signal's component a confidence below 1.0, by directness",
+        "a confidence below 1.0 that reflects how direct the signal is:" in record
+        and len(bounds) == 6
+        and max(bounds) < 1.0
+        and all(low <= high for low, high in ranges)
+        and all(ranges[i][0] > ranges[i + 1][1] for i in range(len(ranges) - 1))
+        and "close to a declaration" in tiers
+        and "a `listen` call in library code that no recorded component is seen to call"
+        in tiers,
+    )
+    fold_in = between(record, "First match each signal", "A component that only")
+    check(
+        "Phase 1 folds a signal inside a recorded component into that component",
+        "A signal inside a recorded component belongs to that component, not to a "
+        "new one: - a listener: add an `evidence[]` entry for the listen call to "
+        "that component; - a route: it is one of the component's endpoints, which "
+        "Phase 2 traces; - an entry-point file: there is nothing more to record."
+        in fold_in
+        and "The exception is a separate process, such as a second binary "
+        "(`cmd/<name>/main.go`), another `Procfile` process type"
+        in fold_in,
     )
     check(
         "Phase 1 adds no port field to schema 1.2",
@@ -1113,11 +1161,11 @@ def test_phase_1_service_signals() -> None:
         and "don't add one, and don't copy a listen call's port into it." in record
         and "`listeners" not in skill_md,
     )
-    context = skill_md.split("\n## Context Management\n", 1)[1]
     check(
-        "Context Management lets Phase 1 search file contents for service signals",
+        "Context Management lets Phase 1 read what its content searches find",
         "apart from the build manifests Phase 1a reads and what the service-signal "
-        "scan reads." in " ".join(context.split()),
+        "scan and the search for connection strings and ORM configuration read."
+        in context,
     )
 
 
@@ -1242,7 +1290,8 @@ def test_phase_1a_build_tools() -> None:
         "Phase 1a expands manifest globs without a shell, and stays in the repository",
         "Expand a manifest's globs with your file tools, never by putting text from "
         "a manifest into a shell command. Skip a member, path or directory that is "
-        "absolute or leads outside the repository: don't read it." in flat,
+        "absolute or leads outside the repository, through `..` or a symlink: don't "
+        "read it." in flat,
     )
 
     go = shutil.which("go")
