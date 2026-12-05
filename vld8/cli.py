@@ -515,7 +515,10 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "--state-dir",
         default=None,
         metavar="PATH",
-        help="External state directory (default: <git-common-dir>/vld8).",
+        help=(
+            "State directory, outside the working tree or in its git common dir "
+            "(default: <git-common-dir>/vld8)."
+        ),
     )
     prep.add_argument(
         "--run-id",

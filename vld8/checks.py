@@ -633,8 +633,9 @@ def git_command(
 
     Only the config of ``repo`` itself is read. A submodule's own config isn't,
     which is safe because vld8 never runs git inside an initialized submodule:
-    diffs ignore submodule contents, and ``submodule update`` runs only in a new
-    worktree, whose submodules are cloned fresh.
+    diffs ignore submodule contents, and vld8 initializes no submodules. A
+    caller that runs ``submodule update`` must do it in a new worktree, whose
+    submodules are cloned fresh.
     """
     git_env = _scrubbed_git_env(env)
     # refs/replace/* in the repo would otherwise swap the objects vld8 reads.

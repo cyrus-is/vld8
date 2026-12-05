@@ -9,7 +9,6 @@ only the Python standard library plus :mod:`vld8.checks`, :mod:`vld8.findings`,
 
 import hashlib
 import json
-import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -469,7 +468,6 @@ def is_design_doc_path(rel_path: str) -> bool:
 
 def _read_spec_source(
     resolved_repo: Path,
-    raw_repo_root: str | Path,
     spec_path: str | Path,
     *,
     trusted: bool,
@@ -487,24 +485,15 @@ def _read_spec_source(
     except trust.TrustError as exc:
         raise PacketError(str(exc)) from exc
 
-    abs_spec = Path(os.path.abspath(spec_candidate))
-    abs_repo = Path(os.path.abspath(raw_repo_root))
-    in_repo = (
-        resolved_spec.is_relative_to(resolved_repo)
-        or abs_spec.is_relative_to(resolved_repo)
-        or abs_spec.is_relative_to(abs_repo)
-        or trust._path_reaches_repo(spec_candidate, resolved_repo)
-    )
-
-    if in_repo:
+    if trust._path_reaches_repo(spec_candidate, resolved_repo):
         if not trusted:
             raise PacketError(
                 "spec file must reside outside the reviewed repository for "
                 "untrusted PRs"
             )
-        if not resolved_spec.is_relative_to(resolved_repo):
+        rel_spec = trust._repo_relative_path(resolved_spec, resolved_repo)
+        if rel_spec is None:
             raise PacketError("spec file escapes repository root")
-        rel_spec = resolved_spec.relative_to(resolved_repo).as_posix()
         try:
             clean_rel = checks.validate_repo_relative_path(rel_spec)
         except checks.ChecksError as exc:
@@ -646,7 +635,6 @@ def collect_intent_sources(
     if spec_path is not None:
         spec_entry = _read_spec_source(
             resolved_repo,
-            repo_root,
             spec_path,
             trusted=effective_trusted,
             file_cap=file_cap,
