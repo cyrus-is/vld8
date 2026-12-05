@@ -3436,9 +3436,24 @@ def test_map_hash() -> None:
         in phase3
         and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it "
         "reports, except drift in a stale component's evidence (see Phase 3), "
-        "rather than shipping a map that only mostly conforms. A missing `sha256` "
+        "rather than shipping a map that only mostly conforms. No valid `sha256` "
         "on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, "
         "as Phase 3 says."
+        in flat_skill
+        and "Not updated, not marked stale, not removed, except that an `evidence[]` "
+        "entry with no valid `sha256` is deleted and reported, as Phase 3 says."
+        in flat_skill
+        and "Running the crawler against repo B does not touch repo A's components, "
+        "except to delete an `evidence[]` entry with no valid `sha256`, as Phase 3 "
+        "says."
+        in flat_skill
+        and "Connections where the `source` belongs to another repo are preserved, "
+        "apart from that same deletion of an `evidence[]` entry with no valid "
+        "`sha256`."
+        in flat_skill
+        and "- **Evidence entries deleted for having no valid `sha256`**: each one's "
+        "position, file and range, and for another repository's entry, that the "
+        "repository needs a re-crawl (see Phase 3)."
         in flat_skill
         and "Never compute a hash yourself, and never put a file name into a shell "
         "command to hash it"

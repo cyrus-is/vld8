@@ -75,7 +75,8 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         help="Service-map helpers (used by /vld8-map and /vld8-setup).",
         description=(
             "`validate PATH` checks a service map; `schema` prints the schema's path; "
-            "`hash --repo DIR --map PATH` prints the hashes new map evidence needs; "
+            "`hash --repo DIR --map PATH` prints hashes for this repo's evidence with "
+            "no valid sha256, outside stale components; "
             "`skill` prints the path of vld8's own /vld8-map skill; `check-path PATH` "
             "checks where a map path leads; `links --repo DIR` lists the symlinks "
             "in a repository."

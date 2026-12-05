@@ -575,7 +575,8 @@ the crawler **adds to it** — it never deletes components from other repos.
 
 ### Core Principle: Never Delete Unless Explicitly Asked
 
-Running the crawler against repo B does not touch repo A's components. Components are never
+Running the crawler against repo B does not touch repo A's components, except to delete an
+`evidence[]` entry with no valid `sha256`, as Phase 3 says. Components are never
 removed from the map automatically. They can only be:
 - **Updated** (re-crawled from their source repo)
 - **Marked stale** (not found in their own source repo during a re-crawl)
@@ -598,12 +599,14 @@ removed from the map automatically. They can only be:
      added. Components previously from this repo but not found in this crawl get marked
      `"stale": true` with `"stale_since": "<timestamp>"`. They are NOT removed.
    - **Components from other repos**: left completely untouched. Not updated, not marked stale,
-     not removed. They belong to their source repo's crawl cycle.
+     not removed, except that an `evidence[]` entry with no valid `sha256` is deleted and
+     reported, as Phase 3 says. They belong to their source repo's crawl cycle.
    - **Manual overrides**: any field with `"manual_override": true` is preserved, not overwritten.
    - **Stub resolution**: if a component discovered in this crawl matches a stub (by ID or name),
      the stub is replaced with the full entry and `source_repo` is set to this repo.
    - **Connections**: connections where the `source` belongs to the current repo are rebuilt from
-     the crawl. Connections where the `source` belongs to another repo are preserved. Cross-repo
+     the crawl. Connections where the `source` belongs to another repo are preserved, apart from
+     that same deletion of an `evidence[]` entry with no valid `sha256`. Cross-repo
      connections (source in one repo, target in another) are rebuilt if the source repo is being
      crawled.
 6. Update `last_crawled` on all components from this repo.
@@ -686,7 +689,7 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 
 Run `vld8 map validate '<location>' --check-evidence --repo '<repository root>'` when you are done,
 where `<location>` is what `vld8 map check-path` printed and the repository root is the one Before
-You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it reports, except drift in a stale component's evidence (see Phase 3), rather than shipping a map that only mostly conforms. A missing `sha256` on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, as Phase 3 says. Keep security/code findings out of `servicemap.json`
+You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it reports, except drift in a stale component's evidence (see Phase 3), rather than shipping a map that only mostly conforms. No valid `sha256` on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, as Phase 3 says. Keep security/code findings out of `servicemap.json`
 and list them separately in your final report.
 
 ## Output
@@ -707,6 +710,8 @@ After writing the file, report to the user:
 - **Left out of the map**: every path ending in `/` that `vld8 map links` printed, other than a
   `node_modules` one. Nothing beneath them was read, so their components and connections are
   missing.
+- **Evidence entries deleted for having no valid `sha256`**: each one's position, file and range,
+  and for another repository's entry, that the repository needs a re-crawl (see Phase 3).
 
 ## Context Management
 
