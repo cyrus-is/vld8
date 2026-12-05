@@ -479,6 +479,32 @@ try:
 finally:
     shutil.rmtree(_d, ignore_errors=True)
 
+
+# --- from_analysis: --analysis is read through the bounded JSON loader ------
+def _from_analysis_error(text: str) -> str | None:
+    p, d = _analysis([])
+    try:
+        p.write_text(text, encoding="utf-8")
+        F.from_analysis(p, "gh")
+    except ValueError as exc:
+        return str(exc)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return None
+
+
+check(
+    "from_analysis: invalid JSON is a one-line ValueError without the content",
+    (_from_analysis_error('{"servers": SEKRET}') or "").startswith(
+        "--analysis file is not valid JSON ("
+    )
+    and "SEKRET" not in (_from_analysis_error('{"servers": SEKRET}') or ""),
+)
+check(
+    "from_analysis: an analysis that isn't an object is refused",
+    _from_analysis_error("[]") == "--analysis file must contain a JSON object",
+)
+
 # --- resolver layer with a stubbed registry (no network) --------------------
 _saved = F.http_get_json
 try:

@@ -58,6 +58,10 @@ from pathlib import Path
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from analyze_mcp import load_json_file  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Caps — a fetched artifact is untrusted input; bound it before it bounds you.
 # ---------------------------------------------------------------------------
@@ -656,7 +660,7 @@ def from_analysis(analysis_path: Path, server_name: str) -> tuple[str, dict]:
     """Pull (ecosystem, plan) from an analyze_mcp.py output for one server.
     Uses the server's provenance.source_type + spec and its launch command to
     distinguish npm (npx/bunx/pnpm/yarn) from pypi (uvx/pipx/pip)."""
-    data = json.loads(Path(analysis_path).read_text())
+    data = load_json_file(analysis_path, "--analysis")
     server = next(
         (s for s in data.get("servers", []) if s.get("name") == server_name), None
     )

@@ -17,8 +17,10 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
+import tracemalloc
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -984,7 +986,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-vf-") as _vtmp:
     _vdeep = _vdir / "deep.json"
     _vdeep.write_text("[" * 4_000_000 + "]" * 4_000_000, encoding="ascii")
     _vtoo_deep = (
-        f"--analysis file nests JSON too deeply (over {V.MAX_JSON_DEPTH} levels)"
+        f"--analysis file nests JSON too deeply (over {A.MAX_JSON_DEPTH} levels)"
     )
     check(
         "validator load: nesting too deep to parse refused, not a crash",
@@ -992,13 +994,13 @@ with tempfile.TemporaryDirectory(prefix="vld8-vf-") as _vtmp:
     )
     # Nesting that parses is capped too; the top-level object is level 1.
     _vnest = _vdir / "nest.json"
-    _vlevels = V.MAX_JSON_DEPTH - 1
+    _vlevels = A.MAX_JSON_DEPTH - 1
     _vnest.write_text('{"x": ' + "[" * _vlevels + "]" * _vlevels + "}", "ascii")
     check(
         "validator load: nesting at the depth cap accepted",
         _vload_error(_vnest) is None,
     )
-    _vlevels = V.MAX_JSON_DEPTH
+    _vlevels = A.MAX_JSON_DEPTH
     _vnest.write_text('{"x": ' + "[" * _vlevels + "]" * _vlevels + "}", "ascii")
     check(
         "validator load: nesting one level over the depth cap refused",
@@ -1074,6 +1076,401 @@ with tempfile.TemporaryDirectory(prefix="vld8-vf-") as _vtmp:
             "false_positive"
         ]
         == 1,
+    )
+
+# --- validator: malformed analysis and triage shapes are skipped, not a crash ---
+_vodd = {
+    "tools": [
+        1,
+        {
+            "name": "t",
+            "description": 5,
+            "candidate_capabilities": [2, {"severity": "HIGH"}],
+            "data_categories": "x",
+        },
+    ],
+    "injection_findings": {"tool": "t"},
+    "toxic_combinations": [{"detail": 7}, "y"],
+}
+try:
+    _vodd_claims = V.extract_claims(_vodd)
+    _vodd_res = V.apply_triage(_vodd, {"triage": [{"judgment": "false_positive"}]})
+except AttributeError, KeyError, TypeError:
+    _vodd_claims = _vodd_res = None
+check(
+    "validator: malformed entries yield no claims and apply cleanly",
+    _vodd_claims == []
+    and _vodd_res is not None
+    and _vodd_res["validation"]["validated_out"] == [],
+)
+check(
+    "validator: a non-string description and detail become empty context",
+    V.extract_claims(
+        {
+            "tools": [
+                {
+                    "name": "t",
+                    "description": 5,
+                    "candidate_capabilities": [{"capability": "c"}],
+                }
+            ],
+            "toxic_combinations": [{"id": "x", "detail": 7}],
+        }
+    )
+    == [
+        {
+            "id": "cap::t::c",
+            "kind": "capability",
+            "subject": "c",
+            "severity": None,
+            "confidence": None,
+            "evidence": {},
+            "context": {"tool": "t", "description": "", "params": []},
+        },
+        {
+            "id": "combo::x",
+            "kind": "toxic_combination",
+            "subject": "x",
+            "severity": None,
+            "confidence": None,
+            "evidence": {"contributing": []},
+            "context": {"detail": ""},
+        },
+    ],
+)
+for _vjudgment in (["false_positive"], "bogus"):
+    _vres_bad = V.apply_triage(
+        json.loads(json.dumps(_van)),
+        {
+            "triage": [
+                {"id": "cap::web_search::database_access", "judgment": _vjudgment}
+            ]
+        },
+    )
+    check(
+        f"validator: judgment {_vjudgment!r} outside the rubric leaves the claim",
+        _vres_bad["validation"]["counts"]["unreviewed"] == 1
+        and _vres_bad["validation"]["counts"]["false_positive"] == 0
+        and "validated_out" not in _vres_bad["tools"][0]["candidate_capabilities"][0],
+    )
+_vdata = {
+    "tools": [
+        {
+            "name": "notes",
+            "data_categories": [{"category": "health"}, {"tier": "high"}],
+        }
+    ]
+}
+_vdata_claims = V.extract_claims(_vdata)
+_vdata_res = V.apply_triage(
+    _vdata, {"triage": [{"id": "data::notes::health", "judgment": "needs_source"}]}
+)
+check(
+    "validator: data categories without a category are skipped, others marked",
+    [c["id"] for c in _vdata_claims] == ["data::notes::health"]
+    and _vdata_res["tools"][0]["data_categories"][0].get("needs_source") is True
+    and _vdata_res["validation"]["counts"]["needs_source"] == 1,
+)
+check(
+    "validator: a triage that isn't an array reviews nothing",
+    V.apply_triage(json.loads(json.dumps(_van)), {"triage": "x"})["validation"][
+        "counts"
+    ]["unreviewed"]
+    == 1,
+)
+
+# --- validator: the claude -p run (a fake claude on PATH; no model, no network) ---
+_FAKE_CLAUDE = """
+import json, os, sys
+with open(os.environ["VLD8_FAKE_CLAUDE"], encoding="utf-8") as fh:
+    ctl = json.load(fh)
+with open(ctl["log"], "w", encoding="utf-8") as fh:
+    json.dump({"argv": sys.argv[1:], "stdin": sys.stdin.read()}, fh)
+sys.stdout.buffer.write(ctl.get("out", "").encode("utf-8"))
+sys.stderr.buffer.write(ctl.get("err", "").encode("utf-8"))
+sys.exit(ctl.get("exit", 0))
+"""
+
+with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
+    _rdir = Path(_rtmp)
+    _rbin = _rdir / "bin"
+    _rbin.mkdir()
+    _fake = _rbin / "claude"
+    _fake.write_text(f"#!{sys.executable}\n{_FAKE_CLAUDE}", encoding="utf-8")
+    _fake.chmod(0o755)
+    _rctl = _rdir / "ctl.json"
+    _rlog = _rdir / "log.json"
+    _ranalysis = _rdir / "analysis.json"
+    _ranalysis.write_text(json.dumps(_van), encoding="utf-8")
+    _saved_env = {k: os.environ.get(k) for k in ("PATH", "VLD8_FAKE_CLAUDE")}
+    os.environ["PATH"] = str(_rbin)
+    os.environ["VLD8_FAKE_CLAUDE"] = str(_rctl)
+
+    def _fake_reply(out="", err="", code=0):
+        _rctl.write_text(
+            json.dumps({"log": str(_rlog), "out": out, "err": err, "exit": code}),
+            encoding="utf-8",
+        )
+
+    def _run_error(prompt="p", model="haiku"):
+        try:
+            V.run_claude(prompt, model)
+        except (V.ModelError, A.InputError) as exc:
+            return str(exc)
+        return None
+
+    try:
+        _reply = {"triage": [{"id": "x", "judgment": "confirmed"}]}
+        _fake_reply(out="Here you go:\n" + json.dumps(_reply) + "\nDone.")
+        # Past Linux's 128 KiB single-argument cap, so it has to go on stdin.
+        _big_prompt = "claims " + "x" * (200 * 1024)
+        check(
+            "validator run: parses the JSON object in the reply",
+            V.run_claude(_big_prompt) == _reply,
+        )
+        _rcall = json.loads(_rlog.read_text(encoding="utf-8"))
+        check(
+            "validator run: claude -p gets no tools, no MCP servers and --model=",
+            _rcall["argv"]
+            == ["-p", "--strict-mcp-config", "--tools", "", "--model=haiku"],
+        )
+        check(
+            "validator run: the prompt goes in on stdin", _rcall["stdin"] == _big_prompt
+        )
+
+        _fake_reply(err="\x1b[2Jboom‮\nforged \\x1b", code=3)
+        _rerr = _run_error() or ""
+        check(
+            "validator run: a failure's stderr is escaped onto one line",
+            _rerr.startswith("claude -p failed (exit 3): ")
+            and "\\x1b[2Jboom\\u202e\\nforged \\\\x1b" in _rerr
+            and not any(ch in _rerr for ch in "\x1b‮\n"),
+        )
+        _fake_reply(out="no json here \x07")
+        check(
+            "validator run: a reply without JSON is refused, escaped",
+            _run_error() == "no JSON object in model output: no json here \\x07",
+        )
+        _fake_reply(out='{"triage": ' + "[" * 300 + "]" * 300 + "}")
+        check(
+            "validator run: a reply nested past the depth cap is refused",
+            _run_error()
+            == f"model output nests JSON too deeply (over {A.MAX_JSON_DEPTH} levels)",
+        )
+        _fake_reply(out="{oops}")
+        check(
+            "validator run: invalid JSON is refused with its position",
+            (_run_error() or "").startswith("model output is not valid JSON ("),
+        )
+        _fake_reply(out='{"triage": []}' + " " * 100)
+        _saved_cap = V.MAX_MODEL_OUTPUT_BYTES
+        V.MAX_MODEL_OUTPUT_BYTES = 64
+        try:
+            _rbig = _run_error()
+        finally:
+            V.MAX_MODEL_OUTPUT_BYTES = _saved_cap
+        check(
+            "validator run: output over the cap is refused",
+            _rbig == "model output is over the 64-byte limit",
+        )
+        check(
+            "validator run: a model name that would read as a flag is refused",
+            _run_error(model="-x") == "invalid model name",
+        )
+
+        # A run past the timeout: wait(timeout=...) raises as it would.
+        class _TimeoutPopen(subprocess.Popen):
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                return super().wait()
+
+        _fake_reply(out="{}")
+        _real_popen = subprocess.Popen
+        subprocess.Popen = _TimeoutPopen
+        try:
+            _rtimeout = _run_error()
+        finally:
+            subprocess.Popen = _real_popen
+        check(
+            "validator run: a timeout is reported, not raised",
+            _rtimeout == f"claude -p timed out after {V.MODEL_TIMEOUT_SECONDS} seconds",
+        )
+
+        # The CLI: --run writes --out atomically as UTF-8, and errors are one line.
+        _rtri = {
+            "triage": [
+                {
+                    "id": "cap::web_search::database_access",
+                    "judgment": "false_positive",
+                    "rationale": "‘query’ is a web-search parameter.",
+                }
+            ]
+        }
+        _fake_reply(out=json.dumps(_rtri))
+        _rout = _rdir / "out" / "validated.json"
+        _rout.parent.mkdir()
+        _rout.write_text("old", encoding="utf-8")
+        _vcode, _vout, _verr = _vmain(
+            "--analysis", str(_ranalysis), "--run", "--out", str(_rout)
+        )
+        _rdoc = json.loads(_rout.read_bytes().decode("utf-8"))
+        check(
+            "validator CLI: --run replaces --out with UTF-8 JSON, no temp left",
+            _vcode == 0
+            and _rdoc["validation"]["method"] == "agentic:haiku"
+            and _rdoc["validation"]["validated_out"][0]["reason"]
+            == "‘query’ is a web-search parameter."
+            and [p.name for p in _rout.parent.iterdir()] == ["validated.json"],
+        )
+        _fake_reply(err="\x1b]0;title\x07denied", code=1)
+        _vcode, _vout, _verr = _vmain("--analysis", str(_ranalysis), "--run")
+        check(
+            "validator CLI: a failed --run exits 1 with one escaped line",
+            _vcode == 1
+            and _verr.startswith("Error: claude -p failed (exit 1): ")
+            and _verr.count("\n") == 1
+            and "\x1b" not in _verr,
+        )
+        _fake_reply(out=json.dumps(_rtri))
+        _vcode, _vout, _verr = _vmain(
+            "--analysis",
+            str(_ranalysis),
+            "--run",
+            "--out",
+            str(_rdir / "nope" / "v.json"),
+        )
+        check(
+            "validator CLI: an unwritable --out exits 1 with one line",
+            _vcode == 1 and _verr.startswith("Error: cannot write --out file: "),
+        )
+        _rdir_out = _rdir / "is-a-dir"
+        (_rdir_out / "child").mkdir(parents=True)
+        _vcode, _vout, _verr = _vmain(
+            "--analysis", str(_ranalysis), "--run", "--out", str(_rdir_out)
+        )
+        check(
+            "validator CLI: a failed --out rename removes its temp file",
+            _vcode == 1
+            and _verr.startswith("Error: cannot write --out file: ")
+            and sorted(p.name for p in _rdir.iterdir() if p.name.startswith(".")) == [],
+        )
+        _vcode, _vout, _verr = _vmain("--analysis", str(_ranalysis), "--emit-prompt")
+        check(
+            "validator CLI: --emit-prompt prints the prompt and exits 0",
+            _vcode == 0 and "CLAIMS:" in _vout and "database_access" in _vout,
+        )
+        _vcode, _vout, _verr = _vmain("--analysis", str(_ranalysis))
+        check(
+            "validator CLI: no mode is a usage error",
+            _vcode == 2 and "provide one of --emit-prompt" in _verr,
+        )
+        _vcode, _vout, _verr = _vmain(
+            "--analysis", str(_ranalysis), "--run", "--model=-x"
+        )
+        check(
+            "validator CLI: --model that would read as a flag is a usage error",
+            _vcode == 2 and "expected a model name" in _verr,
+        )
+        os.environ["PATH"] = str(_rdir / "out")
+        check(
+            "validator run: a missing claude is reported, not raised",
+            (_run_error() or "").startswith("cannot run claude: "),
+        )
+    finally:
+        for _k, _v in _saved_env.items():
+            if _v is None:
+                os.environ.pop(_k, None)
+            else:
+                os.environ[_k] = _v
+
+# --- analyzer: every input file is read through the bounded loader ---
+# The deepest branch (6 levels) comes after a 5-level one and an empty sibling,
+# so the walk has to resume each iterator, through dicts too.
+_nested = {"a": [{"b": [[]]}], "c": [[], [[[[]]]]]}
+check(
+    "loader depth walk counts nesting through dicts and later siblings",
+    A._nests_deeper_than(_nested, 5) is True
+    and A._nests_deeper_than(_nested, 6) is False
+    and A._nests_deeper_than("x", 0) is False,
+)
+# One iterator per open container: a wide, shallow array costs next to nothing.
+# The old walk pushed one stack entry per element, about 12 MB here.
+_wide = [[]] * 200_000
+tracemalloc.start()
+try:
+    _wide_deep = A._nests_deeper_than(_wide, A.MAX_JSON_DEPTH)
+    _, _wide_peak = tracemalloc.get_traced_memory()
+finally:
+    tracemalloc.stop()
+check(
+    "loader depth walk memory grows with depth, not size",
+    _wide_deep is False and _wide_peak < 64 * 1024,
+)
+
+
+def _amain(*argv):
+    saved = sys.argv
+    sys.argv = ["analyze_mcp.py", *argv]
+    out, err = io.StringIO(), io.StringIO()
+    code = 0
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            A.main()
+    except SystemExit as exc:
+        code = exc.code
+    finally:
+        sys.argv = saved
+    return code, out.getvalue(), err.getvalue()
+
+
+with tempfile.TemporaryDirectory(prefix="vld8-an-in-") as _atmp:
+    _adir = Path(_atmp)
+    _abad = _adir / "bad.json"
+    _abad.write_text("{oops", encoding="utf-8")
+    _alist = _adir / "list.json"
+    _alist.write_text("[]", encoding="utf-8")
+    check(
+        "loader: require_object=False accepts a top-level array",
+        A.load_json_file(_alist, "--tools-list", require_object=False) == [],
+    )
+    _tools = str(FIX / "sample_tools.json")
+    for _flag, _argv in (
+        ("--config", ["--config", str(_abad)]),
+        ("--tools-list", ["--tools-list", str(_abad)]),
+        ("--allowlist", ["--tools-list", _tools, "--allowlist", str(_abad)]),
+        ("--suppressions", ["--tools-list", _tools, "--suppressions", str(_abad)]),
+    ):
+        _acode, _aout, _aerr = _amain(*_argv)
+        check(
+            f"analyzer CLI: bad {_flag} exits 1 with a one-line error",
+            _acode == 1
+            and _aout == ""
+            and _aerr.startswith(f"Error: {_flag} file is not valid JSON (")
+            and _aerr.count("\n") == 1,
+        )
+    _acode, _aout, _aerr = _amain("--config", str(_alist))
+    check(
+        "analyzer CLI: a config that is a JSON array still runs",
+        _acode == 0
+        and "no mcpServers map" in _aerr
+        and json.loads(_aout)["servers"] == [],
+    )
+    _acode, _aout, _aerr = _amain("--tools-list", _tools, "--behavioral", str(_alist))
+    check(
+        "analyzer CLI: a behavioral record that isn't an object is refused",
+        _acode == 1
+        and _aerr
+        == "Error: behavioral record is unusable: "
+        "--behavioral file must contain a JSON object\n",
+    )
+    _aguide = _adir / "guidance.yaml"
+    _aguide.write_bytes(b"lists: {}\n# \xff\n")
+    _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_aguide))
+    check(
+        "analyzer CLI: guidance that isn't UTF-8 exits 1 with a one-line error",
+        _acode == 1
+        and _aerr.startswith("Error: guidance file is not valid UTF-8 (byte 12:"),
     )
 
 # --- Phase 10: behavioral plumbing (basis="observed", schema@4) ---

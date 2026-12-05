@@ -38,98 +38,34 @@ Usage:
 import argparse
 import json
 import os
-import stat
+import re
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 from typing import NoReturn
 
-# Same cap as vld8's findings files (vld8.findings.MAX_FINDINGS_BYTES). This
-# script runs standalone, so it keeps its own copy rather than importing vld8.
-MAX_JSON_BYTES = 10 * 1024 * 1024
-# Nesting allowed after parsing. The test corpus's analysis files nest 7
-# levels; on Python 3.14 json.loads accepts around 100k, which later crashes
-# repr() and string formatting with RecursionError.
-MAX_JSON_DEPTH = 256
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from analyze_mcp import (  # noqa: E402
+    MAX_JSON_BYTES,
+    InputError,
+    load_json_file,
+    parse_json,
+)
+
+# A triage reply is one short JSON line per claim. 4 MiB is far past any real
+# reply and keeps a runaway one out of memory.
+MAX_MODEL_OUTPUT_BYTES = 4 * 1024 * 1024
+MODEL_TIMEOUT_SECONDS = 300
+# Model names and aliases: haiku, claude-haiku-4-5, opus[1m], Bedrock and
+# Vertex IDs. The first character can't be "-", so it is never read as a flag.
+MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]*\Z")
 
 
-class InputError(Exception):
-    """An --analysis or --triage file that can't be read as a JSON object."""
-
-
-def _nests_deeper_than(value: object, max_depth: int) -> bool:
-    """True if ``value`` nests objects and arrays more than ``max_depth`` deep.
-
-    The top-level container is level 1. The walk is iterative, so the check
-    itself can't hit the recursion limit.
-    """
-    stack = [(value, 1)] if isinstance(value, (dict, list)) else []
-    while stack:
-        item, depth = stack.pop()
-        if depth > max_depth:
-            return True
-        children = item.values() if isinstance(item, dict) else item
-        stack.extend(
-            (child, depth + 1) for child in children if isinstance(child, (dict, list))
-        )
-    return False
-
-
-def load_json_file(path: str, label: str, max_bytes: int = MAX_JSON_BYTES) -> dict:
-    """Read a JSON object from a regular file of at most ``max_bytes``.
-
-    O_NONBLOCK keeps a FIFO from blocking the open, and the type and size checks
-    run on the open descriptor, so they apply to the file that is read. Errors
-    name ``label`` and the failure, never the file's content.
-    """
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except (OSError, ValueError) as exc:
-        detail = getattr(exc, "strerror", None) or str(exc)
-        raise InputError(f"cannot open {label} file: {detail}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise InputError(f"{label} file is not a regular file")
-        if st.st_size > max_bytes:
-            raise InputError(
-                f"{label} file is {st.st_size} bytes, over the {max_bytes}-byte limit"
-            )
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(max_bytes + 1)
-    except OSError as exc:
-        raise InputError(f"cannot read {label} file: {exc.strerror or exc}") from exc
-    finally:
-        if fd != -1:
-            os.close(fd)
-    if len(raw) > max_bytes:
-        raise InputError(f"{label} file exceeds the {max_bytes}-byte limit")
-
-    too_deep = f"{label} file nests JSON too deeply (over {MAX_JSON_DEPTH} levels)"
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except UnicodeDecodeError as exc:
-        raise InputError(
-            f"{label} file is not valid UTF-8 (byte {exc.start}: {exc.reason})"
-        ) from exc
-    except json.JSONDecodeError as exc:
-        raise InputError(
-            f"{label} file is not valid JSON ({exc.msg} at line {exc.lineno} "
-            f"column {exc.colno})"
-        ) from exc
-    except ValueError as exc:
-        # e.g. an integer past Python's int-conversion digit limit. Keep the
-        # reason before the first colon; the message never quotes the input.
-        reason = str(exc).split(":", 1)[0][:200]
-        raise InputError(f"{label} file is not valid JSON ({reason})") from exc
-    except RecursionError as exc:
-        raise InputError(too_deep) from exc
-    if _nests_deeper_than(data, MAX_JSON_DEPTH):
-        raise InputError(too_deep)
-    if not isinstance(data, dict):
-        raise InputError(f"{label} file must contain a JSON object")
-    return data
+class ModelError(RuntimeError):
+    """``claude -p`` could not be run, or its reply holds no usable triage."""
 
 
 # ---------------------------------------------------------------------------
@@ -139,16 +75,31 @@ def load_json_file(path: str, label: str, max_bytes: int = MAX_JSON_BYTES) -> di
 # ---------------------------------------------------------------------------
 
 
+def _objects(value: object) -> list[dict]:
+    """The object entries of a JSON array; anything that isn't an array has none."""
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, dict)]
+
+
+def _text(value: object, limit: int) -> str:
+    return value[:limit] if isinstance(value, str) else ""
+
+
 def extract_claims(analysis: dict) -> list[dict]:
+    """The claims to triage. Entries of the wrong type, and entries without the
+    key their claim ID is built from, are skipped, as apply_triage skips them."""
     claims = []
-    for t in analysis.get("tools", []):
+    for t in _objects(analysis.get("tools")):
         tname = t.get("name", "")
         ctx = {
             "tool": tname,
-            "description": (t.get("description", "") or "")[:300],
+            "description": _text(t.get("description"), 300),
             "params": t.get("param_names", []),
         }
-        for c in t.get("candidate_capabilities", []):
+        for c in _objects(t.get("candidate_capabilities")):
+            if "capability" not in c:
+                continue
             claims.append(
                 {
                     "id": f"cap::{tname}::{c['capability']}",
@@ -160,7 +111,9 @@ def extract_claims(analysis: dict) -> list[dict]:
                     "context": ctx,
                 }
             )
-        for d in t.get("data_categories", []):
+        for d in _objects(t.get("data_categories")):
+            if "category" not in d:
+                continue
             claims.append(
                 {
                     "id": f"data::{tname}::{d['category']}",
@@ -172,7 +125,7 @@ def extract_claims(analysis: dict) -> list[dict]:
                     "context": ctx,
                 }
             )
-    for x in analysis.get("injection_findings", []):
+    for x in _objects(analysis.get("injection_findings")):
         claims.append(
             {
                 "id": f"injection::{x.get('tool')}",
@@ -183,7 +136,9 @@ def extract_claims(analysis: dict) -> list[dict]:
                 "context": {"tool": x.get("tool")},
             }
         )
-    for c in analysis.get("toxic_combinations", []):
+    for c in _objects(analysis.get("toxic_combinations")):
+        if "id" not in c:
+            continue
         claims.append(
             {
                 "id": f"combo::{c['id']}",
@@ -192,7 +147,7 @@ def extract_claims(analysis: dict) -> list[dict]:
                 "severity": c.get("severity"),
                 "confidence": c.get("confidence"),
                 "evidence": {"contributing": c.get("contributing", [])},
-                "context": {"detail": c.get("detail", "")[:200]},
+                "context": {"detail": _text(c.get("detail"), 200)},
             }
         )
     return claims
@@ -237,22 +192,90 @@ def build_prompt(claims: list[dict]) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _terminal_safe(text: str, limit: int) -> str:
+    """At most ``limit`` characters of untrusted text, as one inert line.
+
+    Backslashes and every non-printable character (controls, bidi and other
+    format characters, line separators, surrogates) are escaped, so the text
+    can't move the cursor, reorder the line or pass for an escape it isn't.
+    """
+    out = []
+    for ch in text[:limit]:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch.isprintable():
+            out.append(ch)
+        else:
+            out.append(ascii(ch)[1:-1])
+    return "".join(out) + ("..." if len(text) > limit else "")
+
+
+def _read_capped(stream, limit: int, sink: list[bytes]) -> None:
+    """Keep the first ``limit`` + 1 bytes of ``stream`` and discard the rest.
+
+    Draining to the end keeps the child from blocking on a full pipe.
+    """
+    sink.append(stream.read(limit + 1))
+    while stream.read(65536):
+        pass
+
+
 def run_claude(prompt: str, model: str = "haiku") -> dict:
-    """Shell to `claude -p` and parse the first JSON object from stdout."""
-    proc = subprocess.run(
-        ["claude", "-p", prompt, "--model", model],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    """Run ``claude -p`` on ``prompt`` and parse the JSON object in its reply.
+
+    The prompt carries tool descriptions written by the server under review, a
+    prompt-injection vector, so the model runs with no tools and no MCP servers:
+    the sweep only reads the prompt and answers. The prompt goes in on stdin,
+    because Linux caps a single argument at 128 KiB, and ``--model=`` keeps the
+    model name from being read as a flag. Errors never print raw model output.
+    """
+    if not MODEL_NAME_RE.match(model):
+        raise ModelError("invalid model name")
+    cmd = ["claude", "-p", "--strict-mcp-config", "--tools", "", f"--model={model}"]
+    limit = MAX_MODEL_OUTPUT_BYTES
+    out: list[bytes] = []
+    err: list[bytes] = []
+    with tempfile.TemporaryFile() as stdin:
+        stdin.write(prompt.encode("utf-8"))
+        stdin.seek(0)
+        try:
+            proc = subprocess.Popen(
+                cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+        except OSError as exc:
+            raise ModelError(f"cannot run claude: {exc.strerror or exc}") from exc
+        readers = [
+            threading.Thread(target=_read_capped, args=(pipe, limit, sink))
+            for pipe, sink in ((proc.stdout, out), (proc.stderr, err))
+        ]
+        for reader in readers:
+            reader.start()
+        try:
+            proc.wait(timeout=MODEL_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise ModelError(
+                f"claude -p timed out after {MODEL_TIMEOUT_SECONDS} seconds"
+            ) from None
+        finally:
+            for reader in readers:
+                reader.join()
+            proc.stdout.close()
+            proc.stderr.close()
+
     if proc.returncode != 0:
-        raise RuntimeError(f"claude -p failed: {proc.stderr.strip()[:300]}")
-    out = proc.stdout
-    start = out.find("{")
-    end = out.rfind("}")
-    if start < 0 or end < 0:
-        raise RuntimeError(f"no JSON in model output: {out[:200]}")
-    return json.loads(out[start : end + 1])
+        detail = _terminal_safe(err[0].decode("utf-8", "replace").strip(), 300)
+        raise ModelError(f"claude -p failed (exit {proc.returncode}): {detail}")
+    if len(out[0]) > limit:
+        raise ModelError(f"model output is over the {limit}-byte limit")
+    text = out[0].decode("utf-8", "replace")
+    start = text.find("{")
+    end = text.rfind("}")
+    if start < 0 or end < start:
+        preview = _terminal_safe(text.strip(), 200)
+        raise ModelError(f"no JSON object in model output: {preview}")
+    return parse_json(text[start : end + 1], "model output")
 
 
 # ---------------------------------------------------------------------------
@@ -263,48 +286,77 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
 def apply_triage(analysis: dict, triage: dict) -> dict:
     """Mark false-positive claims validated_out (with reason) and attach a
     `validation` summary. Suppress-only: never escalates."""
-    decisions = {d["id"]: d for d in triage.get("triage", [])}
+    entries = [
+        d for d in _objects(triage.get("triage")) if isinstance(d.get("id"), str)
+    ]
+    decisions = {d["id"]: d for d in entries}
     counts = {"confirmed": 0, "false_positive": 0, "needs_source": 0, "unreviewed": 0}
 
     def mark(item, claim_id):
         d = decisions.get(claim_id)
-        if not d:
+        j = d.get("judgment", "confirmed") if d else None
+        # A missing decision, or a judgment outside the rubric, leaves the
+        # claim as it was.
+        if j not in ("confirmed", "false_positive", "needs_source"):
             counts["unreviewed"] += 1
             return
-        j = d.get("judgment", "confirmed")
-        counts[j] = counts.get(j, 0) + 1
+        counts[j] += 1
         if j == "false_positive":
             item["validated_out"] = True
             item["validation_reason"] = d.get("rationale", "")
         elif j == "needs_source":
             item["needs_source"] = True
 
-    for t in analysis.get("tools", []):
+    for t in _objects(analysis.get("tools")):
         tname = t.get("name", "")
-        for c in t.get("candidate_capabilities", []):
-            mark(c, f"cap::{tname}::{c['capability']}")
-        for dc in t.get("data_categories", []):
-            mark(dc, f"data::{tname}::{dc['category']}")
-    for x in analysis.get("injection_findings", []):
+        for c in _objects(t.get("candidate_capabilities")):
+            if "capability" in c:
+                mark(c, f"cap::{tname}::{c['capability']}")
+        for dc in _objects(t.get("data_categories")):
+            if "category" in dc:
+                mark(dc, f"data::{tname}::{dc['category']}")
+    for x in _objects(analysis.get("injection_findings")):
         mark(x, f"injection::{x.get('tool')}")
-    for c in analysis.get("toxic_combinations", []):
-        mark(c, f"combo::{c['id']}")
+    for c in _objects(analysis.get("toxic_combinations")):
+        if "id" in c:
+            mark(c, f"combo::{c['id']}")
 
     analysis["validation"] = {
         "method": triage.get("method", "agentic"),
         "counts": counts,
         "validated_out": [
             {"id": d["id"], "reason": d.get("rationale", "")}
-            for d in triage.get("triage", [])
+            for d in entries
             if d.get("judgment") == "false_positive"
         ],
     }
     return analysis
 
 
-def _fail(exc: InputError) -> NoReturn:
-    print(f"Error: {exc}", file=sys.stderr)
+def _fail(message: object) -> NoReturn:
+    print(f"Error: {message}", file=sys.stderr)
     sys.exit(1)
+
+
+def _model_arg(value: str) -> str:
+    if not MODEL_NAME_RE.match(value):
+        raise argparse.ArgumentTypeError("expected a model name or alias, e.g. haiku")
+    return value
+
+
+def write_atomic(path: str, text: str) -> None:
+    """Write ``text`` as UTF-8 to a sibling temp file, then rename it over
+    ``path``, so a reader never sees a half-written file."""
+    target = Path(path)
+    tmp = target.with_name(f".{target.name}.{os.urandom(8).hex()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def main(argv: list[str] | None = None):
@@ -329,35 +381,38 @@ def main(argv: list[str] | None = None):
     ap.add_argument(
         "--run", action="store_true", help="run the agentic sweep via `claude -p`"
     )
-    ap.add_argument("--model", default="haiku", help="model for --run (default: haiku)")
+    ap.add_argument(
+        "--model",
+        type=_model_arg,
+        default="haiku",
+        help="model for --run (default: haiku)",
+    )
     ap.add_argument("--out", help="write the validated analysis here (default: stdout)")
     args = ap.parse_args(argv)
 
     try:
         analysis = load_json_file(args.analysis, "--analysis")
-    except InputError as exc:
-        _fail(exc)
-    claims = extract_claims(analysis)
-
-    if args.emit_prompt:
-        print(build_prompt(claims))
-        return
-
-    if args.triage:
-        try:
+        claims = extract_claims(analysis)
+        if args.emit_prompt:
+            print(build_prompt(claims))
+            return
+        if args.triage:
             triage = load_json_file(args.triage, "--triage")
-        except InputError as exc:
-            _fail(exc)
-    elif args.run:
-        triage = run_claude(build_prompt(claims), args.model)
-        triage["method"] = f"agentic:{args.model}"
-    else:
-        ap.error("provide one of --emit-prompt, --run, or --triage")
+        elif args.run:
+            triage = run_claude(build_prompt(claims), args.model)
+            triage["method"] = f"agentic:{args.model}"
+        else:
+            ap.error("provide one of --emit-prompt, --run, or --triage")
+    except (InputError, ModelError) as exc:
+        _fail(exc)
 
     result = apply_triage(analysis, triage)
     text = json.dumps(result, indent=2)
     if args.out:
-        Path(args.out).write_text(text)
+        try:
+            write_atomic(args.out, text)
+        except OSError as exc:
+            _fail(f"cannot write --out file: {exc.strerror or exc}")
         v = result["validation"]["counts"]
         print(f"validated: {v}", file=sys.stderr)
     else:

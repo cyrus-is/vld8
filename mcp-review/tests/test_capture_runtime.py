@@ -345,6 +345,33 @@ check(
     rec_b["drift"]["checked"] is True and "manifest_drift" in codes(rec_b["findings"]),
 )
 
+# A bad baseline fails before anything launches: the command doesn't exist, so
+# reaching the launch would raise SessionError instead.
+with tempfile.TemporaryDirectory() as td:
+    bad_baseline = Path(td) / "analysis.json"
+    bad_baseline.write_text('{"tools": [', encoding="utf-8")
+    try:
+        C.run_capture(
+            {"command": str(Path(td) / "does-not-exist")},
+            "nope",
+            G,
+            probe=False,
+            relaunch=False,
+            baseline_path=bad_baseline,
+            timeout=5,
+            call_timeout=5,
+            keep_home=False,
+        )
+        baseline_err = None
+    except A.InputError as e:
+        baseline_err = str(e)
+    except C.SessionError:
+        baseline_err = "launched"
+    check(
+        "baseline: a bad --baseline is refused before the server launches",
+        (baseline_err or "").startswith("--baseline file is not valid JSON ("),
+    )
+
 
 # ---------------------------------------------------------------------------
 # Phase 2 END-TO-END — canary probe against the defanged exfil fixture
@@ -539,6 +566,38 @@ with tempfile.TemporaryDirectory() as td:
     )
     failed = json.loads(out.read_text())
     check("failure: exits non-zero", proc.returncode == 2)
+
+    # Unreadable inputs stop the CLI with one line and no record.
+    bad = Path(td) / "bad.json"
+    bad.write_text("{oops", encoding="utf-8")
+    out.unlink()
+    for flag, argv in (
+        ("--config", ["--config", str(bad), "--server", "nope"]),
+        (
+            "--baseline",
+            ["--config", str(cfg), "--server", "nope", "--baseline", str(bad)],
+        ),
+    ):
+        bad_proc = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "capture_runtime.py"),
+                *argv,
+                "--run",
+                "--out",
+                str(out),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        check(
+            f"input: bad {flag} exits 1 with a one-line error and no record",
+            bad_proc.returncode == 1
+            and bad_proc.stderr.startswith(f"Error: {flag} file is not valid JSON (")
+            and bad_proc.stderr.count("\n") == 1
+            and not out.exists(),
+        )
     check("failure: record is explicitly uncaptured", failed["captured"] is False)
     check(
         "failure: the reason is stated, not swallowed",

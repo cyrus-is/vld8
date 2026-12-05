@@ -52,12 +52,151 @@ Usage:
 import argparse
 import hashlib
 import json
+import os
 import re
+import stat
 import sys
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import yaml
+
+# ---------------------------------------------------------------------------
+# Bounded input reads. Every file the mcp-review scripts take on the command
+# line (configs, tools lists, analyses, captures, guidance) is read through
+# these, so a FIFO, a huge file or deeply nested JSON gives a one-line error
+# instead of a hang, a memory blow-up or a traceback.
+# ---------------------------------------------------------------------------
+
+# Same cap as vld8's findings files (vld8.findings.MAX_FINDINGS_BYTES). These
+# scripts run standalone, so they keep their own copy rather than importing vld8.
+MAX_JSON_BYTES = 10 * 1024 * 1024
+# Nesting allowed after parsing. The test corpus's analysis files nest 7
+# levels; on Python 3.14 json.loads accepts around 100k, which later crashes
+# repr() and string formatting with RecursionError.
+MAX_JSON_DEPTH = 256
+
+
+class InputError(ValueError):
+    """An input file that can't be read, or parsed as the JSON it should hold."""
+
+
+def _nests_deeper_than(value: object, max_depth: int) -> bool:
+    """True if ``value`` nests objects and arrays more than ``max_depth`` deep.
+
+    The top-level container is level 1. The walk keeps one iterator per open
+    container, so its memory grows with the depth, not the size, and it can't
+    hit the recursion limit.
+    """
+    if not isinstance(value, (dict, list)):
+        return False
+    stack = [iter(value.values() if isinstance(value, dict) else value)]
+    while stack:
+        if len(stack) > max_depth:
+            return True
+        for child in stack[-1]:
+            if isinstance(child, (dict, list)):
+                stack.append(iter(child.values() if isinstance(child, dict) else child))
+                break
+        else:
+            stack.pop()
+    return False
+
+
+def read_bounded(path, label: str, max_bytes: int = MAX_JSON_BYTES) -> bytes:
+    """Read a regular file of at most ``max_bytes``; ``label`` names it in errors.
+
+    O_NONBLOCK keeps a FIFO from blocking the open, and the type and size checks
+    run on the open descriptor, so they apply to the file that is read. Errors
+    name ``label`` and the failure, never the file's content.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (OSError, ValueError) as exc:
+        detail = getattr(exc, "strerror", None) or str(exc)
+        raise InputError(f"cannot open {label} file: {detail}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InputError(f"{label} file is not a regular file")
+        if st.st_size > max_bytes:
+            raise InputError(
+                f"{label} file is {st.st_size} bytes, over the {max_bytes}-byte limit"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    except OSError as exc:
+        raise InputError(f"cannot read {label} file: {exc.strerror or exc}") from exc
+    finally:
+        if fd != -1:
+            os.close(fd)
+    if len(raw) > max_bytes:
+        raise InputError(f"{label} file exceeds the {max_bytes}-byte limit")
+    return raw
+
+
+def parse_json(text: str, what: str, *, require_object: bool = True) -> object:
+    """Parse ``text`` as JSON nested at most MAX_JSON_DEPTH levels.
+
+    ``what`` names the input in errors, which give the failure and its position
+    but never quote the input.
+    """
+    too_deep = f"{what} nests JSON too deeply (over {MAX_JSON_DEPTH} levels)"
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise InputError(
+            f"{what} is not valid JSON ({exc.msg} at line {exc.lineno} "
+            f"column {exc.colno})"
+        ) from exc
+    except ValueError as exc:
+        # e.g. an integer past Python's int-conversion digit limit. Keep the
+        # reason before the first colon; the message never quotes the input.
+        reason = str(exc).split(":", 1)[0][:200]
+        raise InputError(f"{what} is not valid JSON ({reason})") from exc
+    except RecursionError as exc:
+        raise InputError(too_deep) from exc
+    if _nests_deeper_than(data, MAX_JSON_DEPTH):
+        raise InputError(too_deep)
+    if require_object and not isinstance(data, dict):
+        raise InputError(f"{what} must contain a JSON object")
+    return data
+
+
+def decode_utf8(raw: bytes, label: str) -> str:
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InputError(
+            f"{label} file is not valid UTF-8 (byte {exc.start}: {exc.reason})"
+        ) from exc
+
+
+def load_json_file(
+    path,
+    label: str,
+    max_bytes: int = MAX_JSON_BYTES,
+    *,
+    require_object: bool = True,
+) -> object:
+    """Read a JSON file through read_bounded; it must be strict UTF-8.
+
+    ``label`` is the flag the path came from, such as ``--config``. Unless
+    ``require_object`` is False, the top level must be a JSON object.
+    """
+    text = decode_utf8(read_bounded(path, label, max_bytes), label)
+    return parse_json(text, f"{label} file", require_object=require_object)
+
+
+def load_or_exit(load, *args, **kwargs):
+    """Call a loader; an InputError exits 1 with a one-line ``Error:``."""
+    try:
+        return load(*args, **kwargs)
+    except InputError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -212,8 +351,8 @@ BASIS_RANK = {"declared": 0, "implemented": 1, "observed": 2}
 
 class Guidance:
     def __init__(self, path: Path):
-        with open(path) as fh:
-            self.data = yaml.safe_load(fh)
+        text = decode_utf8(read_bounded(path, "guidance"), "guidance")
+        self.data = yaml.safe_load(text)
         self.smells = self.data.get("config_smells", {})
         lists = self.data.get("lists", {})
         self.shell_binaries = set(s.lower() for s in lists.get("shell_binaries", []))
@@ -1417,8 +1556,7 @@ def parse_allowlist(path: Path) -> dict:
     """Parse Claude-Code-style permission rules from a settings.json / .mcp.json.
     MCP rules look like `mcp__server` (whole server) or `mcp__server__tool`.
     Filesystem rules look like `Read(/path)` / `Write(/path/**)`."""
-    with open(path) as fh:
-        data = json.load(fh)
+    data = load_json_file(path, "--allowlist", require_object=False)
     perms = data.get("permissions", {}) if isinstance(data, dict) else {}
 
     def split_rules(rules):
@@ -1575,10 +1713,7 @@ def load_behavioral(path: Path | None) -> dict:
     """Load a capture_runtime.py record. Returns the inert block when absent."""
     if not path:
         return {"captured": False}
-    with open(path) as fh:
-        data = json.load(fh)
-    if not isinstance(data, dict):
-        raise ValueError("behavioral record must be a JSON object")
+    data = load_json_file(path, "--behavioral")
     schema = data.get("schema")
     if schema and schema != BEHAVIORAL_SCHEMA:
         raise ValueError(
@@ -1607,8 +1742,7 @@ def load_behavioral(path: Path | None) -> dict:
 def load_suppressions(path: Path | None) -> list[dict]:
     if not path or not path.exists():
         return []
-    with open(path) as fh:
-        data = json.load(fh)
+    data = load_json_file(path, "--suppressions", require_object=False)
     return data.get("suppressions", data) if isinstance(data, dict) else data
 
 
@@ -1694,7 +1828,7 @@ def main():
     if not guidance_path.exists():
         print(f"Error: guidance file not found: {guidance_path}", file=sys.stderr)
         sys.exit(1)
-    g = Guidance(guidance_path)
+    g = load_or_exit(Guidance, guidance_path)
 
     servers = []
     if args.config:
@@ -1702,11 +1836,7 @@ def main():
         if not cfg_path.exists():
             print(f"Error: config not found: {cfg_path}", file=sys.stderr)
             sys.exit(1)
-        try:
-            cfg = json.loads(cfg_path.read_text())
-        except json.JSONDecodeError as e:
-            print(f"Error: config is not valid JSON: {e}", file=sys.stderr)
-            sys.exit(1)
+        cfg = load_or_exit(load_json_file, cfg_path, "--config", require_object=False)
         server_map = find_server_map(cfg)
         if not server_map:
             print("Warning: no mcpServers map found in config", file=sys.stderr)
@@ -1722,11 +1852,9 @@ def main():
         if not tl_path.exists():
             print(f"Error: tools-list not found: {tl_path}", file=sys.stderr)
             sys.exit(1)
-        try:
-            payload = json.loads(tl_path.read_text())
-        except json.JSONDecodeError as e:
-            print(f"Error: tools-list is not valid JSON: {e}", file=sys.stderr)
-            sys.exit(1)
+        payload = load_or_exit(
+            load_json_file, tl_path, "--tools-list", require_object=False
+        )
         for tool in extract_tools(payload):
             if isinstance(tool, dict):
                 tools.append(analyze_tool(tool, args.server, g))
@@ -1739,12 +1867,12 @@ def main():
             sys.exit(1)
         try:
             behavioral = load_behavioral(bh_path)
-        except (json.JSONDecodeError, ValueError) as e:
+        except ValueError as e:
             print(f"Error: behavioral record is unusable: {e}", file=sys.stderr)
             sys.exit(1)
 
-    suppressions = load_suppressions(
-        Path(args.suppressions) if args.suppressions else None
+    suppressions = load_or_exit(
+        load_suppressions, Path(args.suppressions) if args.suppressions else None
     )
     recon = reconcile(servers, tools, suppressions)
 
@@ -1806,11 +1934,7 @@ def main():
         if not al_path.exists():
             print(f"Error: allowlist not found: {al_path}", file=sys.stderr)
             sys.exit(1)
-        try:
-            allow_info = parse_allowlist(al_path)
-        except json.JSONDecodeError as e:
-            print(f"Error: allowlist is not valid JSON: {e}", file=sys.stderr)
-            sys.exit(1)
+        allow_info = load_or_exit(parse_allowlist, al_path)
         drift = approval_drift(servers, tools, allow_info)
         for d in drift:
             sev_counts[d["severity"]] = sev_counts.get(d["severity"], 0) + 1
