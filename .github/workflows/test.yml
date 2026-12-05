@@ -86,6 +86,7 @@ jobs:
           $RUN tests/test_analyze_mcp.py
           $RUN tests/test_fetch_source.py
           $RUN tests/test_capture_runtime.py
+          $RUN tests/test_corpus_scripts.py
       - name: Wheel install smoke test
         run: |
           work=$(mktemp -d)
