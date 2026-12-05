@@ -983,11 +983,26 @@ def test_docs_and_skill_alignment() -> None:
 
     before = skill_section("Before You Start")
     check(
-        "SKILL.md checks --path with `vld8 map check-path` before reading it",
-        "run `vld8 map check-path -- <path>`. If `vld8` isn't on PATH, use "
-        "`python3 -P -m vld8 map check-path -- <path>` when vld8 is installed for "
-        "that Python, or run it from a vld8 clone outside the repository: "
-        "`PYTHONPATH=<clone> python3 -P -m vld8 map check-path -- <path>`."
+        "SKILL.md takes the repository root from --repo or the start directory, "
+        "never from git, and quotes the paths it fills in",
+        "**The repository root** is the `--repo` argument when one is given, and "
+        "otherwise the directory this skill started in. Never take it from git"
+        in before
+        and "put each path you fill in, such as the repository root or `<path>`, in "
+        "single quotes, writing a `'` inside it as `'\\''`."
+        in before
+        and skill_md.count("rev-parse") == 1,
+    )
+    check(
+        "SKILL.md checks --path with `vld8 map check-path` before reading it, from "
+        "where it started and against the repository root",
+        "From the directory this skill started in, without changing directory, run "
+        "`vld8 map check-path --repo '<repository root>' -- '<path>'`, with `<path>` "
+        "exactly as given (`servicemap.json` by default). Run it from that directory "
+        "each time this skill says to run it again."
+        in before
+        and "Read and write the map only at the location it printed, never at "
+        "`<path>` as typed."
         in before
         and "If it refuses, or the command can't run, stop and tell the user what it "
         "printed; don't check the path another way."
@@ -996,18 +1011,59 @@ def test_docs_and_skill_alignment() -> None:
         "somewhere else, show the user where it leads and ask before going on."
         in before,
     )
+    # Every way to run vld8 is in one marked paragraph, which the headless
+    # crawl replaces, so the crawl isn't offered a `python3` to look up.
+    run_vld8 = skill_md.split("<!-- vld8-command: start -->\n", 1)[1].split(
+        "<!-- vld8-command: end -->\n", 1
+    )[0]
+    flat_run = " ".join(run_vld8.split())
+    check(
+        "SKILL.md says once, in a marked paragraph, how to run vld8, each way by an "
+        "absolute path outside the repository and with no PYTHONPATH into it",
+        skill_md.count("<!-- vld8-command: start -->\n") == 1
+        and skill_md.count("<!-- vld8-command: end -->\n") == 1
+        and "the `vld8` CLI, when `command -v vld8` prints an absolute path that lies "
+        "outside the repository root, as its `realpath` does: run it as `PYTHONPATH= "
+        "'<vld8>' …`, with that path;"
+        in flat_run
+        and "otherwise `'<python>' -E -P -m vld8 …` when vld8 is installed for that "
+        "Python, or `PYTHONPATH='<clone>' '<python>' -P -m vld8 …` with a clone of "
+        "the vld8 repo outside the repository, run from where you are, not from "
+        "inside the clone."
+        in flat_run
+        and "`<python>` is Python 3.14 or later, which vld8 needs. Take the path "
+        "`command -v python3.14`, or else `command -v python3`, prints, and check it "
+        "before you run it: it must be absolute, and it and its `realpath` must both "
+        "lie outside the repository root. A version manager's shim there picks its "
+        "interpreter from files in the current directory, so then ask it from "
+        "outside the repository: `(cd / && '<that path>' -c 'import sys; "
+        "print(sys.executable)')`. Use the path that prints only when it passes the "
+        "same two checks and `'<python>' --version` says 3.14 or later."
+        in flat_run
+        and "python3" not in skill_md.replace(run_vld8, ""),
+    )
     assemble = skill_section("Phase 4: Assemble and Validate")
     check(
         "SKILL.md checks --path again right before writing the map",
-        assemble.split("Write to the `--path` location.", 1)[1].startswith(
-            " Run `vld8 map check-path -- <path>` again first; if it refuses now, "
-            "don't write"
+        assemble.split("Write to the location `vld8 map check-path` printed.", 1)[
+            1
+        ].startswith(
+            " Run the same command again first; if it refuses now, or prints another "
+            "location, don't write"
         ),
     )
     check(
-        "SKILL.md checks --path again before re-reading the map to merge",
-        "Before you read it again, run `vld8 map check-path -- <path>` again"
-        in assemble,
+        "SKILL.md checks --path again before re-reading the map to merge, and stops "
+        "if it now refuses or moves",
+        "Before you read it again, run the same `vld8 map check-path` command again; "
+        "if it refuses now, or prints another location, don't read it: stop and tell "
+        "the user" in assemble,
+    )
+    check(
+        "SKILL.md validates the printed location against the repository root",
+        "Run `vld8 map validate '<location>' --check-evidence --repo "
+        "'<repository root>'` when you are done, where `<location>` is what "
+        "`vld8 map check-path` printed" in " ".join(skill_md.split()),
     )
     philosophy = skill_section("Crawl Philosophy")
     check(
@@ -1018,11 +1074,89 @@ def test_docs_and_skill_alignment() -> None:
         and "The same goes for an existing map you merge into, wherever it is"
         in philosophy,
     )
+    check(
+        "SKILL.md keeps every read inside the repository, in one rule",
+        "**Every read stays inside the repository.** This rule covers each file you "
+        "read and each directory you list, in every phase"
+        in philosophy
+        and "don't read it if it is absolute, starts with `~`, or uses `..` to climb "
+        "out of the repository."
+        in philosophy
+        and "It is defence in depth, not a sandbox: it holds only as far as you "
+        "follow it."
+        in philosophy
+        and "Before Phase 1, run `vld8 map links --repo '<repository root>'`. It "
+        "prints the repository's symlinks, one path per line relative to the root, "
+        "exactly as named (nothing is escaped), then a `listed whole:` line and "
+        "`complete: N paths`. A path ending in `/` is a directory that stands for "
+        "everything beneath it: every `node_modules`, any directory that couldn't be "
+        "read, and directories listed whole so the output fits, which the `listed "
+        "whole:` line counts. If the command fails, its last line isn't `complete: "
+        "…`, or you can't see every line of its output, stop and tell the user what "
+        "it printed; don't look for links another way."
+        in philosophy
+        and "Never read or list a path it prints, or any path beneath one, wherever "
+        "the link leads"
+        in philosophy
+        and "A path is beneath a printed path when any leading part of it, as written "
+        "and before any `..` is applied, is a printed path: `v/l/../key` goes "
+        "through a printed `v/l`, since the link is followed first. Only then "
+        "collapse `.`, `..` and repeated `/`, and compare again, ignoring case and "
+        "Unicode normalisation"
+        in philosophy
+        and "A command reads everything it expands or walks to. So don't use a shell "
+        "glob that a printed path could match, never use a search or listing that "
+        "follows links (`grep -R`, `rg -L` or `--follow`, `find -L`, `ls -L`, "
+        "`tree -l`), and drop any result beneath a printed path."
+        in philosophy
+        and "Don't read anything under a `.git` directory, the root's or another"
+        in philosophy
+        and "-exec realpath" not in skill_md
+        and "The only files outside the repository you read are vld8's schema, at "
+        "the path `vld8 map schema` printed, and an existing map at the location "
+        "`vld8 map check-path` printed."
+        in philosophy
+        and skill_md.count("**Every read stays inside the repository.**") == 1,
+    )
+    pointer = "Every read stays inside the repository (see Crawl Philosophy)."
+    # Each phase's goal, the paragraph after its heading.
+    goals = [
+        " ".join(skill_md.split(f"\n## {heading}", 1)[1].split("\n\n", 2)[1].split())
+        for heading in (
+            "Phase 1: Discovery",
+            "Phase 2: Deep Dive",
+            "Phase 3: Trace Connections",
+        )
+    ]
+    check(
+        "Phases 1, 2 and 3 point to the read rule from their goals",
+        all(goal.startswith("**Goal**:") and pointer in goal for goal in goals),
+    )
 
     sm_readme = (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8")
     check(
         "servicemap README locates the schema with `vld8 map schema`",
         "`vld8 map schema`" in sm_readme,
+    )
+    flat_readme = " ".join(sm_readme.split())
+    check(
+        "servicemap README says the read rule is defence in depth, and when the crawl "
+        "stops",
+        "defence in depth, not a sandbox. #230 tracks" in flat_readme
+        and "**A name it won't print:**" in flat_readme
+        and "**`INCOMPLETE`:**" in flat_readme
+        and "**An encoding error:**" in flat_readme
+        and "install without a map (`vld8 install` without `--crawl`)" in flat_readme
+        and "A directory listed whole, other than a `node_modules`, is left out of the "
+        "map, and the crawl's report names each one."
+        in flat_readme
+        and "without the crawl" not in flat_readme,
+    )
+    output = skill_section("Output")
+    check(
+        "SKILL.md's report names every directory listed whole as left out of the map",
+        "**Left out of the map**: every path ending in `/` that `vld8 map links` "
+        "printed, other than a `node_modules` one." in output,
     )
     check(
         "servicemap README no longer asks for a schema copy beside the output",
@@ -1401,7 +1535,8 @@ def test_phase_1a_build_tools() -> None:
 
     check(
         "SKILL.md's invocation offers --run-build-tools for a trusted repository",
-        "/vld8-map --path <output-path> [--run-build-tools]" in invocation
+        "/vld8-map --path <output-path> [--repo <repository-root>] [--run-build-tools]"
+        in invocation
         and "Those tools run code from the repository, so the user passes this only "
         "for a repository they trust"
         in flat_invocation
