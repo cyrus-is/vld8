@@ -159,13 +159,18 @@ For each component discovered, record:
 - `confidence`: How certain you are this is correctly classified (0.0–1.0)
 - `discovery_method`: What heuristic identified it (e.g., "Dockerfile present", "Kubernetes Deployment manifest")
 
-**Recording what the service signals find.** First match each signal against the components
-already recorded, taking the first of these rules that applies:
-1. **It runs or deploys the program a recorded component already is,** as shown by a path inside
-   that component, a build output built from it (such as `services/worker/dist`), or the binary it
-   builds (a unit's `ExecStart=/usr/local/bin/api` for a recorded `cmd/api`). Add an `evidence[]`
-   entry for the signal to that component. Another program from the same code, such as a second
-   binary or another `Procfile` process type, falls under rule 2.
+**Recording what the service signals find.** Take the signals found in a program's own code
+(entry points, listeners, routes, targets) before those that run or deploy a program
+(process-manager files, infrastructure in code, launchd plists, `SMAppService`), so that rule 1
+finds the program already recorded. Match each signal against the components already recorded,
+taking the first of these rules that applies:
+1. **It runs or deploys the program a recorded service or app already is,** as shown by a path to
+   that component's own entry point or code, a build output built from it (such as
+   `services/worker/dist`), or the binary it builds (a unit's `ExecStart=/usr/local/bin/api` for a
+   recorded `cmd/api`). Add an `evidence[]` entry for the signal to that component; if the scan
+   recorded that component, keep the higher of its confidence and this signal's. Another program
+   from the same code, such as a second binary or another `Procfile` process type, falls under
+   rule 2.
 2. **It is a separate program:** one built or started on its own, with its own entry point, target
    or process-manager entry, that no recorded component already is. That includes a second binary
    (`cmd/<name>/main.go`), a `Procfile` process type other than the one a recorded component runs
@@ -178,9 +183,12 @@ already recorded, taking the first of these rules that applies:
    endpoints, even where the platform deploys each route as its own function.
 3. **It sits inside a recorded component,** the innermost one where components nest. A listener
    there gets an `evidence[]` entry for the listen call; a route is one of the component's
-   endpoints, which Phase 2 traces; an entry-point file adds nothing more.
-4. **It is a listen call outside every recorded component, in code a recorded component is seen to
-   call.** Add the `evidence[]` entry to each component that calls it.
+   endpoints, which Phase 2 traces, except in a library, where rule 4 applies; an entry-point file
+   adds nothing more.
+4. **It is a listen call or a route outside every recorded component, or a route in a recorded
+   library, in code a recorded component is seen to call.** Add the `evidence[]` entry, or for a
+   route the endpoint, to each component that calls it. A route in a library that no component is
+   seen to call stays an `evidence[]` entry on the library.
 
 A separate program, or a signal that no rule above places in a recorded component, is a new
 component, which gets:
@@ -191,20 +199,23 @@ component, which gets:
   - where the signal names a path in the checkout (a `Procfile` command, a unit's `ExecStart`, a
     handler or asset path), that file or directory, resolved from where it is named (a stack names
     paths relative to its own file or to the app's root);
+  - where it names a build output that isn't in the checkout (such as `lambda/worker/dist`), the
+    directory it is built from, when that is in the checkout;
   - where it names no path (a `listen` call, `uvicorn.run`, an entry-point file such as
     `cmd/<name>/main.go`), the file that holds it, or that file's directory when the directory
     holds only this program;
   - where the named path is absolute, leads outside the repository, or isn't in the checkout (a
-    build output such as `dist/`, or a unit whose `ExecStart` names an installed program), or the
-    function's code is inline in a stack, the file that holds the signal, such as the stack file
-    or the unit. Say so in `discovery_method`. `vld8 checks` then attributes changes to that file
-    to this component, or to one of several that share it; that is accepted.
+    build output built from nothing in the checkout, or a unit whose `ExecStart` names an
+    installed program), or the function's code is inline in a stack, the file that holds the
+    signal, such as the stack file or the unit. Say so in `discovery_method`. `vld8 checks` then
+    attributes changes to that file to this component, or to one of several that share it; that
+    is accepted.
 - a confidence below 1.0 that reflects how direct the signal is: 0.8–0.9 for a signal close to a
   declaration, one that names a program or function to run (a process-manager entry, a function
   defined in infrastructure code or by convention, an Apple extension, XPC or helper target);
   0.5–0.7 for a server a program starts in its own code; 0.3–0.4 for an entry-point file with
-  nothing else to show it runs, or a `listen` call in library code that no recorded component is
-  seen to call.
+  nothing else to show it runs, or a `listen` call or a route in library code, outside every
+  recorded component, that no recorded component is seen to call.
 
 Schema 1.2 has no field for a component's ports beyond `container.exposed_ports`, which holds a
 Dockerfile's `EXPOSE`: don't add one, and don't copy a listen call's port into it. The `evidence[]`

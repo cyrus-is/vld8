@@ -1161,9 +1161,13 @@ def test_phase_1_service_signals() -> None:
         "directory when the directory holds only this program;"
         in record
         and "- where the named path is absolute, leads outside the repository, or "
-        "isn't in the checkout (a build output such as `dist/`, or a unit whose "
-        "`ExecStart` names an installed program), or the function's code is inline in "
-        "a stack, the file that holds the signal"
+        "isn't in the checkout (a build output built from nothing in the checkout, or "
+        "a unit whose `ExecStart` names an installed program), or the function's code "
+        "is inline in a stack, the file that holds the signal"
+        in record
+        and "- where it names a build output that isn't in the checkout (such as "
+        "`lambda/worker/dist`), the directory it is built from, when that is in the "
+        "checkout;"
         in record
         and "that is accepted." in record
         and "has no path of its own" not in record,
@@ -1176,7 +1180,8 @@ def test_phase_1_service_signals() -> None:
         and all(low <= high for low, high in ranges)
         and all(ranges[i][0] > ranges[i + 1][1] for i in range(len(ranges) - 1))
         and "close to a declaration" in tiers
-        and "a `listen` call in library code that no recorded component is seen to call"
+        and "a `listen` call or a route in library code, outside every recorded "
+        "component, that no recorded component is seen to call."
         in tiers,
     )
     rules = between(
@@ -1190,21 +1195,32 @@ def test_phase_1_service_signals() -> None:
         "Phase 1 takes the first of four recording rules that applies, in order",
         headings
         == [
-            "It runs or deploys the program a recorded component already is,",
+            "It runs or deploys the program a recorded service or app already is,",
             "It is a separate program:",
             "It sits inside a recorded component,",
-            "It is a listen call outside every recorded component, in code a recorded "
-            "component is seen to call.",
+            "It is a listen call or a route outside every recorded component, or a "
+            "route in a recorded library, in code a recorded component is seen to "
+            "call.",
         ],
+    )
+    check(
+        "Phase 1 takes a program's own code before what runs or deploys it",
+        "Take the signals found in a program's own code (entry points, listeners, "
+        "routes, targets) before those that run or deploy a program (process-manager "
+        "files, infrastructure in code, launchd plists, `SMAppService`), so that "
+        "rule 1 finds the program already recorded." in record,
     )
     check(
         "Phase 1 folds a signal that deploys a recorded program into that component",
         "a build output built from it (such as `services/worker/dist`), or the binary "
         "it builds"
         in rule_text.get("1", "")
-        and "Add an `evidence[]` entry for the signal to that component. Another "
-        "program from the same code, such as a second binary or another `Procfile` "
-        "process type, falls under rule 2."
+        and "as shown by a path to that component's own entry point or code,"
+        in rule_text.get("1", "")
+        and "Add an `evidence[]` entry for the signal to that component; if the scan "
+        "recorded that component, keep the higher of its confidence and this signal's. "
+        "Another program from the same code, such as a second binary or another "
+        "`Procfile` process type, falls under rule 2."
         in rule_text.get("1", ""),
     )
     check(
@@ -1232,13 +1248,14 @@ def test_phase_1_service_signals() -> None:
         "Phase 1 folds a signal inside a recorded component into the innermost one",
         "the innermost one where components nest. A listener there gets an "
         "`evidence[]` entry for the listen call; a route is one of the component's "
-        "endpoints, which Phase 2 traces; an entry-point file adds nothing more."
-        in rule_text.get("3", ""),
+        "endpoints, which Phase 2 traces, except in a library, where rule 4 applies; "
+        "an entry-point file adds nothing more." in rule_text.get("3", ""),
     )
     check(
-        "Phase 1 puts a listen call in called code on each component that calls it",
-        "Add the `evidence[]` entry to each component that calls it."
-        in rule_text.get("4", ""),
+        "Phase 1 puts a listen call or route in called code on each caller",
+        "Add the `evidence[]` entry, or for a route the endpoint, to each component "
+        "that calls it. A route in a library that no component is seen to call stays "
+        "an `evidence[]` entry on the library." in rule_text.get("4", ""),
     )
     check(
         "Phase 1 adds no port field to schema 1.2",
