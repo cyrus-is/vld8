@@ -38,6 +38,10 @@ MAX_CITED_FILE_BYTES = 5 * 1024 * 1024
 MAX_CITED_FILE_LINES = 200_000
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 MAX_CACHE_ENTRIES = 10_000
+MAX_TREE_SINGLE_READS = 1_000
+_NOT_FETCHED = (
+    "cited file's contents aren't in this partial clone, and vld8 fetches nothing"
+)
 
 LENS_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("production-reliability", "Production Reliability"),
@@ -521,34 +525,141 @@ def _split_lines_deterministic(text: str) -> list[str]:
     return unified.split("\n")
 
 
-def _reviewed_tree(repo_root: Path, tree_id: Any) -> str | None:
-    """``tree_id`` if it names a tree object in the repository at ``repo_root``.
+def _cat_file(
+    repo_root: Path, mode: str, names: list[str], *, max_stdout_bytes: int
+) -> bytes:
+    """``git cat-file <mode>`` on ``names``, one per line, fetching nothing.
 
-    None when it isn't a git object id or the repository doesn't have it. The
-    check fetches nothing, even in a partial clone.
+    GIT_NO_LAZY_FETCH makes a partial clone report an object it lacks as
+    missing, so what a findings file cites can't make git download anything.
     """
-    if not isinstance(tree_id, str) or not checks._GIT_OID_RE.match(tree_id):
-        return None
+    argv, env = checks.git_command(
+        repo_root, "cat-file", mode, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+    )
+    return checks._run_command(
+        argv,
+        cwd=repo_root,
+        env=env,
+        stdin="".join(f"{name}\n" for name in names).encode("utf-8"),
+        max_stdout_bytes=max_stdout_bytes,
+    )
+
+
+def _batch_check(
+    repo_root: Path, names: list[str]
+) -> list[tuple[str, str, int] | None]:
+    """(oid, type, size) for each name, or None for one git reports missing."""
+    out = _cat_file(
+        repo_root,
+        "--batch-check",
+        names,
+        max_stdout_bytes=sum(len(name) + 100 for name in names),
+    )
+    lines = out.split(b"\n")
+    if len(lines) != len(names) + 1 or lines[-1]:
+        raise checks.ChecksError("unexpected git cat-file --batch-check output")
+    infos: list[tuple[str, str, int] | None] = []
+    for line in lines[:-1]:
+        fields = line.decode("utf-8", "replace").split(" ")
+        if (
+            len(fields) == 3
+            and checks._GIT_OID_RE.match(fields[0])
+            and fields[2].isdigit()
+        ):
+            infos.append((fields[0], fields[1], int(fields[2])))
+        else:
+            infos.append(None)
+    return infos
+
+
+def _batch_read(repo_root: Path, objects: list[tuple[str, int]]) -> list[bytes | None]:
+    """The contents of each (oid, size), or None for one git reports missing."""
+    out = _cat_file(
+        repo_root,
+        "--batch",
+        [oid for oid, _ in objects],
+        max_stdout_bytes=sum(size + 100 for _, size in objects),
+    )
+    contents: list[bytes | None] = []
+    pos = 0
+    for oid, size in objects:
+        end = out.find(b"\n", pos)
+        if end < 0:
+            raise checks.ChecksError("truncated git cat-file --batch output")
+        header = out[pos:end].split(b" ")
+        pos = end + 1
+        if len(header) == 3 and header[0] == oid.encode() and header[2] == b"%d" % size:
+            contents.append(out[pos : pos + size])
+            pos += size + 1
+        elif len(header) == 2 and header[1] == b"missing":
+            contents.append(None)
+        else:
+            raise checks.ChecksError("unexpected git cat-file --batch output")
+    return contents
+
+
+def _tree_entries(raw: bytes, oid_bytes: int) -> dict[bytes, tuple[bytes, str]]:
+    """A raw tree object's entries: name -> (mode, oid)."""
+    entries: dict[bytes, tuple[bytes, str]] = {}
+    pos = 0
     try:
-        argv, env = checks.git_command(
-            repo_root,
-            "cat-file",
-            "-t",
-            tree_id,
-            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
-        )
-        kind = checks._run_command(argv, cwd=repo_root, env=env)
-    except checks.ChecksError:
-        return None
-    return tree_id if kind.strip() == b"tree" else None
+        while pos < len(raw):
+            space = raw.index(b" ", pos)
+            nul = raw.index(b"\0", space)
+            oid = raw[nul + 1 : nul + 1 + oid_bytes]
+            if len(oid) != oid_bytes:
+                raise ValueError("short object id")
+            entries[raw[space + 1 : nul]] = (raw[pos:space], oid.hex())
+            pos = nul + 1 + oid_bytes
+    except ValueError as exc:
+        raise checks.ChecksError(f"malformed git tree object: {exc}") from exc
+    return entries
+
+
+def _size_chunks(
+    items: list[tuple[str, str, int]], limit: int = MAX_CACHE_BYTES
+) -> list[list[tuple[str, str, int]]]:
+    """Split (name, oid, size) items into runs whose sizes add up to ``limit``."""
+    chunks: list[list[tuple[str, str, int]]] = []
+    total = 0
+    for item in items:
+        if not chunks or total + item[2] > limit:
+            chunks.append([])
+            total = 0
+        chunks[-1].append(item)
+        total += item[2]
+    return chunks
+
+
+def _tree_in_repo(repo_root: Path, tree_id: str) -> bool:
+    """Whether the repository at ``repo_root`` has ``tree_id`` as a tree.
+
+    False when git reports it missing, or it isn't a tree. Raises ChecksError
+    when git itself fails, such as outside a repository it will work in.
+    """
+    info = _batch_check(repo_root, [tree_id])[0]
+    return info is not None and info[1] == "tree"
+
+
+def _work_tree_top(repo_root: Path) -> Path:
+    """The top level of the working tree ``repo_root`` is in."""
+    argv, env = checks.git_command(repo_root, "rev-parse", "--show-toplevel")
+    out = checks._run_command(argv, cwd=repo_root, env=env)
+    top = os.fsdecode(out).strip()
+    if not top:
+        raise checks.ChecksError("git rev-parse --show-toplevel printed nothing")
+    return Path(top)
 
 
 class _RepoFileCache:
     """Bounded file reader & citation verifier for the reviewed files.
 
-    With ``tree_id``, a tree _reviewed_tree found in the repository, each cited
+    With ``tree_id``, a tree _tree_in_repo found in the repository, each cited
     file is read as a git object at that tree: only a regular blob counts, so a
-    symlink or submodule there isn't followed, and nothing is written to disk.
+    symlink, submodule or directory there isn't followed, nothing is written to
+    disk, and nothing is fetched. prefetch reads many files in a few git calls;
+    a file read on its own, uncached, costs a few, so at most
+    ``MAX_TREE_SINGLE_READS`` are.
 
     Without it, files are read under ``repo_root`` with a strict symlink
     policy: every path component inside ``repo_root`` must be a non-symlink,
@@ -560,6 +671,7 @@ class _RepoFileCache:
     def __init__(self, repo_root: Path, *, tree_id: str | None = None) -> None:
         self.repo_root = repo_root.resolve()
         self.tree_id = tree_id
+        self._single_reads_left = MAX_TREE_SINGLE_READS
         self._cache: OrderedDict[str, tuple[str, list[str] | None, str | None, int]] = (
             OrderedDict()
         )
@@ -593,7 +705,21 @@ class _RepoFileCache:
             self._cache[rel_file] = (status, lines, reason, size)
             return (status, lines, reason)
         if self.tree_id is not None:
-            return self._get_tree_lines(rel_file, self.tree_id)
+            if self._single_reads_left <= 0:
+                return self._remember(
+                    rel_file,
+                    "error",
+                    None,
+                    f"cannot read {rel_file}: more than {MAX_TREE_SINGLE_READS} "
+                    "files were read from the reviewed tree one at a time",
+                    0,
+                )
+            self._single_reads_left -= 1
+            self._read_tree_files([rel_file], self.tree_id)
+            entry = self._cache.get(rel_file)
+            if entry is None:
+                return ("error", None, f"cannot read {rel_file} from the reviewed tree")
+            return entry[:3]
 
         parts = rel_file.split("/")
         dir_flags = (
@@ -714,30 +840,92 @@ class _RepoFileCache:
             )
         return self._remember_text(rel_file, raw)
 
-    def _get_tree_lines(
-        self, rel_file: str, tree_id: str
-    ) -> tuple[str, list[str] | None, str | None]:
-        """Read ``rel_file`` as a regular blob at ``tree_id``."""
-        try:
-            raw = checks._read_git_tree_regular_file(
-                self.repo_root,
-                tree_id,
-                rel_file,
-                max_bytes=MAX_CITED_FILE_BYTES,
-                raise_on_oversized=True,
+    def prefetch(self, rel_files: list[str]) -> None:
+        """Read ``rel_files`` from the reviewed tree together, ahead of the checks."""
+        if self.tree_id is None:
+            return
+        wanted = sorted({rel for rel in rel_files if rel not in self._cache})
+        for start in range(0, len(wanted), MAX_CACHE_ENTRIES):
+            self._read_tree_files(
+                wanted[start : start + MAX_CACHE_ENTRIES], self.tree_id
             )
-        except checks.OversizedFileError:
-            reason = f"cited file {rel_file} exceeds max {MAX_CITED_FILE_BYTES} bytes"
+
+    def _read_tree_files(self, rel_files: list[str], tree_id: str) -> None:
+        """Cache each of ``rel_files`` as a regular blob at ``tree_id``, or an error.
+
+        The directories are looked up and read as tree objects, then the blobs'
+        sizes and contents are read, each step in one ``git cat-file`` call
+        (contents in runs of at most MAX_CACHE_BYTES).
+        """
+        done: set[str] = set()
+
+        def fail(rel: str, reason: str) -> None:
+            self._remember(rel, "error", None, reason, 0)
+            done.add(rel)
+
+        try:
+            dirs = sorted({rel.rpartition("/")[0] for rel in rel_files})
+            infos = _batch_check(
+                self.repo_root, [f"{tree_id}:{d}" if d else tree_id for d in dirs]
+            )
+            trees = [
+                (d, info[0], info[2])
+                for d, info in zip(dirs, infos, strict=True)
+                if info is not None and info[1] == "tree"
+            ]
+            listings: dict[str, dict[bytes, tuple[bytes, str]]] = {}
+            for chunk in _size_chunks(trees):
+                raws = _batch_read(
+                    self.repo_root, [(oid, size) for _, oid, size in chunk]
+                )
+                for (d, _, _), raw in zip(chunk, raws, strict=True):
+                    if raw is not None:
+                        listings[d] = _tree_entries(raw, len(tree_id) // 2)
+            blobs: dict[str, str] = {}
+            for rel in rel_files:
+                d, _, name = rel.rpartition("/")
+                mode, oid = listings.get(d, {}).get(name.encode("utf-8"), (b"", ""))
+                if mode in (b"100644", b"100755"):
+                    blobs[rel] = oid
+                else:
+                    fail(
+                        rel,
+                        "cited file not found, or not a regular file, in the "
+                        f"reviewed tree: {rel}",
+                    )
+            oids = sorted(set(blobs.values()))
+            sizes = (
+                dict(zip(oids, _batch_check(self.repo_root, oids), strict=True))
+                if oids
+                else {}
+            )
+            pending: list[tuple[str, str, int]] = []
+            for rel, oid in blobs.items():
+                info = sizes[oid]
+                if info is None:
+                    fail(rel, f"{_NOT_FETCHED}: {rel}")
+                elif info[2] > MAX_CITED_FILE_BYTES:
+                    fail(
+                        rel,
+                        f"cited file {rel} exceeds max {MAX_CITED_FILE_BYTES} bytes",
+                    )
+                else:
+                    pending.append((rel, oid, info[2]))
+            for chunk in _size_chunks(pending):
+                raws = _batch_read(
+                    self.repo_root, [(oid, size) for _, oid, size in chunk]
+                )
+                for (rel, _, _), raw in zip(chunk, raws, strict=True):
+                    if raw is None:
+                        fail(rel, f"{_NOT_FETCHED}: {rel}")
+                    else:
+                        self._remember_text(rel, raw)
+                        done.add(rel)
         except checks.ChecksError as exc:
             detail = checks.safe_error_text(str(exc), escape_backslash=False)
-            reason = f"cannot read {rel_file} from the reviewed tree: {detail}"
-        else:
-            if raw is not None:
-                return self._remember_text(rel_file, raw)
-            reason = (
-                f"cited file is not a regular file in the reviewed tree: {rel_file}"
-            )
-        return self._remember(rel_file, "error", None, reason, 0)
+            for rel in rel_files:
+                if rel not in done:
+                    fail(rel, f"cannot read {rel} from the reviewed tree: {detail}")
 
     def _remember_text(
         self, rel_file: str, raw: bytes
@@ -1607,6 +1795,63 @@ def _compute_verdict_and_exit(
     return verdict, exit_code
 
 
+def _citation_reader(
+    repo_root: Path,
+    tree_id: Any,
+    errors: dict[str, list[Any]],
+    warnings: list[str],
+) -> _RepoFileCache | None:
+    """The reader for citations under ``--prepare``: its tree, else the disk.
+
+    The reviewed tree is read when ``--repo`` has it. When git reports it
+    missing, or ``tree_id`` isn't a git object id, the files on disk under the
+    working tree's top level are read instead, with a warning. When git itself
+    fails, that's an input error and None is returned.
+    """
+    if not isinstance(tree_id, str) or not checks._GIT_OID_RE.match(tree_id):
+        warnings.append(
+            "--prepare names no git tree; citations were checked against the "
+            "files on disk under --repo"
+        )
+        return _RepoFileCache(repo_root)
+    try:
+        if _tree_in_repo(repo_root, tree_id):
+            return _RepoFileCache(repo_root, tree_id=tree_id)
+        top = _work_tree_top(repo_root)
+    except checks.ChecksError as exc:
+        detail = checks.safe_error_text(str(exc), escape_backslash=False)
+        errors["inputErrors"].append(
+            f"--repo: cannot look up the reviewed tree {tree_id}: {detail}"
+        )
+        return None
+    warnings.append(
+        f"the reviewed tree {tree_id} isn't in --repo; citations were checked "
+        "against the files on disk"
+    )
+    return _RepoFileCache(top)
+
+
+def _cited_files(
+    model_findings: list[dict[str, Any]],
+    code_findings: list[dict[str, Any]],
+    candidates_by_id: dict[str, dict[str, Any]],
+) -> list[str]:
+    """Every file the findings cite, and the fix sites of their class proposals."""
+    paths: set[str] = set()
+    for item in model_findings:
+        paths.add(item["file"])
+        cls = item.get("class")
+        if isinstance(cls, dict):
+            paths.add(cls["fixSite"]["file"])
+            paths.update(site["file"] for site in cls["sites"])
+    for item in (*model_findings, *code_findings):
+        for cid in item.get("candidateIds", []):
+            proposal = candidates_by_id.get(cid, {}).get("classProposal")
+            if isinstance(proposal, dict):
+                paths.add(proposal["fixSite"]["file"])
+    return sorted(paths)
+
+
 def build_report(
     *,
     findings_path: str | Path | None,
@@ -1690,6 +1935,8 @@ def build_report(
     # 5. Validate --repo directory & verify ALL citations from --findings.
     file_cache: _RepoFileCache | None = None
     repo_valid = False
+    unavailable = "cannot verify citation: --repo is unavailable"
+    warnings: list[str] = []
     try:
         repo_str = os.fspath(repo_path)
         if not repo_str.strip() or "\x00" in repo_str:
@@ -1699,16 +1946,27 @@ def build_report(
             errors["inputErrors"].append(
                 f"--repo is not an existing directory: {findings._safe_label(repo_str)}"
             )
-        else:
-            # Cited files are read at the reviewed tree when the repository has
-            # it, else from the files on disk.
-            tree_id = (
-                _reviewed_tree(resolved_repo, prepare_doc.get("treeId"))
-                if prepare_doc is not None
-                else None
-            )
-            file_cache = _RepoFileCache(resolved_repo, tree_id=tree_id)
+        elif prepare_doc is None:
+            file_cache = _RepoFileCache(resolved_repo)
             repo_valid = True
+        else:
+            file_cache = _citation_reader(
+                resolved_repo, prepare_doc.get("treeId"), errors, warnings
+            )
+            if file_cache is None:
+                unavailable = (
+                    "cannot verify citation: the reviewed tree can't be read "
+                    "from --repo"
+                )
+            else:
+                file_cache.prefetch(
+                    _cited_files(
+                        model_doc.get("findings", []) if model_doc else [],
+                        prepare_code_findings,
+                        candidates_by_id,
+                    )
+                )
+                repo_valid = True
     except (OSError, ValueError, TypeError) as exc:
         errors["inputErrors"].append(
             "--repo cannot be resolved: "
@@ -1734,7 +1992,7 @@ def build_report(
                         "file": item["file"],
                         "lineStart": item["lineStart"],
                         "lineEnd": item["lineEnd"],
-                        "reason": "cannot verify citation: --repo is unavailable",
+                        "reason": unavailable,
                     }
                 )
                 continue
@@ -1844,6 +2102,7 @@ def build_report(
             "hasPrior": prior_doc is not None,
             "hasPrepare": prepare_doc is not None,
             "downgradedNumbers": sorted(downgraded_numbers),
+            "warnings": warnings,
         },
     }
     return report
@@ -2307,6 +2566,8 @@ def run_report(
         if hasattr(out_stream, "flush"):
             out_stream.flush()
 
+    for msg in report["_meta"]["warnings"]:
+        print(f"WARNING: {_sanitize_text(msg)}", file=err_stream)
     if report["exitCode"] == 2:
         for msg in _error_messages(report["errors"]):
             print(f"ERROR: {msg}", file=err_stream)

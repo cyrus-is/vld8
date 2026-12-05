@@ -942,7 +942,11 @@ def _render_scope_section(
                     "",
                     "The second id is the reviewed tree: HEAD's content plus "
                     "uncommitted changes to tracked files, saved when vld8 ran. "
-                    "Read files from the working tree.",
+                    "Read files from it with "
+                    f"`{git_show} {prepare_doc['treeId']}:<path>`, not from the "
+                    "working tree: `vld8 review report` checks quotes against "
+                    "those stored contents, which a checkout filter such as "
+                    "`ident` or Git LFS can make differ from the files on disk.",
                 ]
             )
         elif mode == "pr":

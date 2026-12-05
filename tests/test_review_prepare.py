@@ -8,6 +8,7 @@ Dependency-free (no pytest, no network, no sleeps): run from the repo root with
 
 import contextlib
 import hashlib
+import io
 import itertools
 import json
 import os
@@ -908,6 +909,77 @@ def test_single_ref_diff_names_the_working_tree() -> None:
         )
 
 
+def test_working_tree_review_reads_the_saved_tree() -> None:
+    """With `ident`, the working tree's line differs from the stored blob."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-ident-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        base_oid = _commit_files(
+            repo, {".gitattributes": "*.py ident\n", "app.py": "ID = '$Id$'\n"}
+        )
+        (repo / "app.py").write_text("ID = '$Id$'\nDEBUG = True\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-qm", "debug")
+        (repo / "app.py").unlink()
+        _git(repo, "checkout", "--", "app.py")
+        on_disk = (repo / "app.py").read_text(encoding="utf-8").splitlines()[0]
+        res = prepare.prepare_review(
+            repo=repo, diff_range=base_oid, state_dir=root / "state", run_id="ident"
+        )
+        prompt = (res.prompt_path or Path()).read_text(encoding="utf-8")
+
+        def run(quote: str) -> int:
+            finding = {
+                "file": "app.py",
+                "lineStart": 1,
+                "lineEnd": 1,
+                "quote": quote,
+                "lens": "code",
+                "checkId": "ident-line",
+                "claim": "Claim.",
+                "evidence": "Evidence.",
+                "severity": "ISSUE",
+                "basis": "written rule",
+                "blocking": True,
+                "source": "model",
+                "fingerprint": findings.compute_fingerprint("ident-line", quote),
+            }
+            model = root / "model.json"
+            model.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": "1.0",
+                        "lens": "code",
+                        "treeId": res.tree_id,
+                        "findings": [finding],
+                        "dismissals": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return report.run_report(
+                findings_path=model,
+                prepare_path=res.prepare_path,
+                repo_path=repo,
+                fmt="json",
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+
+        check(
+            "a working-tree review's prompt says to read files at the saved tree",
+            f"show {res.tree_id}:<path>" in prompt
+            and "not from the working tree" in prompt
+            and on_disk.startswith("ID = '$Id: "),
+            on_disk,
+        )
+        check(
+            "report checks the stored line, not the one ident expanded on disk",
+            run("ID = '$Id$'") == 1 and run(on_disk) == 2,
+        )
+
+
 def test_risk_list_matches_scoped_paths() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-prep-risk-") as tmp:
         root = Path(tmp)
@@ -1566,8 +1638,6 @@ def test_report_verifies_quotes_at_the_reviewed_tree() -> None:
             ),
             encoding="utf-8",
         )
-        import io
-
         at_tree = report.run_report(
             findings_path=model,
             prepare_path=res.prepare_path,
@@ -2980,6 +3050,7 @@ def main() -> int:
     test_component_deep_fast_tier_and_security_lens()
     test_cli_exit_codes_and_error_validation()
     test_single_ref_diff_names_the_working_tree()
+    test_working_tree_review_reads_the_saved_tree()
     test_risk_list_matches_scoped_paths()
     test_change_type_scrutiny_matches_generator()
     test_scope_section_partitions_and_output_contract()
