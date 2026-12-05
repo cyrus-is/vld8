@@ -50,13 +50,16 @@ Usage:
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 import re
 import stat
 import sys
+import unicodedata
 from pathlib import Path
+from typing import NoReturn
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 import yaml
@@ -196,6 +199,154 @@ def load_or_exit(load, *args, **kwargs):
     except InputError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# Terminal-safe text. A path, server name or model reply that these scripts
+# repeat in a message goes through terminal_safe first.
+# ---------------------------------------------------------------------------
+
+# Characters that hide text or change how it reads: controls, format
+# characters (bidi controls, zero-width spaces, tag characters), surrogates,
+# line and paragraph separators, and the rest of Unicode 16's
+# Default_Ignorable_Code_Point ranges, inclusive, such as variation selectors
+# and Hangul fillers. These two are vld8's checks.HIDDEN_CATEGORIES and
+# checks.IGNORABLE_RANGES, which these standalone scripts can't import;
+# tests/test_analyze_mcp.py holds them equal.
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+# Characters of a name or path that a message repeats.
+MAX_SHOWN_CHARS = 300
+
+
+def _is_hidden(ch: str) -> bool:
+    code = ord(ch)
+    return unicodedata.category(ch) in _HIDDEN_CATEGORIES or any(
+        lo <= code <= hi for lo, hi in _IGNORABLE_RANGES
+    )
+
+
+def terminal_safe(text: str, limit: int = MAX_SHOWN_CHARS) -> str:
+    """At most ``limit`` characters of untrusted text, as one inert line.
+
+    Backslashes, every non-printable character and the hidden characters above
+    are escaped, so the text can't move the cursor, reorder or hide part of the
+    line, or pass for an escape it isn't.
+    """
+    out = []
+    for ch in text[:limit]:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch.isprintable() and not _is_hidden(ch):
+            out.append(ch)
+        else:
+            out.append(ascii(ch)[1:-1])
+    return "".join(out) + ("..." if len(text) > limit else "")
+
+
+def exit_not_found(what: str, path) -> NoReturn:
+    """Exit 1 with a one-line ``Error:`` naming the missing ``path``."""
+    print(f"Error: {what} not found: {terminal_safe(str(path))}", file=sys.stderr)
+    sys.exit(1)
+
+
+# ---------------------------------------------------------------------------
+# --out files. validate_findings.py and capture_runtime.py write through this.
+# ---------------------------------------------------------------------------
+
+# Paths that name an already-open descriptor, matched on the absolute path.
+_FD_ALIAS_RE = re.compile(
+    r"/dev/(?:std(?:in|out|err)|fd/\d+)"
+    r"|/proc/(?:self|thread-self|\d+)/(?:task/\d+/)?fd/\d+"
+)
+
+
+def is_fd_alias(path: str) -> bool:
+    """True if ``path`` names an open descriptor, such as /dev/stdout,
+    /dev/fd/1 or /proc/self/fd/1. ``//dev/stdout`` counts too."""
+    normal = "/" + os.path.abspath(path).lstrip("/")
+    return _FD_ALIAS_RE.fullmatch(normal) is not None
+
+
+def _reaches_open_stream(path: str, st: os.stat_result) -> bool:
+    """True if ``path`` reaches an open descriptor by another name: through a
+    symlink to one (realpath stops at macOS's /dev/fd/N, which isn't a link),
+    or as the file stdin, stdout or stderr has open (Linux's /proc/self/fd/N
+    stats as that file, and so does the file's own name)."""
+    if is_fd_alias(os.path.realpath(path)):
+        return True
+    for fd in (0, 1, 2):
+        try:
+            if os.path.samestat(st, os.fstat(fd)):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def write_atomic(path: str, text: str) -> None:
+    """Write ``text`` to ``path`` as UTF-8. Raises OSError or ValueError.
+
+    A regular file, or a new one, is written to a temp file beside it and
+    renamed into place, so a reader never sees a half-written file. A symlink
+    is followed to the file it names, and an existing file keeps its mode.
+    A descriptor alias (/dev/stdout and the like), the file stdin, stdout or
+    stderr has open, whatever name reaches it (a symlink to /dev/stdout, say),
+    and anything else that exists but isn't a regular file, such as a FIFO,
+    is written to directly. A path that names a directory, or a new file whose
+    directory is missing, is refused, as open() would refuse it.
+    """
+    if os.path.basename(path) in ("", ".", ".."):
+        raise IsADirectoryError(errno.EISDIR, "path names a directory")
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        st = None
+    # /dev/stdout redirected to a file stats as that regular file, but renaming
+    # over it would detach the redirect, so a descriptor alias is written to.
+    if is_fd_alias(path) or (
+        st is not None
+        and (not stat.S_ISREG(st.st_mode) or _reaches_open_stream(path, st))
+    ):
+        # Append rather than truncate: on Linux, /dev/stdout reopens the file
+        # a `>>` redirect points at. For a device or FIFO it's the same write.
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(text)
+        return
+    # open() would fail for gone/../x.json; realpath() would not.
+    if st is None and not os.path.isdir(os.path.dirname(path) or "."):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+    target = Path(os.path.realpath(path))
+    # A short temp name, so a long target name can't push it past NAME_MAX.
+    tmp = target.with_name(f".vld8-{os.urandom(8).hex()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if st is not None:
+                os.fchmod(fh.fileno(), stat.S_IMODE(st.st_mode))
+            fh.write(text)
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1775,8 +1926,13 @@ def load_behavioral(path: Path | None) -> dict:
     data = load_json_file(path, "--behavioral")
     schema = data.get("schema")
     if schema and schema != BEHAVIORAL_SCHEMA:
+        shown = (
+            f"'{terminal_safe(schema, 64)}'"
+            if isinstance(schema, str)
+            else f"of type {type(schema).__name__}"
+        )
         raise ValueError(
-            f"unsupported behavioral schema {schema!r} (expected {BEHAVIORAL_SCHEMA!r})"
+            f"unsupported behavioral schema {shown} (expected '{BEHAVIORAL_SCHEMA}')"
         )
     block = {
         "captured": bool(data.get("captured")),
@@ -1890,16 +2046,14 @@ def main():
         else Path(__file__).parent / "mcp_risk_guidance.yaml"
     )
     if not guidance_path.exists():
-        print(f"Error: guidance file not found: {guidance_path}", file=sys.stderr)
-        sys.exit(1)
+        exit_not_found("guidance file", guidance_path)
     g = load_or_exit(Guidance, guidance_path)
 
     servers = []
     if args.config:
         cfg_path = Path(args.config)
         if not cfg_path.exists():
-            print(f"Error: config not found: {cfg_path}", file=sys.stderr)
-            sys.exit(1)
+            exit_not_found("config", cfg_path)
         cfg = load_or_exit(load_json_file, cfg_path, "--config", require_object=False)
         server_map = find_server_map(cfg)
         if not server_map:
@@ -1914,8 +2068,7 @@ def main():
     if args.tools_list:
         tl_path = Path(args.tools_list)
         if not tl_path.exists():
-            print(f"Error: tools-list not found: {tl_path}", file=sys.stderr)
-            sys.exit(1)
+            exit_not_found("tools-list", tl_path)
         payload = load_or_exit(
             load_json_file, tl_path, "--tools-list", require_object=False
         )
@@ -1927,8 +2080,7 @@ def main():
     if args.behavioral:
         bh_path = Path(args.behavioral)
         if not bh_path.exists():
-            print(f"Error: behavioral record not found: {bh_path}", file=sys.stderr)
-            sys.exit(1)
+            exit_not_found("behavioral record", bh_path)
         try:
             behavioral = load_behavioral(bh_path)
         except ValueError as e:
@@ -1996,8 +2148,7 @@ def main():
     if args.allowlist:
         al_path = Path(args.allowlist)
         if not al_path.exists():
-            print(f"Error: allowlist not found: {al_path}", file=sys.stderr)
-            sys.exit(1)
+            exit_not_found("allowlist", al_path)
         allow_info = load_or_exit(parse_allowlist, al_path)
         drift = approval_drift(servers, tools, allow_info)
         for d in drift:

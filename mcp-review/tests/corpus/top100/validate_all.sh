@@ -3,6 +3,8 @@
 # captured analysis, in parallel. Config-only analyses (no tool surface) are
 # copied through unchanged — there are no capability/data claims to validate.
 # Output -> analysis_validated/<slug>.json (carries validation.validated_out).
+# Exits 1 if analysis/ has no analyses, a copy-through fails, or a validation
+# fails.
 set -u
 cd "$(dirname "$0")"
 # Absolute, from this script's own directory (mcp-review/tests/corpus/top100/),
@@ -40,15 +42,27 @@ validate_one() {  # validate slug $1 unless it's already done; non-zero on failu
   fi
 }
 
+# nullglob, so no analyses means an empty list rather than the literal pattern.
+shopt -s nullglob
+analyses=("$SRC"/*.json)
+shopt -u nullglob
+if [ "${#analyses[@]}" -eq 0 ]; then
+  echo "no analyses in $SRC/; run run_analysis_top100.sh first" >&2
+  exit 1
+fi
+
 # Partition: captured (has tool surface) vs config-only.
+status=0
 captured=(); configonly=()
-for f in "$SRC"/*.json; do
+for f in "${analyses[@]}"; do
   s=$(basename "$f" .json)
   if has_surface "$f"; then
     captured+=("$s")
   else
     configonly+=("$s")
-    cp "$f" "$DST/$s.json"
+    if ! cp "$f" "$DST/$s.json"; then
+      echo "  FAIL $s (copy-through)"; status=1
+    fi
   fi
 done
 echo "captured=${#captured[@]} config-only=${#configonly[@]} (copied through)"
@@ -60,13 +74,12 @@ echo "captured=${#captured[@]} config-only=${#configonly[@]} (copied through)"
 # expand an empty array.
 export -f validated validate_one
 export VALIDATOR SRC DST MODEL
-status=0
 if [ "${#captured[@]}" -gt 0 ]; then
   printf '%s\0' "${captured[@]}" | xargs -0 -n 1 -P "$PAR" bash -c 'validate_one "$1"' _ || status=1
 fi
 ls "$DST" | wc -l
 if [ "$status" -ne 0 ]; then
-  echo "=== validation FAILED for at least one server (see FAIL above) -> $DST/ ===" >&2
+  echo "=== validation FAILED for at least one server (see FAIL or xargs messages above) -> $DST/ ===" >&2
   exit 1
 fi
 echo "=== validation complete -> $DST/ ==="

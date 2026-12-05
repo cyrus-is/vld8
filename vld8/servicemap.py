@@ -538,7 +538,29 @@ def _names_root(typed: Path, root: Path) -> bool:
     return False
 
 
-def check_map_path(raw: str, repo: Path) -> tuple[Path, bool]:
+def resolve_repo(repo: str | Path) -> Path:
+    """``repo`` with its symlinks resolved; ValueError unless it is a directory.
+
+    An empty or blank name is refused rather than taken as the current
+    directory, as ``Path("")`` would be.
+    """
+    if isinstance(repo, str) and not repo.strip():
+        raise ValueError("the repository path is empty")
+    try:
+        root = checks.resolve_links(Path(repo))
+    except OSError as exc:
+        raise ValueError(
+            f"cannot resolve the repository {checks.safe_error_text(str(repo))}: "
+            f"{checks.safe_error_text(exc.strerror or exc)}"
+        ) from None
+    if not root.is_dir():
+        raise ValueError(
+            f"the repository {checks.safe_error_text(str(repo))} is not a directory"
+        )
+    return root
+
+
+def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
     """Where a map at ``raw`` would be read and written; ValueError to refuse it.
 
     The rule `vld8 install` holds the repo's own servicemap.json to, for a
@@ -552,17 +574,7 @@ def check_map_path(raw: str, repo: Path) -> tuple[Path, bool]:
     confirms with the user.
     """
     shown = checks.safe_error_text(raw)
-    try:
-        root = checks.resolve_links(Path(repo))
-    except OSError as exc:
-        raise ValueError(
-            f"cannot resolve the repository {checks.safe_error_text(str(repo))}: "
-            f"{checks.safe_error_text(exc.strerror or exc)}"
-        ) from None
-    if not root.is_dir():
-        raise ValueError(
-            f"the repository {checks.safe_error_text(str(repo))} is not a directory"
-        )
+    root = resolve_repo(repo)
     path = Path(raw)
     try:
         mode = os.lstat(path).st_mode
