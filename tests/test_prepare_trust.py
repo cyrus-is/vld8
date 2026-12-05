@@ -1653,10 +1653,33 @@ def test_outside_repo_checks_follow_the_path_as_walked() -> None:
         (out / "lnk").symlink_to(repo / "configs", target_is_directory=True)
         (out / "lnk2").symlink_to(repo / "configs" / "sub", target_is_directory=True)
         (out / "plain").symlink_to(elsewhere, target_is_directory=True)
+        # Relative targets are spliced in where the link sits; a later .. then
+        # steps out of the target, not out of the link's own directory.
+        (out / "rel").symlink_to(
+            os.path.relpath(repo / "configs", out), target_is_directory=True
+        )
+        (out / "rel2").symlink_to(
+            os.path.relpath(repo / "sub", out), target_is_directory=True
+        )
         check(
             "an outside link to an in-repo symlink reaches the repo",
             trust._path_reaches_repo(out / "lnk" / "map.json", repo) is True
             and trust._path_reaches_repo(out / "lnk2" / "map.json", repo) is True,
+        )
+        check(
+            "an outside relative link to an in-repo symlink reaches the repo",
+            trust._path_reaches_repo(out / "rel" / "map.json", repo) is True
+            and trust._path_reaches_repo(
+                out / "rel2" / ".." / "configs" / "map.json", repo
+            )
+            is True,
+        )
+        _expect_error(
+            "--config through an outside relative link to an in-repo link is refused",
+            trust.load_trusted_config,
+            repo,
+            external_config=out / "rel" / "cfg.toml",
+            needle="outside",
         )
         _expect_error(
             "--config through an outside link to an in-repo symlink is refused",
@@ -1704,8 +1727,15 @@ def test_outside_repo_checks_follow_the_path_as_walked() -> None:
                 trust._path_reaches_repo(through_link / "cfg.toml", repo) is True,
             )
         std_runs = trust.prepare_run_dir(trust.resolve_state_dir(repo), "a" * 40, "r")
+        real_walk = trust._follows_repo_symlink
+
+        def _denied_dest_walk(candidate: Path, identity: Any) -> bool:
+            if "dest" in candidate.parts:
+                raise PermissionError("denied")
+            return real_walk(candidate, identity)
+
         with mock.patch(
-            "vld8.trust._follows_repo_symlink", side_effect=OSError("denied")
+            "vld8.trust._follows_repo_symlink", side_effect=_denied_dest_walk
         ):
             _expect_error(
                 "a dest dir in the runs dir is refused when its path can't be walked",
@@ -1746,18 +1776,46 @@ def test_state_in_a_worktree_nested_in_the_git_dir() -> None:
             trust.resolve_state_dir(main, bare / "vld8-alt")
             == (bare / "vld8-alt").resolve(),
         )
-        runs_wt = bare / "vld8" / "runs" / "wt"
-        runs_wt.parent.mkdir(parents=True)
-        _git(bare, "worktree", "add", "-q", "--detach", str(runs_wt), "main")
-        _expect_error(
-            "a dest dir in a worktree nested in the runs dir is refused",
-            trust.extract_base_tool_config,
-            runs_wt,
-            "HEAD",
-            "a.py",
-            runs_wt / "out",
-            needle="vld8/runs",
+
+        # A worktree that is, or sits in, the state dir or its runs dir would
+        # receive run directories, the default state dir's included.
+        layouts = (
+            ("vld8", "vld8/runs/x"),
+            ("vld8/runs", "vld8/runs/x"),
+            ("vld8/runs/wt", "vld8/runs/wt/x"),
         )
+        for idx, (layout, dest) in enumerate(layouts):
+            layout_bare = root / f"layout{idx}.git"
+            _git(root, "clone", "-q", "--bare", str(src), str(layout_bare))
+            wt = layout_bare / layout
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            _git(layout_bare, "worktree", "add", "-q", "--detach", str(wt), "main")
+            _expect_error(
+                f"the default state dir is refused for a worktree at <common>/{layout}",
+                trust.resolve_state_dir,
+                wt,
+                needle="pass --state-dir",
+            )
+            _expect_error(
+                f"--state-dir <common>/vld8 is refused for a worktree at {layout}",
+                trust.resolve_state_dir,
+                wt,
+                layout_bare / "vld8",
+                needle="runs dir",
+            )
+            _expect_error(
+                f"a dest dir at <common>/{dest} is refused for a worktree at {layout}",
+                trust.extract_base_tool_config,
+                wt,
+                "HEAD",
+                "a.py",
+                layout_bare / dest,
+            )
+            check(
+                f"an external --state-dir still works for a worktree at {layout}",
+                trust.resolve_state_dir(wt, root / f"ext-{idx}")
+                == (root / f"ext-{idx}").resolve(),
+            )
 
 
 def test_unreadable_repo_config_fails_closed() -> None:

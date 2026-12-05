@@ -441,6 +441,51 @@ def _git_common_dir(resolved_repo: Path) -> Path:
     return _safe_resolve(raw_common, label="git-common-dir")
 
 
+def _in_git_dir_outside_worktree(
+    candidate: Path, resolved: Path, resolved_repo: Path
+) -> bool:
+    """Whether ``resolved``, which ``candidate`` names, is in the git common dir
+    and not in the worktree.
+
+    The common dir must be the inner of the two, since a worktree nested in a
+    bare repository's directory is still the worktree, and it must be reached
+    without following a symlink in the repository. Raises OSError or TrustError
+    when that can't be worked out.
+    """
+    repo_identity = _dir_identity(resolved_repo)
+    common_top = _ancestor_with_identity(
+        resolved, _dir_identity(_git_common_dir(resolved_repo))
+    )
+    repo_top = _ancestor_with_identity(resolved, repo_identity)
+    return (
+        common_top is not None
+        and (repo_top is None or common_top.is_relative_to(repo_top))
+        and not _follows_repo_symlink(candidate, repo_identity)
+    )
+
+
+def _state_dir_allowed(candidate: Path, resolved: Path, resolved_repo: Path) -> bool:
+    """Whether review state may go in ``resolved``, which ``candidate`` names.
+
+    It must be outside the reviewed repository, or in its git common dir and not
+    in the worktree; and the worktree must not sit at or under the ``runs`` dir
+    that run directories are made in. Fails closed.
+    """
+    try:
+        try:
+            runs_identity = _dir_identity(resolved / "runs")
+        except FileNotFoundError, NotADirectoryError:
+            pass
+        else:
+            if _ancestor_with_identity(resolved_repo, runs_identity) is not None:
+                return False
+        if not _path_reaches_repo(candidate, resolved_repo):
+            return True
+        return _in_git_dir_outside_worktree(candidate, resolved, resolved_repo)
+    except OSError, RuntimeError, TrustError:
+        return False
+
+
 def resolve_state_dir(
     repo_root: str | Path,
     state_dir: str | Path | None = None,
@@ -450,7 +495,8 @@ def resolve_state_dir(
     An explicit ``--state-dir`` must not be a symlink, and must be outside the
     reviewed repository or in its git common dir, where the default lives,
     reached without following a symlink in the repository. A worktree nested in
-    the common dir's directory doesn't count as the common dir. Either way
+    the common dir's directory doesn't count as the common dir, and no state
+    dir may hold the worktree in its ``runs`` dir, the default included. So
     review state never lands in the worktree.
     """
     try:
@@ -461,33 +507,23 @@ def resolve_state_dir(
     if state_dir is None:
         target = _git_common_dir(resolved_repo) / "vld8"
         _reject_symlink(target, label="state-dir")
+        if not _state_dir_allowed(target, target, resolved_repo):
+            raise TrustError(
+                "the default state dir, <git-common-dir>/vld8, would put review "
+                "runs in the reviewed worktree; pass --state-dir outside it"
+            )
         return target
 
     raw = _validate_path_string(state_dir, label="state-dir")
     candidate = Path(raw)
     _reject_symlink(candidate, label="state-dir")
     resolved = _safe_resolve(candidate, label="state-dir")
-    if not _path_reaches_repo(candidate, resolved_repo):
+    if _state_dir_allowed(candidate, resolved, resolved_repo):
         return resolved
-    try:
-        repo_identity = _dir_identity(resolved_repo)
-        common_top = _ancestor_with_identity(
-            resolved, _dir_identity(_git_common_dir(resolved_repo))
-        )
-        repo_top = _ancestor_with_identity(resolved, repo_identity)
-        # The common dir must be the inner of the two: a worktree nested in a
-        # bare repository's directory is still the worktree.
-        if (
-            common_top is not None
-            and (repo_top is None or common_top.is_relative_to(repo_top))
-            and not _follows_repo_symlink(candidate, repo_identity)
-        ):
-            return resolved
-    except OSError, RuntimeError, TrustError:
-        pass
     raise TrustError(
         "state-dir must reside outside the reviewed repository, or in its git "
-        "common dir without passing through a symlink"
+        "common dir without passing through a symlink, and must not hold the "
+        "worktree in its runs dir"
     )
 
 
@@ -933,11 +969,12 @@ def load_trusted_config(
 
 
 def _validate_dest_dir(dest_dir: str | Path, resolved_repo: Path) -> Path:
-    """Allow external dest dirs or ``<git-common-dir>/vld8/runs/...``.
+    """Allow external dest dirs or ones in ``<git-common-dir>/vld8/runs``.
 
-    A dest dir that reaches the repository must resolve under the runs dir and
-    be reached without following a symlink in the repository, so files written
-    there can't land in ``.git/hooks`` or the worktree.
+    A dest dir that reaches the repository must be in the runs dir, compared by
+    identity once it exists, and pass the same rule as a state dir in the git
+    common dir, so files written there can't land in ``.git/hooks`` or the
+    worktree.
     """
     raw = _validate_path_string(dest_dir, label="dest-dir")
     dest_path = Path(raw)
@@ -948,20 +985,21 @@ def _validate_dest_dir(dest_dir: str | Path, resolved_repo: Path) -> Path:
 
     runs_dir = resolve_state_dir(resolved_repo, state_dir=None) / "runs"
     _reject_symlink(runs_dir, label="runs-dir")
-    runs_root = _safe_resolve(runs_dir, label="runs-dir")
     try:
-        repo_identity = _dir_identity(resolved_repo)
-        follows_symlink = _follows_repo_symlink(dest_path, repo_identity)
-        repo_top = _ancestor_with_identity(resolved_dest, repo_identity)
-    except OSError, RuntimeError:
-        follows_symlink, repo_top = True, None
-    if (
-        follows_symlink
-        or not resolved_dest.is_relative_to(runs_root)
-        # As for the state dir, a worktree nested in the runs dir is still the
-        # worktree.
-        or (repo_top is not None and not runs_root.is_relative_to(repo_top))
-    ):
+        try:
+            in_runs = (
+                _ancestor_with_identity(resolved_dest, _dir_identity(runs_dir))
+                is not None
+            )
+        except FileNotFoundError:
+            # No runs dir yet, so nothing to compare with but its spelling.
+            in_runs = resolved_dest.is_relative_to(runs_dir.resolve())
+        allowed = in_runs and _in_git_dir_outside_worktree(
+            dest_path, resolved_dest, resolved_repo
+        )
+    except OSError, RuntimeError, TrustError:
+        allowed = False
+    if not allowed:
         raise TrustError(
             "dest-dir must reside outside repo_root or under <git-common-dir>/vld8/runs"
         )

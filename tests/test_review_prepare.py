@@ -1984,16 +1984,21 @@ def test_symlinked_repo_prefix_keeps_external_checks() -> None:
         out_links = root / "out-links"
         out_links.mkdir()
         (out_links / "lnk").symlink_to(real_repo / "configs", target_is_directory=True)
-        _expect_error(
-            "an untrusted --service-map through a link to an in-repo link is refused",
-            prepare.prepare_review,
-            repo=via_link,
-            deep=True,
-            untrusted=True,
-            service_map_path=out_links / "lnk" / "map.json",
-            state_dir=state_dir,
-            needle="outside",
+        (out_links / "rel").symlink_to(
+            os.path.relpath(real_repo / "configs", out_links), target_is_directory=True
         )
+        for name in ("lnk", "rel"):
+            _expect_error(
+                f"an untrusted --service-map through {name}, a link to an in-repo "
+                "link, is refused",
+                prepare.prepare_review,
+                repo=via_link,
+                deep=True,
+                untrusted=True,
+                service_map_path=out_links / name / "map.json",
+                state_dir=state_dir,
+                needle="outside",
+            )
 
         # --state-dir and --config through the symlinked prefix and an in-repo link.
         (outside / "cfg.toml").write_text("[prepare]\n", encoding="utf-8")
@@ -2059,6 +2064,26 @@ def test_state_dir_in_a_worktree_nested_in_a_bare_repo() -> None:
         check(
             "the refused run leaves the nested worktree clean",
             _git(main, "status", "--porcelain") == "",
+        )
+        runs_bare = root / "runs.git"
+        _git(root, "clone", "-q", "--bare", str(src), str(runs_bare))
+        runs_wt = runs_bare / "vld8" / "runs"
+        runs_wt.parent.mkdir(parents=True)
+        _git(runs_bare, "worktree", "add", "-q", "--detach", str(runs_wt), "main")
+        _expect_error(
+            "the default state dir is refused when the worktree is its runs dir",
+            prepare.prepare_review,
+            repo=runs_wt,
+            deep=True,
+            needle="pass --state-dir",
+        )
+        ext = prepare.prepare_review(
+            repo=runs_wt, deep=True, state_dir=root / "ext-state", run_id="ext"
+        )
+        check(
+            "the runs-dir worktree stays clean, and an external --state-dir works",
+            _git(runs_wt, "status", "--porcelain") == ""
+            and ext.run_dir.is_relative_to((root / "ext-state").resolve()),
         )
 
 
