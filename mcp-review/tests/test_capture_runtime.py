@@ -567,6 +567,12 @@ with tempfile.TemporaryDirectory() as td:
     failed = json.loads(out.read_text())
     check("failure: exits non-zero", proc.returncode == 2)
 
+    check("failure: record is explicitly uncaptured", failed["captured"] is False)
+    check(
+        "failure: the reason is stated, not swallowed",
+        "error" in failed and failed["coverage"]["limitations"],
+    )
+
     # Unreadable inputs stop the CLI with one line and no record.
     bad = Path(td) / "bad.json"
     bad.write_text("{oops", encoding="utf-8")
@@ -598,11 +604,6 @@ with tempfile.TemporaryDirectory() as td:
             and bad_proc.stderr.count("\n") == 1
             and not out.exists(),
         )
-    check("failure: record is explicitly uncaptured", failed["captured"] is False)
-    check(
-        "failure: the reason is stated, not swallowed",
-        "error" in failed and failed["coverage"]["limitations"],
-    )
 
 
 # ----------------------------------------------------------------------------
