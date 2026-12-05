@@ -1031,6 +1031,352 @@ def test_docs_and_skill_alignment() -> None:
     )
 
 
+def test_phase_1_service_signals() -> None:
+    """Phase 1 looks for services nothing declares in every crawl.
+
+    These keep the rules from being dropped; they can't test what a model does.
+    Sections and markers are cut with partition, so a missing one fails the
+    checks below rather than raising.
+    """
+
+    def between(text: str, start: str, stop: str) -> str:
+        return text.partition(start)[2].partition(stop)[0]
+
+    def flatten(text: str) -> str:
+        return " ".join(text.split())
+
+    skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
+    phase = between(
+        skill_md,
+        "\n## Phase 1: Discovery — Identify All Components\n",
+        "\n### Phase 1a: ",
+    )
+    flat = flatten(phase)
+    manifests = flatten(between(skill_md, "\n### Phase 1a: ", "\n### "))
+    fallback = between(skill_md, "\n### Phase 1b: ", "\n## ")
+    flat_fallback = flatten(fallback)
+    context = flatten(between(skill_md, "\n## Context Management\n", "\n## "))
+
+    scan = between(flat, "**Scan for service signals in every crawl.**", "Skip matches")
+    groups = dict(re.findall(r"- \*\*([^*]+):\*\* (.+?)(?= - \*\*|$)", scan))
+    expected = {
+        "Entry points, listeners and routes": (
+            "`main.*`",
+            "`Program.cs`",
+            "`index.*`",
+            "`EXPOSE`",
+            "`ports:`",
+            "`listen` calls",
+            "register routes, handlers or controllers",
+        ),
+        "Process-manager files": (
+            "`Procfile`",
+            "systemd units, timers and sockets",
+            "`*.socket` with its `ListenStream=`",
+            "launchd plists",
+            "crontabs",
+            "supervisord",
+            "Celery, Sidekiq or RQ workers",
+        ),
+        "Infrastructure defined in code": (
+            "CDK, Pulumi or SST",
+            "TypeScript, Python, Go, Java or C# rather than YAML",
+            "or evidence on the recorded component whose program it deploys",
+        ),
+        "Functions defined by convention": (
+            "Next.js `app/api/`",
+            "`pages/api/`",
+            "Vercel `api/` directory where a `vercel.json` shows",
+            "Netlify",
+            "Firebase",
+        ),
+        "Servers started inside a program": (
+            "HTTP, gRPC, metrics or debug server",
+            "`http.ListenAndServe`",
+            "`http.server`",
+            "`app.listen`",
+            "`uvicorn.run`",
+            "`NWListener`",
+        ),
+        "Apple extension points": (
+            "`NSExtension`",
+            "`.appex`",
+            "`.xpc`",
+            "`NSXPCListener`",
+            "`SMAppService`",
+            "`Contents/Library/LaunchAgents`",
+            "a local server inside an app",
+        ),
+    }
+    check("Phase 1 names each group of service signals", list(groups) == list(expected))
+    for group, tokens in expected.items():
+        check(
+            f"Phase 1's service signals: {group.lower()} name their cases",
+            all(token in groups.get(group, "") for token in tokens),
+        )
+    check(
+        "Phase 1's signal scan skips tests, fixtures, examples and vendored code",
+        "Skip matches in tests, fixtures, examples and vendored code." in flat,
+    )
+    check(
+        "Phase 1's service-signal scan runs in every crawl, not only the fallback",
+        "So in every crawl, not only when Phase 1b's fallback runs, search the "
+        "repository for these signals once Phase 1a has read the manifests"
+        in flat
+        and "fewer components" not in scan
+        and manifests.endswith("Then run Phase 1's service-signal scan."),
+    )
+    check(
+        "Phase 1b keeps the unknown-stack pass but not the listen, route and "
+        "entry-point scan",
+        bool(fallback)
+        and not any(
+            token in fallback
+            for token in ("listen", "route", "Entrypoint", "Entry point", "EXPOSE")
+            + ("`main.*`", "`index.*`")
+        )
+        and "If Phase 1, with its service-signal scan, discovers fewer components"
+        in flat_fallback
+        and "**Look for build system files not already matched**" in fallback
+        and '"inferred from project structure."' in flat_fallback
+        and "ENRICHMENT AVAILABLE" in fallback,
+    )
+    check(
+        "Phase 1b flags a scan-found component of an unknown stack, keeping one record",
+        "For any component discovered via fallback, or found by Phase 1's "
+        "service-signal scan in a stack not in the primary heuristics"
+        in flat_fallback
+        and "Where step 2 classifies a component the scan already recorded, record "
+        "it once: keep the higher of the two confidences and the scan's `evidence[]`, "
+        "add this note to the scan's `discovery_method`, and use step 2's directory "
+        "as `path`."
+        in flat_fallback
+        and "if step 3 flagged any components" in flat_fallback,
+    )
+    check(
+        "Phase 1 looks for connection strings and ORM configuration in every crawl",
+        "seed data, connection strings and ORM configuration." in flat,
+    )
+    check(
+        "Phase 1's service-signal scan reads files and runs nothing",
+        "**The scan reads files and runs nothing.**" in phase
+        and "Run no build, framework or infrastructure tool, and not the program "
+        "itself; `--run-build-tools` doesn't change that"
+        in flat
+        and "never put it into a shell command, and don't read it if it is absolute "
+        "or leads outside the repository, through `..` or a symlink."
+        in flat,
+    )
+
+    record = between(flat, "**Recording what the service signals find.**", "Write the")
+    tiers = between(record, "how direct the signal is:", " Schema 1.2")
+    bounds = [float(n) for n in re.findall(r"\b[01]\.\d+\b", tiers)]
+    ranges = list(zip(bounds[::2], bounds[1::2], strict=False))
+    check(
+        "Phase 1 records a signal's component with its signal and an evidence[] entry",
+        "A separate program, or a signal that no rule above places in a recorded "
+        "component, is a new component, which gets: - a `discovery_method` that names "
+        "the signal and where it is"
+        in record
+        and "an `evidence[]` entry for the file and lines" in record,
+    )
+    check(
+        "Phase 1 writes every component's path in the form vld8 checks requires",
+        "Write `path` relative to the repository root in the form `vld8 checks` "
+        "requires: forward slashes, no leading `./` or `/`, and no `.`, `..` or empty "
+        "segments (`lambda/worker`, not `./lambda/worker` or `infra/../lambda/worker`)"
+        in flat,
+    )
+    # The skill's examples agree with the check `vld8 checks` applies to a path.
+    from vld8 import checks
+
+    def accepted(path: str) -> bool:
+        try:
+            checks.validate_repo_relative_path(path)
+        except checks.ChecksError:
+            return False
+        return True
+
+    examples = re.findall(
+        r"\(`([^`]+)`, not `([^`]+)` or `([^`]+)`\)",
+        between(flat, "in the form `vld8 checks` requires:", "repository root."),
+    )
+    check(
+        "Phase 1's path examples are ones vld8 checks accepts and refuses",
+        len(examples) == 1
+        and accepted(examples[0][0])
+        and not any(accepted(bad) for bad in examples[0][1:]),
+    )
+    check(
+        "Phase 1 gives a new component a repo-relative path in the checkout",
+        "a `path`, written in the form above: - where the signal names a path in the "
+        "checkout that isn't a build output (a `Procfile` command, a unit's "
+        "`ExecStart`, a handler or asset path), that file or directory, resolved from "
+        "where it is named"
+        in record
+        and "- where it names no path (a `listen` call, `uvicorn.run`, an entry-point "
+        "file such as `cmd/<name>/main.go`), the file that holds it, or that file's "
+        "directory when the directory holds only this program;"
+        in record
+        and "- where the named path is absolute, leads outside the repository or isn't "
+        "in the checkout (a unit whose `ExecStart` names an installed program), where "
+        "it is a build output built from nothing in the checkout, or where the "
+        "function's code is inline in a stack, the file that holds the signal"
+        in record
+        and "- where it names a build output (such as `lambda/worker/dist`), whether "
+        "or not the output is in the checkout, the directory it is built from, when "
+        "that is in the checkout;"
+        in record
+        and "that is accepted." in record
+        and "has no path of its own" not in record,
+    )
+    check(
+        "Phase 1 gives a signal's component a confidence below 1.0, by directness",
+        "a confidence below 1.0 that reflects how direct the signal is:" in record
+        and len(bounds) == 6
+        and max(bounds) < 1.0
+        and all(low <= high for low, high in ranges)
+        and all(ranges[i][0] > ranges[i + 1][1] for i in range(len(ranges) - 1))
+        and "close to a declaration" in tiers
+        and "a `listen` call or a route in library code, outside every recorded "
+        "component, that no recorded service or app is seen to call."
+        in tiers,
+    )
+    rules = between(
+        record,
+        "taking the first of these rules that applies.",
+        "A separate program, or a signal that no rule above",
+    )
+    rule_text = dict(re.findall(r"(\d)\. (\*\*.+?)(?= \d\. \*\*|$)", rules))
+    headings = re.findall(r"(?:^| )\d\. \*\*(.+?)\*\*", rules)
+    check(
+        "Phase 1 takes the first of four recording rules that applies, in order",
+        headings
+        == [
+            "It runs or deploys the program a recorded service or app already is,",
+            "It is a separate program:",
+            "It sits inside a recorded component,",
+            "It is a listen call or a route that rule 3 doesn't place, in code a "
+            "recorded service or app is seen to call:",
+        ],
+    )
+    check(
+        "Phase 1 takes programs, then what runs or deploys them, then other listeners",
+        "Take the signals in three passes, so that each rule finds what it matches "
+        "already recorded: - first, the programs' own entry points and targets, "
+        "including functions defined by convention, with any listen call or route in a "
+        "file that starts a program (a `main` function, an "
+        '`if __name__ == "__main__"` block, or top-level code that starts a server, in '
+        "a file that is run rather than imported);"
+        in record
+        and "- then, the signals that run or deploy a program: process-manager files, "
+        "infrastructure in code, launchd plists, `SMAppService`, a Dockerfile's "
+        "`EXPOSE` and a compose service's `ports:`;"
+        in record
+        and "- last, every other listen call and route, which becomes a new component "
+        "only if no rule places it then. A top-level listen call in a module that "
+        "other code imports or preloads waits for this pass, and rule 4 counts "
+        "importing or preloading it as calling it."
+        in record,
+    )
+    check(
+        "Phase 1 keeps the higher confidence when a signal joins a scan's component",
+        "Whenever a signal is added to a component the scan recorded, keep the higher "
+        "of that component's confidence and the one the tiers below give the signal."
+        in record
+        and "keep the higher" not in rule_text.get("1", ""),
+    )
+    check(
+        "Phase 1 folds a signal that deploys a recorded program into that component",
+        "a build output built from it (such as `services/worker/dist`), the binary it "
+        "builds"
+        in rule_text.get("1", "")
+        and "or the image it builds (its Dockerfile, or a compose service's `build:`)."
+        in rule_text.get("1", "")
+        and "A route that infrastructure code wires to that program (an API Gateway "
+        "method with a Lambda integration, a Pulumi or SST route map) is one of its "
+        "endpoints, which Phase 2 traces."
+        in rule_text.get("1", "")
+        and "as shown by a path to that component's own entry point or code,"
+        in rule_text.get("1", "")
+        and "Add an `evidence[]` entry for the signal to that component."
+        in rule_text.get("1", "")
+        and "Another program from the same code, such as a second binary or another "
+        "`Procfile` process type, falls under rule 2."
+        in rule_text.get("1", ""),
+    )
+    check(
+        "Phase 1 makes a separate program its own component, but not a route or fork",
+        "one built or started on its own, with its own entry point, target or "
+        "process-manager entry, that no recorded component already is."
+        in rule_text.get("2", "")
+        and "a second binary (`cmd/<name>/main.go`), a `Procfile` process type other "
+        "than the one a recorded component runs as"
+        in rule_text.get("2", "")
+        and "a function a stack defines, with its code inline or elsewhere"
+        in rule_text.get("2", "")
+        and "an app extension, XPC service or helper, which runs as its own process "
+        "even inside the app's bundle."
+        in rule_text.get("2", "")
+        and "A thread, worker or child that a component forks from its own code is "
+        "not a separate program"
+        in rule_text.get("2", "")
+        and "Next.js `app/api/` and `pages/api/` routes inside a recorded app are that "
+        "app's endpoints, even where the platform deploys each route as its own "
+        "function."
+        in rule_text.get("2", ""),
+    )
+    check(
+        "Phase 1 folds a signal inside a recorded component into the innermost one",
+        "the innermost one where components nest. In a service or app, a listener "
+        "gets an `evidence[]` entry for the listen call, and a route is one of its "
+        "endpoints, which Phase 2 traces. An entry-point file adds nothing more."
+        in rule_text.get("3", ""),
+    )
+    check(
+        "Phase 1 hands other components' listeners and routes, and nested callers, on",
+        "Rule 4 applies instead to a listen call or route in any other kind of "
+        "component, such as a library or a stack, and to one in code that a service or "
+        "app nested inside this component is seen to call." in rule_text.get("3", ""),
+    )
+    check(
+        "Phase 1 puts a listen call or route in called code on each caller",
+        "code outside every recorded component, code in a component that isn't a "
+        "service or app, or code that a service or app nested inside the enclosing "
+        "component calls. Add the `evidence[]` entry, or for a route the endpoint, to "
+        "each service or app that calls it, directly or through a library. A listen "
+        "call or route in a component that isn't a service or app, and that no "
+        "service or app is seen to call, stays an `evidence[]` entry on that component."
+        in rule_text.get("4", ""),
+    )
+    check(
+        "Phase 1 records a compose service on a published image as a data store",
+        "A compose service that only runs a published image, such as `postgres`, is "
+        "no component of this scan: record it as a data store or external dependency"
+        in rule_text.get("2", ""),
+    )
+    check(
+        "Phase 1's infrastructure heuristic covers CDK and SST apps",
+        "Terraform/OpenTofu/Pulumi/CloudFormation directories, and CDK or SST apps "
+        "(`cdk.json`, `sst.config.ts`). Each module, stack or app is a component."
+        in flat,
+    )
+    check(
+        "Phase 1 adds no port field to schema 1.2",
+        "Schema 1.2 has no field for a component's ports beyond "
+        "`container.exposed_ports`"
+        in record
+        and "don't add one, and don't copy a listen call's port into it." in record
+        and "`listeners" not in skill_md,
+    )
+    check(
+        "Context Management lets Phase 1 read what its content searches find",
+        "apart from the build manifests Phase 1a reads and what the service-signal "
+        "scan and the search for connection strings and ORM configuration read."
+        in context,
+    )
+
+
 GO_LIST = (
     "GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none go list -buildvcs=false -e -f "
     "'{{.ImportPath}}: {{join .Imports \" \"}}' ./..."
@@ -1152,7 +1498,8 @@ def test_phase_1a_build_tools() -> None:
         "Phase 1a expands manifest globs without a shell, and stays in the repository",
         "Expand a manifest's globs with your file tools, never by putting text from "
         "a manifest into a shell command. Skip a member, path or directory that is "
-        "absolute or leads outside the repository: don't read it." in flat,
+        "absolute or leads outside the repository, through `..` or a symlink: don't "
+        "read it." in flat,
     )
 
     go = shutil.which("go")
@@ -2190,6 +2537,7 @@ def main() -> int:
     test_findings_warning_and_terminal_escaping()
     test_offline_drift_and_security()
     test_docs_and_skill_alignment()
+    test_phase_1_service_signals()
     test_phase_1a_build_tools()
     test_api_and_cli_edge_cases()
     test_main_bounded_open()
