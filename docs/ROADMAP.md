@@ -215,6 +215,8 @@ vld8's code starts finding issues itself, and listing the sites the model must r
 | **One shared analyzer module and one detection spec** for both lenses (#60) | CR-5, COV |
 | **Bring the security lens to parity** (#62): Phase 0, diff sizing, Check Performance | CR-5 |
 | **Security eval set** (#85), so changes to the security lens have a gate | Gate support |
+| **Libraries by component** (D18, step 1; plan `docs/plans/2026-12-04-crypto-inventory.md`): reuse the lockfile parsing the OSV code findings need, and join each library to the map's components through their paths, so the map answers "where do we use library X?". About one PR | Cyrus, 2026-12-04 (#232) |
+| **A `crypto_use` fact** (D18, step 2): <br>• observed as source text: the library call, its call site, and its algorithm, curve or key size, and mode; derived: weak and quantum-vulnerable, each with a method and a confidence; <br>• exposure joined from the map at map or report time, never stored in facts; blind spots named in the coverage table; <br>• Python first, then Swift, then TypeScript, each once its extractor exists (#131), with a seeded fixture corpus for recall; <br>• review flags behind the 2.2 preview for an added ECB, static IV, hard-coded key, MD5 or SHA-1 used for security, or new RSA, ECDSA or ECDH key generation. <br>About one or two PRs per language | Cyrus, 2026-12-04 (#232) |
 
 **Gate:**
 - CI and the snapshot harness;
@@ -347,6 +349,7 @@ Most of these are in the plan's future-features list. They wait until validation
 | D6 | File the ~90% research note in the private research registry | 2.6 (it sets the Tier 1 list) |
 | D8 | Where the vld8.ai site lives | Later; the redirect is a 2.0.x item |
 | D9, D10 | Facts cache; code-check backends (design §17) | 2.2 |
+| D18 | A library and crypto inventory by component (design §17; `docs/plans/2026-12-04-crypto-inventory.md`) | **Decided** 2026-12-04 (Cyrus, #232): two 2.2 items; the CBOM export is held until CISA publishes its minimum elements, due about 2027-03-19 |
 | D11, D14 | Trusted config; runner-neutral prompts (design §17) | 2.1 |
 | D12, D15, D16 | A self-contained map; the Python floor (decided: 3.14); the dependency policy (design §17) | 2.0.2 |
 | D13 | The test lens (design §17) | After 2.3 |
