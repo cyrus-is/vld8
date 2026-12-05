@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -474,6 +475,20 @@ def test_schema_v12_valid_and_malformed() -> None:
         "schema_version segment over the digit cap rejected",
         any("schema_version must be semver" in e for e in SM.validate_map(m).errors),
     )
+    m["schema_version"] = "9" * 10_000
+    sv_errs = [e for e in SM.validate_map(m).errors if "schema_version must" in e]
+    check(
+        "schema_version error repeats at most MAX_CLIP_CHARS of the value",
+        len(sv_errs) == 1
+        and f"got '{'9' * (SM.MAX_CLIP_CHARS - 3)}...'" in sv_errs[0]
+        and len(sv_errs[0]) < 200,
+    )
+    m["schema_version"] = list(range(10_000))
+    sv_errs = [e for e in SM.validate_map(m).errors if "schema_version must" in e]
+    check(
+        "schema_version error bounds a non-string value",
+        len(sv_errs) == 1 and len(sv_errs[0]) < 200,
+    )
 
     # `$` also matches before a trailing newline; the digest must end the string.
     m = _base_v12_map()
@@ -590,6 +605,27 @@ def test_findings_warning_and_terminal_escaping() -> None:
     check(
         "sanitize_terminal keeps a decoded surrogate pair",
         SM.sanitize_terminal(json.loads('"\\ud83d\\ude00"')) == "\U0001f600",
+    )
+    bidi = "".join(
+        chr(c)
+        for c in (
+            *range(0x202A, 0x202F),
+            *range(0x2066, 0x206A),
+            0x200E,
+            0x200F,
+            0x061C,
+        )
+    )
+    check(
+        "sanitize_terminal escapes bidi embeddings, overrides, isolates and marks",
+        SM.sanitize_terminal(f"x{bidi}y")
+        == "x" + "".join(f"\\u{ord(ch):04x}" for ch in bidi) + "y",
+    )
+    # A literal "\u2028" in the input must not look like an escaped separator.
+    check(
+        "sanitize_terminal escapes a backslash",
+        SM.sanitize_terminal("a\\u2028b") == "a\\\\u2028b"
+        and SM.sanitize_terminal("a\\u2028b") != SM.sanitize_terminal("a\u2028b"),
     )
 
     m4 = _base_v12_map()
@@ -911,6 +947,11 @@ def test_docs_and_skill_alignment() -> None:
         "schema.md metadata example: repo_staleness counts sum to total_components",
         sum(r["components"] for r in meta_example["repo_staleness"])
         == meta_example["total_components"],
+    )
+    ages = [r["age_days"] for r in meta_example["repo_staleness"]]
+    check(
+        "schema.md metadata example: repo_staleness lists the stalest repo first",
+        len(ages) > 1 and ages == sorted(ages, reverse=True),
     )
     for doc_name, doc in (("schema.md", schema_md), ("SKILL.md", skill_md)):
         check(
@@ -1917,13 +1958,19 @@ def test_main_bounded_open() -> None:
                 os.fstat = real_fstat
         finally:
             SM.MAX_MAP_BYTES = orig_max
+        # The two checks print different messages, so each is seen to fire.
+        big_size = good.stat().st_size
         check(
-            "SM.main refuses a map over the size cap",
-            rc_big == 2 and "exceeds 16 byte limit" in out_big,
+            "SM.main refuses a map over the size cap before reading it",
+            rc_big == 2
+            and f"FATAL: Map file is {big_size} bytes, over the 16-byte limit"
+            in out_big,
         )
         check(
             "SM.main bounded read catches growth past the cap",
-            rc_grow == 2 and "exceeds 16 byte limit" in out_grow,
+            rc_grow == 2
+            and "FATAL: Map file exceeds 16 byte limit" in out_grow
+            and "over the" not in out_grow,
         )
 
         deep = tmp_path / "deep.json"
@@ -1980,6 +2027,100 @@ def test_main_bounded_open() -> None:
             )
 
 
+def test_bounded_walks_and_reads() -> None:
+    # The deepest branch (6 levels) comes after a 5-level one and an empty
+    # sibling, so the walk has to resume each iterator, through dicts too.
+    nested = {"a": [{"b": [[]]}], "c": [[], [[[[]]]]]}
+    check(
+        "depth walk counts nesting through dicts and later siblings",
+        SM._nests_deeper_than(nested, 5) is True
+        and SM._nests_deeper_than(nested, 6) is False
+        and SM._nests_deeper_than("x", 0) is False,
+    )
+    # One iterator per open container: a wide, shallow array costs next to
+    # nothing. The old walk pushed one stack entry per element, about 12 MB here.
+    wide = [[]] * 200_000
+    tracemalloc.start()
+    try:
+        too_deep = SM._nests_deeper_than(wide, SM.MAX_MAP_DEPTH)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    check(
+        "depth walk memory grows with depth, not size",
+        too_deep is False and peak < 64 * 1024,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-walk-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        long_sv = tmp_path / "long-sv.json"
+        m = _base_v12_map()
+        m["schema_version"] = "9" * 10_000
+        long_sv.write_text(json.dumps(m), encoding="utf-8")
+        rc_sv, out_sv = _run_main(str(long_sv))
+        header = [ln for ln in out_sv.splitlines() if "Schema version:" in ln]
+        check(
+            "SM.main report header bounds the schema_version it repeats",
+            rc_sv == 1 and len(header) == 1 and len(header[0]) < 100,
+        )
+
+        repo = tmp_path / "repo"
+        (repo / "src").mkdir(parents=True)
+        cited = repo / "src" / "a.py"
+        cited.write_text("line1\n", encoding="utf-8")
+        real_open = os.open
+        seen_flags: list[int] = []
+
+        def swap_cited(replace):
+            def fake_open(path, flags, *args, **kwargs):
+                if os.fspath(path) == str(cited):
+                    seen_flags.append(flags)
+                    cited.unlink()
+                    replace()
+                    if not flags & os.O_NONBLOCK:
+                        raise OSError(errno.EAGAIN, "blocking open refused by test")
+                return real_open(path, flags, *args, **kwargs)
+
+            return fake_open
+
+        if hasattr(os, "mkfifo"):
+            # The walk saw a regular file; a FIFO is swapped in just as it is
+            # opened. The open must not block, and fstat must see the FIFO.
+            os.open = swap_cited(lambda: os.mkfifo(cited))
+            try:
+                res_fifo = SM._safe_read_evidence_lines(repo, "src/a.py", {})
+            finally:
+                os.open = real_open
+            check(
+                "evidence read refuses a FIFO swapped in at open, without blocking",
+                res_fifo == ("nonregular", None) and len(seen_flags) == 1,
+            )
+            cited.unlink()
+
+        cited.write_text("line1\n", encoding="utf-8")
+        os.open = swap_cited(lambda: None)
+        try:
+            res_gone = SM._safe_read_evidence_lines(repo, "src/a.py", {})
+        finally:
+            os.open = real_open
+        check(
+            "evidence read reports a file removed before the open as missing",
+            res_gone == ("missing", None),
+        )
+
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            cited.write_text("line1\n", encoding="utf-8")
+            cited.chmod(0)
+            try:
+                res_locked = SM._safe_read_evidence_lines(repo, "src/a.py", {})
+            finally:
+                cited.chmod(0o600)
+            check(
+                "evidence read reports an unopenable file as unreadable",
+                res_locked == ("unreadable", None),
+            )
+
+
 def main() -> int:
     # Copy-on-read test of legacy validate(data) global state API
     SM.validate({"bad": True})
@@ -1995,6 +2136,7 @@ def main() -> int:
     test_phase_1a_build_tools()
     test_api_and_cli_edge_cases()
     test_main_bounded_open()
+    test_bounded_walks_and_reads()
 
     for name, ok in _results:
         print(("PASS " if ok else "FAIL ") + name)

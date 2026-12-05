@@ -167,8 +167,13 @@ def load_schema() -> dict[str, Any]:
 
 
 def _safe_label(value: Any, *, max_len: int = 64) -> str:
-    """Render untrusted input safely in O(1) without terminal control escapes."""
-    if isinstance(value, str):
+    """Render untrusted input safely in O(1) without terminal control escapes.
+
+    A backslash in a string becomes ``\\\\``, so the input can't pass for one of
+    the escapes added here. A non-string's repr already escapes its backslashes.
+    """
+    is_str = isinstance(value, str)
+    if is_str:
         truncated = len(value) > max_len * 4
         text = value[: max_len * 4]
     else:
@@ -178,7 +183,9 @@ def _safe_label(value: Any, *, max_len: int = 64) -> str:
     cleaned: list[str] = []
     for ch in text:
         code = ord(ch)
-        if code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+        if ch == "\\" and is_str:
+            cleaned.append("\\\\")
+        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
             cleaned.append(f"\\x{code:02x}")
         elif (
             0xD800 <= code <= 0xDFFF

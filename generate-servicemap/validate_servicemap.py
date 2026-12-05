@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import reprlib
 import stat
 import subprocess
 import sys
@@ -40,6 +41,8 @@ MAX_TOTAL_EXACT_HASH_LINES = 2_000_000
 # Digits allowed per schema_version segment. int() refuses strings over 4300
 # digits with ValueError, so an unbounded segment would crash the validator.
 MAX_SEMVER_SEGMENT_DIGITS = 16
+# Characters of an untrusted value that _clip repeats in a message.
+MAX_CLIP_CHARS = 64
 
 VALID_COMPONENT_TYPES = {
     "service",
@@ -130,16 +133,27 @@ def sanitize_terminal(text: str) -> str:
     """Strip ANSI escape sequences and escape characters that could forge output.
 
     Control characters become ``\\xNN``. Lone UTF-16 surrogates, which can't be
-    encoded for output, and the U+2028/U+2029 line and paragraph separators
-    become ``\\uNNNN``.
+    encoded for output, the U+2028/U+2029 line and paragraph separators, and the
+    bidi controls and marks become ``\\uNNNN``, as in vld8/findings.py's
+    _safe_label. A backslash becomes ``\\\\``, so input can't pass for an escape.
     """
     cleaned = ANSI_ESCAPE_RE.sub("", text)
     out: list[str] = []
     for ch in cleaned:
         code = ord(ch)
-        if code < 0x20 or 0x7F <= code <= 0x9F:
+        if ch == "\\":
+            out.append("\\\\")
+        elif code < 0x20 or 0x7F <= code <= 0x9F:
             out.append(f"\\x{code:02x}")
-        elif 0xD800 <= code <= 0xDFFF or code in (0x2028, 0x2029):
+        elif (
+            0xD800 <= code <= 0xDFFF
+            or code in (0x2028, 0x2029)
+            # Bidi embeddings, overrides and isolates, and the directional marks
+            # (LRM, RLM, ALM), can make the text read differently from what it says.
+            or 0x202A <= code <= 0x202E
+            or 0x2066 <= code <= 0x2069
+            or code in (0x200E, 0x200F, 0x061C)
+        ):
             out.append(f"\\u{code:04x}")
         else:
             out.append(ch)
@@ -149,19 +163,29 @@ def sanitize_terminal(text: str) -> str:
 def _nests_deeper_than(value: object, max_depth: int) -> bool:
     """True if ``value`` nests objects and arrays more than ``max_depth`` deep.
 
-    The top-level container is level 1. The walk is iterative, so the check
-    itself can't hit the recursion limit.
+    The top-level container is level 1. The walk keeps one iterator per open
+    container, so its memory grows with the depth, not the size, and it can't
+    hit the recursion limit.
     """
-    stack = [(value, 1)] if isinstance(value, (dict, list)) else []
+    if not isinstance(value, (dict, list)):
+        return False
+    stack = [iter(value.values() if isinstance(value, dict) else value)]
     while stack:
-        item, depth = stack.pop()
-        if depth > max_depth:
+        if len(stack) > max_depth:
             return True
-        children = item.values() if isinstance(item, dict) else item
-        stack.extend(
-            (child, depth + 1) for child in children if isinstance(child, (dict, list))
-        )
+        for child in stack[-1]:
+            if isinstance(child, (dict, list)):
+                stack.append(iter(child.values() if isinstance(child, dict) else child))
+                break
+        else:
+            stack.pop()
     return False
+
+
+def _clip(value: object, limit: int = MAX_CLIP_CHARS) -> str:
+    """At most ``limit`` characters of a map value, to repeat in a message."""
+    text = value if isinstance(value, str) else reprlib.repr(value)
+    return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
 def _is_non_empty_str(value: object) -> bool:
@@ -806,7 +830,9 @@ class _Validator:
         sv = data.get("schema_version", "")
         parsed = _parse_schema_version(sv)
         if "schema_version" in data and parsed is None:
-            self.error(f"schema_version must be semver (e.g., '1.0.0'), got '{sv}'")
+            self.error(
+                f"schema_version must be semver (e.g., '1.0.0'), got '{_clip(sv)}'"
+            )
 
         is_v1_1_plus = parsed is not None and (parsed[0], parsed[1]) >= (1, 1)
         repo_field = "repositories" if is_v1_1_plus else "repository"
@@ -957,32 +983,43 @@ def _safe_read_evidence_lines(
 
     try:
         resolved = cur.resolve()
-        st = resolved.stat()
-    except FileNotFoundError:
-        res = ("missing", None)
-        cache[rel_posix] = res
-        return res
     except OSError, RuntimeError:
         res = ("unreadable", None)
         cache[rel_posix] = res
         return res
-
     if not resolved.is_relative_to(repo_root):
         res = ("escape", None)
         cache[rel_posix] = res
         return res
-    if not stat.S_ISREG(st.st_mode):
-        res = ("nonregular", None)
+
+    # Open first, then check the open descriptor, as main() does: O_NONBLOCK
+    # keeps a FIFO swapped in after the walk from blocking the open, and fstat
+    # sees the file that is read.
+    try:
+        fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except FileNotFoundError:
+        res = ("missing", None)
         cache[rel_posix] = res
         return res
-
+    except OSError:
+        res = ("unreadable", None)
+        cache[rel_posix] = res
+        return res
     try:
-        with resolved.open("rb") as fh:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            res = ("nonregular", None)
+            cache[rel_posix] = res
+            return res
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
             raw = fh.read(MAX_EVIDENCE_FILE_BYTES + 1)
     except OSError:
         res = ("unreadable", None)
         cache[rel_posix] = res
         return res
+    finally:
+        if fd != -1:
+            os.close(fd)
 
     if len(raw) > MAX_EVIDENCE_FILE_BYTES:
         res = ("oversized", None)
@@ -1323,7 +1360,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FATAL: Not a regular file: {safe_p}")
             return 2
         if st.st_size > MAX_MAP_BYTES:
-            print(f"FATAL: Map file exceeds {MAX_MAP_BYTES} byte limit")
+            print(
+                f"FATAL: Map file is {st.st_size} bytes, over the "
+                f"{MAX_MAP_BYTES}-byte limit"
+            )
             return 2
         with os.fdopen(fd, "rb") as fh:
             fd = -1
@@ -1342,7 +1382,7 @@ def main(argv: list[str] | None = None) -> int:
     too_deep = f"FATAL: Invalid JSON: nested too deeply (over {MAX_MAP_DEPTH} levels)"
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except ValueError as exc:
         print(f"FATAL: Invalid JSON: {sanitize_terminal(str(exc))}")
         return 2
     except RecursionError:
@@ -1412,7 +1452,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"\n{'=' * 60}")
     print("  servicemap.json Validation Report")
     print(f"{'=' * 60}")
-    sv_safe = sanitize_terminal(str(data.get("schema_version", "MISSING")))
+    sv_safe = sanitize_terminal(_clip(data.get("schema_version", "MISSING")))
     ga_safe = sanitize_terminal(str(data.get("generated_at", "MISSING")))
     print(f"  Schema version: {sv_safe}")
     print(f"  Generated at:   {ga_safe}")
