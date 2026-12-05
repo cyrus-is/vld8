@@ -13,6 +13,7 @@ import re
 import reprlib
 import stat
 import textwrap
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -112,7 +113,56 @@ _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}\Z", re.ASCII)
 _TREE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z", re.ASCII)
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:", re.ASCII)
-_ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+# Terminal escape sequences: CSI, OSC, the DCS, SOS, PM and APC strings, and
+# the two-character escapes. report.py strips the same set.
+_ANSI_RE = re.compile(
+    r"\x1b(?:"
+    r"\[[0-?]*[ -/]*[@-~]"
+    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"
+    r"|[PX^_][^\x1b]*\x1b\\"
+    r"|[@-Z\\-_]"
+    r")"
+)
+
+# Characters that hide text or change how it reads: controls, format
+# characters (bidi marks, zero-width spaces, tag characters), surrogates and
+# line or paragraph separators, and the rest of Unicode 16's
+# Default_Ignorable_Code_Point ranges, inclusive, such as variation selectors
+# and Hangul fillers, which render as nothing, so two names that differ by one
+# look the same. The standalone generators keep a copy, as _ESCAPED_CATEGORIES
+# and _IGNORABLE_RANGES, which tests/test_generators.py holds equal to these.
+HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+# What a repo-relative path may not hold beyond controls and surrogates: the
+# Bidi_Control set, which reorders a name where it is shown, and the tag
+# characters, which hide text. Joiners, variation selectors, the soft hyphen
+# and the other format characters appear in real file names (an emoji, a
+# Persian word), so they stay legal; error text escapes them.
+PATH_REFUSED_RANGES = (
+    (0x061C, 0x061C),
+    (0x200E, 0x200F),
+    (0x202A, 0x202E),
+    (0x2066, 0x2069),
+    (0xE0000, 0xE007F),
+)
 
 _BOUNDED_REPR = reprlib.Repr()
 _BOUNDED_REPR.maxlevel = 2
@@ -169,8 +219,10 @@ def load_schema() -> dict[str, Any]:
 def _safe_label(value: Any, *, max_len: int = 64, escape_backslash: bool = True) -> str:
     """Render untrusted input safely in O(1) without terminal control escapes.
 
-    A backslash in a string becomes ``\\\\``, so the input can't pass for one of
-    the escapes added here. A non-string's repr already escapes its backslashes.
+    Every character is_hidden_char flags is written as a ``\\x``, ``\\u`` or
+    ``\\U`` escape, so the text reads as what it holds. A backslash in a string
+    becomes ``\\\\``, so the input can't pass for one of the escapes added here.
+    A non-string's repr already escapes its backslashes.
     Pass ``escape_backslash=False`` for text that is already escaped: a message
     built from _safe_label pieces, or an OSError's str, which repr()s its file
     name. Its escapes then aren't doubled, and controls are still escaped.
@@ -189,20 +241,14 @@ def _safe_label(value: Any, *, max_len: int = 64, escape_backslash: bool = True)
         code = ord(ch)
         if ch == "\\" and is_str and escape_backslash:
             cleaned.append("\\\\")
-        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+        elif not is_hidden_char(ch):
+            cleaned.append(ch)
+        elif code <= 0xFF:
             cleaned.append(f"\\x{code:02x}")
-        elif (
-            0xD800 <= code <= 0xDFFF
-            or code in (0x2028, 0x2029)
-            # Bidi embeddings, overrides and isolates, and the directional marks
-            # (LRM, RLM, ALM), can make the text read differently from what it says.
-            or 0x202A <= code <= 0x202E
-            or 0x2066 <= code <= 0x2069
-            or code in (0x200E, 0x200F, 0x061C)
-        ):
+        elif code <= 0xFFFF:
             cleaned.append(f"\\u{code:04x}")
         else:
-            cleaned.append(ch)
+            cleaned.append(f"\\U{code:08x}")
     out = "".join(cleaned)
     if truncated or len(out) > max_len:
         kept = 0
@@ -229,6 +275,30 @@ def _has_control_char(value: str) -> bool:
 
 def _has_surrogate(value: str) -> bool:
     return any(0xD800 <= ord(ch) <= 0xDFFF for ch in value)
+
+
+def _has_text_control_char(value: str) -> bool:
+    """DEL, a C1 control, or a line or paragraph separator: none belong in text.
+
+    Multi-line text keeps the C0 controls, for tabs and line breaks.
+    """
+    return any(0x7F <= ord(ch) <= 0x9F or ch in ("\u2028", "\u2029") for ch in value)
+
+
+def is_refused_path_char(ch: str) -> bool:
+    """True for a bidi control or tag character (see PATH_REFUSED_RANGES)."""
+    code = ord(ch)
+    return any(lo <= code <= hi for lo, hi in PATH_REFUSED_RANGES)
+
+
+def is_hidden_char(ch: str) -> bool:
+    """True if ``ch`` hides text or changes how it reads (see HIDDEN_CATEGORIES)."""
+    if " " <= ch <= "~":
+        return False
+    code = ord(ch)
+    return unicodedata.category(ch) in HIDDEN_CATEGORIES or any(
+        lo <= code <= hi for lo, hi in IGNORABLE_RANGES
+    )
 
 
 def _validate_identifier(value: Any, label: str, errors: list[str]) -> bool:
@@ -301,7 +371,13 @@ def _validate_non_blank_text(
     errors: list[str],
     *,
     max_len: int = MAX_SHORT_TEXT_LENGTH,
+    verbatim: bool = False,
 ) -> bool:
+    """Validate prose, or with ``verbatim`` a quote copied from the reviewed tree.
+
+    A quote keeps DEL, C1 controls and U+2028/U+2029, which a cited line may
+    hold, as it keeps C0 controls; renderers escape them.
+    """
     if not isinstance(value, str):
         errors.append(f"{label}: expected string, got {type(value).__name__}")
         return False
@@ -310,6 +386,12 @@ def _validate_non_blank_text(
         return False
     if "\x00" in value:
         errors.append(f"{label}: NUL byte is not allowed")
+        return False
+    if not verbatim and _has_text_control_char(value):
+        errors.append(
+            f"{label}: DEL, C1 control characters and Unicode line or paragraph "
+            "separators are not allowed"
+        )
         return False
     if _has_surrogate(value):
         errors.append(f"{label}: unpaired UTF-16 surrogates are not allowed")
@@ -337,6 +419,11 @@ def _validate_repo_relative_path(value: Any, label: str, errors: list[str]) -> b
         return False
     if _has_surrogate(value):
         errors.append(f"{label}: unpaired UTF-16 surrogates are not allowed in paths")
+        return False
+    if not value.isascii() and any(is_refused_path_char(ch) for ch in value):
+        errors.append(
+            f"{label}: bidi controls and tag characters are not allowed in paths"
+        )
         return False
     if "\\" in value:
         errors.append(f"{label}: backslashes are not allowed in repo-relative paths")
@@ -413,7 +500,11 @@ def _validate_site_ref(value: Any, prefix: str, errors: list[str]) -> None:
     _validate_line_range(value, prefix, errors)
     if "quote" in value and value["quote"] is not None:
         _validate_non_blank_text(
-            value["quote"], f"{prefix}.quote", errors, max_len=MAX_LONG_TEXT_LENGTH
+            value["quote"],
+            f"{prefix}.quote",
+            errors,
+            max_len=MAX_LONG_TEXT_LENGTH,
+            verbatim=True,
         )
     if "candidateId" in value and value["candidateId"] is not None:
         _validate_identifier(value["candidateId"], f"{prefix}.candidateId", errors)
@@ -632,7 +723,11 @@ def validate_finding(
     _validate_line_range(finding, prefix, errors)
     if "quote" in finding:
         _validate_non_blank_text(
-            finding["quote"], f"{prefix}.quote", errors, max_len=MAX_LONG_TEXT_LENGTH
+            finding["quote"],
+            f"{prefix}.quote",
+            errors,
+            max_len=MAX_LONG_TEXT_LENGTH,
+            verbatim=True,
         )
 
     lens_val: str | None = None
