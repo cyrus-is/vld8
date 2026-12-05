@@ -1294,7 +1294,8 @@ def test_phase_1_service_signals() -> None:
     check(
         "Phase 1's service-signal scan reads files and runs nothing",
         "**The scan reads files and runs nothing.**" in phase
-        and "Run no build, framework or infrastructure tool, and not the program "
+        and "Run no build, framework or infrastructure tool, such as `cdk`, "
+        "`pulumi`, `sst`, `firebase`, `netlify` or `vercel`, and not the program "
         "itself; `--run-build-tools` doesn't change that"
         in flat
         and "never put it into a shell command, and don't read it if it is absolute "
@@ -1390,8 +1391,7 @@ def test_phase_1_service_signals() -> None:
             "It runs or deploys the program a recorded service or app already is,",
             "It is a separate program:",
             "It sits inside a recorded component,",
-            "It is a listen call or a route that rule 3 doesn't place, in code a "
-            "recorded service or app is seen to call:",
+            "It is a listen call or a route that rule 3 doesn't place,",
         ],
     )
     check(
@@ -1435,8 +1435,11 @@ def test_phase_1_service_signals() -> None:
         in rule_text.get("1", "")
         and "Add an `evidence[]` entry for the signal to that component."
         in rule_text.get("1", "")
-        and "Another program from the same code, such as a second binary or another "
-        "`Procfile` process type, falls under rule 2."
+        and "Another program from the same code, such as a second binary, another "
+        "`Procfile` process type, or a compose service whose `command:` or "
+        "`entrypoint:` runs another program, falls under rule 2. For that compose "
+        "service, the `path` rules below read its `command:` or `entrypoint:`, not "
+        "its `build:`."
         in rule_text.get("1", ""),
     )
     check(
@@ -1462,38 +1465,86 @@ def test_phase_1_service_signals() -> None:
     )
     check(
         "Phase 1 folds a signal inside a recorded component into the innermost one",
-        "the innermost one where components nest. In a service or app, a listener "
-        "gets an `evidence[]` entry for the listen call, and a route is one of its "
-        "endpoints, which Phase 2 traces. An entry-point file adds nothing more."
-        in rule_text.get("3", ""),
+        "the innermost one where components nest. A component recorded at the file "
+        "that holds its signal, under the last `path` case below, holds none of that "
+        "file's other signals: they sit in the component around that file, such as "
+        "the stack. In a service or app, a listener gets an `evidence[]` entry for "
+        "the listen call, and a route is one of its endpoints, which Phase 2 traces. "
+        "An entry-point file adds nothing more." in rule_text.get("3", ""),
     )
     check(
         "Phase 1 hands other components' listeners and routes, and nested callers, on",
         "Rule 4 applies instead to a listen call or route in any other kind of "
-        "component, such as a library or a stack, and to one in code that a service or "
-        "app nested inside this component is seen to call." in rule_text.get("3", ""),
+        "component, such as a library or a stack, and to one in code that another "
+        "service or app, nested inside this component or outside it, is seen to call."
+        in rule_text.get("3", ""),
     )
     check(
         "Phase 1 puts a listen call or route in called code on each caller",
-        "code outside every recorded component, code in a component that isn't a "
-        "service or app, or code that a service or app nested inside the enclosing "
-        "component calls. Add the `evidence[]` entry, or for a route the endpoint, to "
-        "each service or app that calls it, directly or through a library. A listen "
-        "call or route in a component that isn't a service or app, and that no "
-        "service or app is seen to call, stays an `evidence[]` entry on that component."
+        "doesn't place,** in code outside every recorded component, in a component "
+        "that isn't a service or app, or in a service or app's code that another "
+        "service or app, nested inside it or outside it, is seen to call. Add the "
+        "`evidence[]` entry, or for a route the endpoint, to each service or app that "
+        "calls it, directly or through a library. A listen call or route in a "
+        "component that isn't a service or app, and that no service or app is seen to "
+        "call, stays an `evidence[]` entry on that component."
         in rule_text.get("4", ""),
     )
     check(
         "Phase 1 records a compose service on a published image as a data store",
-        "A compose service that only runs a published image, such as `postgres`, is "
-        "no component of this scan: record it as a data store or external dependency"
-        in rule_text.get("2", ""),
+        "A compose service that only runs a published image not built from this "
+        "repository, such as `postgres`, is no component of this scan: record it as a "
+        "data store or external dependency" in rule_text.get("2", ""),
     )
     check(
         "Phase 1's infrastructure heuristic covers CDK and SST apps",
         "Terraform/OpenTofu/Pulumi/CloudFormation directories, and CDK or SST apps "
         "(`cdk.json`, `sst.config.ts`). Each module, stack or app is a component."
         in flat,
+    )
+    check(
+        "Phase 1's infrastructure heuristic wins over an entry point in a stack's "
+        "build file",
+        "A directory with `cdk.json`, `sst.config.ts` or `Pulumi.yaml` is "
+        "infrastructure even when its build file has an entry point, such as a CDK "
+        "app's `main()` or a `package.json` `bin`: that entry point runs the stack, "
+        "not a service." in flat,
+    )
+    check(
+        "Phase 1b places a signal the scan saw no caller for, once step 2 has "
+        "recorded its components",
+        "as `path`. Then apply Phase 1's recording rules 3 and 4 again to each signal "
+        "the scan saw no service or app call, whether it recorded the signal as a "
+        "component of its own or left it as evidence on a component that isn't a "
+        "service or app: where a component step 2 recorded holds the signal or is "
+        "seen to call it, the signal goes where those rules now say, and a component "
+        "the scan recorded only for it is dropped." in flat_fallback,
+    )
+    # The scan's never-run line names the infrastructure and hosting CLIs, and a
+    # headless crawl denies each of them, with or without --run-build-tools.
+    from vld8 import servicemap
+
+    never_scan = between(
+        flat,
+        "Run no build, framework or infrastructure tool, such as ",
+        ", and not the program itself;",
+    )
+    scan_tools = re.findall(r"`([^`]+)`", never_scan)
+    check(
+        "every tool the service-signal scan says never to run is one a headless "
+        "crawl denies, flag or not",
+        scan_tools == ["cdk", "pulumi", "sst", "firebase", "netlify", "vercel"]
+        and set(scan_tools) <= set(servicemap.NEVER_RUN_COMMANDS)
+        and not set(scan_tools) & set(servicemap.BUILD_TOOL_COMMANDS),
+    )
+    guide = flatten(between(skill_md, "\n## Confidence Scoring Guide\n", "\n### "))
+    check(
+        "the confidence guide's 1.0 examples name components and endpoints apart, and "
+        "keep a component only the scan found below 1.0",
+        "- **1.0**: Definitive evidence. For a component, a Dockerfile with an "
+        "ENTRYPOINT or a Kubernetes Deployment manifest; for an endpoint, an explicit "
+        "route definition. A component that only Phase 1's service-signal scan found "
+        "stays below 1.0, whatever its endpoints' confidence." in guide,
     )
     check(
         "Phase 1 adds no port field to schema 1.2",
@@ -2660,6 +2711,202 @@ def test_bounded_walks_and_reads() -> None:
         )
 
 
+def test_credential_warnings() -> None:
+    """Credential values stay out of the map.
+
+    The skill says so, and `vld8 map validate` warns about a string that looks
+    like one, naming the field and the kind but never the text.
+    """
+    skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
+
+    def section(heading: str) -> str:
+        return " ".join(skill_md.partition(heading)[2].partition("\n## ")[0].split())
+
+    check(
+        "SKILL.md keeps credential values out of every field of the map",
+        "**Credential values never go in the map.** A connection string or a "
+        "configuration file can hold a password, token or key, and the map is read by "
+        "reviews, PR descriptions and other repositories. Record a data store's host, "
+        "database and driver, never a password, token or key, and name a secret by "
+        "where it is read from, such as `DATABASE_URL`, not by its value. That holds "
+        "for every field, `description`, `discovery_method` and `notes` included. "
+        "`vld8 map validate` warns about a string that looks like a credential."
+        in section("\n## Crawl Philosophy\n"),
+    )
+    check(
+        "Phase 2 takes a data store's host, database and driver from a connection "
+        "string, never a credential",
+        "From a connection string, record the host, database and driver, never a "
+        "credential (see Crawl Philosophy)." in section("\n## Phase 2: Deep Dive"),
+    )
+
+    # Fake credentials, put together at run time so this file holds none.
+    secret = "s3cr" + "et-Value9"
+    tokens = {
+        "GitHub token": ("gh" + "p_" + "A1b2C3d4" * 4, "github" + "_pat_" + "Z9y8" * 5),
+        "Slack token": ("xo" + "xb-" + "1234-abcd",),
+        "secret key": ("sk" + "-" + "A1b2C3d4E5f6",),
+        "AWS access key ID": ("AK" + "IA" + "ABCDEFGHIJ234567",),
+        "Google API key": ("AI" + "za" + "Sy-abcdefghij",),
+        "JSON Web Token": ("ey" + "JhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.sig",),
+    }
+    samples = [
+        ("URL with a password", f"postgres://app:{secret}@db.internal:5432/orders"),
+        ("URL with a password", f"redis://:{secret}@cache.internal:6379/0"),
+        (
+            "password setting",
+            f"Server=db.internal;Database=orders;User Id=app;Password={secret};",
+        ),
+        ("password setting", f"compose sets POSTGRES_PASSWORD={secret}"),
+        ("password setting", f"host=db.internal dbname=orders pwd = {secret}"),
+        ("private key", "-----BEGIN " + f"OPENSSH PRIVATE KEY-----\n{secret}"),
+        *(
+            (kind, f"reads {text} at start")
+            for kind, texts in tokens.items()
+            for text in texts
+        ),
+    ]
+    check(
+        "credential_kind names the kind of each credential shape",
+        [SM.credential_kind(text) for _, text in samples] == [k for k, _ in samples],
+    )
+    not_credentials = (
+        "postgres://app:${DB_PASSWORD}@db.internal:5432/orders",
+        "postgres://app@db.internal/orders",
+        "https://api.example.com:443/v1/orders?page=2",
+        "Server=db.internal;Password={{ db_password }};",
+        "Password=<from the secret store>; Pwd=*****; password=[REDACTED]",
+        "PWD=/app OLDPWD=/srv",
+        "svc-task-runner, disk-scheduler1 and the tasks_ghs_queue job",
+        "reads DATABASE_URL and STRIPE_API_KEY from the environment",
+        "-----BEGIN PUBLIC KEY-----",
+    )
+    check(
+        "credential_kind passes placeholders, paths, names and lookalikes",
+        [SM.credential_kind(text) for text in not_credentials]
+        == [None] * len(not_credentials),
+    )
+    # Text built to make a search retry over the same characters from each
+    # start: the searches stay linear, so these return at once, not in hours.
+    check(
+        "credential_kind stays linear on text built to make it retry",
+        all(
+            SM.credential_kind(text) is None
+            for text in ("-eyJ" * 50_000, "_eyJ" * 50_000, ".eyJ" * 50_000)
+        ),
+    )
+    # mcp-review masks the same token shapes: the map validator's copy, split
+    # by kind, must not drift from it.
+    spec = importlib.util.spec_from_file_location(
+        "analyze_mcp", ROOT / "mcp-review" / "analyze_mcp.py"
+    )
+    assert spec and spec.loader
+    analyze = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analyze)
+    shapes = analyze._SECRET_VALUE_RE
+    check(
+        "the map validator's token shapes are mcp-review's, split by kind",
+        "(" + "|".join(shape for _, shape in SM.TOKEN_SHAPES) + ")" == shapes.pattern
+        and [kind for kind, _ in SM.TOKEN_SHAPES] == list(tokens)
+        and all(shapes.search(text) for texts in tokens.values() for text in texts),
+    )
+
+    gh_token = tokens["GitHub token"][0]
+    aws_key = tokens["AWS access key ID"][0]
+    m = _base_v12_map()
+    m["components"][0]["description"] = (
+        f"Orders API on postgres://app:{secret}@db.internal/orders"
+    )
+    m["components"][1]["notes"] = ["runs nightly", f"Password={secret}"]
+    m["components"][2]["outputs"] = {gh_token: {"dsn": f"pwd={secret}"}}
+    m["connections"].append(
+        {
+            "id": "conn-api-to-worker-http",
+            "source": "svc-api",
+            "target": "app-worker",
+            "type": "http",
+            "async": False,
+            "confidence": 0.9,
+            "discovery_method": "WORKER_URL in api/config.py",
+            "protocol_details": {"base_url": f"https://ci:{secret}@hooks.example.com"},
+        }
+    )
+    m["metadata"]["total_connections"] = 1
+    m[aws_key] = True
+    res = SM.validate_map(m)
+    advice = SM.CREDENTIAL_ADVICE
+    check(
+        "map validate warns about each credential by its field's path and its kind",
+        not res.errors
+        and res.warnings
+        == [
+            "WARN: components[0].description looks like a credential (URL with a "
+            f"password); {advice}",
+            "WARN: components[1].notes[1] looks like a credential (password setting); "
+            f"{advice}",
+            "WARN: a field name in components[2].outputs looks like a credential "
+            f"(GitHub token); {advice}",
+            "WARN: components[2].outputs.<field>.dsn looks like a credential "
+            f"(password setting); {advice}",
+            "WARN: connections[0].protocol_details.base_url looks like a credential "
+            f"(URL with a password); {advice}",
+            "WARN: a field name in the map's root looks like a credential (AWS access "
+            f"key ID); {advice}",
+        ],
+    )
+    check(
+        "map validate's warnings never repeat a credential",
+        not any(
+            text in warning
+            for warning in res.warnings
+            for text in (secret, gh_token, aws_key)
+        ),
+    )
+    check(
+        "a map with no credential gets no credential warning",
+        not any("credential" in w for w in SM.validate_map(_base_v12_map()).warnings),
+    )
+
+    # The walk covers every level main() accepts, and stops there.
+    def nested(levels: int) -> dict:
+        root = node = {}
+        for _ in range(levels - 1):
+            node["x"] = node = {}
+        node["dsn"] = f"Password={secret}"
+        return root
+
+    def credential_paths(data: object) -> list[str]:
+        return [
+            w.split(" looks like", 1)[0]
+            for w in SM.validate_map(data).warnings
+            if "looks like a credential" in w
+        ]
+
+    at_cap = SM.MAX_MAP_DEPTH
+    check(
+        "map validate checks strings at every depth main() accepts, and no deeper",
+        not SM._nests_deeper_than(nested(at_cap), at_cap)
+        and credential_paths(nested(at_cap))
+        == ["WARN: " + ".".join(["x"] * (at_cap - 1) + ["dsn"])]
+        and credential_paths(nested(at_cap + 1)) == []
+        and credential_paths(nested(100_000)) == [],
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-cred-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        proc = run_validate_cli(str(map_path))
+    check(
+        "vld8 map validate prints the credential warnings, exits 0, and repeats no "
+        "credential",
+        proc.returncode == 0
+        and "WARN: components[0].description looks like a credential (URL with a "
+        "password)"
+        in proc.stdout
+        and not any(text in proc.stdout + proc.stderr for text in (secret, gh_token)),
+    )
+
+
 def main() -> int:
     # Copy-on-read test of legacy validate(data) global state API
     SM.validate({"bad": True})
@@ -2670,6 +2917,7 @@ def main() -> int:
     test_backward_compat()
     test_schema_v12_valid_and_malformed()
     test_findings_warning_and_terminal_escaping()
+    test_credential_warnings()
     test_offline_drift_and_security()
     test_docs_and_skill_alignment()
     test_phase_1_service_signals()

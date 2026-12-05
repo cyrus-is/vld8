@@ -1468,7 +1468,8 @@ def main() -> int:
         )
         # Go takes -C as --C too, and either joined to its directory with =,
         # which `:*` doesn't match. A wrapper's rule also covers one in a
-        # subdirectory, such as android/gradlew.
+        # subdirectory, such as android/gradlew. The infrastructure and hosting
+        # CLIs run the repo's code (`cdk synth`, `pulumi preview`), flag or not.
         never_run = (
             "go run",
             "go test",
@@ -1487,6 +1488,12 @@ def main() -> int:
             "bazelisk",
             "msbuild",
             "dotnet",
+            "cdk",
+            "pulumi",
+            "sst",
+            "firebase",
+            "netlify",
+            "vercel",
         )
         never_rules = [
             *(f"Bash({cmd}:*)" for cmd in never_run[:6]),

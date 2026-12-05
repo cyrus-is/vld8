@@ -240,10 +240,13 @@ BUILD_TOOL_COMMANDS = (
 )
 # What the skill never runs, flag or not: the go subcommands that run the
 # repository's code (and `go -C` in each spelling go takes, which reaches them
-# from another directory), and the other build tools it names, with the
-# wrappers a repository ships. A rule for a program also matches a path that
-# ends in it, so `gradlew` covers a wrapper in a subdirectory, such as
-# `android/gradlew`. `bazelisk` is bazel, and `dotnet` runs MSBuild.
+# from another directory), the other build tools it names, with the wrappers a
+# repository ships, and the infrastructure and hosting CLIs its service-signal
+# scan names, whose commands (`cdk synth`, `pulumi preview`, `sst dev`,
+# `firebase deploy`, `netlify build`, `vercel build`) run the repository's
+# code. A rule for a program also matches a path that ends in it, so `gradlew`
+# covers a wrapper in a subdirectory, such as `android/gradlew`. `bazelisk` is
+# bazel, and `dotnet` runs MSBuild.
 NEVER_RUN_COMMANDS = (
     "go run",
     "go test",
@@ -264,6 +267,12 @@ NEVER_RUN_COMMANDS = (
     "bazelisk",
     "msbuild",
     "dotnet",
+    "cdk",
+    "pulumi",
+    "sst",
+    "firebase",
+    "netlify",
+    "vercel",
 )
 RUN_BUILD_TOOLS_ARG = "--run-build-tools"
 

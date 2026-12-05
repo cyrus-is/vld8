@@ -1262,6 +1262,104 @@ def _run_evidence_checks(
     return counts, details
 
 
+# Credentials a crawl could copy into the map from a connection string or a
+# configuration file. A URL's userinfo password and a password setting, such as
+# ADO.NET's `Password=` or `POSTGRES_PASSWORD=`, count unless the value is a
+# variable, template or redaction mark, or a path (`PWD=/app`).
+URL_PASSWORD_RE = re.compile(
+    r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://[^\s/?#@:]*:([^\s/?#@]+)@"
+)
+PASSWORD_SETTING_RE = re.compile(
+    r"(?<![\w-])(?:[\w-]*[_-])?(?:password|passwd|pwd)\s*=\s*([^\s;&'\"]+)",
+    re.IGNORECASE,
+)
+PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+# Live-token shapes: the ones mcp-review/analyze_mcp.py's _SECRET_VALUE_RE
+# masks, split by kind. The scripts run standalone, so each keeps its own copy,
+# and tests/test_servicemap.py checks that the two agree. Here a match must
+# start a word, not follow a letter, digit, `_` or `-`: so the `sk-` in
+# `svc-task-runner` isn't one, and no two tries at a JWT scan the same run of
+# characters, which keeps the search linear on text like `-eyJ-eyJ…`.
+TOKEN_SHAPES: tuple[tuple[str, str], ...] = (
+    ("GitHub token", r"gh[opusr]_|github_pat_"),
+    ("Slack token", r"xox[baprs]-"),
+    ("secret key", r"sk-[A-Za-z0-9]{8,}"),
+    ("AWS access key ID", r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}"),
+    ("Google API key", r"AIza[0-9A-Za-z_\-]{10,}"),
+    ("JSON Web Token", r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."),
+)
+TOKEN_PATTERNS = tuple(
+    (kind, re.compile(rf"(?<![\w-])(?:{shape})")) for kind, shape in TOKEN_SHAPES
+)
+CREDENTIAL_ADVICE = (
+    "name the secret by where it is read from, such as an environment variable, "
+    "not by its value"
+)
+
+
+def _is_placeholder(value: str) -> bool:
+    """True for a variable, template or redaction mark, or a path: no secret."""
+    return value.startswith(("$", "{", "<", "*", "[", "/", "~"))
+
+
+def credential_kind(text: str) -> str | None:
+    """The kind of credential ``text`` seems to hold, or None."""
+    if any(not _is_placeholder(m[1]) for m in URL_PASSWORD_RE.finditer(text)):
+        return "URL with a password"
+    if any(not _is_placeholder(m[1]) for m in PASSWORD_SETTING_RE.finditer(text)):
+        return "password setting"
+    if PRIVATE_KEY_RE.search(text):
+        return "private key"
+    for kind, pattern in TOKEN_PATTERNS:
+        if pattern.search(text):
+            return kind
+    return None
+
+
+def _check_credentials(validator: _Validator, data: object) -> None:
+    """Warn about each string in the map that looks like a credential.
+
+    The map is read by reviews, PR descriptions and other repos, so a secret in
+    it spreads. The warning names the field and the kind, never the text. A
+    field is named by its path through field names and list indexes, not by an
+    id or a name, which could hold the credential themselves; a field name that
+    looks like one is warned about at its object and called ``<field>`` below
+    it. Like _nests_deeper_than, the walk keeps one iterator per open
+    container, and it goes no deeper than main() allows.
+    """
+
+    def members(value: dict | list, path: str):
+        if isinstance(value, list):
+            yield from ((f"{path}[{idx}]", child) for idx, child in enumerate(value))
+            return
+        for key, child in value.items():
+            name = _clip(str(key))
+            kind = credential_kind(str(key))
+            if kind:
+                where = path or "the map's root"
+                validator.warn(
+                    f"a field name in {where} looks like a credential ({kind}); "
+                    f"{CREDENTIAL_ADVICE}"
+                )
+                name = "<field>"
+            yield (f"{path}.{name}" if path else name), child
+
+    stack = [members(data, "")] if isinstance(data, (dict, list)) else []
+    while stack:
+        for path, child in stack[-1]:
+            if isinstance(child, str):
+                kind = credential_kind(child)
+                if kind:
+                    validator.warn(
+                        f"{path} looks like a credential ({kind}); {CREDENTIAL_ADVICE}"
+                    )
+            elif isinstance(child, (dict, list)) and len(stack) < MAX_MAP_DEPTH:
+                stack.append(members(child, path))
+                break
+        else:
+            stack.pop()
+
+
 def validate_map(
     data: object,
     *,
@@ -1273,6 +1371,7 @@ def validate_map(
     """Validate a parsed service map and optionally verify evidence hashes offline."""
     validator = _Validator()
     is_v1_1_plus = validator.validate(data)
+    _check_credentials(validator, data)
     res = ValidationResult(errors=validator.errors, warnings=validator.warnings)
 
     if check_evidence and isinstance(data, dict):
