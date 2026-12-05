@@ -161,19 +161,21 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 | `call_out` | client call (including a raw socket connect or dial), target expression | resolved target |
 | `db_access` | driver call, DSN source expression | mode, store |
 | `spawn` | call, argv expression, literal program if any | program, as_user, via (sudo, launchd, shell) |
-| `ipc` | local socket, named pipe and XPC listener or connection calls, stdio, signal sends and handlers | channel role |
-| `listener` | the call that opens a listening network socket (TCP or UDP, or an HTTP or gRPC server on one), with its address and port as literals or as the expression they're read from | bind scope (`loopback`, `all`, `specific`, `unknown`), protocol |
+| `ipc` | unix-domain socket, named pipe and XPC listener or connection calls, stdio, signal sends and handlers | channel (`unix_socket`, `pipe`, `xpc`, `stdio`, `signal`), channel role |
+| `listener` | the call that opens a listening network socket (TCP or UDP, or an HTTP or gRPC server on one), with its address and port as literals or as the expression they're read from | protocol, bind scope (`loopback`, `all`, `specific`, `unknown`), a framework's default address |
 | `env_read` | name | sensitivity |
 | `import` / `call` | module, symbol, call site | callers of a changed export |
 | `test_double` | double construction, assertions on it | ignores_args |
 | `tool_result` | tool, rule, status, scope, **tree id** | — |
 
 **Listeners:**
-- **One fact per listening socket,** anchored at the call that carries the address, such as `net.Listen("tcp", addr)` or `sock.bind((host, port))`. A later listen or serve call on the same object (`sock.listen()`, `grpcServer.Serve(lis)`) folds into that fact when code can link the two syntactically. When it can't, both stay facts, and the crawl accounts for each.
-- **When no call carries the address,** because it's set on a struct or config object (`&http.Server{Addr: addr}`, Vapor's `app.http.server.configuration.port`) or a framework default applies (`app.run()`), the anchor is the call that starts serving. The address is then the linked field or assignment when code can link it syntactically, otherwise the framework model's default, otherwise none, with bind scope `unknown`.
-- **Key:** the signature is the called function plus its ordinal among calls to that function in the enclosing symbol. Comparing before and after pairs listeners by called function and address first, and only the rest by key. A rebinding from `127.0.0.1` to `0.0.0.0` then reads as one altered listener, and a listener inserted above another reads as new.
-- **Bind scope** is the interfaces the call binds, not whether a deployment publishes the port. A container that binds `0.0.0.0` reads `all` whether or not its port is published.
-- **Local servers** (a unix socket, a named pipe, an `NSXPCListener`) are `ipc` facts, not `listener` facts. An `ipc` fact's channel role is `server` on the side that binds or accepts on a named endpoint (a socket path, a pipe name or an XPC service name), and the fact is anchored at the call that carries that name. Signal and stdio facts are never servers. Server-role facts join the crawl's candidate listeners (§7) with bind scope `local`.
+- **One fact per listening socket,** anchored at the call that carries its address, such as `net.Listen("tcp", addr)` or `sock.bind((host, port))`. When no call carries it, because the server is configured through a struct or config field or runs on a framework's default, the anchor is the call that starts serving. A later listen or serve call on the same server folds into the fact when code can link the two.
+- **The observed address is what the code states:** a literal at the call or in a linked assignment or field, otherwise the expression it's read from. A framework's default address is derived, labelled `framework default` with a confidence below 1, and so is a bind scope taken from it. Vapor defaults to `127.0.0.1`, for example, but deployments often start it with `--hostname 0.0.0.0`.
+- **Bind scope** is the interfaces the call binds, not whether a deployment publishes the port. A container that binds `0.0.0.0` reads `all` whether or not its port is published. A socket whose family code can't tell, such as `net.Listen(network, addr)`, is a `listener` fact with bind scope `unknown`.
+- **Keys leave out the address,** so a rebinding from `127.0.0.1` to `0.0.0.0` reads as one altered listener, not as one removed and one added.
+- **Local servers** (a unix-domain socket, a named pipe, an XPC listener) are `ipc` facts with channel role `server`: the side that binds or accepts on a named endpoint. They're anchored like listeners, at the call that carries the endpoint's name, or else at the call that creates or starts the server, since `NSXPCListener.service()` names no service. Signal and stdio facts are never servers.
+- **Server-role facts join the crawl's candidate listeners** (§7). Their bind scope is `local` when no other machine can connect: unix-domain sockets, XPC, POSIX FIFOs, and Windows named pipes that reject remote clients. Other Windows named pipes accept remote clients by default, so theirs is `unknown`.
+- **#131 drafts the exact rules** for these facts: anchors, linking, keys and before-and-after pairing. They're settled when the extractors are built.
 
 **Comparing the facts before and after a change** (base against head) gives the change's risk list: what it adds, removes or alters in each kind. It feeds both the code findings and the model's open-ended pass.
 
@@ -198,13 +200,14 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
   - A crawl of a private repo already cited file and line for 31 of 80 edges, and every citation resolved.
 - **Findings never go in the map.** The crawl skill writes observations to the findings JSON, and `vld8 map validate` warns when notes look like findings.
 
-**2.4's map schema revision (additive)** gives `service` and `app` components `listeners[]` (D17), and adds `xpc` to the `ipc` edge's `channel` values. Today the only port field is `container.exposed_ports`, read from a Dockerfile. Each `listeners[]` entry has:
-- `protocol`: the most specific known, one of `tcp`, `udp`, `http`, `grpc`, `unix_socket`, `pipe` or `xpc`;
-- `bind`: the address as written (`0.0.0.0:8080`), the expression it's read from, or a socket path or service name;
-- `port`: the number, when it's a literal;
-- `bind_scope`: `loopback`, `all`, `specific`, `local` or `unknown`;
-- `tls`: optional, when known;
-- `confidence`, as on endpoints and connections, and `evidence[]`.
+**2.4's map schema revision (additive)** gives `service` and `app` components `listeners[]` (D17), and adds `xpc` to the `ipc` edge's `channel` values, which the map validator checks. Today the only port field is `container.exposed_ports`, read from a Dockerfile. Each `listeners[]` entry has:
+- `protocol` (required): the most specific known, one of `tcp`, `udp`, `http`, `grpc`, `unix_socket`, `pipe`, `xpc` or `unknown`;
+- `bind_scope` (required): `loopback`, `all`, `specific`, `local` or `unknown`;
+- `confidence` (required), as on endpoints and connections;
+- `evidence[]` (required): where the listener was found, whether code, config or a process file;
+- `bind` (optional): the address as written (`0.0.0.0:8080`), the expression it's read from, or a socket path or service name;
+- `port` (optional): the number, when it's a literal;
+- `tls` (optional): when known.
 
 **Using facts in the crawl (2.4):** code hands the crawl two candidate lists. The crawl must account for each candidate (record it, or say why not), and can add edges, components and listeners code can't see.
 - **Candidate edges,** from §6's `call_out`, `db_access` and `spawn` facts, and `ipc` facts other than servers.
@@ -212,17 +215,12 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 
 **How code builds the listener list:**
 - **When:** after the crawl's Phase 1, including 1a and 1b, against the components that crawl found in the repo it's crawling. The checked-in map may be missing (on a first crawl) or stale. The crawl hands its Phase 1 list to a `vld8 map` command, which 2.4 names. The command first extracts facts for every file in the tree, since the cache may hold only changed files.
-- **The proposed owner:** code takes the component, of any type, whose `path` is the longest path-segment prefix of the listener's file. If it's a `service` or `app`, that's the proposed owner. A component at `.` covers the whole repo.
-- **Otherwise, code walks up the callers,** through §6's `import` and `call` facts, from the listen call's enclosing symbol through every level of callers, until a call site falls in a `service` or `app` component by the rule above. Each such component is a proposed owner, so a call reached from two binaries gets both.
-- **When the walk finds no owner:**
-  - a listener in a `library` or other non-service component is a candidate with its owner unknown, such as a server a framework registers or one reached through an interface;
-  - a listener outside every component is a candidate component, since nothing in the map runs it.
-- **A listener with an owner** is a candidate for that component's `listeners[]`, and one with several owners is a candidate for each.
+- **Owners:** code proposes owners for each listener when it can: the `service` or `app` components that most closely hold the listener's file by path, or else each `service` or `app` whose code reaches the listen call through §6's `import` and `call` facts. A listener with several owners is a candidate for each one's `listeners[]`.
+- **A listener with no proposed owner is still a candidate.** One outside every component is a candidate component, since nothing in the map runs it. One inside a library has its owner unknown, such as a server a framework registers.
 - **The owner is a proposal,** like code's grouping in §5. A directory isn't a process boundary, so the crawl may record a listener as its own component, such as a second binary under its owner's `cmd/debug/`, and say why.
-- **Listeners in test, fixture, example or vendored files** are grouped as proposed dismissals, which the crawl confirms in one ruling or breaks up. A grouped listener skips the owner split unless the crawl takes it out of the group. Until the file's role (§6) lands in 2.5, code goes by path, ignoring case:
-  - directories: `test`, `tests`, `__tests__`, `spec`, `testdata`, `fixtures`, `example`, `examples`, `vendor`, `third_party`, `node_modules`;
-  - file names: `*_test.go`, `test_*.py`, `*_test.py`, `conftest.py`, `*.test.*`, `*.spec.*`, `*Tests.swift`.
-- **Recorded** means code can check it: a `listeners[]` entry whose `evidence[]` covers the anchor call, on an existing component or on a new `service` or `app` component. A listener with several owners is recorded on each, or dismissed for each with a reason.
+- **Listeners in test, fixture, example or vendored files** are grouped as proposed dismissals, which the crawl confirms in one ruling or breaks up. Until the file's role (§6) lands in 2.5, code goes by path patterns.
+- **Recorded** means code can check it: a `listeners[]` entry whose `evidence[]` covers the anchor call, on an existing or new `service` or `app` component. A listener with several owners is recorded on each, or dismissed for each with a reason.
+- **#141 drafts the exact rules:** the path match and its ties, the caller walk, the path patterns, and owners for grouped listeners. They're settled when 2.4 is built.
 
 **What the listener list can't see.** The crawl reports these with its candidate lists (#141 settles where):
 - anything that runs without a bind, listen or serve call: queue workers (Celery, Sidekiq, RQ), scheduled jobs (crontabs, systemd timers), serverless and convention-defined functions (Next.js `app/api/`, Vercel, Netlify, Firebase), and infrastructure defined in code (CDK, Pulumi, SST);
@@ -231,7 +229,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 - process-manager files (`Procfile`s, systemd units, launchd plists, supervisord programs) and Apple extension points;
 - files in a language with no extractor (§12).
 
-These are the crawl's to find from text, and #209 adds most of that to the map skill. A listener inside a dependency, or a port a framework reads from its config, stays unseen until a framework model covers it.
+These are the crawl's to find from text, and #209 adds most of that to the map skill. A listener inside a dependency, or a port a framework reads from its config, stays off code's list until a framework model covers it.
 
 ## 8. Checks
 
@@ -412,7 +410,7 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 
 **Phase 4: terrain (2.4).**
 - The crawl accounts for code's candidate edges and candidate listeners (§7).
-- 2.4's map schema revision: `listeners[]` on `service` and `app` components (D17).
+- 2.4's map schema revision: `listeners[]` on `service` and `app` components (D17), and `xpc` as an `ipc` edge channel.
 - Business rules and `vld8 map rules`, including capability grants.
 - The terrain slice in the packet.
 
