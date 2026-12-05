@@ -270,10 +270,10 @@ NEVER_RUN_COMMANDS = (
 )
 # The go flags that name a program for go to run, which the repository can
 # ship: `-toolexec` (on build, `list -export`, vet, fix and the rest),
-# `-vettool`, `-fixtool`, and the linker's `-extld` and `-extldflags`, which
-# go in `-ldflags`. Each is denied anywhere in a command, so with one dash or
-# two, joined with `=` or not, in GOFLAGS, and after `env`.
-NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld")
+# `-vettool`, `-fixtool`, and the linker's `-extld`, `-extldflags` and
+# `-extar`, which go in `-ldflags`. Each is denied anywhere in a command, so
+# with one dash or two, joined with `=` or not, in GOFLAGS, and after `env`.
+NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
 RUN_BUILD_TOOLS_ARG = "--run-build-tools"
 
 # A deep crawl of a large repo can take an hour or more. One still running
@@ -713,9 +713,15 @@ def _sigterm_raises():
 
     Python's default handling of SIGTERM ends vld8 at once, which would leave
     ``claude`` running with no time limit. Python takes signals only in the
-    main thread, so elsewhere this changes nothing.
+    main thread, so elsewhere this changes nothing, and nor does it when
+    SIGTERM is ignored.
     """
-    if threading.current_thread() is not threading.main_thread():
+    # An ignored SIGTERM, inherited from whatever started vld8, stays
+    # ignored, as Python leaves an ignored SIGINT.
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
+    ):
         yield
         return
     previous = signal.signal(signal.SIGTERM, _raise_terminated)
@@ -791,6 +797,21 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
         raise RuntimeError(
             "--crawl needs the `claude` CLI on PATH, which was not found."
         )
+    # A flag's rule matches it anywhere in a command, and each of the skill's
+    # vld8 commands names vld8 and the target, so a path holding one would
+    # have them all denied.
+    for what, text in (
+        ("the repository's path", str(target)),
+        ("vld8's command", _vld8_command()),
+    ):
+        flag = next((flag for flag in NEVER_RUN_FLAGS if flag in text), None)
+        if flag is not None:
+            raise RuntimeError(
+                f"{what}, {checks.safe_error_text(text)}, holds `{flag}`, which the "
+                "headless crawl denies anywhere in a command, so it would deny the "
+                "crawl's own vld8 commands; map the repo with /vld8-setup in Claude "
+                "Code instead"
+            )
     argv = _crawl_argv(claude, run_build_tools)
     log(
         f"  running headless crawl: {shlex.join(argv)} with vld8's map skill "
