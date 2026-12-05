@@ -1596,6 +1596,18 @@ def test_phase_1a_build_tools() -> None:
         + ["dotnet", "go run", "go test", "go generate", "go tool"]
         and set(named) <= set(servicemap.NEVER_RUN_COMMANDS),
     )
+    never_pass = flat.split("Never pass any `go` command ", 1)[1].split(": each", 1)[0]
+    flags = [f for f in re.findall(r"`(-[^`]+)`", never_pass) if f != "-ldflags"]
+    check(
+        "every go flag Phase 1a says never to pass is one a headless crawl denies",
+        flags
+        == ["-toolexec", "-vettool", "-fixtool", "-extld", "-extldflags", "-extar"]
+        and all(
+            any(f.startswith(denied) for denied in servicemap.NEVER_RUN_FLAGS)
+            for f in flags
+        )
+        and set(servicemap.NEVER_RUN_FLAGS) <= set(flags),
+    )
     outside = skill_md.replace(phase, "").replace(invocation, "")
     check(
         "the skill names no build-tool command outside Phase 1a and its invocation",
