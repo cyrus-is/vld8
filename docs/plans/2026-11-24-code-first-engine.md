@@ -4,6 +4,7 @@
 - v1 went through an independent design review, with the verdict "adopt with changes". This version takes those changes and Cyrus's answers to the review's questions.
 - It builds on the restructure plan (`docs/plans/2026-11-23-restructure.md`) and replaces the shape of roadmap releases 2.1–2.4. §15 has the new order.
 - **Revised 2026-12-04:** Cyrus approved a `listener` fact kind (§6) and candidate listeners in the crawl (§7, §15). After a design review he chose its model: a fact observes only the source text of its arguments, every literal is a derived reading labelled by its source, local servers are listeners too, and the crawl rules on what binds. The map field that records them, `listeners[]` (§7), is recommended as D17 (§17).
+- **Revised 2026-12-04:** Cyrus decided D18 (§17): a `crypto_use` fact kind (§6) and libraries joined to components by path, both in 2.2, with the CBOM export held. Plan: `docs/plans/2026-12-04-crypto-inventory.md`.
 
 **What this supersedes in the restructure plan:**
 - `vld8 context` (plan §4, §7) becomes part of `vld8 review prepare`.
@@ -165,6 +166,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 | `listener` | the call that opens a listening endpoint (a TCP or UDP socket, an HTTP or gRPC server, a unix-domain socket, a named pipe or an XPC listener), and the source text of its address, port, socket-family and socket-type arguments | protocol; readings of the address, port and socket family, each a literal with its source (`literal`, `embedded`, `linked`, `default`); bind scope as written (`loopback`, `all`, `specific`, `local`, `unknown`) |
 | `env_read` | name | sensitivity |
 | `import` / `call` | module, symbol, call site | callers of a changed export |
+| `crypto_use` (D18) | library call, call site, the source text of its algorithm, curve or key size, and mode, and the source text of its key and IV or nonce arguments | readings of the algorithm, curve or key size, and mode; readings of the key and IV (whether each is a literal); weak, quantum-vulnerable |
 | `test_double` | double construction, assertions on it | ignores_args |
 | `tool_result` | tool, rule, status, scope, **tree id** | — |
 
@@ -417,6 +419,7 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 - Orchestrating existing analyzers through SARIF.
 - `--tier fast`.
 - Hybrid checks the replay justified, each with a proof.
+- D18's library and crypto inventory (§17).
 - **Gate:** no regression on the 2.1 eval, plus fast-tier precision and wall time.
 
 **Phase 3: validation and re-review (2.3).**
@@ -466,3 +469,4 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 | D16 | **Dependency policy.** Adopt a newer dependency or runtime whenever it meets the supply-chain bar: at least a week old; pinned with hashes in the constraints file; published with provenance (Trusted Publishing or attestations) where the ecosystem supports it; actively maintained; licence-compatible; covered by Dependabot. tree-sitter and its grammars are checked against this bar before they move from an extra into the default install | Recommended |
 | D17 | **Listeners in the map:** `listeners[]` on `service` and `app` components, in 2.4's map schema revision (§7), so a listener's address, port and bind scope are in the map, each with what it rests on. The alternative records a listener only as an `evidence[]` entry on its component: code can still check the crawl's accounting, but the address, port and bind scope stay out of the map | Recommended; assumed |
 | D1 | (existing) One engine, two lenses | Decided 2026-11-25 (#90), with this design's approval: this is that engine |
+| D18 | **A library and crypto inventory by component,** in two steps on 2.2's machinery: libraries joined to the map's components by path, and a `crypto_use` fact (§6) for Python, then Swift, then TypeScript, with review flags behind the 2.2 preview, as candidates subject to the replay (#125). Exposure is joined from the map at map or report time, not stored in facts. The CBOM export is held until CISA publishes its minimum elements (EO 14412 §5(d), due about 2027-03-19). Plan: `docs/plans/2026-12-04-crypto-inventory.md` (#232) | **Decided** (Cyrus, 2026-12-04) |
