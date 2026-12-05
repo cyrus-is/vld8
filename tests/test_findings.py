@@ -1467,6 +1467,22 @@ def test_file_loading() -> None:
             and not any(ch in bidi_out for ch in bidi),
         )
 
+        # A literal "\u2028" in the input must not look like an escaped separator.
+        check(
+            "_safe_label escapes a backslash in a string",
+            findings._safe_label("a\\u2028b") == "a\\\\u2028b"
+            and findings._safe_label("a\\u2028b") != findings._safe_label("a\u2028b"),
+        )
+        check(
+            "_safe_label(escape_backslash=False) keeps backslashes, escapes controls",
+            findings._safe_label("a\\\\b\x07\u202e", escape_backslash=False)
+            == "a\\\\b\\x07\\u202e",
+        )
+        check(
+            "_safe_label leaves a repr's escaped backslash as the repr wrote it",
+            findings._safe_label(["a\\b"]) == repr(["a\\b"]),
+        )
+
         safe_out = findings._safe_label("a\ud800b\udfffc\u2028d\u2029e")
         safe_out.encode("utf-8")
         check(

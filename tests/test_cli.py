@@ -2211,6 +2211,14 @@ def main() -> int:
             "check-path prints a resolved path with control characters escaped",
             esc_rc == 0 and "\x07" not in esc_out and "e\\x07x" in esc_out,
         )
+        # A path to use, so a backslash in it is printed as itself.
+        bs_rc, bs_out, _ = run_cli_inproc(
+            "map", "check-path", "--repo", str(repo), str(base / "r\\b" / "m.json")
+        )
+        check(
+            "check-path prints a backslash in the path as itself",
+            bs_rc == 0 and bs_out.splitlines()[0] == str(base / "r\\b" / "m.json"),
+        )
         plain = base / "plain"
         plain.mkdir()
         check(
@@ -2245,6 +2253,24 @@ def main() -> int:
         and proc.returncode == 0
         and proc.stdout.strip().endswith("servicemap.json"),
     )
+
+    # A ChecksError's message is built from escaped parts; printing it must not
+    # escape them again, or a backslash doubles and a bidi escape reads \\u202e.
+    for argv, expected in (
+        (
+            ("checks", "--changed", "a.py", "--repo", "/nonexist\\dir\u202e"),
+            "ERROR: repo directory does not exist: /nonexist\\\\dir\\u202e\n",
+        ),
+        (
+            ("review", "size", "--diff=-a\\b", "--repo", str(ROOT)),
+            "ERROR: ref/range: must not start with '-' (got -a\\\\b)\n",
+        ),
+    ):
+        rc, _, err = run_cli_inproc(*argv)
+        check(
+            f"`vld8 {argv[0]}` escapes an error's parts once",
+            rc == 1 and err == expected,
+        )
 
     # The parser accepts what the skills use, so the regex above checks real choices.
     parser = cli.build_parser()

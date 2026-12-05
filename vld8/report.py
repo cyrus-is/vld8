@@ -607,7 +607,7 @@ class _RepoFileCache:
             try:
                 resolved = cur.resolve()
             except (OSError, RuntimeError) as exc:
-                detail = findings._safe_label(str(exc))
+                detail = findings._safe_label(str(exc), escape_backslash=False)
                 return self._remember(
                     rel_file, "error", None, f"cannot resolve {rel_file}: {detail}", 0
                 )
@@ -1644,7 +1644,8 @@ def build_report(
             repo_valid = True
     except (OSError, ValueError, TypeError) as exc:
         errors["inputErrors"].append(
-            f"--repo cannot be resolved: {findings._safe_label(str(exc))}"
+            "--repo cannot be resolved: "
+            f"{findings._safe_label(str(exc), escape_backslash=False)}"
         )
 
     verified_findings: list[dict[str, Any]] = []

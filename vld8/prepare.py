@@ -2211,7 +2211,8 @@ def run_prepare(
         packet.PacketError,
         checks.ChecksError,
     ) as exc:
-        print(f"ERROR: {checks.safe_error_text(str(exc))}", file=sys.stderr)
+        msg = checks.safe_error_text(str(exc), escape_backslash=False)
+        print(f"ERROR: {msg}", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001 - exit 1 means blocking findings
         print(

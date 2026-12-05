@@ -654,8 +654,7 @@ def diff_manifest(
 
 def baseline_from_analysis(path: Path, server: str | None) -> dict:
     """Per-tool digests out of an analyze_mcp.py record."""
-    with open(path) as fh:
-        data = json.load(fh)
+    data = A.load_json_file(path, "--baseline", require_object=False)
     tools = data.get("tools", []) if isinstance(data, dict) else []
     out = {}
     for t in tools:
@@ -882,6 +881,8 @@ def run_capture(
             f"Behavioral capture is stdio-only in this phase; there is no local "
             f"process to launch or observe."
         )
+    # Read before anything launches, so a bad baseline fails fast.
+    base = baseline_from_analysis(baseline_path, server) if baseline_path else None
 
     home, file_canaries = seed_home(g)
     sink_cm = Sink() if probe else None
@@ -970,7 +971,6 @@ def run_capture(
         # --- drift ----------------------------------------------------------
         drift = {"checked": False, "against": None}
         if baseline_path:
-            base = baseline_from_analysis(baseline_path, server)
             if base:
                 drift = {
                     "checked": True,
@@ -1246,17 +1246,13 @@ def main():
     if not gpath.exists():
         print(f"Error: guidance file not found: {gpath}", file=sys.stderr)
         sys.exit(1)
-    g = A.Guidance(gpath)
+    g = A.load_or_exit(A.Guidance, gpath)
 
     cfg_path = Path(args.config)
     if not cfg_path.exists():
         print(f"Error: config not found: {cfg_path}", file=sys.stderr)
         sys.exit(1)
-    try:
-        cfg = json.loads(cfg_path.read_text())
-    except json.JSONDecodeError as e:
-        print(f"Error: config is not valid JSON: {e}", file=sys.stderr)
-        sys.exit(1)
+    cfg = A.load_or_exit(A.load_json_file, cfg_path, "--config", require_object=False)
 
     servers = A.find_server_map(cfg)
     if args.server not in servers:
@@ -1289,6 +1285,9 @@ def main():
             call_timeout=args.call_timeout,
             keep_home=args.keep_home,
         )
+    except A.InputError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
     except SessionError as e:
         # A capture that could not run is not a clean server. Emit an explicit
         # uncaptured record so a downstream report can never mistake the failure
