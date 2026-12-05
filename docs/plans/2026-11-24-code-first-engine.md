@@ -162,7 +162,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 | `db_access` | driver call, DSN source expression | mode, store |
 | `spawn` | call, argv expression, literal program if any | program, as_user, via (sudo, launchd, shell) |
 | `ipc` | unix-domain socket, named pipe and XPC listener or connection calls, stdio, signal sends and handlers | channel (`unix_socket`, `pipe`, `xpc`, `stdio`, `signal`), channel role, and for servers bind scope (`local`, `unknown`) |
-| `listener` | the call that opens a listening network socket (TCP or UDP, or an HTTP or gRPC server on one), with its address and port as literals or as the expression they're read from | protocol, bind scope (`loopback`, `all`, `specific`, `unknown`), an address followed from elsewhere (a linked literal or a framework's default) |
+| `listener` | the call that opens a listening network socket (TCP or UDP, or an HTTP or gRPC server on one), with its address and port as literals or as the expression they're read from | protocol, bind scope (`loopback`, `all`, `specific`, `unknown`), a derived address and port (a fallback literal, a linked literal from an assignment or field, or a framework's default) |
 | `env_read` | name | sensitivity |
 | `import` / `call` | module, symbol, call site | callers of a changed export |
 | `test_double` | double construction, assertions on it | ignores_args |
@@ -170,7 +170,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 
 **Listeners:**
 - **One fact per listening socket,** anchored at the call that carries its address, such as `net.Listen("tcp", addr)` or `sock.bind((host, port))`. When no call carries it, because the server is configured through a struct or config field or runs on a framework's default, the anchor is the call that starts serving. A later listen or serve call on the same server folds into the fact when code can link the two.
-- **The observed address is the literal at the call,** otherwise the expression it's read from. A literal that code follows from elsewhere, such as a linked assignment, a struct or settings field, or a framework's default, is derived. It's labelled with where it came from (`linked literal`, `framework default`) and given a confidence below 1, and so is a bind scope taken from it. Config, the environment or a command line can replace such a value at runtime: Vapor defaults to `127.0.0.1`, for example, but deployments often start it with `--hostname 0.0.0.0`.
+- **The observed address is a literal written as the call's argument,** otherwise the expression it's read from. Any other literal is derived: one inside that expression, such as an environment fallback (`os.getenv("HOST", "127.0.0.1")`), or one code follows from elsewhere, such as a linked assignment, a struct or settings field, or a framework's default. It's labelled with where it came from (`fallback literal`; `linked literal` for an assignment or field; `framework default`) and given a confidence below 1, and so is a bind scope taken from it. The same goes for the port. Config, the environment or a command line can replace such a value at runtime: Vapor defaults to `127.0.0.1`, for example, but deployments often start it with `--hostname 0.0.0.0`.
 - **Bind scope** is the interfaces the call binds, not whether a deployment publishes the port. A container that binds `0.0.0.0` reads `all` whether or not its port is published. A socket whose family code can't tell, such as `net.Listen(network, addr)`, is a `listener` fact with bind scope `unknown`.
 - **Keys leave out the address,** so a rebinding from `127.0.0.1` to `0.0.0.0` reads as one altered listener, not as one removed and one added.
 - **Local servers** (a unix-domain socket, a named pipe, an XPC listener) are `ipc` facts with channel role `server`: the side that binds or accepts on a named endpoint. They're anchored at the call that carries the endpoint's name, or else at the call that creates the server, since `NSXPCListener.service()` names no service. A later call that starts it, such as `resume()`, folds in when code can link the two. Signal and stdio facts are never servers.
@@ -205,8 +205,8 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 - `bind_scope` (required): `loopback`, `all`, `specific`, `local` or `unknown`;
 - `confidence` (required), as on endpoints and connections. It covers the whole entry, so a bind scope that rests on a derived address lowers it;
 - `evidence[]` (required): where the listener was found, whether code, config or a process file;
-- `bind` (optional): the address as written (`0.0.0.0:8080`), the expression it's read from, or a socket path or service name;
-- `port` (optional): the number, when it's a literal;
+- `bind` (optional): the address (`0.0.0.0:8080`), observed or derived, or else the expression it's read from, or a socket path or service name;
+- `port` (optional): the number, observed or derived;
 - `tls` (optional): when known.
 
 **Using facts in the crawl (2.4):** code hands the crawl two candidate lists. The crawl must account for each candidate (record it, or say why not), and can add edges, components and listeners code can't see.
