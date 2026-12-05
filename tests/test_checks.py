@@ -226,6 +226,29 @@ def test_repo_tree() -> None:
             == Path("x")
             and checks.repo_relative(base / "x", base / "missing") is None,
         )
+        # A link to .git stands in for a name the filesystem takes for .git, as
+        # HFS+ takes one with a zero-width joiner, which only identity catches.
+        (root / ".git").mkdir()
+        (root / "sub" / ".git").mkdir()
+        (root / "sub" / "real").mkdir()
+        (root / "rootlink").symlink_to(".git")
+        (root / "sub" / "gitlink").symlink_to(".git")
+        check(
+            "in_repo_tree refuses a name that is a .git/ by file identity",
+            not checks.in_repo_tree(root / "rootlink" / "hooks" / "x", root)
+            and not checks.in_repo_tree(root / "sub" / "gitlink", root)
+            and checks.in_repo_tree(root / "sub" / "real" / "x", root)
+            and checks.in_repo_tree(root / "sub" / "new" / "x", root),
+        )
+        joiner = root / ".g\u200dit"
+        if joiner.exists():
+            check(
+                "in_repo_tree refuses .git spelled with a zero-width joiner, which "
+                "this filesystem ignores",
+                not checks.in_repo_tree(joiner / "hooks" / "x", root),
+            )
+        else:
+            print("SKIP zero-width .git: this filesystem keeps the joiner")
         variant = base / "REPO"
         if variant.exists():
             check(

@@ -21,10 +21,13 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
 import tempfile
+import textwrap
+import threading
 import tomllib
 from pathlib import Path
 from unittest import mock
@@ -47,15 +50,23 @@ class FakeClaude:
     It records how each run started, with communicate's input and timeout
     folded into the keyword arguments. ``act`` runs as the crawl. ``raises``
     is what communicate raises instead of returning. ``linger`` makes the wait
-    after SIGTERM time out. ``on_terminate`` runs when it gets SIGTERM.
-    ``events`` lists terminate, wait and kill in order.
+    after SIGTERM time out. ``on_terminate`` runs when it gets SIGTERM, and
+    ``on_wait`` when that wait begins. ``events`` lists terminate, wait and
+    kill in order.
     """
 
     def __init__(
-        self, act=None, *, returncode=0, raises=None, linger=False, on_terminate=None
+        self,
+        act=None,
+        *,
+        returncode=0,
+        raises=None,
+        linger=False,
+        on_terminate=None,
+        on_wait=None,
     ):
         self.act, self.returncode, self.raises = act, returncode, raises
-        self.linger, self.on_terminate = linger, on_terminate
+        self.linger, self.on_terminate, self.on_wait = linger, on_terminate, on_wait
         self.calls: list[tuple[list[str], dict]] = []
         self.events: list[str] = []
 
@@ -87,6 +98,8 @@ class FakeClaude:
 
     def wait(self, timeout=None):
         self.events.append(f"wait {timeout}")
+        if self.on_wait and timeout is not None:
+            self.on_wait()
         if self.linger and timeout is not None:
             raise subprocess.TimeoutExpired(FAKE_CLAUDE, timeout)
         return self.returncode
@@ -1488,11 +1501,15 @@ def main() -> int:
             "msbuild",
             "dotnet",
         )
+        # A go flag that names a program to run is denied anywhere in a
+        # command: after any subcommand, in GOFLAGS, or after `env`.
+        never_flags = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
         never_rules = [
             *(f"Bash({cmd}:*)" for cmd in never_run[:6]),
             "Bash(go -C=*)",
             "Bash(go --C=*)",
             *(f"Bash({cmd}:*)" for cmd in never_run[6:]),
+            *(f"Bash(*{flag}*)" for flag in never_flags),
         ]
         isolated = [
             FAKE_CLAUDE,
@@ -1716,6 +1733,121 @@ def main() -> int:
             and interrupted.events == ["terminate", "wait 30"]
             and not os.path.lexists(made_map),
         )
+
+        # SIGTERM to vld8 stops the crawl as an interrupt does. Python's
+        # default handling would end vld8 and leave claude running.
+        def sigterm() -> None:
+            signal.raise_signal(signal.SIGTERM)
+
+        def map_then_sigterm() -> None:
+            made_map.write_text("{")
+            sigterm()
+
+        def crawl_terminated(fake: FakeClaude) -> str:
+            made_map.unlink(missing_ok=True)
+            with (
+                mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+                mock.patch.object(servicemap.subprocess, "Popen", fake),
+            ):
+                try:
+                    servicemap._crawl(repo, log=lambda *_: None)
+                except servicemap.CrawlTerminated as err:
+                    return str(err)
+            return ""
+
+        terminated = "`claude -p` crawl was stopped because vld8 got SIGTERM"
+        handler_before = signal.getsignal(signal.SIGTERM)
+        termed = FakeClaude(map_then_sigterm)
+        term_text = crawl_terminated(termed)
+        check(
+            "SIGTERM to vld8 stops the crawl the same way, removes its map, says so, "
+            "and puts the old SIGTERM handling back",
+            term_text
+            == f"{terminated}, and no map was used; the servicemap.json it left was "
+            "removed."
+            and termed.events == ["terminate", "wait 30"]
+            and not os.path.lexists(made_map)
+            and signal.getsignal(signal.SIGTERM) is handler_before,
+        )
+        twice = FakeClaude(sigterm, on_wait=sigterm)
+        check(
+            "a second SIGTERM while the crawl stops kills it",
+            crawl_terminated(twice) == f"{terminated}, and no map was used."
+            and twice.events == ["terminate", "wait 30", "kill", "wait None"]
+            and signal.getsignal(signal.SIGTERM) is handler_before,
+        )
+        # Python takes signals in the main thread only, where vld8 runs; a
+        # crawl started from another thread can't install a handler.
+        threaded: list = []
+        worker = threading.Thread(
+            target=lambda: threaded.append(
+                crawl_stopped(FakeClaude(lambda: made_map.write_text("{}")))
+            )
+        )
+        worker.start()
+        worker.join()
+        check(
+            "a crawl run outside the main thread runs, leaving SIGTERM alone",
+            threaded == [""]
+            and os.path.isfile(made_map)
+            and signal.getsignal(signal.SIGTERM) is handler_before,
+        )
+        made_map.unlink(missing_ok=True)
+        # An ignored SIGTERM, inherited from whatever started vld8, stays so.
+        seen: list = []
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            ignored = crawl_stopped(
+                FakeClaude(lambda: seen.append(signal.getsignal(signal.SIGTERM)))
+            )
+            after = signal.getsignal(signal.SIGTERM)
+        finally:
+            signal.signal(signal.SIGTERM, handler_before)
+        check(
+            "a crawl leaves an ignored SIGTERM ignored",
+            ignored.startswith("crawl finished but ")
+            and seen == [signal.SIG_IGN]
+            and after is signal.SIG_IGN,
+        )
+
+        # A flag's deny rule matches it anywhere in a command, and the crawl's
+        # vld8 commands name the target and vld8, so a path holding one would
+        # have them denied: the crawl refuses to start.
+        flagged = Path(tmp) / "acme-vettool"
+        flagged.mkdir()
+        flag_fake = FakeClaude()
+        with (
+            mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+            mock.patch.object(servicemap.subprocess, "Popen", flag_fake),
+        ):
+            try:
+                servicemap._crawl(flagged, log=lambda *_: None)
+                flagged_text = ""
+            except RuntimeError as err:
+                flagged_text = str(err)
+            with mock.patch.object(
+                servicemap,
+                "_vld8_command",
+                return_value="'/opt/go-toolexec/py' -m vld8",
+            ):
+                try:
+                    servicemap._crawl(repo, log=lambda *_: None)
+                    command_text = ""
+                except RuntimeError as err:
+                    command_text = str(err)
+        check(
+            "the crawl refuses to start when the target's path or vld8's command "
+            "holds a flag its deny rules match anywhere, and says to use /vld8-setup",
+            flagged_text
+            == f"the repository's path, {flagged}, holds `-vettool`, which the "
+            "headless crawl denies anywhere in a command, so it would deny the "
+            "crawl's own vld8 commands; map the repo with /vld8-setup in Claude "
+            "Code instead"
+            and command_text.startswith(
+                "vld8's command, '/opt/go-toolexec/py' -m vld8, holds `-toolexec`"
+            )
+            and flag_fake.calls == [],
+        )
         check(
             "a crawl that fails says with what exit code",
             crawl_stopped(FakeClaude(returncode=3))
@@ -1745,6 +1877,110 @@ def main() -> int:
             rc == 1
             and err.strip().splitlines() == [f"ERROR: {stopped}, and no map was used."]
             and not (repo / ".claude" / "commands" / paths.PEER_COMMAND).exists(),
+        )
+        with (
+            mock.patch.object(servicemap, "claude_available", return_value=True),
+            mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+            mock.patch.object(servicemap.subprocess, "Popen", FakeClaude(sigterm)),
+        ):
+            rc, _out, err = run_cli_inproc("install", str(repo), "--crawl")
+        check(
+            "vld8 install --crawl under SIGTERM says so on one line, writes nothing, "
+            "and exits 143",
+            rc == 143
+            and err.strip().splitlines()
+            == [f"ERROR: {terminated}, and no map was used."]
+            and not (repo / ".claude" / "commands" / paths.PEER_COMMAND).exists(),
+        )
+
+    # SIGTERM to a running vld8 reaches the crawl's claude, which a fake stands
+    # in for here: it writes its pid and a map, says it is ready, and waits for
+    # a signal. The waits below are bounds for a regression, which then fails
+    # the check and is cleaned up, not timing.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-sigterm-") as tmp:
+        base = Path(tmp).resolve()
+        repo = base / "repo"
+        repo.mkdir()
+        bin_dir = base / "bin"
+        bin_dir.mkdir()
+        got_term = base / "got-term"
+        fake_pid = base / "fake-pid"
+        fake_py = base / "fake_claude.py"
+        fake_py.write_text(
+            textwrap.dedent(
+                f"""\
+                import os, pathlib, signal, sys
+                pathlib.Path({str(fake_pid)!r}).write_text(str(os.getpid()))
+                sys.stdin.buffer.read()
+                pathlib.Path("servicemap.json").write_text("{{}}")
+                def stop(*_):
+                    pathlib.Path({str(got_term)!r}).write_text("term")
+                    sys.exit(0)
+                signal.signal(signal.SIGTERM, stop)
+                print("READY", flush=True)
+                while True:
+                    signal.pause()
+                """
+            )
+        )
+        (bin_dir / "claude").write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I "
+            f"{shlex.quote(str(fake_py))}\n"
+        )
+        (bin_dir / "claude").chmod(0o755)
+        vld8_proc = subprocess.Popen(
+            [sys.executable, "-m", "vld8", "install", str(repo), "--crawl"],
+            cwd=ROOT,
+            env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready_seen = threading.Event()
+
+        def read_stdout() -> None:
+            for line in vld8_proc.stdout:
+                if line.strip() == "READY":
+                    ready_seen.set()
+
+        reader = threading.Thread(target=read_stdout, daemon=True)
+        reader.start()
+        exited = False
+        try:
+            ready = ready_seen.wait(timeout=120)
+            vld8_proc.send_signal(signal.SIGTERM)
+            vld8_proc.wait(timeout=120)
+            exited = True
+        except subprocess.TimeoutExpired:
+            ready = ready_seen.is_set()
+        finally:
+            if vld8_proc.poll() is None:
+                vld8_proc.kill()
+                vld8_proc.wait()
+            # A fake that never got SIGTERM is still waiting for it, holding
+            # vld8's output pipes open. One that did has exited, and its pid
+            # may already be another process's.
+            if not got_term.exists():
+                with contextlib.suppress(OSError, ValueError):
+                    os.kill(int(fake_pid.read_text()), signal.SIGKILL)
+            err = vld8_proc.stderr.read()
+            reader.join(timeout=120)
+            vld8_proc.stdout.close()
+            vld8_proc.stderr.close()
+        check(
+            "SIGTERM to a running vld8 install --crawl gets to claude, removes the "
+            "map, and exits 143",
+            ready
+            and exited
+            and vld8_proc.returncode == 143
+            and got_term.is_file()
+            and err.strip().splitlines()
+            == [
+                f"ERROR: {terminated}, and no map was used; the servicemap.json it "
+                "left was removed."
+            ]
+            and not os.path.lexists(repo / "servicemap.json")
+            and not (repo / ".claude").exists(),
         )
 
     # --run-build-tools reaches the crawl, and only a crawl.
@@ -1812,14 +2048,14 @@ def main() -> int:
             in help_text
             and "They run code from the repo, so pass it only for a repo you trust."
             in help_text
-            and "make, Gradle, Maven, Bazel, MSBuild and the go subcommands that run "
-            "code are denied either way."
+            and "make, Gradle, Maven, Bazel, MSBuild, the go subcommands that run "
+            "code, and the go flags that name a program to run are denied either way."
             in help_text,
         )
         check(
             "vld8 install --help says when a crawl is stopped",
-            "A crawl still running after 2 hours is stopped, and no map is used."
-            in help_text,
+            "A crawl still running after 2 hours, or one under a vld8 that gets "
+            "SIGTERM, is stopped, and no map is used." in help_text,
         )
 
     # The crawl's `vld8 map` commands name the vld8 running it by its Python's
@@ -2048,6 +2284,36 @@ def main() -> int:
         and not re.search(r"(?<![\w.'-])python3 (?!--)", setup_md)
         # Every command template quotes the paths it fills in.
         and not re.search(r"PYTHONPATH=<|(?<!')<(?:python|vld8)>'? -", setup_md),
+    )
+    # The skill runs commands by name from step 1 on, `realpath` among them,
+    # often in the target, so an empty or relative PATH entry would find
+    # programs the target ships. The check comes first, whatever the flags.
+    check(
+        "/vld8-setup checks PATH for an empty or relative entry before it runs "
+        "anything",
+        step1.startswith(
+            "Locate the toolkit and confirm the target - First, before this skill "
+            "runs anything else, check `PATH`: run `printf '%s\\n' \"$PATH\"`."
+        )
+        and "If any `:`-separated entry is empty or doesn't start with `/`, stop, and "
+        "tell the user which entry"
+        in step1
+        and "--no-servicemap` was passed, check `PATH`" not in step1,
+    )
+    check(
+        "/vld8-setup runs go list by an absolute path outside the target, asking a "
+        "version manager's shim from outside it",
+        "Take the path `command -v go` prints, if any, and check it before you run "
+        "it: it must be absolute, and it and its `realpath` must both lie outside "
+        "`<target>`."
+        in step1
+        and "`(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`" in step1
+        and "`<go>` is `<GOROOT>/bin/go` from what that prints, used only when it "
+        "passes the same two checks."
+        in step1
+        and "Run its `go list` command with `'<go>'` in place of `go`, and without a "
+        "`<go>`, read the Go modules as text"
+        in step2,
     )
     step3 = " ".join(setup_md.split("\n### 3. ", 1)[1].split("\n### 4. ", 1)[0].split())
     check(
