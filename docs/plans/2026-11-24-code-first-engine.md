@@ -162,7 +162,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 | `db_access` | driver call, DSN source expression | mode, store |
 | `spawn` | call, argv expression, literal program if any | program, as_user, via (sudo, launchd, shell) |
 | `ipc` | unix-domain socket, named pipe and XPC listener or connection calls, stdio, signal sends and handlers | channel (`unix_socket`, `pipe`, `xpc`, `stdio`, `signal`), channel role, and for servers bind scope (`local`, `unknown`) |
-| `listener` | the call that opens a listening network socket (TCP or UDP, or an HTTP or gRPC server on one), with its address and port as literals or as the expression they're read from | protocol, bind scope (`loopback`, `all`, `specific`, `unknown`), a derived address and port (a fallback literal, a linked literal from an assignment or field, or a framework's default) |
+| `listener` | the call that opens a listening network socket (TCP or UDP, or an HTTP or gRPC server on one), with its address and port as literal arguments or as the expression they're read from | protocol, bind scope (`loopback`, `all`, `specific`, `unknown`), a derived address and port (a fallback literal, a linked literal from an assignment or field, or a framework's default) |
 | `env_read` | name | sensitivity |
 | `import` / `call` | module, symbol, call site | callers of a changed export |
 | `test_double` | double construction, assertions on it | ignores_args |
