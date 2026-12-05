@@ -605,6 +605,64 @@ with tempfile.TemporaryDirectory() as td:
             and not out.exists(),
         )
 
+    # The record goes through the shared writer: a write failure is one line.
+    out_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "capture_runtime.py"),
+            "--config",
+            str(cfg),
+            "--server",
+            "nope",
+            "--run",
+            "--out",
+            str(Path(td) / "gone" / "behavioral.json"),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    check(
+        "output: an unwritable --out exits 1 with one line",
+        out_proc.returncode == 1
+        and out_proc.stderr.endswith(
+            "Error: cannot write --out file: No such file or directory\n"
+        ),
+    )
+
+    # Paths and server names in errors are escaped.
+    hostile = str(Path(td) / "no\x1b[31m\u202e.json")
+    named = Path(td) / "named.json"
+    named.write_text(json.dumps({"mcpServers": {"a\u202eb": {"command": "x"}}}))
+    for label, argv, expected in (
+        (
+            "a missing --config",
+            ["--config", hostile, "--server", "nope"],
+            f"Error: config not found: {A.terminal_safe(hostile)}\n",
+        ),
+        (
+            "a missing --baseline",
+            ["--config", str(cfg), "--server", "nope", "--run", "--baseline", hostile],
+            f"Error: baseline not found: {A.terminal_safe(hostile)}\n",
+        ),
+        (
+            "an unknown --server",
+            ["--config", str(named), "--server", "s\x1b[2J"],
+            f"Error: server 's\\x1b[2J' not found in {A.terminal_safe(str(named))}. "
+            "Available: a\\u202eb\n",
+        ),
+    ):
+        esc_proc = subprocess.run(
+            [sys.executable, str(ROOT / "capture_runtime.py"), *argv],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        check(
+            f"input: {label} is named escaped",
+            esc_proc.returncode == 1 and esc_proc.stderr == expected,
+        )
+
 
 # ----------------------------------------------------------------------------
 fails = [n for n, ok in _results if not ok]
