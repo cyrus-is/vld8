@@ -646,7 +646,7 @@ try:
         _error_of(F.resolve_pypi, "pkg"),
         _error_of(F.resolve_pypi, "pkg==\u202e9"),
         _error_of(F.plan_to_resolved, {"ecosystem": "e\u202e"}),
-        _error_of(F.safe_cleanup, "/tmp/x\x1b[2J"),
+        _error_of(F.safe_cleanup, "x\x1b[2J"),
         _error_of(
             F.fetch_and_extract,
             {
