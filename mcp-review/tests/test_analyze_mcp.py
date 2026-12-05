@@ -1440,7 +1440,6 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
                 for p in (
                     "/dev/stdout",
                     "/dev/stderr",
-                    "/dev/stdin",
                     "/dev/fd/1",
                     "/proc/self/fd/1",
                     "/proc/thread-self/fd/2",
@@ -1456,6 +1455,10 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
                     "/dev/null",
                     "/dev/fd/",
                     "/dev/stdout2",
+                    "/dev/stdin",
+                    "/dev/fd/0",
+                    "/proc/self/fd/0",
+                    "/proc/self/task/1/fd/0",
                     "/proc/self/fd/x",
                     "/proc/self/environ",
                     "dev/stdout",
@@ -1873,6 +1876,21 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
     _unusable = "Error: behavioral record is unusable: "
     for _label, _record, _expected in (
         (
+            "observed_capabilities of 0",
+            {"observed_capabilities": 0},
+            "observed_capabilities must be a list of strings",
+        ),
+        (
+            "findings of an empty string",
+            {"findings": ""},
+            "findings must be a list of objects with a string severity",
+        ),
+        (
+            "findings of an empty object",
+            {"findings": {}},
+            "findings must be a list of objects with a string severity",
+        ),
+        (
             "mixed-type observed_capabilities",
             {"observed_capabilities": ["file_read", 1]},
             "observed_capabilities must be a list of strings",
@@ -2100,20 +2118,30 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         and _wlink.is_symlink()
         and not [p for p in _sdir.iterdir() if p.name.startswith(".vld8-")],
     )
-    # The file stdin reads is replaced, not appended to: `--out x < x`.
+    # The file stdin reads is replaced, not appended to: `--out x < x`. By a
+    # stdin alias it's replaced too, or refused where its realpath is
+    # /dev/fd/0 (macOS); either way it is never appended to.
     _wstdin = _sdir / "stdin.json"
-    _wstdin.write_text("old\n", encoding="utf-8")
-    _saved_fd0 = os.dup(0)
-    with open(_wstdin, "rb") as _wfh:
-        os.dup2(_wfh.fileno(), 0)
-    try:
-        A.write_atomic(str(_wstdin), "new\n")
-    finally:
-        os.dup2(_saved_fd0, 0)
-        os.close(_saved_fd0)
+    _wstdin_link = _sdir / "stdin-link.json"
+    _wstdin_link.symlink_to("/dev/stdin")
+    _wstdin_text = []
+    for _wname in (str(_wstdin), "/dev/stdin", str(_wstdin_link)):
+        _wstdin.write_text("old\n", encoding="utf-8")
+        _saved_fd0 = os.dup(0)
+        with open(_wstdin, "rb") as _wfh:
+            os.dup2(_wfh.fileno(), 0)
+        try:
+            A.write_atomic(_wname, "new\n")
+        except OSError:
+            pass
+        finally:
+            os.dup2(_saved_fd0, 0)
+            os.close(_saved_fd0)
+        _wstdin_text.append(_wstdin.read_text(encoding="utf-8"))
     check(
-        "write_atomic replaces the file stdin has open",
-        _wstdin.read_text(encoding="utf-8") == "new\n",
+        "write_atomic never appends to the file stdin has open",
+        _wstdin_text[0] == "new\n"
+        and all(t in ("old\n", "new\n") for t in _wstdin_text),
     )
     check(
         "is_fd_alias matches a thread's descriptor under /proc",

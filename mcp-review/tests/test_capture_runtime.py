@@ -715,6 +715,11 @@ with tempfile.TemporaryDirectory() as td:
                         "env": {"API_TOKEN\u202e": "v"},
                     },
                     "r\u202e": {"url": "https://mcp.invalid/"},
+                    "zz-many": {
+                        "command": "x",
+                        "args": ["arg"] * 100_000,
+                        "env": {f"API_TOKEN_{i}": "v" for i in range(5_000)},
+                    },
                     **{f"s{i:03d}" + "n" * 100: {"command": "x"} for i in range(40)},
                 }
             }
@@ -756,6 +761,14 @@ with tempfile.TemporaryDirectory() as td:
         "failure: a server with no command is named escaped",
         code == 2 and inert(text) and "server 'r\\u202e' has no command" in text,
     )
+    code, text = run_cli("--server", "zz-many")
+    check(
+        "plan: long argument and env-key lists are cut with a count",
+        code == 0
+        and len(text) < 5_000
+        and "arg arg (and " in text
+        and ", (and " in text,
+    )
     code, text = run_cli("--server", "missing")
     listed = text.split("Available: ", 1)[-1]
     check(
@@ -763,7 +776,7 @@ with tempfile.TemporaryDirectory() as td:
         code == 1
         and inert(text)
         and "a\\u202eb, r\\u202e, s000" + "n" * 60 + "..." in listed
-        and listed.rstrip("\n").endswith(" more")
+        and listed.rstrip("\n").endswith(" more)")
         and len(listed) < 1200,
     )
 

@@ -26,6 +26,7 @@ import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.error import HTTPError
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -537,6 +538,16 @@ check(
     == "server 'gh': provenance source_type and spec must be strings",
 )
 check(
+    "from_analysis: a null spec for a registry or github source is refused",
+    all(
+        _from_analysis_with(
+            {"name": "gh", "provenance": {"source_type": stype, "spec": None}}
+        )
+        == "server 'gh': provenance spec must be a string"
+        for stype in ("registry", "github")
+    ),
+)
+check(
     "from_analysis: a command that isn't a string reads as the npm default",
     _from_analysis_with(
         {
@@ -663,6 +674,91 @@ check(
     "spec, registry and path values in errors are escaped",
     all(e and "\x1b" not in e and "\u202e" not in e for e in _escaped)
     and all(("\\x1b" in e or "\\u202e" in e) for e in _escaped),
+)
+
+
+# --- network errors are escaped, clipped ValueErrors --------------------------
+class _Resp:
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, n):
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+def _http_error(*args, **kwargs):
+    raise HTTPError(
+        "https://registry.invalid/pkg",
+        404,
+        "Not\x1b[2J\x9bFound " + "x" * 1000,
+        {},
+        None,
+    )
+
+
+_saved_urlopen = F.urlopen
+try:
+    F.urlopen = lambda req, timeout: _Resp([b"12345678"] * 3)
+    _got = F.http_get("https://files.invalid/a.tgz")
+    _cap = _error_of(F.http_get, "https://files.invalid/a.tgz", 10)
+    _bad_url = _error_of(F.http_get, "nota\x1burl")
+    F.urlopen = _http_error
+    _http = _error_of(F.http_get, "https://registry.invalid/pkg")
+    _mdir = Path(tempfile.mkdtemp(prefix="fetch-main-"))
+    _saved_argv = sys.argv
+    sys.argv = [
+        "fetch_source.py",
+        "--npm",
+        "pkg@1.0.0",
+        "--fetch",
+        "--dest",
+        str(_mdir),
+    ]
+    _merr = io.StringIO()
+    try:
+        with (
+            contextlib.redirect_stderr(_merr),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            F.main()
+        _mcode = 0
+    except SystemExit as exc:
+        _mcode = exc.code
+    finally:
+        sys.argv = _saved_argv
+        shutil.rmtree(_mdir, ignore_errors=True)
+finally:
+    F.urlopen = _saved_urlopen
+check(
+    "http_get returns the body and stops past the size cap",
+    _got == b"12345678" * 3
+    and _cap == "download exceeded 10 bytes: https://files.invalid/a.tgz",
+)
+check(
+    "http_get: a bad URL is an escaped ValueError",
+    _bad_url.startswith("cannot download nota\\x1burl: ") and "\x1b" not in _bad_url,
+)
+check(
+    "http_get: an HTTP error's reason phrase is escaped and clipped",
+    _http.startswith(
+        "cannot download https://registry.invalid/pkg: HTTP Error 404: "
+        "Not\\x1b[2J\\x9bFound "
+    )
+    and _http.endswith("...")
+    and len(_http) < 400,
+)
+check(
+    "main: an HTTP error from the registry is one escaped line",
+    _mcode == 1
+    and _merr.getvalue().count("\n") == 1
+    and "\\x1b[2J\\x9b" in _merr.getvalue()
+    and not any(ch in _merr.getvalue() for ch in "\x1b\x9b"),
 )
 
 # --- resolver layer with a stubbed registry (no network) --------------------

@@ -264,6 +264,21 @@ def terminal_safe(text: str, limit: int = MAX_SHOWN_CHARS) -> str:
     return "".join(out) + ("..." if len(text) > limit else "")
 
 
+def terminal_safe_list(items, sep: str = ", ", each: int = 64, total: int = 1000):
+    """Each item through terminal_safe, cut to ``each`` characters, joined by
+    ``sep``, and the list cut with "(and N more)" once it passes ``total``."""
+    items = list(items)
+    shown: list[str] = []
+    size = 0
+    for item in items:
+        if size > total:
+            shown.append(f"(and {len(items) - len(shown)} more)")
+            break
+        shown.append(terminal_safe(str(item), each))
+        size += len(shown[-1]) + len(sep)
+    return sep.join(shown)
+
+
 def exit_not_found(what: str, path) -> NoReturn:
     """Exit 1 with a one-line ``Error:`` naming the missing ``path``."""
     print(f"Error: {what} not found: {terminal_safe(str(path))}", file=sys.stderr)
@@ -274,16 +289,18 @@ def exit_not_found(what: str, path) -> NoReturn:
 # --out files. validate_findings.py and capture_runtime.py write through this.
 # ---------------------------------------------------------------------------
 
-# Paths that name an already-open descriptor, matched on the absolute path.
+# Paths that name an already-open descriptor other than stdin, matched on the
+# absolute path. stdin is left out: appending to the file it reads would
+# corrupt the input, so a name for it is written like any other path.
 _FD_ALIAS_RE = re.compile(
-    r"/dev/(?:std(?:in|out|err)|fd/\d+)"
-    r"|/proc/(?:self|thread-self|\d+)/(?:task/\d+/)?fd/\d+"
+    r"/dev/(?:std(?:out|err)|fd/[1-9]\d*)"
+    r"|/proc/(?:self|thread-self|\d+)/(?:task/\d+/)?fd/[1-9]\d*"
 )
 
 
 def is_fd_alias(path: str) -> bool:
-    """True if ``path`` names an open descriptor, such as /dev/stdout,
-    /dev/fd/1 or /proc/self/fd/1. ``//dev/stdout`` counts too."""
+    """True if ``path`` names an open descriptor other than stdin, such as
+    /dev/stdout, /dev/fd/1 or /proc/self/fd/1. ``//dev/stdout`` counts too."""
     normal = "/" + os.path.abspath(path).lstrip("/")
     return _FD_ALIAS_RE.fullmatch(normal) is not None
 
@@ -311,8 +328,9 @@ def write_atomic(path: str, text: str) -> None:
     A regular file, or a new one, is written to a temp file beside it and
     renamed into place, so a reader never sees a half-written file. A symlink
     is followed to the file it names, and an existing file keeps its mode.
-    A descriptor alias (/dev/stdout and the like), the file stdout or stderr
-    has open, whatever name reaches it (a symlink to /dev/stdout, say),
+    A descriptor alias other than stdin (/dev/stdout and the like), the file
+    stdout or stderr has open, whatever name reaches it (a symlink to
+    /dev/stdout, say),
     and anything else that exists but isn't a regular file, such as a FIFO,
     is written to directly. A path that names a directory, or a new file whose
     directory is missing, is refused, as open() would refuse it.
@@ -2023,10 +2041,12 @@ def load_behavioral(path: Path | None) -> dict:
         raise ValueError(
             f"unsupported behavioral schema {shown} (expected '{BEHAVIORAL_SCHEMA}')"
         )
-    observed = data.get("observed_capabilities") or []
+    observed = data.get("observed_capabilities")
+    observed = [] if observed is None else observed
     if not isinstance(observed, list) or not all(isinstance(c, str) for c in observed):
         raise ValueError("observed_capabilities must be a list of strings")
-    findings = data.get("findings") or []
+    findings = data.get("findings")
+    findings = [] if findings is None else findings
     if not isinstance(findings, list) or not all(
         isinstance(f, dict) and _str_or_none(f.get("severity")) for f in findings
     ):

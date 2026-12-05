@@ -1181,8 +1181,7 @@ def print_plan(server: str, entry: dict, g: A.Guidance, probe: bool, relaunch: b
             "  Behavioral capture is stdio-only in this phase."
         )
         return
-    shown = [A.terminal_safe(str(a), 200) for a in [command, *args]]
-    print(f"  Would launch : {' '.join(shown)}")
+    print(f"  Would launch : {A.terminal_safe_list([command, *args], ' ', 200)}")
     print(
         f"  Launches     : {2 if relaunch else 1}"
         f"{'  (second launch diffed against the first)' if relaunch else ''}"
@@ -1194,7 +1193,7 @@ def print_plan(server: str, entry: dict, g: A.Guidance, probe: bool, relaunch: b
     if sensitive:
         print(
             f"                 credential-shaped keys seeded with canaries, "
-            f"never real values: {', '.join(A.terminal_safe(k, 64) for k in sensitive)}"
+            f"never real values: {A.terminal_safe_list(sensitive)}"
         )
     print(
         f"  HOME         : throwaway temp dir seeded with decoy credential files "
@@ -1276,15 +1275,7 @@ def main():
 
     servers = A.find_server_map(cfg)
     if args.server not in servers:
-        # Each name clipped, and the list cut once it passes 1000 characters.
-        shown, size = [], 0
-        for name in sorted(servers):
-            if size > 1000:
-                shown.append(f"and {len(servers) - len(shown)} more")
-                break
-            shown.append(A.terminal_safe(name, 64))
-            size += len(shown[-1]) + 2
-        available = ", ".join(shown) or "(none)"
+        available = A.terminal_safe_list(sorted(servers)) or "(none)"
         print(
             f"Error: server '{A.terminal_safe(args.server)}' not found in "
             f"{A.terminal_safe(str(cfg_path))}. Available: {available}",

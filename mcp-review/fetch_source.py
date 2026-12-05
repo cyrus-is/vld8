@@ -44,6 +44,7 @@ Usage:
 import argparse
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -247,19 +248,26 @@ def plan_github(owner: str, repo: str, ref: str) -> dict:
 
 def http_get(url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
     """GET with a size cap and timeout. Reads in chunks and aborts if the body
-    exceeds max_bytes, so a hostile Content-Length can't blow up memory."""
-    req = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    exceeds max_bytes, so a hostile Content-Length can't blow up memory.
+
+    A failure is a ValueError whose text is escaped: an HTTP error's text is
+    the server's reason phrase, and a redirect's carries its Location."""
     buf = io.BytesIO()
-    with urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            buf.write(chunk)
-            if buf.tell() > max_bytes:
-                raise ValueError(
-                    f"download exceeded {max_bytes} bytes: {terminal_safe(url)}"
-                )
+    try:
+        req = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+        with urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            while buf.tell() <= max_bytes:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                buf.write(chunk)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        # HTTPError and URLError are OSErrors; a bad URL is a ValueError.
+        raise ValueError(
+            f"cannot download {terminal_safe(url)}: {terminal_safe(str(exc), 300)}"
+        ) from exc
+    if buf.tell() > max_bytes:
+        raise ValueError(f"download exceeded {max_bytes} bytes: {terminal_safe(url)}")
     return buf.getvalue()
 
 
@@ -697,6 +705,10 @@ def from_analysis(analysis_path: Path, server_name: str) -> tuple[str, dict]:
         raise ValueError(
             f"server '{terminal_safe(server_name)}': provenance source_type and "
             "spec must be strings"
+        )
+    if stype in ("github", "registry") and spec is None:
+        raise ValueError(
+            f"server '{terminal_safe(server_name)}': provenance spec must be a string"
         )
     if stype == "github":
         owner, repo, ref = parse_github_spec(spec)
