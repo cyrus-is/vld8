@@ -99,9 +99,10 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         "links",
         help="List every symlink in a repository, as /vld8-map does before it "
         "reads anything, so the crawl can leave them all unread. A directory "
-        "ending in / stands for everything beneath it: every node_modules, and "
-        "directories whose links don't fit otherwise. A name with a control or "
-        "formatting character, or a list that won't fit, exits 1.",
+        "ending in / stands for everything beneath it: every node_modules, any "
+        "directory that can't be read, and directories listed whole so the list "
+        "fits. A listed name with a hidden, control or formatting character, or "
+        "a list that won't fit, exits 1.",
     )
     links.add_argument("--repo", required=True, help="The repository being mapped.")
     links.set_defaults(func=_cmd_links)
@@ -109,7 +110,7 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
 
 def _cmd_links(args: argparse.Namespace) -> int:
     try:
-        links, complete = servicemap.list_links(
+        found = servicemap.list_links(
             Path(args.repo),
             budget=servicemap.MAX_LISTED_CHARS,
             limit=servicemap.MAX_GATHERED_LINKS,
@@ -117,11 +118,18 @@ def _cmd_links(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    if not complete:
+    if found.reason == "limit":
+        print(
+            "INCOMPLETE: the repository holds more than "
+            f"{servicemap.MAX_GATHERED_LINKS} symlinks and directories to list, so "
+            "none are listed"
+        )
+        return 1
+    if not found.complete:
         print(
             "INCOMPLETE: the repository's symlinks don't fit in "
-            f"{servicemap.MAX_LISTED_CHARS} characters, even listed by their "
-            "top-level directories, so none are listed"
+            f"{servicemap.MAX_LISTED_CHARS} characters, even with directories listed "
+            "whole, so none are listed"
         )
         return 1
     # The paths go out as they are, and must reach the reader that way:
@@ -129,7 +137,7 @@ def _cmd_links(args: argparse.Namespace) -> int:
     # stdout can't encode is refused here rather than escaped, which could make
     # it read as another path.
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    for link in links:
+    for link in found.lines:
         try:
             link.encode(encoding)
         except UnicodeEncodeError:
@@ -140,8 +148,12 @@ def _cmd_links(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-    sys.stdout.write("".join(f"{line}\n" for line in links))
-    print(f"complete: {len(links)} paths")
+    sys.stdout.write("".join(f"{line}\n" for line in found.lines))
+    print(
+        f"listed whole: {found.collapsed} directories to fit, "
+        f"{found.unlisted} that couldn't be read"
+    )
+    print(f"complete: {len(found.lines)} paths")
     return 0
 
 

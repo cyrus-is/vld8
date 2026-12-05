@@ -21,6 +21,7 @@ running, so it does the crawl itself and then hands the resulting path to the
 installer via ``service_map=``.
 """
 
+import heapq
 import json
 import os
 import shlex
@@ -30,8 +31,10 @@ import stat
 import subprocess
 import sys
 import sysconfig
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from . import checks, paths
 from .paths import SERVICEMAP_FILE
@@ -317,7 +320,7 @@ def _crawl_args(run_build_tools: bool, target: Path | None = None) -> str:
 # previews the rest.
 MAX_LISTED_CHARS = 20_000
 # How many paths `vld8 map links` gathers before it gives up and says the list
-# is incomplete, which bounds its memory on a tree full of links.
+# is incomplete, which bounds its memory and time on a tree full of links.
 MAX_GATHERED_LINKS = 100_000
 # Directories listed whole and not walked: a package manager fills them with
 # links (pnpm spreads them over thousands of directories, a few in each), and a
@@ -325,26 +328,107 @@ MAX_GATHERED_LINKS = 100_000
 COLLAPSED_DIRECTORIES = frozenset({"node_modules"})
 
 
+class Links(NamedTuple):
+    """What :func:`list_links` found.
+
+    ``lines`` are the paths to print, ``complete`` whether they are all of
+    them. ``collapsed`` counts the directories listed whole so the lines fit,
+    and ``unlisted`` the ones that couldn't be read. ``reason`` says why a
+    list isn't complete: "budget" or "limit".
+    """
+
+    lines: list[str]
+    complete: bool
+    collapsed: int = 0
+    unlisted: int = 0
+    reason: str = ""
+
+
+def _shown_name(text: str) -> str:
+    """``text`` for an error message, with every hidden character escaped."""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if not checks.is_hidden_char(ch):
+            out.append(ch)
+        elif code <= 0xFF:
+            out.append(f"\\x{code:02x}")
+        elif code <= 0xFFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(f"\\U{code:08x}")
+    return checks.safe_error_text("".join(out), escape_backslash=False)
+
+
+def _hidden_name(name: str) -> bool:
+    """True if ``name`` can't be printed as plain text: it would read as another."""
+    if any(checks.is_hidden_char(ch) for ch in name):
+        return True
+    plain = checks.safe_error_text(name, max_len=1 << 16, escape_backslash=False)
+    return plain != name
+
+
+def _collapse(found: dict[tuple[str, ...], bool], budget: int) -> tuple[set, bool]:
+    """Directories to list whole so the lines fit in ``budget``; whether they do.
+
+    ``found`` maps each path to whether it is a directory, listed whole. Only
+    a directory every line beneath which is a direct child can be collapsed,
+    so a directory goes before any that holds it, and of those, the one that
+    saves the most characters goes first. The root is never collapsed.
+    """
+
+    def width(parts, is_dir) -> int:
+        return len("/".join(parts)) + (2 if is_dir else 1)
+
+    total = sum(width(parts, is_dir) for parts, is_dir in found.items())
+    # A directory's direct lines' width, and its subdirectories not collapsed.
+    direct: defaultdict[tuple[str, ...], int] = defaultdict(int)
+    waiting: defaultdict[tuple[str, ...], int] = defaultdict(int)
+    for parts, is_dir in found.items():
+        direct[parts[:-1]] += width(parts, is_dir)
+        for depth in range(1, len(parts) - 1):
+            direct[parts[:depth]] += 0
+    for d in list(direct):
+        if d:
+            waiting[d[:-1]] += 1
+    heap = [
+        (-(direct[d] - width(d, True)), d) for d in direct if d and not waiting.get(d)
+    ]
+    heapq.heapify(heap)
+    collapsed: set[tuple[str, ...]] = set()
+    # Every collapse saves at least a character: a line's last name is longer
+    # than the "/" that replaces it.
+    while total > budget and heap:
+        negative_saving, d = heapq.heappop(heap)
+        collapsed.add(d)
+        total += negative_saving
+        parent = d[:-1]
+        direct[parent] += width(d, True)
+        waiting[parent] -= 1
+        if parent and not waiting[parent]:
+            heapq.heappush(heap, (-(direct[parent] - width(parent, True)), parent))
+    return collapsed, total <= budget
+
+
 def list_links(
     repo: Path, *, budget: int = MAX_LISTED_CHARS, limit: int = MAX_GATHERED_LINKS
-) -> tuple[list[str], bool]:
-    """The symlinks under ``repo``, as lines that fit in ``budget``; whether they do.
+) -> Links:
+    """The symlinks under ``repo``, as lines that fit in ``budget``.
 
     The tree is walked in sorted order, so the result doesn't depend on the
     file system's. Each line is a path relative to ``repo``: a symlink, which
     isn't followed, or a directory ending in ``/``, which stands for everything
-    beneath it. A directory named in :data:`COLLAPSED_DIRECTORIES`, below the
-    root, is such a line and isn't walked. Nothing else is skipped but
-    ``repo``'s own ``.git``. When the lines, each with its newline, pass
-    ``budget`` characters, links are replaced by their ancestor directories,
-    one level at a time from the deepest, until they fit; nothing beneath a
-    listed path is read, so that only hides more. When no level fits, or more
-    than ``limit`` paths are gathered, the result is no lines and False.
+    beneath it. Such a directory is one named in :data:`COLLAPSED_DIRECTORIES`,
+    one below the root that can't be listed, or one listed whole so the lines,
+    each with its newline, fit in ``budget`` characters (see :func:`_collapse`).
+    Nothing else is skipped but ``repo``'s own ``.git``. When the lines can't
+    be made to fit, or more than ``limit`` paths are gathered, the result
+    holds no lines and isn't complete.
 
-    ValueError when ``repo`` isn't a directory, part of the tree can't be
-    read, or a name holds a character that :func:`checks.safe_error_text`
-    would escape: the list is printed as it is, and such a name could pass for
-    another path or hide part of the output.
+    ValueError when ``repo`` isn't a directory or can't be listed, or a path
+    to print has a name that :func:`_hidden_name` refuses: the lines are
+    printed as they are, and such a name could pass for another path or hide
+    text from the reader.
     """
     shown = checks.safe_error_text(str(repo))
     try:
@@ -356,57 +440,78 @@ def list_links(
         ) from None
     if not root.is_dir():
         raise ValueError(f"the repository {shown} is not a directory")
-    found: list[tuple[tuple[str, ...], bool]] = []  # (parts, is a directory)
+    found: dict[tuple[str, ...], bool] = {}  # path -> a directory listed whole
+    unlisted = 0
+    plain: set[str] = set()
+
+    def add(parts: tuple[str, ...], is_dir: bool) -> None:
+        for name in parts:
+            if name in plain:
+                continue
+            if _hidden_name(name):
+                raise ValueError(
+                    f"{_shown_name('/'.join(parts))} in {shown} has a "
+                    "name with a hidden, control or formatting character, or bytes "
+                    "that aren't text, so it can't be listed as plain text; rename "
+                    "it, or install without a map (`vld8 install` without --crawl)"
+                )
+            plain.add(name)
+        found[parts] = is_dir
+
     pending = [root]
     while pending:
         here = pending.pop()
-        subdirs = []
         try:
             with os.scandir(here) as scan:
                 entries = sorted(scan, key=lambda entry: entry.name)
-            for entry in entries:
-                if here == root and entry.name == ".git":
-                    continue
-                parts = Path(entry.path).relative_to(root).parts
-                plain = checks.safe_error_text(
-                    entry.name, max_len=1 << 16, escape_backslash=False
-                )
-                if plain != entry.name:
-                    raise ValueError(
-                        f"{checks.safe_error_text('/'.join(parts))} in {shown} has a "
-                        "name with a control or formatting character, or bytes that "
-                        "aren't text, so its links can't be listed as plain text; "
-                        "rename it, or map the repository without the crawl"
-                    )
-                if entry.is_symlink():
-                    found.append((parts, False))
-                elif entry.is_dir(follow_symlinks=False):
-                    if entry.name in COLLAPSED_DIRECTORIES:
-                        found.append((parts, True))
-                    else:
-                        subdirs.append(Path(entry.path))
-                if len(found) > limit:
-                    return [], False
+            kinds = [
+                (entry, entry.is_symlink(), entry.is_dir(follow_symlinks=False))
+                for entry in entries
+                if not (here == root and entry.name == ".git")
+            ]
         except OSError as exc:
-            where = checks.safe_error_text(os.path.relpath(here, root))
-            raise ValueError(
-                f"cannot list {where} in {shown}: "
-                f"{checks.safe_error_text(exc.strerror or exc)}"
-            ) from None
+            if here == root:
+                raise ValueError(
+                    f"cannot list the repository {shown}: "
+                    f"{checks.safe_error_text(exc.strerror or exc)}"
+                ) from None
+            add(here.relative_to(root).parts, True)
+            unlisted += 1
+            continue
+        subdirs = []
+        for entry, is_link, is_dir in kinds:
+            if is_link:
+                add(Path(entry.path).relative_to(root).parts, False)
+            elif is_dir and entry.name in COLLAPSED_DIRECTORIES:
+                add(Path(entry.path).relative_to(root).parts, True)
+            elif is_dir:
+                subdirs.append(Path(entry.path))
+            if len(found) > limit:
+                return Links([], False, reason="limit")
         pending.extend(reversed(subdirs))
-    deepest = max((len(parts) for parts, _ in found), default=1)
-    for depth in range(deepest, 0, -1):
-        lines = sorted(
-            {
-                "/".join(parts[:depth]) + "/"
-                if len(parts) > depth or is_dir
-                else "/".join(parts)
-                for parts, is_dir in found
-            }
+    collapsed, fits = _collapse(found, budget)
+    if not fits:
+        return Links([], False, reason="budget")
+    lines = set()
+    for parts, is_dir in found.items():
+        top = next(
+            (
+                parts[:depth]
+                for depth in range(1, len(parts))
+                if parts[:depth] in collapsed
+            ),
+            None,
         )
-        if sum(len(line) + 1 for line in lines) <= budget:
-            return lines, True
-    return [], False
+        if top is not None:
+            lines.add("/".join(top) + "/")
+        else:
+            lines.add("/".join(parts) + ("/" if is_dir else ""))
+    shown_collapsed = sum(
+        1
+        for d in collapsed
+        if not any(d[:depth] in collapsed for depth in range(1, len(d)))
+    )
+    return Links(sorted(lines), True, shown_collapsed, unlisted)
 
 
 def _names_root(typed: Path, root: Path) -> bool:

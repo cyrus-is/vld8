@@ -1087,11 +1087,13 @@ def test_docs_and_skill_alignment() -> None:
         in philosophy
         and "Before Phase 1, run `vld8 map links --repo '<repository root>'`. It "
         "prints the repository's symlinks, one path per line relative to the root, "
-        "then `complete: N paths`. A path ending in `/` is a directory that stands "
-        "for everything beneath it: every `node_modules`, and any directory whose "
-        "links wouldn't otherwise fit in the output. If the command fails, its last "
-        "line isn't `complete: …`, or you can't see every line of its output, stop "
-        "and tell the user what it printed; don't look for links another way."
+        "exactly as named (nothing is escaped), then a `listed whole:` line and "
+        "`complete: N paths`. A path ending in `/` is a directory that stands for "
+        "everything beneath it: every `node_modules`, any directory that couldn't be "
+        "read, and directories listed whole so the output fits, which the `listed "
+        "whole:` line counts. If the command fails, its last line isn't `complete: "
+        "…`, or you can't see every line of its output, stop and tell the user what "
+        "it printed; don't look for links another way."
         in philosophy
         and "Never read or list a path it prints, or any path beneath one, wherever "
         "the link leads"
@@ -1144,7 +1146,17 @@ def test_docs_and_skill_alignment() -> None:
         and "**A name it won't print:**" in flat_readme
         and "**`INCOMPLETE`:**" in flat_readme
         and "**An encoding error:**" in flat_readme
-        and "run `vld8 install` without `--crawl`" in flat_readme,
+        and "install without a map (`vld8 install` without `--crawl`)" in flat_readme
+        and "A directory listed whole, other than a `node_modules`, is left out of the "
+        "map, and the crawl's report names each one."
+        in flat_readme
+        and "without the crawl" not in flat_readme,
+    )
+    output = skill_section("Output")
+    check(
+        "SKILL.md's report names every directory listed whole as left out of the map",
+        "**Left out of the map**: every path ending in `/` that `vld8 map links` "
+        "printed, other than a `node_modules` one." in output,
     )
     check(
         "servicemap README no longer asks for a schema copy beside the output",

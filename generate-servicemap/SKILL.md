@@ -114,11 +114,12 @@ it.
 - Your file tools follow symlinks, and a cloned repository can carry links to anywhere on this
   machine, such as to your credentials. Before Phase 1, run
   `vld8 map links --repo '<repository root>'`. It prints the repository's symlinks, one path per
-  line relative to the root, then `complete: N paths`. A path ending in `/` is a directory that
-  stands for everything beneath it: every `node_modules`, and any directory whose links wouldn't
-  otherwise fit in the output. If the command fails, its last line isn't `complete: …`, or you
-  can't see every line of its output, stop and tell the user what it printed; don't look for links
-  another way.
+  line relative to the root, exactly as named (nothing is escaped), then a `listed whole:` line
+  and `complete: N paths`. A path ending in `/` is a directory that stands for everything beneath
+  it: every `node_modules`, any directory that couldn't be read, and directories listed whole so
+  the output fits, which the `listed whole:` line counts. If the command fails, its last line
+  isn't `complete: …`, or you can't see every line of its output, stop and tell the user what it
+  printed; don't look for links another way.
 - Never read or list a path it prints, or any path beneath one, wherever the link leads: a link to
   a directory inside the repository can still reach a link out. A path is beneath a printed path
   when any leading part of it, as written and before any `..` is applied, is a printed path:
@@ -546,6 +547,9 @@ After writing the file, report to the user:
 - If incremental: what changed since last crawl of this repo
 - **Repo staleness table**: for every repo in the map, show name, last crawled date, component
   count, and age in days. Flag any repo > 30 days stale.
+- **Left out of the map**: every path ending in `/` that `vld8 map links` printed, other than a
+  `node_modules` one. Nothing beneath them was read, so their components and connections are
+  missing.
 
 ## Context Management
 

@@ -43,16 +43,20 @@ The skill tells the crawl to read only inside the repo, apart from vld8's schema
 an instruction to the model, and defence in depth, not a sandbox. #230 tracks crawling a copy of
 the tree that holds no symlinks, which would make it structural.
 
-`vld8 map links` lists every `node_modules` as one directory, and when the repo's links don't fit in
-its output, it lists their directories instead. The crawl stops, and tells you why, in three cases:
-- **A name it won't print:** a file or directory name holds a control or formatting character, or
-  bytes that aren't text. Rename it, or map the repo without the crawl.
-- **`INCOMPLETE`:** the links don't fit even when listed by their top-level directories. Remove
-  generated trees full of links from the checkout, or map the repo without the crawl.
+`vld8 map links` lists every `node_modules` as one directory, and so is a directory it can't read.
+When the repo's links don't fit in its output, it lists as few directories whole as it needs to,
+and counts them. A directory listed whole, other than a `node_modules`, is left out of the map,
+and the crawl's report names each one. The crawl stops, and tells you why, in three cases:
+- **A name it won't print:** the name of a path it would print holds a hidden, control or
+  formatting character, or bytes that aren't text. Rename it, or install without a map
+  (`vld8 install` without `--crawl`).
+- **`INCOMPLETE`:** the links don't fit even with directories listed whole, or there are more than
+  100,000 of them to list. Remove generated trees full of links from the checkout, or install
+  without a map.
 - **An encoding error:** the output's encoding can't carry a name. Run with a UTF-8 locale.
 
-To map without the crawl, run `vld8 install` without `--crawl`; the review skills are then made
-without a map, and you can add one later.
+Installed without a map, the review skills work without cross-service context, and you can add a
+map later with `/vld8-map` and `/vld8-setup`.
 
 The crawl reads the repo's build manifests (`Package.swift`, Xcode projects, `package.json`
 workspaces, `Cargo.toml`) as text. Running build tools such as `swift package dump-package` runs

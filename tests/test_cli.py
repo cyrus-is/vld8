@@ -1962,6 +1962,11 @@ def main() -> int:
         and "otherwise `'<python>' -E -P -m vld8 mcp analyze --help`" in mcp_md
         and "`'<python>' -E '<clone>/mcp-review/analyze_mcp.py' --help`" in mcp_md
         and "(cd / && '<that path>' -c 'import sys; print(sys.executable)')" in mcp_md
+        and "check it before you run it: it must be absolute, and it and its "
+        "`realpath` must both lie outside the repository."
+        in mcp_md
+        and "`'<python>' --version` says 3.14 or later" in mcp_md
+        and "writing a `'` inside it as `'\\''`" in mcp_md
         and "python3 -P" not in mcp_md,
     )
     # A vld8 script or schema named relative to the current directory would be
@@ -2734,7 +2739,12 @@ def main() -> int:
             "vld8 map links lists every symlink but the root .git's, sorted one per "
             "line as they are, then a count, through a root that is itself a link too",
             (rc, err) == (0, "")
-            and out.splitlines() == [*listed, "complete: 9 paths"]
+            and out.splitlines()
+            == [
+                *listed,
+                "listed whole: 0 directories to fit, 0 that couldn't be read",
+                "complete: 9 paths",
+            ]
             and (via_rc, via_out) == (0, out),
         )
         ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii", newline="\n")
@@ -2770,13 +2780,17 @@ def main() -> int:
             pnpm_rc == 0
             and pnpm_out.splitlines()
             == sorted([*listed, "node_modules/", "web/node_modules/"])
-            + ["complete: 11 paths"],
+            + [
+                "listed whole: 0 directories to fit, 0 that couldn't be read",
+                "complete: 11 paths",
+            ],
         )
         shutil.rmtree(repo / "node_modules")
         shutil.rmtree(repo / "web")
 
-        # Over the budget, links give way to their ancestor directories, a level
-        # at a time from the deepest, and the root itself is never collapsed.
+        # Over the budget, directories are listed whole, a directory before any
+        # that holds it, the one that saves the most first, and only as many
+        # as the budget needs. The root itself is never collapsed.
         flat = base / "node_modules"
         for d in ("w/a", "w/b"):
             (flat / d).mkdir(parents=True)
@@ -2786,55 +2800,111 @@ def main() -> int:
                 (flat / d / name).symlink_to(base / "outside")
         fits = {
             budget: servicemap.list_links(flat, budget=budget)
-            for budget in (40, 25, 10, 5)
+            for budget in (40, 25, 15, 10, 5)
         }
         check(
-            "over its budget, vld8 map links lists ancestor directories, a level at "
-            "a time, never the root, and says incomplete when none fits",
-            fits[40] == (["top", "w/a/l1", "w/a/l2", "w/b/l1", "w/b/l2"], True)
-            and fits[25] == (["top", "w/a/", "w/b/"], True)
-            and fits[10] == (["top", "w/"], True)
-            and fits[5] == ([], False)
-            and servicemap.list_links(flat, limit=4) == ([], False),
+            "over its budget, vld8 map links lists only as many directories whole as "
+            "it needs, never the root, and says incomplete when none fits",
+            fits[40]
+            == (["top", "w/a/l1", "w/a/l2", "w/b/l1", "w/b/l2"], True, 0, 0, "")
+            and fits[25] == (["top", "w/a/", "w/b/l1", "w/b/l2"], True, 1, 0, "")
+            and fits[15] == (["top", "w/a/", "w/b/"], True, 2, 0, "")
+            and fits[10] == (["top", "w/"], True, 1, 0, "")
+            and fits[5] == ([], False, 0, 0, "budget")
+            and servicemap.list_links(flat, limit=4) == ([], False, 0, 0, "limit"),
+        )
+        packages = base / "packages-repo"
+        for n in range(600):
+            (packages / "packages" / f"pkg-{n:03d}" / "src").mkdir(parents=True)
+            (packages / "packages" / f"pkg-{n:03d}" / "tsconfig.base.json").symlink_to(
+                Path("..", "..", "tsconfig.json")
+            )
+        many_rc, many_out, _ = run_cli_inproc("map", "links", "--repo", str(packages))
+        many_lines = many_out.splitlines()
+        whole = [line for line in many_lines if line.endswith("/")]
+        check(
+            "vld8 map links collapses only the packages it must to fit, and counts them",
+            many_rc == 0
+            and 0 < len(whole) < 600
+            and len(many_out) <= servicemap.MAX_LISTED_CHARS + 200
+            and many_lines[-2]
+            == f"listed whole: {len(whole)} directories to fit, 0 that couldn't be read"
+            and many_lines[-1] == "complete: 600 paths",
         )
         with mock.patch.object(servicemap, "MAX_LISTED_CHARS", 5):
             cap_rc, cap_out, _ = run_cli_inproc("map", "links", "--repo", str(flat))
+        with mock.patch.object(servicemap, "MAX_GATHERED_LINKS", 4):
+            limit_rc, limit_out, _ = run_cli_inproc("map", "links", "--repo", str(flat))
         check(
-            "vld8 map links prints only INCOMPLETE, and exits 1, when nothing fits",
+            "vld8 map links prints only INCOMPLETE, with the reason, and exits 1, when "
+            "nothing fits or there are too many paths",
             cap_rc == 1
             and cap_out
             == "INCOMPLETE: the repository's symlinks don't fit in 5 characters, even "
-            "listed by their top-level directories, so none are listed\n",
+            "with directories listed whole, so none are listed\n"
+            and limit_rc == 1
+            and limit_out
+            == "INCOMPLETE: the repository holds more than 4 symlinks and directories to "
+            "list, so none are listed\n",
         )
 
-        # A name the output would have to escape stops the listing: escaped, it
-        # could pass for another path, or hide part of the output. The walk is
-        # sorted, so the first such name is the one named.
-        odd_names = {"esc": "cfg\x1b[0m.yml", "newline": "odd\nname", "bidi": "a‮b"}
+        # A name the output would have to escape, or one that hides text, stops
+        # the listing when it would be printed: escaped, it could pass for
+        # another path, and unescaped it reads as one, or carries hidden text.
+        # The walk is sorted, so the first such path is the one named.
+        odd_names = {
+            "esc": "cfg\x1b[0m.yml",
+            "newline": "odd\nname",
+            "bidi": "a\u202eb",
+            "zero-width space": "docs\u200b",
+            "byte-order mark": "\ufeffsrc",
+            "variation selector": "x\ufe0f",
+            "soft hyphen": "con\u00adfig",
+            "tag": "t\U000e0041\U000e0042",
+        }
         refused = {}
         for label, name in odd_names.items():
             (repo / name).symlink_to("src")
             refused[label] = run_cli_inproc("map", "links", "--repo", str(repo))
             (repo / name).unlink()
         (repo / "dir\x07bell").mkdir()
-        (repo / "zz\x07late").symlink_to("src")
+        (repo / "dir\x07bell" / "l").symlink_to("..")
         refused["dir"] = run_cli_inproc("map", "links", "--repo", str(repo))
+        (repo / "zz\x07late").symlink_to("src")
+        refused["both"] = run_cli_inproc("map", "links", "--repo", str(repo))
+        (repo / "dir\x07bell" / "l").unlink()
         (repo / "dir\x07bell").rmdir()
         (repo / "zz\x07late").unlink()
         check(
-            "vld8 map links refuses, with one error line and no list, a name holding "
-            "a control or formatting character, on a link or a directory, naming the "
-            "first in sorted order",
+            "vld8 map links refuses, with one error line and no list, a path to print "
+            "whose name holds a hidden, control or formatting character, escaped in "
+            "the message, and the walk's order settles which",
             all(
                 odd_rc == 1
                 and odd_out == ""
                 and len(odd_err.splitlines()) == 1
                 and odd_err.startswith("ERROR: ")
-                and "has a name with a control or formatting character" in odd_err
+                and "has a name with a hidden, control or formatting character"
+                in odd_err
+                and "or install without a map (`vld8 install` without --crawl)"
+                in odd_err
                 and "\x1b" not in odd_err
                 for odd_rc, odd_out, odd_err in refused.values()
             )
-            and refused["dir"][2].startswith("ERROR: dir\\x07bell in "),
+            and refused["dir"][2].startswith("ERROR: dir\\x07bell/l in ")
+            and refused["both"][2].startswith("ERROR: zz\\x07late in ")
+            and refused["zero-width space"][2].startswith("ERROR: docs\\u200b in ")
+            and refused["tag"][2].startswith("ERROR: t\\U000e0041\\U000e0042 in "),
+        )
+        (repo / "assets").mkdir()
+        (repo / "assets" / "Icon\r").write_text("")
+        (repo / "assets" / "zw\u200bfile").write_text("")
+        quiet_rc, quiet_out, _ = run_cli_inproc("map", "links", "--repo", str(repo))
+        shutil.rmtree(repo / "assets")
+        check(
+            "vld8 map links lists past an odd name it never prints, such as Finder's "
+            "Icon file",
+            quiet_rc == 0 and quiet_out == out,
         )
         try:
             os.symlink(b"/x", os.fsencode(repo) + b"/bad\xff")
@@ -2850,7 +2920,8 @@ def main() -> int:
                 "vld8 map links refuses a name that isn't valid in the file system's "
                 "encoding",
                 (bad_rc, bad_out) == (1, "")
-                and "has a name with a control or formatting character" in bad_err,
+                and "has a name with a hidden, control or formatting character"
+                in bad_err,
             )
         else:
             print("SKIP undecodable name: this file system refuses one")
@@ -2876,10 +2947,30 @@ def main() -> int:
                 )
             finally:
                 (repo / "deep").chmod(0o755)
+            closed = base / "closed"
+            closed.mkdir()
+            closed.chmod(0)
+            try:
+                root_rc, root_out, root_err = run_cli_inproc(
+                    "map", "links", "--repo", str(closed)
+                )
+            finally:
+                closed.chmod(0o755)
             check(
-                "vld8 map links fails, listing nothing, on a directory it can't read",
-                (shut_rc, shut_out) == (1, "")
-                and shut_err.startswith(f"ERROR: cannot list deep in {repo}: "),
+                "vld8 map links lists a directory it can't read whole, and counts it; "
+                "only a root it can't read fails",
+                shut_rc == 0
+                and shut_out.splitlines()
+                == sorted([*listed[:4], "deep/", *listed[5:]])
+                + [
+                    "listed whole: 0 directories to fit, 1 that couldn't be read",
+                    "complete: 9 paths",
+                ]
+                and root_rc == 1
+                and root_out == ""
+                and root_err.startswith(
+                    f"ERROR: cannot list the repository {closed}: "
+                ),
             )
         else:
             print("SKIP unreadable directory: running as root")
