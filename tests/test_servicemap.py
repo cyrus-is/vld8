@@ -24,6 +24,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tracemalloc
 from pathlib import Path
 
@@ -2745,7 +2746,11 @@ def test_credential_warnings() -> None:
     tokens = {
         "GitHub token": ("gh" + "p_" + "A1b2C3d4" * 4, "github" + "_pat_" + "Z9y8" * 5),
         "Slack token": ("xo" + "xb-" + "1234-abcd",),
-        "secret key": ("sk" + "-" + "A1b2C3d4E5f6",),
+        "secret key": (
+            "sk" + "-" + "A1b2C3d4E5f6",
+            "sk" + "-proj-" + "Ab1_Cd2-Ef3Gh4" * 3,
+            "sk" + "-ant-api03-" + "Zy9_Xw8-Vu7" * 3,
+        ),
         "AWS access key ID": ("AK" + "IA" + "ABCDEFGHIJ234567",),
         "Google API key": ("AI" + "za" + "Sy-abcdefghij",),
         "JSON Web Token": ("ey" + "JhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.sig",),
@@ -2786,15 +2791,6 @@ def test_credential_warnings() -> None:
         [SM.credential_kind(text) for text in not_credentials]
         == [None] * len(not_credentials),
     )
-    # Text built to make a search retry over the same characters from each
-    # start: the searches stay linear, so these return at once, not in hours.
-    check(
-        "credential_kind stays linear on text built to make it retry",
-        all(
-            SM.credential_kind(text) is None
-            for text in ("-eyJ" * 50_000, "_eyJ" * 50_000, ".eyJ" * 50_000)
-        ),
-    )
     # mcp-review masks the same token shapes: the map validator's copy, split
     # by kind, must not drift from it.
     spec = importlib.util.spec_from_file_location(
@@ -2809,6 +2805,32 @@ def test_credential_warnings() -> None:
         "(" + "|".join(shape for _, shape in SM.TOKEN_SHAPES) + ")" == shapes.pattern
         and [kind for kind, _ in SM.TOKEN_SHAPES] == list(tokens)
         and all(shapes.search(text) for texts in tokens.values() for text in texts),
+    )
+    by_kind = dict(SM.TOKEN_SHAPES)
+    check(
+        "the sk- and JWT shapes start with the word-start guard, in both copies",
+        SM.TOKEN_GUARD == r"(?<![\w-])"
+        and by_kind["secret key"].startswith(SM.TOKEN_GUARD)
+        and by_kind["JSON Web Token"].startswith(SM.TOKEN_GUARD),
+    )
+
+    # About 256 KB of a token's prefix, over and over. The token patterns run
+    # in linear time, so each search takes milliseconds; the bound is generous,
+    # and a pattern that rescanned the rest of the text from every start would
+    # take tens of seconds or more.
+    def cpu_seconds(search, text: str) -> float:
+        start = time.process_time()
+        search(text)
+        return time.process_time() - start
+
+    runs = ("-eyJ", "_eyJ", ".eyJ", "sk-", "-sk-a")
+    check(
+        "the token patterns run in linear time, in both copies",
+        all(
+            cpu_seconds(search, run * (256 * 1024 // len(run))) < 1.0
+            for run in runs
+            for search in (shapes.search, SM.credential_kind)
+        ),
     )
 
     gh_token = tokens["GitHub token"][0]

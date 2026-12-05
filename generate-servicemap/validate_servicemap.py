@@ -1276,20 +1276,21 @@ PASSWORD_SETTING_RE = re.compile(
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 # Live-token shapes: the ones mcp-review/analyze_mcp.py's _SECRET_VALUE_RE
 # masks, split by kind. The scripts run standalone, so each keeps its own copy,
-# and tests/test_servicemap.py checks that the two agree. Here a match must
-# start a word, not follow a letter, digit, `_` or `-`: so the `sk-` in
-# `svc-task-runner` isn't one, and no two tries at a JWT scan the same run of
-# characters, which keeps the search linear on text like `-eyJ-eyJ…`.
+# and tests/test_servicemap.py checks that the two agree. The `sk-` and JWT
+# shapes carry their own word-start guard, which keeps the search linear in
+# mcp-review too. Here every shape gets the guard, so a match can't follow a
+# letter, digit, `_` or `-`, and the `sk-` in `svc-task-runner` isn't one.
+TOKEN_GUARD = r"(?<![\w-])"
 TOKEN_SHAPES: tuple[tuple[str, str], ...] = (
     ("GitHub token", r"gh[opusr]_|github_pat_"),
     ("Slack token", r"xox[baprs]-"),
-    ("secret key", r"sk-[A-Za-z0-9]{8,}"),
+    ("secret key", TOKEN_GUARD + r"sk-(?:[A-Za-z0-9_]+-)*[A-Za-z0-9_]{8,}"),
     ("AWS access key ID", r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}"),
     ("Google API key", r"AIza[0-9A-Za-z_\-]{10,}"),
-    ("JSON Web Token", r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."),
+    ("JSON Web Token", TOKEN_GUARD + r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."),
 )
 TOKEN_PATTERNS = tuple(
-    (kind, re.compile(rf"(?<![\w-])(?:{shape})")) for kind, shape in TOKEN_SHAPES
+    (kind, re.compile(f"{TOKEN_GUARD}(?:{shape})")) for kind, shape in TOKEN_SHAPES
 )
 CREDENTIAL_ADVICE = (
     "name the secret by where it is read from, such as an environment variable, "

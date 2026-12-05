@@ -237,11 +237,17 @@ _SENSITIVE_FLAG_RE = re.compile(
     r"|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret)$",
     re.IGNORECASE,
 )
-# Bare values whose shape is a known live-secret format.
+# Bare values whose shape is a known live-secret format. An `sk-` key may have
+# dashed parts after the prefix (`sk-proj-`, `sk-ant-api03-`). The `sk-` and JWT
+# shapes match only at the start of a word, not after a letter, digit, `_` or
+# `-`, which keeps the search linear in the length of the text.
+# generate-servicemap/validate_servicemap.py keeps a copy (TOKEN_SHAPES), and
+# tests/test_servicemap.py checks that the two agree.
 _SECRET_VALUE_RE = re.compile(
-    r"(gh[opusr]_|github_pat_|xox[baprs]-|sk-[A-Za-z0-9]{8,}"
+    r"(gh[opusr]_|github_pat_|xox[baprs]-"
+    r"|(?<![\w-])sk-(?:[A-Za-z0-9_]+-)*[A-Za-z0-9_]{8,}"
     r"|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{10,}"
-    r"|eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.)"
+    r"|(?<![\w-])eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.)"
 )
 _SENSITIVE_QUERY_RE = re.compile(
     r"token|secret|password|api[_-]?key|access[_-]?key|auth|bearer|sig|signature|key",

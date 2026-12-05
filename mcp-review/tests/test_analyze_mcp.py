@@ -81,6 +81,18 @@ check(
 )
 check("mask inline flag", A.mask_args(["--token=ghp_aaaaaaaa"]) == ["--token=***"])
 check("mask bare secret shape", A.mask_args(["ghp_aaaaaaaaaaaa"]) == ["***"])
+check(
+    "mask an sk- key with dashed parts after the prefix",
+    A.mask_args(
+        ["sk" + "-proj-" + "Ab1_Cd2-Ef3Gh4" * 3, "sk" + "-ant-api03-" + "x" * 20]
+    )
+    == ["***", "***"],
+)
+check(
+    "mask keeps a word or flag that only holds sk- or eyJ inside it",
+    A.mask_args(["task-scheduler", "--disk-cache-dir", "x-eyJa.b.c"])
+    == ["task-scheduler", "--disk-cache-dir", "x-eyJa.b.c"],
+)
 check("mask keeps path", A.mask_args(["/Users/me/data"]) == ["/Users/me/data"])
 check(
     "mask keeps benign flag value",
