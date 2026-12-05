@@ -22,13 +22,13 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from vld8 import cli, findings, report  # noqa: E402
+from vld8 import checks, cli, findings, report  # noqa: E402
 
-_results: list[tuple[str, bool]] = []
+_results: list[tuple[str, bool, str]] = []
 
 
-def check(name: str, cond: object) -> None:
-    _results.append((name, bool(cond)))
+def check(name: str, cond: object, detail: str = "") -> None:
+    _results.append((name, bool(cond), detail))
 
 
 def run_cli(*args: str, cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
@@ -137,6 +137,18 @@ def _make_doc(
 def _write_json(path: Path, data: Any) -> Path:
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=cwd,
+        env=checks._scrubbed_git_env(),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
 
 
 def test_cli_and_help() -> None:
@@ -766,6 +778,148 @@ def test_citations_and_security() -> None:
                 f"{label} returns exit 2 and excludes unverified model findings",
                 r_repo["exitCode"] == 2 and r_repo["findings"] == [],
             )
+
+
+def test_citations_read_at_the_reviewed_tree() -> None:
+    """#170: with --prepare, cited files are git objects at the reviewed tree."""
+    with tempfile.TemporaryDirectory(prefix="vld8-tree-test-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.email", "test@example.invalid")
+        _git(repo, "config", "user.name", "Test User")
+        _write_repo_file(repo, "app.py", "def run():\n    return 1\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "base")
+        _write_repo_file(repo, "app.py", "def run():\n    return 2\n")
+        _write_repo_file(repo, "big.py", "y = 1\n" * 20)
+        _write_repo_file(repo, "link.py", "z = 1\n")
+        _git(repo, "add", "-A")
+        _git(repo, "rm", "-q", "--cached", "link.py")
+        (repo / "link.py").unlink()
+        (repo / "link.py").symlink_to("app.py")
+        _git(repo, "add", "link.py")
+        _git(repo, "commit", "-qm", "reviewed")
+        reviewed_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        blob = _git(repo, "rev-parse", "HEAD:app.py")
+        # The checkout moves on: the files on disk are no longer the reviewed ones.
+        _git(repo, "checkout", "-q", "HEAD~1")
+        _write_repo_file(repo, "untracked.py", "u = 1\n")
+
+        def doc(*items: dict[str, Any]) -> Path:
+            return _write_json(
+                root / "m.json", _make_doc(list(items), lens="code", tree_id=None)
+            )
+
+        def prep(tree_id: str) -> Path:
+            return _write_json(
+                root / "p.json",
+                {"schemaVersion": "1.0", "lens": "code", "treeId": tree_id},
+            )
+
+        reviewed = _make_finding(
+            file="app.py", line_start=2, line_end=2, quote="return 2"
+        )
+        at_tree = report.build_report(
+            findings_path=doc(reviewed),
+            prepare_path=prep(reviewed_tree),
+            repo_path=repo,
+        )
+        on_disk = report.build_report(findings_path=doc(reviewed), repo_path=repo)
+        check(
+            "a quote is checked at the reviewed tree, not the checkout",
+            at_tree["errors"]["badCitations"] == []
+            and len(at_tree["findings"]) == 1
+            and len(on_disk["errors"]["badCitations"]) == 1,
+            json.dumps(at_tree["errors"]),
+        )
+
+        def reasons(tree_id: str, *items: dict[str, Any]) -> list[str]:
+            built = report.build_report(
+                findings_path=doc(*items), prepare_path=prep(tree_id), repo_path=repo
+            )
+            return [e["reason"] for e in built["errors"]["badCitations"]]
+
+        not_regular = "cited file is not a regular file in the reviewed tree: "
+        got = reasons(
+            reviewed_tree,
+            _make_finding(file="untracked.py", quote="u = 1", check_id="c-a"),
+            _make_finding(file="link.py", quote="app.py", check_id="c-b"),
+            _make_finding(
+                file="app.py",
+                line_start=2,
+                line_end=2,
+                quote="return 1",
+                check_id="c-c",
+            ),
+        )
+        check(
+            "a file missing from the tree, a symlink in it, and an old quote fail",
+            got
+            == [
+                not_regular + "untracked.py",
+                not_regular + "link.py",
+                "quote not found in cited lines 2-2",
+            ],
+            json.dumps(got),
+        )
+
+        orig_max = report.MAX_CITED_FILE_BYTES
+        report.MAX_CITED_FILE_BYTES = 50
+        try:
+            got = reasons(reviewed_tree, _make_finding(file="big.py", quote="y = 1"))
+        finally:
+            report.MAX_CITED_FILE_BYTES = orig_max
+        check(
+            "a blob over the size cap fails before it is read",
+            got == ["cited file big.py exceeds max 50 bytes"],
+            json.dumps(got),
+        )
+
+        real_read = checks._read_git_tree_regular_file
+
+        def failing_read(*args: Any, **kwargs: Any) -> bytes | None:
+            raise checks.ChecksError("git exited with status 128: fatal: bad\\x1b")
+
+        checks._read_git_tree_regular_file = failing_read
+        try:
+            got = reasons(reviewed_tree, reviewed)
+        finally:
+            checks._read_git_tree_regular_file = real_read
+        check(
+            "a git failure reading the tree is a bad citation, escaped once",
+            got
+            == [
+                "cannot read app.py from the reviewed tree: "
+                "git exited with status 128: fatal: bad\\x1b"
+            ],
+            json.dumps(got),
+        )
+
+        # Not a tree the repository has: the files on disk are checked instead.
+        old = _make_finding(file="app.py", line_start=2, line_end=2, quote="return 1")
+        for label, tree_id in (
+            ("a tree id that isn't a git object id", "tree123"),
+            ("a tree the repository doesn't have", "0" * 40),
+            ("a blob's id", blob),
+        ):
+            check(
+                f"{label}: citations are checked on disk",
+                reasons(tree_id, old) == [],
+                label,
+            )
+        plain = root / "plain"
+        plain.mkdir()
+        _write_repo_file(plain, "app.py", "def run():\n    return 1\n")
+        built = report.build_report(
+            findings_path=doc(old), prepare_path=prep(reviewed_tree), repo_path=plain
+        )
+        check(
+            "a --repo that isn't a git repository is checked on disk",
+            built["errors"]["badCitations"] == [] and len(built["findings"]) == 1,
+            json.dumps(built["errors"]),
+        )
 
 
 def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
@@ -2667,15 +2821,16 @@ def main() -> int:
     test_cli_and_help()
     test_prepare_loading_and_resilience()
     test_citations_and_security()
+    test_citations_read_at_the_reviewed_tree()
     test_accounting_merge_rubric_prior_verdict_and_lens()
     test_determinism_renderers_escaping_and_atomic_out()
     test_security_fixes_and_edge_coverage()
 
-    passed = sum(1 for _, ok in _results if ok)
+    passed = sum(1 for _, ok, _ in _results if ok)
     total = len(_results)
-    for name, ok in _results:
+    for name, ok, detail in _results:
         if not ok:
-            print(f"FAIL: {name}")
+            print(f"FAIL: {name}" + (f"\n  {detail[:600]}" if detail else ""))
     print(f"test_review_report: {passed}/{total} passed")
     return 0 if passed == total else 1
 

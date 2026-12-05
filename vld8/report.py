@@ -1,7 +1,8 @@
 """Review report builder, verifier, merger, and renderer (vld8 review report).
 
 Implements Findings Contract v1 verification, candidate accounting, citation
-verification against a local repository checkout, rubric enforcement, deterministic
+verification against the reviewed tree's git objects (or, when the repository
+doesn't have that tree, the files on disk), rubric enforcement, deterministic
 code/model merging, prior disposition tracking, verdict/lens assessment, and
 Markdown / JSON / SARIF 2.1.0 rendering using only the Python standard library.
 """
@@ -19,7 +20,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from . import __version__, findings
+from . import __version__, checks, findings
 
 SCHEMA_VERSION = findings.SCHEMA_VERSION
 SARIF_SCHEMA = (
@@ -520,17 +521,45 @@ def _split_lines_deterministic(text: str) -> list[str]:
     return unified.split("\n")
 
 
-class _RepoFileCache:
-    """Bounded repo-contained file reader & citation verifier.
+def _reviewed_tree(repo_root: Path, tree_id: Any) -> str | None:
+    """``tree_id`` if it names a tree object in the repository at ``repo_root``.
 
-    Enforces strict symlink policy: every path component inside ``repo_root``
-    must be a non-symlink, ``O_NOFOLLOW`` is passed when supported, the resolved
-    path must stay relative to ``repo_root``, and the open fd must refer to a
-    regular file within ``MAX_CITED_FILE_BYTES``.
+    None when it isn't a git object id or the repository doesn't have it. The
+    check fetches nothing, even in a partial clone.
+    """
+    if not isinstance(tree_id, str) or not checks._GIT_OID_RE.match(tree_id):
+        return None
+    try:
+        argv, env = checks.git_command(
+            repo_root,
+            "cat-file",
+            "-t",
+            tree_id,
+            env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+        )
+        kind = checks._run_command(argv, cwd=repo_root, env=env)
+    except checks.ChecksError:
+        return None
+    return tree_id if kind.strip() == b"tree" else None
+
+
+class _RepoFileCache:
+    """Bounded file reader & citation verifier for the reviewed files.
+
+    With ``tree_id``, a tree _reviewed_tree found in the repository, each cited
+    file is read as a git object at that tree: only a regular blob counts, so a
+    symlink or submodule there isn't followed, and nothing is written to disk.
+
+    Without it, files are read under ``repo_root`` with a strict symlink
+    policy: every path component inside ``repo_root`` must be a non-symlink,
+    ``O_NOFOLLOW`` is passed when supported, the resolved path must stay
+    relative to ``repo_root``, and the open fd must refer to a regular file
+    within ``MAX_CITED_FILE_BYTES``.
     """
 
-    def __init__(self, repo_root: Path) -> None:
+    def __init__(self, repo_root: Path, *, tree_id: str | None = None) -> None:
         self.repo_root = repo_root.resolve()
+        self.tree_id = tree_id
         self._cache: OrderedDict[str, tuple[str, list[str] | None, str | None, int]] = (
             OrderedDict()
         )
@@ -563,6 +592,8 @@ class _RepoFileCache:
             status, lines, reason, size = self._cache.pop(rel_file)
             self._cache[rel_file] = (status, lines, reason, size)
             return (status, lines, reason)
+        if self.tree_id is not None:
+            return self._get_tree_lines(rel_file, self.tree_id)
 
         parts = rel_file.split("/")
         dir_flags = (
@@ -681,7 +712,36 @@ class _RepoFileCache:
                 f"cited file {rel_file} exceeds max {MAX_CITED_FILE_BYTES} bytes",
                 0,
             )
+        return self._remember_text(rel_file, raw)
 
+    def _get_tree_lines(
+        self, rel_file: str, tree_id: str
+    ) -> tuple[str, list[str] | None, str | None]:
+        """Read ``rel_file`` as a regular blob at ``tree_id``."""
+        try:
+            raw = checks._read_git_tree_regular_file(
+                self.repo_root,
+                tree_id,
+                rel_file,
+                max_bytes=MAX_CITED_FILE_BYTES,
+                raise_on_oversized=True,
+            )
+        except checks.OversizedFileError:
+            reason = f"cited file {rel_file} exceeds max {MAX_CITED_FILE_BYTES} bytes"
+        except checks.ChecksError as exc:
+            detail = checks.safe_error_text(str(exc), escape_backslash=False)
+            reason = f"cannot read {rel_file} from the reviewed tree: {detail}"
+        else:
+            if raw is not None:
+                return self._remember_text(rel_file, raw)
+            reason = (
+                f"cited file is not a regular file in the reviewed tree: {rel_file}"
+            )
+        return self._remember(rel_file, "error", None, reason, 0)
+
+    def _remember_text(
+        self, rel_file: str, raw: bytes
+    ) -> tuple[str, list[str] | None, str | None]:
         text = raw.decode("utf-8", errors="replace")
         lines = _split_lines_deterministic(text)
         if len(lines) > MAX_CITED_FILE_LINES:
@@ -1640,7 +1700,14 @@ def build_report(
                 f"--repo is not an existing directory: {findings._safe_label(repo_str)}"
             )
         else:
-            file_cache = _RepoFileCache(resolved_repo)
+            # Cited files are read at the reviewed tree when the repository has
+            # it, else from the files on disk.
+            tree_id = (
+                _reviewed_tree(resolved_repo, prepare_doc.get("treeId"))
+                if prepare_doc is not None
+                else None
+            )
+            file_cache = _RepoFileCache(resolved_repo, tree_id=tree_id)
             repo_valid = True
     except (OSError, ValueError, TypeError) as exc:
         errors["inputErrors"].append(

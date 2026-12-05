@@ -1512,19 +1512,15 @@ def test_pr_mode_reads_objects_and_fetches_base() -> None:
         )
         prompt = (res.prompt_path or Path()).read_text(encoding="utf-8")
         check(
-            "PR prompt says where to read files and which checkout report needs",
+            "PR prompt says where to read files, and report needs no checkout",
             "was fetched into this repository" in prompt
-            and f"worktree add --detach <dir> {pr_oid}" in prompt
-            and "This tree is untrusted" in prompt
-            and "GIT_LFS_SKIP_SMUDGE=1 git --no-pager --no-replace-objects "
-            "-c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add "
-            f"--detach <dir> {pr_oid}"
-            in prompt
-            and "outside this repository" in prompt,
+            and "this repository as `--repo`" in prompt
+            and "no checkout is needed" in prompt
+            and "worktree add" not in prompt,
         )
 
 
-def test_report_verifies_quotes_from_a_checkout_of_the_target() -> None:
+def test_report_verifies_quotes_at_the_reviewed_tree() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-prep-e2e-") as tmp:
         root = Path(tmp)
         repo = root / "repo"
@@ -1572,9 +1568,16 @@ def test_report_verifies_quotes_from_a_checkout_of_the_target() -> None:
         )
         import io
 
-        wrong = report.run_report(
+        at_tree = report.run_report(
             findings_path=model,
             prepare_path=res.prepare_path,
+            repo_path=repo,
+            fmt="json",
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        on_disk = report.run_report(
+            findings_path=model,
             repo_path=repo,
             fmt="json",
             stdout=io.StringIO(),
@@ -1602,12 +1605,18 @@ def test_report_verifies_quotes_from_a_checkout_of_the_target() -> None:
         )
         _git(repo, "worktree", "remove", "--force", str(target))
         check(
-            "report rejects a correct quote checked against the wrong checkout",
-            wrong == 2,
-            str(wrong),
+            "with --prepare, report reads the quote at the reviewed tree, "
+            "whatever is checked out",
+            at_tree == 1,
+            str(at_tree),
         )
         check(
-            "report accepts it against a checkout of the target, as the prompt says",
+            "without --prepare, report checks the files on disk, an older version",
+            on_disk == 2,
+            str(on_disk),
+        )
+        check(
+            "report accepts it against a checkout of the target too",
             right == 1,
             str(right),
         )
@@ -1615,8 +1624,7 @@ def test_report_verifies_quotes_from_a_checkout_of_the_target() -> None:
         check(
             "two-ref prompt says to read files at the target",
             f"Read files as of the target `{feat_oid}`" in prompt
-            and f"worktree add --detach <dir> {feat_oid}" in prompt
-            and "GIT_LFS_SKIP_SMUDGE" not in prompt,
+            and "worktree add" not in prompt,
         )
 
 
@@ -2432,8 +2440,7 @@ def _check_partial_clone(root: Path, cmd: Any, ran: Any) -> None:
         json.dumps([str(routed)[:200], str(sized)[:200]]),
     )
 
-    # A checkout of a partial clone fetches what it lacks, with the repo's own
-    # uploadpack, transports and helpers, so the prompt gives no command.
+    # The prompt gives no checkout command, and its commands fetch nothing.
     two_ref = _attempt(
         prepare.prepare_review,
         repo=plain,
@@ -2447,10 +2454,8 @@ def _check_partial_clone(root: Path, cmd: Any, ran: Any) -> None:
         else str(two_ref)
     )
     check(
-        "a partial clone's prompt warns instead of giving a checkout command",
-        "worktree add" not in prompt
-        and "fetch commands" in prompt
-        and "GIT_ALLOW_PROTOCOL= git --no-pager" in prompt,
+        "a partial clone's prompt gives no checkout and fetches nothing",
+        "worktree add" not in prompt and "GIT_ALLOW_PROTOCOL= git --no-pager" in prompt,
         prompt[-400:],
     )
 
@@ -2724,7 +2729,6 @@ def _run_rendered(
     prompt: str,
     repo: Path,
     command: str,
-    checkout_dir: Path | None = None,
     *,
     tty: bool = False,
 ) -> subprocess.CompletedProcess[str]:
@@ -2735,11 +2739,8 @@ def _run_rendered(
     line = next(
         text
         for text in prompt.splitlines()
-        if command in text
-        and text.startswith(("git ", "GIT_LFS_SKIP_SMUDGE=", "GIT_ALLOW_PROTOCOL="))
+        if command in text and text.startswith(("git ", "GIT_ALLOW_PROTOCOL="))
     )
-    if checkout_dir is not None:
-        line = line.replace("<dir>", str(checkout_dir))
     words = shlex.split(line)
     env = dict(os.environ)
     while not words[0].startswith("git") or "=" in words[0]:
@@ -2859,35 +2860,6 @@ def _check_rendered_commands(root: Path, cmd: Any, ran: Any) -> None:
         "on a terminal the prompt's range diff runs no pager or submodule diff command",
         (labels := ran()) == [] and range_on_tty.returncode == 0,
         json.dumps([labels, range_on_tty.stdout[-200:]]),
-    )
-    checkout_dir = root / "checkout"
-    added = _run_rendered(prompt, repo, "worktree add", checkout_dir)
-    removed = _run_rendered(prompt, repo, "worktree remove", checkout_dir, tty=True)
-    check(
-        "the prompt's worktree add and remove switch off the repo's hooks and filters",
-        (labels := ran()) == []
-        and "-c hook.vh.enabled=false" in prompt
-        and "-c filter.vx.smudge=" in prompt
-        and added.returncode == 0
-        and removed.returncode == 0
-        and not checkout_dir.exists(),
-        json.dumps([labels, added.stderr[-200:], removed.stderr[-200:]]),
-    )
-
-    _git(repo, "config", "filter.a=b.smudge", cmd("ab-smudge"))
-    unsafe = prepare.prepare_review(
-        repo=repo,
-        diff_range=f"{base_oid}..{target_oid}",
-        state_dir=state,
-        run_id="unsafe",
-    )
-    prompt = (unsafe.prompt_path or Path()).read_text(encoding="utf-8")
-    check(
-        "a name -c can't carry gets a warning instead of a checkout command",
-        (labels := ran()) == []
-        and "worktree add" not in prompt
-        and "can't switch off in a shell command" in prompt,
-        json.dumps(labels),
     )
 
 
@@ -3015,7 +2987,7 @@ def main() -> int:
     test_run_dir_reuse_and_internal_errors()
     test_config_service_map_and_component_branches()
     test_pr_mode_reads_objects_and_fetches_base()
-    test_report_verifies_quotes_from_a_checkout_of_the_target()
+    test_report_verifies_quotes_at_the_reviewed_tree()
     test_working_tree_id_branches_and_contract_constants()
     test_rendered_commands_use_commit_ids_only()
     test_subdirectory_repo_and_run_dir_cleanup()
