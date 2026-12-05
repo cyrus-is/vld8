@@ -98,16 +98,79 @@ Scan the repository structure to identify:
 - **CI/CD Pipelines**: GitHub Actions workflows, GitLab CI, CircleCI, Jenkins, etc. Scan ALL
   workflow files, not just the obvious ones — repos often have 10-20+ workflows for linting,
   security scanning, ephemeral environments, dependency updates, etc.
-- **Data stores**: Database migration directories, schema files, seed data.
+- **Data stores**: Database migration directories, schema files, seed data, connection strings and
+  ORM configuration.
 - **Utility containers**: Dockerfiles that don't fit the service/app pattern — migration runners,
   reverse proxies, setup/initialization containers, database seed tools, static file servers.
   Check `util/`, `tools/`, `scripts/`, `deploy/` directories and CI build matrices for Docker
   images that are built and shipped but aren't traditional services. These are components too.
 
+**Scan for service signals in every crawl.** The heuristics above find what something declares. A
+worker a `Procfile` starts, a metrics or debug server a thread opens, or an XPC service an app
+embeds is a trust boundary the map must show, and nothing above finds it. So in every crawl, not
+only when Phase 1b's fallback runs, search the repository for these signals once Phase 1a has read
+the manifests:
+
+- **Entry points, listeners and routes:** entry-point files (`main.*`, `app.*`, `server.*`,
+  `Program.cs`, `Startup.cs`, `index.*`); `EXPOSE` in any Dockerfile and `ports:` in a
+  docker-compose file; `listen` calls in source; files that register routes, handlers or
+  controllers.
+- **Process-manager files:** `Procfile` lines; systemd units and timers (`*.service`, `*.timer`);
+  launchd plists (a `Label` with `ProgramArguments`); crontabs; supervisord `[program:…]`
+  sections; and Celery, Sidekiq or RQ workers, from the command that starts one or the worker's
+  configuration.
+- **Infrastructure defined in code:** CDK, Pulumi or SST code, in TypeScript or Python rather than
+  YAML, that defines a function, a container service, a queue consumer or a scheduled job
+  (`cdk.json`, `Pulumi.yaml` and `sst.config.ts` lead to it). Each function or service it defines
+  is a component at the handler or asset path it names; the stack itself is infrastructure, as
+  above.
+- **Functions defined by convention:** where a folder or an export is the declaration: Next.js
+  `app/api/` routes (`route.*` files) and `pages/api/`, a Vercel `api/` directory, Netlify
+  functions (`netlify/functions/`, or the directory `netlify.toml` names), and Firebase functions
+  (the source directory `firebase.json` names, exporting `onRequest`, `onCall` or a trigger).
+- **Servers started inside a program:** a thread or task that opens an HTTP, gRPC, metrics or debug
+  server, such as `http.ListenAndServe` or `net.Listen`, Python's `http.server`, `app.listen`,
+  `uvicorn.run`, a gRPC server's `add_insecure_port`, `start_http_server`, an import of
+  `net/http/pprof`, or `NWListener`.
+- **Apple extension points:** app extensions and widgets (an `NSExtension` dictionary in an
+  `Info.plist`, an `.appex` target); XPC services (an `.xpc` target, `NSXPCListener`); launch
+  agents or daemons an app installs (`SMAppService`, plists the app copies into
+  `Contents/Library/LaunchAgents` or `Contents/Library/LaunchDaemons`); and a local server inside
+  an app. A target's `productType` in `project.pbxproj` shows which it is, such as
+  `com.apple.product-type.app-extension` or `com.apple.product-type.xpc-service`.
+
+Skip matches in tests, fixtures, examples and vendored code.
+
+**The scan reads files and runs nothing.** Search file contents with your file tools, and read only
+the lines a match points at and the short files it names, such as a unit or a plist. Don't run a
+build, framework or infrastructure tool, or the program itself, to learn what a signal does;
+`--run-build-tools` doesn't change that, since it covers only Phase 1a's table. Follow a path a
+signal names (a `Procfile` command, a unit's `ExecStart`, a handler or asset path) only with your
+file tools: never put it into a shell command, and don't read it if it is absolute or leads outside
+the repository.
+
 For each component discovered, record:
 - `name`, `type`, `path` (relative to repo root), `language`, `framework`, `platform`
 - `confidence`: How certain you are this is correctly classified (0.0–1.0)
 - `discovery_method`: What heuristic identified it (e.g., "Dockerfile present", "Kubernetes Deployment manifest")
+
+**Recording what the service signals find.** A component that only the service signals find gets:
+- a `discovery_method` that names the signal and where it is, such as `"Procfile: worker"` or
+  `"uvicorn.run in metrics/server.py"`;
+- an `evidence[]` entry for the file and lines, with `lines` and `sha256` as Phase 3 describes;
+- a confidence below 1.0 that reflects how direct the signal is: 0.8–0.9 for a signal close to a
+  declaration, one that names a program or function to run (a process-manager entry, a function
+  defined in infrastructure code or by convention, an Apple extension, XPC or helper target);
+  0.5–0.7 for a server a program starts in its own code; 0.3–0.4 for an entry-point file with
+  nothing else to show it runs, or a `listen` call inside a library or in code nothing is seen to
+  start.
+
+A listener inside a component already recorded belongs to that component: add an `evidence[]`
+entry for the listen call to that component rather than a new component, unless it runs as a
+separate process, such as a second binary or another `Procfile` process type. Routes inside a
+recorded component are its endpoints, which Phase 2 traces. Schema 1.2 has no field for a
+component's ports beyond `container.exposed_ports`, which holds a Dockerfile's `EXPOSE`: don't add
+one, and don't copy a listen call's port into it. The `evidence[]` entry is the record.
 
 Write the Phase 1 manifest to memory before proceeding. This is your roadmap for subsequent phases.
 
@@ -175,18 +238,13 @@ of architectural fact a service map exists to make visible.
 
 ### Phase 1b: Fallback Discovery — Unknown or Sparse Stacks
 
-If Phase 1 discovers fewer components than the repository structure suggests (e.g., a large repo with
-many directories but only 1-2 matched heuristics), or the repo uses a stack not covered by the
-heuristics above, run a fallback discovery pass:
+If Phase 1, with its service-signal scan, discovers fewer components than the repository structure
+suggests (e.g., a large repo with many directories but only 1-2 matched heuristics), or the repo
+uses a stack not covered by the heuristics above, run a fallback discovery pass:
 
-1. **Scan for generic service signals**:
-   - Entrypoint files: `main.*`, `app.*`, `server.*`, `Program.cs`, `Startup.cs`, `index.*`
-   - Build system files not already matched: `Makefile`, `CMakeLists.txt`, `*.csproj`, `*.sln`,
-     `*.fsproj`, `mix.exs`, `build.zig`, `dune-project`, `*.cabal`, `stack.yaml`, `Package.swift`,
-     `*.xcodeproj`, `*.xcworkspace`, `project.yml` (XcodeGen)
-   - Port exposure: `EXPOSE` in any Dockerfile, `ports:` in docker-compose, `listen` calls in source
-   - HTTP handler patterns: any file registering routes, handlers, or controllers
-   - Database connection patterns: connection strings, ORM config, migration directories
+1. **Look for build system files not already matched**: `Makefile`, `CMakeLists.txt`, `*.csproj`,
+   `*.sln`, `*.fsproj`, `mix.exs`, `build.zig`, `dune-project`, `*.cabal`, `stack.yaml`,
+   `Package.swift`, `*.xcodeproj`, `*.xcworkspace`, `project.yml` (XcodeGen)
 
 2. **Reason from directory structure**: If a subdirectory has its own build file, its own entrypoint,
    and its own source tree — it's likely a component even if you don't recognize the stack. Classify
@@ -494,7 +552,8 @@ After writing the file, report to the user:
 Large repos will challenge context limits. Strategies:
 
 - In Phase 1, use directory listings and file existence checks rather than reading file contents,
-  apart from the build manifests Phase 1a reads. You're just building the manifest.
+  apart from the build manifests Phase 1a reads and what the service-signal scan reads. You're
+  just building the manifest.
 - In Phase 2, process one component at a time. Read only the files relevant to that component,
   extract what you need, then move on. Don't try to hold the entire repo in context.
 - In Phase 3, work from the structured data you already extracted in Phase 2, not from raw files.

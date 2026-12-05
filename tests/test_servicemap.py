@@ -974,6 +974,153 @@ def test_docs_and_skill_alignment() -> None:
     )
 
 
+def test_phase_1_service_signals() -> None:
+    """Phase 1 looks for services nothing declares in every crawl.
+
+    These keep the rules from being dropped; they can't test what a model does.
+    """
+    skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
+    heading = "\n## Phase 1: Discovery — Identify All Components\n"
+    phase = skill_md.split(heading, 1)[1].split("\n### Phase 1a: ", 1)[0]
+    flat = " ".join(phase.split())
+    fallback = skill_md.split("\n### Phase 1b: ", 1)[1].split("\n## ", 1)[0]
+    flat_fallback = " ".join(fallback.split())
+
+    # partition, so a missing marker fails the checks below rather than raising.
+    scan = flat.partition("**Scan for service signals in every crawl.**")[2]
+    scan = scan.partition("Skip matches in tests")[0]
+    groups = dict(re.findall(r"- \*\*([^*]+):\*\* (.+?)(?= - \*\*|$)", scan))
+    expected = {
+        "Entry points, listeners and routes": (
+            "`main.*`",
+            "`Program.cs`",
+            "`index.*`",
+            "`EXPOSE`",
+            "`ports:`",
+            "`listen` calls",
+            "register routes, handlers or controllers",
+        ),
+        "Process-manager files": (
+            "`Procfile`",
+            "systemd units and timers",
+            "launchd plists",
+            "crontabs",
+            "supervisord",
+            "Celery, Sidekiq or RQ workers",
+        ),
+        "Infrastructure defined in code": (
+            "CDK, Pulumi or SST",
+            "TypeScript or Python",
+        ),
+        "Functions defined by convention": (
+            "Next.js `app/api/`",
+            "`pages/api/`",
+            "Vercel `api/`",
+            "Netlify",
+            "Firebase",
+        ),
+        "Servers started inside a program": (
+            "HTTP, gRPC, metrics or debug server",
+            "`http.ListenAndServe`",
+            "`http.server`",
+            "`app.listen`",
+            "`uvicorn.run`",
+            "`NWListener`",
+        ),
+        "Apple extension points": (
+            "`NSExtension`",
+            "`.appex`",
+            "`.xpc`",
+            "`NSXPCListener`",
+            "`SMAppService`",
+            "`Contents/Library/LaunchAgents`",
+            "a local server inside an app",
+        ),
+    }
+    check("Phase 1 names each group of service signals", list(groups) == list(expected))
+    for group, tokens in expected.items():
+        check(
+            f"Phase 1's service signals: {group.lower()} name their cases",
+            all(token in groups.get(group, "") for token in tokens),
+        )
+    check(
+        "Phase 1's service-signal scan runs in every crawl, not only the fallback",
+        "So in every crawl, not only when Phase 1b's fallback runs, search the "
+        "repository for these signals"
+        in flat
+        and "fewer components" not in scan,
+    )
+    check(
+        "Phase 1b keeps the unknown-stack pass but not the listen, route and "
+        "entry-point scan",
+        not any(
+            token in fallback
+            for token in ("listen", "route", "Entrypoint", "`main.*`", "EXPOSE")
+        )
+        and "If Phase 1, with its service-signal scan, discovers fewer components"
+        in flat_fallback
+        and "**Look for build system files not already matched**" in fallback
+        and '"inferred from project structure."' in flat_fallback
+        and "ENRICHMENT AVAILABLE" in fallback,
+    )
+    check(
+        "Phase 1 looks for connection strings and ORM configuration in every crawl",
+        "seed data, connection strings and ORM configuration." in flat,
+    )
+    check(
+        "Phase 1's service-signal scan reads files and runs nothing",
+        "**The scan reads files and runs nothing.**" in phase
+        and "Don't run a build, framework or infrastructure tool, or the program "
+        "itself, to learn what a signal does; `--run-build-tools` doesn't change that"
+        in flat
+        and "never put it into a shell command, and don't read it if it is absolute "
+        "or leads outside the repository."
+        in flat,
+    )
+
+    record = flat.partition("**Recording what the service signals find.**")[2]
+    record = record.partition("Write the Phase 1 manifest")[0]
+    tiers = record.partition(
+        "a confidence below 1.0 that reflects how direct the signal is:"
+    )[2]
+    tiers = tiers.partition(" A listener inside")[0]
+    bounds = [float(n) for n in re.findall(r"\b[01]\.\d+\b", tiers)]
+    ranges = list(zip(bounds[::2], bounds[1::2], strict=False))
+    check(
+        "Phase 1 records a signal's component with its signal and an evidence[] entry",
+        "a `discovery_method` that names the signal and where it is" in record
+        and "an `evidence[]` entry for the file and lines" in record,
+    )
+    check(
+        "Phase 1 gives a signal's component a confidence below 1.0, by directness",
+        len(ranges) == 3
+        and all(low <= high < 1.0 for low, high in ranges)
+        and all(ranges[i][0] > ranges[i + 1][1] for i in range(len(ranges) - 1))
+        and "close to a declaration" in tiers
+        and "a `listen` call inside a library" in tiers,
+    )
+    check(
+        "Phase 1 records a listener in a recorded component on that component",
+        "A listener inside a component already recorded belongs to that component: "
+        "add an `evidence[]` entry for the listen call to that component rather than "
+        "a new component, unless it runs as a separate process" in record,
+    )
+    check(
+        "Phase 1 adds no port field to schema 1.2",
+        "Schema 1.2 has no field for a component's ports beyond "
+        "`container.exposed_ports`"
+        in record
+        and "don't add one, and don't copy a listen call's port into it." in record
+        and "`listeners" not in skill_md,
+    )
+    context = skill_md.split("\n## Context Management\n", 1)[1]
+    check(
+        "Context Management lets Phase 1 search file contents for service signals",
+        "apart from the build manifests Phase 1a reads and what the service-signal "
+        "scan reads." in " ".join(context.split()),
+    )
+
+
 GO_LIST = (
     "GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none go list -buildvcs=false -e -f "
     "'{{.ImportPath}}: {{join .Imports \" \"}}' ./..."
@@ -1992,6 +2139,7 @@ def main() -> int:
     test_findings_warning_and_terminal_escaping()
     test_offline_drift_and_security()
     test_docs_and_skill_alignment()
+    test_phase_1_service_signals()
     test_phase_1a_build_tools()
     test_api_and_cli_edge_cases()
     test_main_bounded_open()
