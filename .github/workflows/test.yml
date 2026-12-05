@@ -117,9 +117,10 @@ jobs:
           test -f "$("$work/wheel-venv/bin/vld8" map schema)"
           echo '{}' > bad.json
           if "$work/wheel-venv/bin/vld8" map validate bad.json > /dev/null; then exit 1; fi
-          # An installed vld8 names itself to a crawl by its Python, without PYTHONPATH.
+          # An installed vld8 names itself to a crawl by its Python, without PYTHONPATH,
+          # and with -E so the user's PYTHONPATH can't lead it into the target.
           crawl_cmd=$("$work/wheel-venv/bin/python" -c 'from vld8 import servicemap; print(servicemap._vld8_command())')
-          case "$crawl_cmd" in PYTHONPATH=*) exit 1 ;; *" -P -m vld8") ;; *) exit 1 ;; esac
+          case "$crawl_cmd" in PYTHONPATH=*) exit 1 ;; *" -E -P -m vld8") ;; *) exit 1 ;; esac
           # The old command still works through the forwarding package.
           test -f "$("$work/wheel-venv/bin/scrutineer" servicemap schema 2>/dev/null)"
           "$work/wheel-venv/bin/scrutineer" mcp analyze --help > /dev/null

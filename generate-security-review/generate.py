@@ -200,16 +200,37 @@ def _write_text(path: Path, text: str) -> None:
         raise
 
 
-def _in_repo_tree(path: Path, root: Path) -> bool:
-    """True if the resolved path lies inside root but not in its .git/.
+def _repo_relative(path: Path, root: Path) -> Path | None:
+    """The resolved path relative to root, or None when it lies outside.
 
-    The .git/ test ignores case, as a case-insensitive filesystem does. This
-    is vld8's checks.in_repo_tree, which a standalone generator can't import.
+    The root is found among path and its parents by file identity, so a
+    spelling of it in another case still counts. This is vld8's
+    checks.repo_relative, which a standalone generator can't import.
     """
-    if not path.is_relative_to(root):
-        return False
-    parts = path.relative_to(root).parts
-    return not (parts and parts[0].casefold() == ".git")
+    if path.is_relative_to(root):
+        return path.relative_to(root)
+    try:
+        root_st = os.stat(root)
+    except OSError:
+        return None
+    for parent in (path, *path.parents):
+        try:
+            st = os.stat(parent)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino):
+            return path.relative_to(parent)
+    return None
+
+
+def _in_repo_tree(path: Path, root: Path) -> bool:
+    """True if the resolved path lies inside root but in no .git/.
+
+    That is the repo's own .git/ and a nested repository's. The test ignores
+    case. This is vld8's checks.in_repo_tree.
+    """
+    rel = _repo_relative(path, root)
+    return rel is not None and not any(p.casefold() == ".git" for p in rel.parts)
 
 
 def _resolve(path: Path) -> Path:
@@ -254,7 +275,7 @@ def _output_path(raw: str, repo: Path) -> Path:
                 f"--output {raw}: {hop} is a symlink that can't be resolved"
             ) from None
         if not _in_repo_tree(dest, repo):
-            if dest.is_relative_to(repo):
+            if _repo_relative(dest, repo) is not None:
                 raise ValueError(f"--output {raw}: {hop} is a symlink into .git/")
             raise ValueError(
                 f"--output {raw}: {hop} is a symlink out of the repository {repo}; "
@@ -2221,7 +2242,7 @@ def main():
             if not _in_repo_tree(sm_path, repo_path):
                 where = (
                     "into .git/"
-                    if sm_path.is_relative_to(repo_path)
+                    if _repo_relative(sm_path, repo_path) is not None
                     else f"outside the repository {repo_path}"
                 )
                 _exit_error(f"{candidate} leads {where}")
