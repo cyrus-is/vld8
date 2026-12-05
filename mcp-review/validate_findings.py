@@ -66,6 +66,10 @@ MODEL_TIMEOUT_SECONDS = 300
 # Model names and aliases: haiku, claude-haiku-4-5, opus[1m], Bedrock and
 # Vertex IDs. The first character can't be "-", so it is never read as a flag.
 MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]*\Z")
+# Paths that name an already-open descriptor, matched on the absolute path.
+_FD_ALIAS_RE = re.compile(
+    r"/dev/(?:std(?:in|out|err)|fd/\d+)|/proc/(?:self|thread-self|\d+)/fd/\d+"
+)
 
 
 class ModelError(RuntimeError):
@@ -348,31 +352,41 @@ def _model_arg(value: str) -> str:
     return value
 
 
+def is_fd_alias(path: str) -> bool:
+    """True if ``path`` names an open descriptor, such as /dev/stdout,
+    /dev/fd/1 or /proc/self/fd/1. ``//dev/stdout`` counts too."""
+    normal = "/" + os.path.abspath(path).lstrip("/")
+    return _FD_ALIAS_RE.fullmatch(normal) is not None
+
+
 def write_atomic(path: str, text: str) -> None:
     """Write ``text`` to ``path`` as UTF-8. Raises OSError or ValueError.
 
     A regular file, or a new one, is written to a temp file beside it and
     renamed into place, so a reader never sees a half-written file. A symlink
     is followed to the file it names, and an existing file keeps its mode.
-    A path under /dev/ or /proc/, and anything else that exists, such as a
-    FIFO, is written to directly. A directory, or a path ending in a separator,
-    is refused.
+    A descriptor alias (/dev/stdout and the like), and anything else that
+    exists but isn't a regular file, such as a FIFO, is written to directly.
+    A path that names a directory, or a new file whose directory is missing,
+    is refused, as open() would refuse it.
     """
-    if path.endswith(("/", os.sep)):
-        raise IsADirectoryError(errno.EISDIR, "path ends in a separator")
-    # /dev/stdout redirected to a file stats as that regular file, but renaming
-    # over it would detach the redirect, so these paths are always written to.
-    special = os.path.abspath(path).startswith(("/dev/", "/proc/"))
+    if os.path.basename(path) in ("", ".", ".."):
+        raise IsADirectoryError(errno.EISDIR, "path names a directory")
     try:
         st = os.stat(path)
     except FileNotFoundError:
         st = None
-    if special or (st is not None and not stat.S_ISREG(st.st_mode)):
+    # /dev/stdout redirected to a file stats as that regular file, but renaming
+    # over it would detach the redirect, so a descriptor alias is written to.
+    if is_fd_alias(path) or (st is not None and not stat.S_ISREG(st.st_mode)):
         # Append rather than truncate: on Linux, /dev/stdout reopens the file
         # a `>>` redirect points at. For a device or FIFO it's the same write.
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(text)
         return
+    # open() would fail for gone/../x.json; realpath() would not.
+    if st is None and not os.path.isdir(os.path.dirname(path) or "."):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
     target = Path(os.path.realpath(path))
     # A short temp name, so a long target name can't push it past NAME_MAX.
     tmp = target.with_name(f".vld8-{os.urandom(8).hex()}.tmp")

@@ -349,20 +349,22 @@ BASIS_RANK = {"declared": 0, "implemented": 1, "observed": 2}
 # ---------------------------------------------------------------------------
 
 
-class _AliasRefused(yaml.YAMLError):
+class _AnchorRefused(yaml.YAMLError):
     def __init__(self, mark):
         super().__init__()
         self.problem_mark = mark
 
 
-class _NoAliasSafeLoader(yaml.SafeLoader):
-    """SafeLoader that refuses aliases. Each alias is one shared object, so a
-    few hundred bytes of nested aliases make a structure whose every path the
-    depth check would walk. The bundled guidance uses none."""
+class _NoAnchorSafeLoader(yaml.SafeLoader):
+    """SafeLoader that refuses anchors and aliases. Each alias is one shared
+    object, so a few hundred bytes of nested aliases make a structure whose
+    every path the depth check would walk. The bundled guidance uses none."""
 
     def compose_node(self, parent, index):
-        if self.check_event(yaml.AliasEvent):
-            raise _AliasRefused(self.peek_event().start_mark)
+        event = self.peek_event()
+        # An AliasEvent carries the anchor it refers to; a node event, its own.
+        if getattr(event, "anchor", None) is not None:
+            raise _AnchorRefused(event.start_mark)
         return super().compose_node(parent, index)
 
 
@@ -375,19 +377,24 @@ def load_guidance_yaml(path) -> dict:
     text = decode_utf8(read_bounded(path, "guidance"), "guidance")
     too_deep = f"guidance file nests YAML too deeply (over {MAX_JSON_DEPTH} levels)"
     try:
-        data = yaml.load(text, Loader=_NoAliasSafeLoader)
+        data = yaml.load(text, Loader=_NoAnchorSafeLoader)
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         where = f" at line {mark.line + 1} column {mark.column + 1}" if mark else ""
-        if isinstance(exc, _AliasRefused):
-            raise InputError(f"guidance file uses a YAML alias{where}") from exc
+        if isinstance(exc, _AnchorRefused):
+            raise InputError(
+                f"guidance file uses a YAML anchor or alias{where}"
+            ) from exc
         raise InputError(f"guidance file is not valid YAML{where}") from exc
     except RecursionError as exc:
         raise InputError(too_deep) from exc
-    except ValueError as exc:
-        # SafeLoader raises a plain ValueError for a value it can't build, such
-        # as 2001-02-30 or an integer past the int-conversion digit limit. The
-        # message can quote the value, so it isn't repeated.
+    except Exception as exc:
+        # SafeLoader raises plain exceptions for values it can't build: a
+        # ValueError for 2001-02-30 or an integer past the digit limit, and a
+        # KeyError, IndexError or AttributeError for explicit tags such as
+        # `!!bool SEKRET`, `!!int ''` or `!!timestamp nope`. The try holds only
+        # the YAML load, and the message can quote the value, so it isn't
+        # repeated.
         raise InputError("guidance file has a value YAML can't construct") from exc
     if _nests_deeper_than(data, MAX_JSON_DEPTH):
         raise InputError(too_deep)

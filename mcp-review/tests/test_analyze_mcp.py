@@ -1412,8 +1412,55 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         check(
             "validator CLI: --out ending in a separator is refused",
             _vcode == 1
-            and _verr == "Error: cannot write --out file: path ends in a separator\n"
+            and _verr == "Error: cannot write --out file: path names a directory\n"
             and not (_rdir / "newname").exists(),
+        )
+        # Like open(), refuse a name that is a directory, and a new file whose
+        # directory is missing even though realpath() would collapse it.
+        for _bad_out, _err in (
+            (str(_rdir / "newname") + "/.", "path names a directory"),
+            (str(_rdir / "newname") + "/..", "path names a directory"),
+            (str(_rdir / "gone" / ".." / "x.json"), "No such file or directory"),
+        ):
+            _vcode, _vout, _verr = _vmain(
+                "--analysis", str(_ranalysis), "--run", "--out", _bad_out
+            )
+            check(
+                f"validator CLI: --out {_bad_out[len(str(_rdir)) :]} is refused",
+                _vcode == 1
+                and _verr == f"Error: cannot write --out file: {_err}\n"
+                and not (_rdir / "newname").exists()
+                and not (_rdir / "x.json").exists(),
+            )
+        check(
+            "validator: is_fd_alias matches only descriptor aliases",
+            all(
+                V.is_fd_alias(p)
+                for p in (
+                    "/dev/stdout",
+                    "/dev/stderr",
+                    "/dev/stdin",
+                    "/dev/fd/1",
+                    "/proc/self/fd/1",
+                    "/proc/thread-self/fd/2",
+                    "/proc/123/fd/4",
+                    "//dev/stdout",
+                    "/dev/./stdout",
+                )
+            )
+            and not any(
+                V.is_fd_alias(p)
+                for p in (
+                    "/dev/shm/x",
+                    "/dev/null",
+                    "/dev/fd/",
+                    "/dev/stdout2",
+                    "/proc/self/fd/x",
+                    "/proc/self/environ",
+                    "dev/stdout",
+                    str(_rdir / "stdout"),
+                )
+            ),
         )
         # /dev/stdout redirected to a file with >> stats as a regular file. It
         # is written to, not renamed over, so the earlier content stays.
@@ -1566,32 +1613,38 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-in-") as _atmp:
         and _aerr.startswith("Error: guidance file is not valid UTF-8 (byte 12:"),
     )
     _deep_yaml = "a: " + "[" * 50_000 + "]" * 50_000
-    for _yaml_text, _expected in (
-        ("SEKRET: [b", "is not valid YAML at line 1 column 11"),
-        ("", "must contain a YAML mapping"),
-        ("- 1\n", "must contain a YAML mapping"),
-        (_deep_yaml, f"nests YAML too deeply (over {A.MAX_JSON_DEPTH} levels)"),
+    _alias_bomb = "".join(
+        f"l{i}: &l{i} [" + ", ".join([f"*l{i - 1}"] * 10) + "]\n"
+        if i
+        else "l0: &l0 [1]\n"
+        for i in range(12)
+    )
+    _cant_construct = "has a value YAML can't construct"
+    _too_deep = f"nests YAML too deeply (over {A.MAX_JSON_DEPTH} levels)"
+    for _label, _yaml_text, _expected in (
+        ("a syntax error", "SEKRET: [b", "is not valid YAML at line 1 column 11"),
+        ("an empty file", "", "must contain a YAML mapping"),
+        ("a list", "- 1\n", "must contain a YAML mapping"),
+        ("nesting that crashes PyYAML", _deep_yaml, _too_deep),
         # Deep enough for the cap, shallow enough that PyYAML parses it.
+        ("nesting that parses", "a: " + "[" * 300 + "]" * 300, _too_deep),
+        # SafeLoader raises plain exceptions building these values.
         (
-            "a: " + "[" * 300 + "]" * 300,
-            f"nests YAML too deeply (over {A.MAX_JSON_DEPTH} levels)",
+            "an impossible date",
+            "config_smells: {}\nwhen: 2001-02-30\n",
+            _cant_construct,
         ),
-        # SafeLoader raises a plain ValueError building these values.
+        ("a 5000-digit integer", "n: " + "9" * 5000 + "\n", _cant_construct),
+        ("!!bool on a word", "enabled: !!bool SEKRET\n", _cant_construct),
+        ("!!int on nothing", "x: !!int ''\n", _cant_construct),
+        ("!!float on nothing", "x: !!float ''\n", _cant_construct),
+        ("!!timestamp on a word", "x: !!timestamp nope\n", _cant_construct),
+        # Anchors and aliases are refused, so aliases can't blow up the walk.
+        ("an anchor", "a: &x [1]\n", "uses a YAML anchor or alias at line 1 column 4"),
         (
-            "config_smells: {}\nreviewed: 2001-02-30\n",
-            "has a value YAML can't construct",
-        ),
-        ("n: " + "9" * 5000 + "\n", "has a value YAML can't construct"),
-        # Aliases are refused, so nested ones can't blow up the depth walk.
-        ("a: &x [1]\nb: *x\n", "uses a YAML alias at line 2 column 4"),
-        (
-            "".join(
-                f"l{i}: &l{i} [" + ", ".join([f"*l{i - 1}"] * 10) + "]\n"
-                if i
-                else "l0: &l0 [1]\n"
-                for i in range(12)
-            ),
-            "uses a YAML alias at line 2 column 10",
+            "an alias bomb",
+            _alias_bomb,
+            "uses a YAML anchor or alias at line 1 column 5",
         ),
     ):
         _aguide.write_text(_yaml_text, encoding="utf-8")
@@ -1599,11 +1652,21 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-in-") as _atmp:
             "--tools-list", _tools, "--guidance", str(_aguide)
         )
         check(
-            f"analyzer CLI: guidance that {_expected.split(' (')[0][:40]} is one line",
+            f"analyzer CLI: guidance with {_label} is one line, no value echoed",
             _acode == 1
             and _aerr == f"Error: guidance file {_expected}\n"
             and "SEKRET" not in _aerr,
         )
+    _aguide.write_text("a: 1\nb: *x\n", encoding="utf-8")
+    try:
+        A.load_guidance_yaml(_aguide)
+        _alias_err = None
+    except A.InputError as exc:
+        _alias_err = str(exc)
+    check(
+        "loader: a bare alias is refused at its position",
+        _alias_err == "guidance file uses a YAML anchor or alias at line 2 column 4",
+    )
 
 # --- Phase 10: behavioral plumbing (basis="observed", schema@4) ---
 # This module stays static: it never produces an observed finding, it only

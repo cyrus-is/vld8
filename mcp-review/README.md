@@ -204,6 +204,9 @@ Edit `mcp_risk_guidance.yaml`:
 
 Detection logic lives in `analyze_mcp.py`; this YAML is the data it keys off. Add a pattern, open a PR.
 
+The file (or a `--guidance` override) must be a YAML mapping of at most 10 MiB. Anchors and aliases
+(`&name`, `*name`) are rejected, so write each value out in full.
+
 ## Tests
 
 A dependency-free smoke + regression suite guards the guarantees that matter (secret no-echo,
