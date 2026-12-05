@@ -1301,7 +1301,7 @@ def render_prompt_markdown(
         for rej in ev["rejectedFiles"]:
             lines.append(
                 f"  - {report._md_code_span(rej['file'])}: "
-                f"{report._md_escape_inline(rej['reason'])}"
+                f"{report._md_escape_inline(rej['reason'], escape_backslash=False)}"
             )
     if ev.get("tools"):
         lines.append(
@@ -1525,7 +1525,7 @@ def render_prompt_markdown(
     if warnings:
         lines.extend(["", "## Warnings", ""])
         for warn in warnings:
-            lines.append(f"- {report._md_escape_inline(warn)}")
+            lines.append(f"- {report._md_escape_inline(warn, escape_backslash=False)}")
 
     return "\n".join(lines).rstrip() + "\n"
 

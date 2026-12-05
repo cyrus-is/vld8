@@ -362,7 +362,10 @@ def collect_rules_files(
                         max_stdout_bytes=file_cap,
                     )
                 except trust.TrustError as exc:
-                    _append_warning(warnings, f"skipped rules file {rel_path}: {exc}")
+                    _append_warning(
+                        warnings,
+                        f"skipped rules file {checks.safe_error_text(rel_path)}: {exc}",
+                    )
                     _record_skip(
                         skipped, kind="rules", reason="unreadable", path=rel_path
                     )
@@ -391,7 +394,10 @@ def collect_rules_files(
                     raise_on_oversized=True,
                 )
             except checks.ChecksError as exc:
-                _append_warning(warnings, f"skipped rules file {rel_path}: {exc}")
+                _append_warning(
+                    warnings,
+                    f"skipped rules file {checks.safe_error_text(rel_path)}: {exc}",
+                )
                 _record_skip(
                     skipped, kind="rules", reason=_skip_reason(exc), path=rel_path
                 )
@@ -715,7 +721,10 @@ def collect_intent_sources(
                     env=trust._scrubbed_git_env(),
                 )
             except checks.ChecksError as exc:
-                _append_warning(warnings, f"skipped design doc {rel_path}: {exc}")
+                _append_warning(
+                    warnings,
+                    f"skipped design doc {checks.safe_error_text(rel_path)}: {exc}",
+                )
                 _record_skip(
                     skipped,
                     kind="design-doc",
@@ -732,7 +741,10 @@ def collect_intent_sources(
                     raise_on_oversized=True,
                 )
             except checks.ChecksError as exc:
-                _append_warning(warnings, f"skipped design doc {rel_path}: {exc}")
+                _append_warning(
+                    warnings,
+                    f"skipped design doc {checks.safe_error_text(rel_path)}: {exc}",
+                )
                 _record_skip(
                     skipped,
                     kind="design-doc",

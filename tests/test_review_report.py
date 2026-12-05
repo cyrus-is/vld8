@@ -24,11 +24,11 @@ sys.path.insert(0, str(ROOT))
 
 from vld8 import cli, findings, report  # noqa: E402
 
-_results: list[tuple[str, bool]] = []
+_results: list[tuple[str, bool, str]] = []
 
 
-def check(name: str, cond: object) -> None:
-    _results.append((name, bool(cond)))
+def check(name: str, cond: object, detail: str = "") -> None:
+    _results.append((name, bool(cond), detail))
 
 
 def run_cli(*args: str, cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
@@ -1601,7 +1601,7 @@ def test_determinism_renderers_escaping_and_atomic_out() -> None:
             "--out",
             str(out_file),
         )
-        leftover_tmps = list(root.glob(".vld8-report-*"))
+        leftover_tmps = list(root.glob(".vld8-tmp-*"))
         written = json.loads(out_file.read_text(encoding="utf-8"))
         check(
             "CLI --out writes valid JSON atomically with exit 0 and no leftover tmps",
@@ -2161,10 +2161,12 @@ def test_security_fixes_and_edge_coverage() -> None:
         esc_inline = report._md_escape_inline("a\\b <x> [y](z)")
         esc_cell = report._md_escape_cell("a|b\\")
         esc_span = report._md_code_span("foo\\|bar", in_table=True)
+        # A backslash is doubled once so it can't pass for an escape, then again
+        # for Markdown; a code span keeps it verbatim.
         check(
             "markdown escaping handles backslash, brackets, and code-span pipes",
-            esc_inline == "a\\\\b &lt;x&gt; \\[y\\](z)"
-            and esc_cell == "a&#124;b\\\\"
+            esc_inline == "a\\\\\\\\b &lt;x&gt; \\[y\\](z)"
+            and esc_cell == "a&#124;b\\\\\\\\"
             and esc_span == "`foo\\\\\\|bar`",
         )
 
@@ -2663,6 +2665,191 @@ def test_security_fixes_and_edge_coverage() -> None:
         )
 
 
+def test_out_and_input_files_refuse_symlinks() -> None:
+    """#161 and #164: no write over, and no read through, a symlink."""
+    with tempfile.TemporaryDirectory(prefix="vld8-link-test-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        repo.mkdir()
+        _write_repo_file(repo, "a.py", "x = 1\n")
+        model = _write_json(root / "m.json", _make_doc([_make_finding(file="a.py")]))
+
+        target = root / "kept.md"
+        target.write_text("old\n", encoding="utf-8")
+        link = root / "out.md"
+        link.symlink_to(target)
+        err = io.StringIO()
+        code = report.run_report(
+            findings_path=model, repo_path=repo, out_path=link, stderr=err
+        )
+        check(
+            "--out refuses a symlink and leaves it and its target alone",
+            code == 2
+            and "must not be a symlink" in err.getvalue()
+            and link.is_symlink()
+            and target.read_text(encoding="utf-8") == "old\n"
+            and not list(root.glob(".vld8-tmp-*")),
+            err.getvalue(),
+        )
+        err = io.StringIO()
+        code = report.run_report(
+            findings_path=model,
+            repo_path=repo,
+            out_path=root / "bad\nname.md",
+            stderr=err,
+        )
+        check(
+            "--out refuses a path with a control character",
+            code == 2 and "invalid output file path" in err.getvalue(),
+            err.getvalue(),
+        )
+
+        real_replace = os.replace
+
+        def failing_replace(src: Any, dst: Any) -> None:
+            raise PermissionError(13, "Permission denied")
+
+        os.replace = failing_replace
+        try:
+            err = io.StringIO()
+            code = report.run_report(
+                findings_path=model,
+                repo_path=repo,
+                out_path=root / "new.md",
+                stderr=err,
+            )
+        finally:
+            os.replace = real_replace
+        check(
+            "a failed rename exits 2 and leaves no temp file",
+            code == 2
+            and "Permission denied" in err.getvalue()
+            and not (root / "new.md").exists()
+            and not list(root.glob(".vld8-tmp-*")),
+            err.getvalue(),
+        )
+
+        model_link = root / "m-link.json"
+        model_link.symlink_to(model)
+        prep_link = root / "p-link.json"
+        prep_link.symlink_to(_write_json(root / "p.json", {"schemaVersion": "1.0"}))
+        built = report.build_report(
+            findings_path=model_link, prepare_path=prep_link, repo_path=repo
+        )
+        input_errors = built["errors"]["inputErrors"]
+        check(
+            "--findings and --prepare refuse a symlink",
+            built["exitCode"] == 2
+            and "--findings: findings file m-link.json must not be a symlink"
+            in input_errors
+            and "--prepare: prepare file p-link.json must not be a symlink"
+            in input_errors,
+            json.dumps(input_errors),
+        )
+
+        # The repository root is opened without following a link too: one
+        # swapped in after the cache resolved it isn't read through.
+        moved = root / "moved"
+        cache = report._RepoFileCache(repo)
+        repo.rename(moved)
+        repo.symlink_to(moved)
+        status, lines, reason = cache.get_lines("a.py")
+        check(
+            "a repository root swapped for a symlink isn't read through",
+            status == "error" and lines is None and "cannot read a.py" in str(reason),
+            str(reason),
+        )
+
+
+def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
+    """#224: bidi and other hidden characters, and backslashes in prose."""
+    hidden = "a‮b​c­d\U000e0041e\x85f g"
+    check(
+        "_sanitize_text escapes bidi, zero-width, soft hyphen, tag, C1 and separators",
+        report._sanitize_text(hidden)
+        == "a\\u202eb\\u200bc\\xadd\\U000e0041e\\x85f\\u2028g",
+        report._sanitize_text(hidden),
+    )
+    check(
+        "_sanitize_text keeps backslashes and plain text unless asked",
+        report._sanitize_text("re \\d+ é\t\n", allow_newlines=True) == "re \\d+ é\t\n"
+        and report._sanitize_text("p\\x1b", escape_backslash=True) == "p\\\\x1b"
+        and report._sanitize_text("\x1b") == "\\x1b",
+    )
+    check(
+        "_md_escape_inline escapes emphasis, code and strikethrough marks",
+        report._md_escape_inline("**b** _i_ `c` ~~s~~")
+        == "\\*\\*b\\*\\* \\_i\\_ \\`c\\` \\~\\~s\\~\\~",
+        report._md_escape_inline("**b** _i_ `c` ~~s~~"),
+    )
+    # A literal "\x1b" and a real ESC read differently; an escaped message
+    # isn't escaped twice.
+    check(
+        "_md_escape_inline tells a literal escape from a real one",
+        report._md_escape_inline("\\x1b") == "\\\\\\\\x1b"
+        and report._md_escape_inline("\x1b") == "\\\\x1b"
+        and report._md_escape_inline("a\\\\b", escape_backslash=False) == "a\\\\\\\\b",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-hidden-test-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        repo.mkdir()
+        _write_repo_file(repo, "a‮cp.py", "x = 1\n")
+        model = _write_json(
+            root / "m.json",
+            _make_doc(
+                [
+                    _make_finding(
+                        file="a‮cp.py",
+                        claim="Spoofed ⁦name⁩ and \\u202e text",
+                        quote="x = 1",
+                    )
+                ]
+            ),
+        )
+        built = report.build_report(findings_path=model, repo_path=repo)
+        md = report.render_markdown(built)
+        rendered = report.render_json(built)
+        sarif = report.render_sarif(built)
+        check(
+            "rendered reports carry no bidi control, and prose backslashes double",
+            not any(ch in out for out in (md, rendered, sarif) for ch in "‮⁦")
+            and "a\\u202ecp.py" in md
+            and "Spoofed \\\\u2066name\\\\u2069 and \\\\\\\\u202e text" in md
+            and json.loads(rendered)["findings"][0]["file"] == "a\\u202ecp.py",
+            md,
+        )
+
+        bad = _write_json(
+            root / "bad.json",
+            _make_doc([_make_finding(file="gone‮.py", quote="x = 1")]),
+        )
+        err = io.StringIO()
+        code = report.run_report(
+            findings_path=bad, repo_path=repo, stdout=io.StringIO(), stderr=err
+        )
+        check(
+            "error messages escape a bidi control in a cited path",
+            code == 2
+            and "‮" not in err.getvalue()
+            and "cited file not found: gone\\u202e.py" in err.getvalue(),
+            err.getvalue(),
+        )
+
+        missing = root / "dir\\name.json"
+        built = report.build_report(findings_path=missing, repo_path=repo)
+        msg = built["errors"]["inputErrors"][0]
+        md = report.render_markdown(built)
+        check(
+            "an escaped error message isn't escaped again in Markdown",
+            "dir\\\\name.json" in msg
+            and "dir\\\\\\\\name.json" in md
+            and "dir\\\\\\\\\\\\\\\\name.json" not in md,
+            msg,
+        )
+
+
 def main() -> int:
     test_cli_and_help()
     test_prepare_loading_and_resilience()
@@ -2670,12 +2857,14 @@ def main() -> int:
     test_accounting_merge_rubric_prior_verdict_and_lens()
     test_determinism_renderers_escaping_and_atomic_out()
     test_security_fixes_and_edge_coverage()
+    test_out_and_input_files_refuse_symlinks()
+    test_sanitize_escapes_hidden_chars_and_backslashes()
 
-    passed = sum(1 for _, ok in _results if ok)
+    passed = sum(1 for _, ok, _ in _results if ok)
     total = len(_results)
-    for name, ok in _results:
+    for name, ok, detail in _results:
         if not ok:
-            print(f"FAIL: {name}")
+            print(f"FAIL: {name}" + (f"\n  {detail[:600]}" if detail else ""))
     print(f"test_review_report: {passed}/{total} passed")
     return 0 if passed == total else 1
 

@@ -1021,6 +1021,27 @@ def test_extended_trust_and_edge_branches() -> None:
             root / "x.txt",
             123,  # type: ignore[arg-type]
         )
+        link_target = root / "link-target.txt"
+        link_target.write_text("kept", encoding="utf-8")
+        (root / "out-link.txt").symlink_to(link_target)
+        _expect_error(
+            "atomic_write_text refuses a symlink and leaves its target alone",
+            trust.atomic_write_text,
+            root / "out-link.txt",
+            "abc",
+            needle="output file must not be a symlink",
+        )
+        check(
+            "the refused symlink's target is unchanged",
+            link_target.read_text(encoding="utf-8") == "kept",
+        )
+        _expect_error(
+            "atomic_write_text wraps a failed write into TrustError",
+            trust.atomic_write_text,
+            root / "no-such-dir" / "x.txt",
+            "abc",
+            needle="cannot write output file",
+        )
 
         # load_trusted_config requires explicit base_ref XOR external_config.
         _expect_error(

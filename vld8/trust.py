@@ -293,42 +293,15 @@ def _validate_external_path(
 
 
 def _atomic_write_bytes(out_path: Path, data: bytes) -> None:
-    """Atomically write ``data`` to ``out_path`` via a sibling tempfile."""
-    raw_str = os.fspath(out_path)
-    if (
-        not raw_str.strip()
-        or findings._has_control_char(raw_str)
-        or findings._has_surrogate(raw_str)
-    ):
-        raise TrustError("invalid output file path")
-    _reject_symlink(out_path, label=checks.safe_error_text(out_path.name or "output"))
-    if out_path.exists() and out_path.is_dir():
-        raise TrustError("output path must not be a directory")
-    tmp_name: str | None = None
+    """Atomically write ``data`` to ``out_path`` (checks.atomic_write_bytes)."""
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=out_path.parent,
-            prefix=".vld8-tmp-",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_name = handle.name
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, out_path)
-        tmp_name = None
+        checks.atomic_write_bytes(out_path, data)
+    except ValueError as exc:
+        raise TrustError(str(exc)) from exc
     except OSError as exc:
         raise TrustError(
             f"cannot write output file: {checks.safe_error_text(exc)}"
         ) from exc
-    finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
 
 
 def atomic_write_text(out_path: Path, text: str) -> None:

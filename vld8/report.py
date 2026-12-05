@@ -14,12 +14,11 @@ import os
 import re
 import stat
 import sys
-import tempfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from . import __version__, findings
+from . import __version__, checks, findings
 
 SCHEMA_VERSION = findings.SCHEMA_VERSION
 SARIF_SCHEMA = (
@@ -98,36 +97,62 @@ _ANSI_FULL_RE = re.compile(
 )
 
 
-def _sanitize_text(value: Any, *, allow_newlines: bool = False) -> str:
-    """Strip ANSI escapes and escape control/surrogate chars safely."""
+def _sanitize_text(
+    value: Any, *, allow_newlines: bool = False, escape_backslash: bool = False
+) -> str:
+    """Strip ANSI escapes and escape every hidden character.
+
+    A character checks.is_hidden_char flags (a control, a bidi or other format
+    character, a separator, a surrogate, a Default_Ignorable code point)
+    becomes ``\\xNN``, ``\\uNNNN`` or ``\\UNNNNNNNN``, as in
+    findings._safe_label. Tabs and newlines are kept with ``allow_newlines``,
+    else each becomes a space. ``escape_backslash`` turns a backslash into
+    ``\\\\``, so untrusted prose can't pass for one of those escapes. It is
+    off by default: quoted code and other content stays verbatim, and text
+    built from _safe_label pieces is already escaped.
+    """
     text = value if isinstance(value, str) else str(value)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = _ANSI_FULL_RE.sub(" ", text)
     out: list[str] = []
     for ch in text:
         code = ord(ch)
-        if allow_newlines and ch in ("\n", "\t"):
+        if ch == "\\":
+            out.append("\\\\" if escape_backslash else ch)
+        elif 0x20 <= code < 0x7F:
             out.append(ch)
         elif ch in ("\n", "\t"):
-            out.append(" ")
-        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            out.append(ch if allow_newlines else " ")
+        elif not checks.is_hidden_char(ch):
+            out.append(ch)
+        elif code <= 0xFF:
             out.append(f"\\x{code:02x}")
-        elif 0xD800 <= code <= 0xDFFF or code in (0x2028, 0x2029):
+        elif code <= 0xFFFF:
             out.append(f"\\u{code:04x}")
         else:
-            out.append(ch)
+            out.append(f"\\U{code:08x}")
     return "".join(out)
 
 
-def _md_escape_inline(value: Any) -> str:
-    """Sanitize untrusted text for single-line Markdown prose."""
-    cleaned = _sanitize_text(value, allow_newlines=False)
+def _md_escape_inline(value: Any, *, escape_backslash: bool = True) -> str:
+    """Sanitize untrusted text for single-line Markdown prose.
+
+    Pass ``escape_backslash=False`` for text that is already escaped, such as
+    an error message built from _safe_label pieces.
+    """
+    cleaned = _sanitize_text(
+        value, allow_newlines=False, escape_backslash=escape_backslash
+    )
     return (
         cleaned.replace("\\", "\\\\")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("[", "\\[")
         .replace("]", "\\]")
+        .replace("*", "\\*")
+        .replace("_", "\\_")
+        .replace("`", "\\`")
+        .replace("~", "\\~")
     )
 
 
@@ -166,10 +191,14 @@ def _read_bounded_json_dict(
     """Safely open, size-check, UTF-8 decode, and parse a JSON object file."""
     target = Path(path)
     safe_name = findings._safe_label(target.name or str(target))
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(target), flags)
     except (OSError, ValueError) as exc:
+        if getattr(exc, "errno", None) == errno.ELOOP:
+            raise findings.FindingsError(
+                f"{label} file {safe_name} must not be a symlink"
+            ) from exc
         detail = findings._safe_label(getattr(exc, "strerror", None) or str(exc))
         raise findings.FindingsError(
             f"cannot open {label} file {safe_name}: {detail}"
@@ -574,10 +603,7 @@ class _RepoFileCache:
         dir_fd = -1
         fd = -1
         try:
-            dir_fd = os.open(
-                str(self.repo_root),
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-            )
+            dir_fd = os.open(str(self.repo_root), dir_flags)
             cur = self.repo_root
             for part in parts[:-1]:
                 cur = cur / part
@@ -1866,7 +1892,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     if _has_errors(errors):
         lines.extend(["### Errors", ""])
         for msg in _error_messages(errors):
-            lines.append(f"- {_md_escape_inline(msg)}")
+            lines.append(f"- {_md_escape_inline(msg, escape_backslash=False)}")
         lines.append("")
 
     lines.extend(
@@ -2162,37 +2188,6 @@ def render_report(report: dict[str, Any], fmt: str) -> str:
     raise ValueError(f"unsupported format: {fmt!r}")
 
 
-def _atomic_write(out_path: Path, text: str) -> None:
-    """Write ``text`` atomically to ``out_path`` via a sibling tempfile."""
-    raw_str = os.fspath(out_path)
-    if "\x00" in raw_str or not raw_str.strip():
-        raise OSError("invalid output path")
-    if out_path.exists() and out_path.is_dir():
-        raise IsADirectoryError(f"output path is a directory: {out_path}")
-    tmp_name: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=out_path.parent,
-            prefix=".vld8-report-",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_name = handle.name
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, out_path)
-        tmp_name = None
-    finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-
-
 def run_report(
     *,
     findings_path: str | Path | None,
@@ -2226,9 +2221,9 @@ def run_report(
 
     if out_path is not None:
         try:
-            _atomic_write(Path(out_path), rendered)
-        except OSError as exc:
-            detail = findings._safe_label(exc.strerror or str(exc))
+            checks.atomic_write_bytes(Path(out_path), rendered.encode("utf-8"))
+        except (OSError, ValueError) as exc:
+            detail = findings._safe_label(getattr(exc, "strerror", None) or str(exc))
             print(
                 f"ERROR: cannot write report to "
                 f"{findings._safe_label(str(out_path))}: {detail}",
