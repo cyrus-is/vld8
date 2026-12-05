@@ -2708,7 +2708,8 @@ def test_map_hash() -> None:
         (repo / "src" / "a:b.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
         (repo / "-dash.py").write_text("one\ntwo\n", encoding="utf-8")
         (repo / "naïve.py").write_text("ü = 1\n", encoding="utf-8")
-        (repo / "a‮b.py").write_text("bidi\n", encoding="utf-8")
+        # A ZWNJ is legal in a path, and is printed escaped.
+        (repo / "a\u200cb.py").write_text("zwnj\n", encoding="utf-8")
         (repo / "inner.py").symlink_to("src/a.py")
         check(
             "the tricky fixture's line breaks are ones a plain split on LF misses",
@@ -2729,7 +2730,7 @@ def test_map_hash() -> None:
                 _cite("naïve.py", 1, 1),
                 _cite("inner.py", 1, 2),
                 _cite("src/a.py", 1, 2),
-                _cite("a‮b.py", 1, 1),
+                _cite("a\u200cb.py", 1, 1),
             ],
         )
         map_file = repo / "servicemap.json"
@@ -2779,7 +2780,7 @@ def test_map_hash() -> None:
                 "naïve.py:1-1",
                 "inner.py:1-2",
                 "src/a.py:1-2",
-                "a\\u202eb.py:1-1",
+                "a\\u200cb.py:1-1",
             ]
             and all(len(p) == 3 and SM.SHA256_RE.match(p[0]) for p in printed),
         )
