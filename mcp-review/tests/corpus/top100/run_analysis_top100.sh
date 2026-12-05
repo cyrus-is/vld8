@@ -12,7 +12,10 @@ TOOLS=tools
 OUT=analysis
 mkdir -p "$OUT"
 NAMES=$(mktemp) || exit 1
-trap 'rm -f "$NAMES"' EXIT
+# The files of the analysis in progress, removed too if the run stops early.
+partial=()
+cleanup () { rm -f "$NAMES" ${partial[@]+"${partial[@]}"}; }
+trap cleanup EXIT
 
 # server_names.py prints the names NUL-separated, so none is split or
 # glob-expanded, and leaves out (exit 2) any that isn't a plain file name.
@@ -32,6 +35,7 @@ for s in ${servers[@]+"${servers[@]}"}; do
   has_surface=0
   # python3 -c takes the file as an argument; nothing is pasted into its source.
   # The analysis is written aside and moved into place only on success.
+  partial=("$OUT/$s.json.tmp" "$OUT/$s.err")
   if [ -s "$tl" ] && python3 -c 'import json, sys
 with open(sys.argv[1], encoding="utf-8") as fh:
     sys.exit(0 if json.load(fh).get("tools") else 1)' "$tl" 2>/dev/null; then
@@ -43,11 +47,11 @@ with open(sys.argv[1], encoding="utf-8") as fh:
   rc=$?
   if [ "$rc" -ne 0 ]; then
     echo "  [FAIL] $s: analyzer exited $rc: $(head -1 "$OUT/$s.err")"
-    rm -f "$OUT/$s.json.tmp" "$OUT/$s.err"; failed=$((failed+1)); continue
+    rm -f "$OUT/$s.json.tmp" "$OUT/$s.err"; partial=(); failed=$((failed+1)); continue
   fi
   mv "$OUT/$s.json.tmp" "$OUT/$s.json"
   if [ -s "$OUT/$s.err" ]; then echo "  [warn] $s: $(head -1 "$OUT/$s.err")"; fi
-  rm -f "$OUT/$s.err"
+  rm -f "$OUT/$s.err"; partial=()
   [ "$has_surface" = 1 ] && ok=$((ok+1))
 done
 echo "analyzed $((n-failed)) of $n servers ($ok with captured tool surface) -> $OUT/"

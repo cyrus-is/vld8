@@ -11,15 +11,17 @@ analyze_mcp.py and validate_findings.py. Nothing is launched, fetched or sent to
 a model, and the committed corpus is never touched.
 
 Covers what the scripts promise: a server name that isn't a plain file name is
-skipped and reported escaped, never used as a path; a config that can't be read
-or a server the analyzer fails on makes the run exit 1, and the failed server
-keeps its previous analysis; validate_all.sh exits 1 when there are no analyses,
-a copy-through fails, or a validation fails.
+skipped and reported escaped, never used as a path; a skipped name, a config
+that can't be read, or a server the analyzer fails on each makes the run exit 1
+on its own, and the failed server keeps its previous analysis; a run stopped
+part way leaves no partial files; validate_all.sh exits 1 when there are no
+analyses, a copy-through fails, or a validation fails.
 """
 
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -43,8 +45,9 @@ def check(name: str, cond) -> None:
 
 
 # Stands in for analyze_mcp.py: logs each --server value and prints a minimal
-# analysis. The server "boom" fails and "noisy" warns on stderr.
-_STUB_ANALYZER = """import json, os, sys
+# analysis. The server "boom" fails, "noisy" warns on stderr, and "stop" writes
+# part of its output and then sends SIGTERM to the script that ran it.
+_STUB_ANALYZER = """import json, os, signal, sys
 args = sys.argv[1:]
 server = next(a.split("=", 1)[1] for a in args if a.startswith("--server="))
 with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as fh:
@@ -53,6 +56,11 @@ if server == "boom":
     sys.exit("Error: boom")
 if server == "noisy":
     print("Warning: noisy", file=sys.stderr)
+if server == "stop":
+    print("{", flush=True)
+    print("stopping", file=sys.stderr, flush=True)
+    os.kill(os.getppid(), signal.SIGTERM)
+    sys.exit(0)
 print(json.dumps({
     "servers": [{"name": server, "findings": [{}, {}]}],
     "toxic_combinations": [],
@@ -77,7 +85,8 @@ with open(out, "w", encoding="utf-8") as fh:
 def make_tree(tmp: Path) -> Path:
     """Lay out tmp/mcp-review/ with the real scripts and the stand-ins.
 
-    Returns the corpus directory. A python3 on PATH runs this interpreter.
+    Returns the corpus directory. A python3 on PATH runs this interpreter, and
+    tmp/tmpdir is the scripts' TMPDIR.
     """
     mcp = tmp / "mcp-review"
     corpus = mcp / "tests" / "corpus"
@@ -92,6 +101,7 @@ def make_tree(tmp: Path) -> Path:
         '#!/bin/sh\nexec "$REAL_PYTHON" "$@"\n', encoding="utf-8"
     )
     (bin_dir / "python3").chmod(0o755)
+    (tmp / "tmpdir").mkdir()
     return corpus
 
 
@@ -102,6 +112,7 @@ def run(tmp: Path, script: str) -> subprocess.CompletedProcess[str]:
         "PATH": f"{tmp / 'bin'}{os.pathsep}{os.environ.get('PATH', '')}",
         "REAL_PYTHON": sys.executable,
         "STUB_LOG": str(tmp / "analyzer.log"),
+        "TMPDIR": str(tmp / "tmpdir"),
         "PAR": "2",
     }
     return subprocess.run(
@@ -133,17 +144,53 @@ def leftovers(directory: Path) -> list[str]:
     return sorted(p.name for p in directory.iterdir() if p.suffix in (".tmp", ".err"))
 
 
+class Run:
+    """One script run in a fresh tree: its process, what the analyzer saw, and
+    every path left under the corpus directory afterwards."""
+
+    def __init__(self, tmp: Path, corpus: Path, script: str) -> None:
+        self.proc = run(tmp, script)
+        self.seen = analyzed(tmp)
+        self.paths = {str(p.relative_to(corpus)) for p in corpus.rglob("*")}
+        self.tmpdir_empty = not list((tmp / "tmpdir").iterdir())
+
+
+def top100_run(*names: str) -> Run:
+    """run_analysis_top100.sh over a config holding `names`."""
+    with tempfile.TemporaryDirectory(prefix="vld8-corpus-") as tmp_s:
+        tmp = Path(tmp_s)
+        corpus = make_tree(tmp)
+        write_json(corpus / "top100" / "config.json", config(*names))
+        return Run(tmp, corpus, "top100/run_analysis_top100.sh")
+
+
+def run_analysis_run(top: tuple | None, known_bad: tuple | None) -> Run:
+    """run_analysis.sh over the two corpora; None leaves that config missing."""
+    with tempfile.TemporaryDirectory(prefix="vld8-corpus-") as tmp_s:
+        tmp = Path(tmp_s)
+        corpus = make_tree(tmp)
+        for name, names in (("top", top), ("known-bad", known_bad)):
+            if names is not None:
+                write_json(corpus / name / "config.json", config(*names))
+        return Run(tmp, corpus, "run_analysis.sh")
+
+
+def no_partials(r: Run) -> bool:
+    return not any(p.endswith((".tmp", ".err")) for p in r.paths) and r.tmpdir_empty
+
+
 # ---------------------------------------------------------------------------
 # run_analysis_top100.sh
 
 
 def test_top100_names_and_failures() -> None:
+    """Every kind of bad name and failure in one run, for the output they give."""
     with tempfile.TemporaryDirectory(prefix="vld8-corpus-") as tmp_s:
         tmp = Path(tmp_s)
         top100 = make_tree(tmp) / "top100"
         write_json(
             top100 / "config.json",
-            config("ok", "", "../escape", "\x1b[31mred", "boom", "noisy"),
+            config("ok", "", "../escape", "\x1b[31mred", "-dash", "boom", "noisy"),
         )
         write_json(top100 / "tools" / "ok.json", {"tools": [{"name": "t"}]})
         (top100 / "analysis").mkdir()
@@ -151,7 +198,10 @@ def test_top100_names_and_failures() -> None:
         proc = run(tmp, "top100/run_analysis_top100.sh")
         out = top100 / "analysis"
 
-        check("top100: a skipped name or a failed server exits 1", proc.returncode == 1)
+        check(
+            "top100: skipped names and a failed server together exit 1",
+            proc.returncode == 1,
+        )
         check(
             "top100: only plain names reach the analyzer, in config order",
             analyzed(tmp) == ["'ok'", "'boom'", "'noisy'"],
@@ -168,7 +218,8 @@ def test_top100_names_and_failures() -> None:
             "top100: each skipped name is reported escaped on stderr",
             "[skip] '': not a plain file name" in proc.stderr
             and "[skip] '../escape': not a plain file name" in proc.stderr
-            and "[skip] '\\x1b[31mred': not a plain file name" in proc.stderr,
+            and "[skip] '\\x1b[31mred': not a plain file name" in proc.stderr
+            and "[skip] '-dash': not a plain file name" in proc.stderr,
         )
         check(
             "top100: no raw control character reaches the terminal",
@@ -198,19 +249,34 @@ def test_top100_names_and_failures() -> None:
         check("top100: no .tmp or .err files are left", not leftovers(out))
 
 
-def test_top100_clean_run() -> None:
-    with tempfile.TemporaryDirectory(prefix="vld8-corpus-") as tmp_s:
-        tmp = Path(tmp_s)
-        top100 = make_tree(tmp) / "top100"
-        write_json(top100 / "config.json", config("a", "b-2.x_y"))
-        proc = run(tmp, "top100/run_analysis_top100.sh")
-        check(
-            "top100: a clean run exits 0 with nothing on stderr",
-            proc.returncode == 0
-            and proc.stderr == ""
-            and "analyzed 2 of 2 servers (0 with captured tool surface)" in proc.stdout
-            and (top100 / "analysis" / "b-2.x_y.json").exists(),
-        )
+def test_top100_exit_status() -> None:
+    """Each cause of exit 1 on its own, against the same run without it."""
+    clean = top100_run("ok", "b-2.x_y")
+    check(
+        "top100: a clean run exits 0 with nothing on stderr",
+        clean.proc.returncode == 0
+        and clean.proc.stderr == ""
+        and "analyzed 2 of 2 servers (0 with captured tool surface)"
+        in clean.proc.stdout
+        and "top100/analysis/b-2.x_y.json" in clean.paths
+        and no_partials(clean),
+    )
+    skipped = top100_run("ok", "b-2.x_y", "-dash")
+    check(
+        "top100: a skipped name alone exits 1",
+        skipped.proc.returncode == 1
+        and skipped.seen == ["'ok'", "'b-2.x_y'"]
+        and "[skip] '-dash'" in skipped.proc.stderr
+        and "[FAIL]" not in skipped.proc.stdout,
+    )
+    failed = top100_run("ok", "b-2.x_y", "boom")
+    check(
+        "top100: a failed server alone exits 1",
+        failed.proc.returncode == 1
+        and "[FAIL] boom" in failed.proc.stdout
+        and "[skip]" not in failed.proc.stderr
+        and no_partials(failed),
+    )
 
 
 def test_top100_bad_config() -> None:
@@ -241,42 +307,72 @@ def test_top100_bad_config() -> None:
             )
 
 
+def test_top100_interrupted() -> None:
+    with tempfile.TemporaryDirectory(prefix="vld8-corpus-") as tmp_s:
+        tmp = Path(tmp_s)
+        top100 = make_tree(tmp) / "top100"
+        write_json(top100 / "config.json", config("ok", "stop", "after"))
+        (top100 / "analysis").mkdir()
+        (top100 / "analysis" / "stop.json").write_text("previous", encoding="utf-8")
+        proc = run(tmp, "top100/run_analysis_top100.sh")
+        check(
+            "top100: a run stopped part way removes its partial files",
+            proc.returncode == -signal.SIGTERM
+            and analyzed(tmp) == ["'ok'", "'stop'"]
+            and not leftovers(top100 / "analysis")
+            and not list((tmp / "tmpdir").iterdir()),
+        )
+        check(
+            "top100: the stopped server keeps its previous analysis",
+            (top100 / "analysis" / "stop.json").read_text(encoding="utf-8")
+            == "previous"
+            and (top100 / "analysis" / "ok.json").exists(),
+        )
+
+
 # ---------------------------------------------------------------------------
 # run_analysis.sh
 
 
-def test_run_analysis() -> None:
-    with tempfile.TemporaryDirectory(prefix="vld8-corpus-") as tmp_s:
-        tmp = Path(tmp_s)
-        corpus = make_tree(tmp)
-        write_json(corpus / "top" / "config.json", config("ok", "boom", "a/b"))
-        proc = run(tmp, "run_analysis.sh")
-        check(
-            "run_analysis: a missing config, a failed server and a skipped name exit 1",
-            proc.returncode == 1 and "done, with failures" in proc.stderr,
-        )
-        check(
-            "run_analysis: the other corpus still runs after a missing config",
-            "=== KNOWN-BAD corpus ===" in proc.stdout
-            and "no server list from known-bad/config.json" in proc.stderr,
-        )
-        check(
-            "run_analysis: plain names are analyzed and summarized",
-            analyzed(tmp) == ["'ok'", "'boom'"]
-            and "ok                       findings=2 toxic=0" in proc.stdout,
-        )
-        check(
-            "run_analysis: a failed server is reported and leaves no file",
-            "[FAIL] boom: analyzer exited 1: Error: boom" in proc.stdout
-            and not (corpus / "top" / "analysis" / "boom.json").exists()
-            and not leftovers(corpus / "top" / "analysis"),
-        )
-        check(
-            "run_analysis: a name with '/' is skipped, not used as a path",
-            "[skip] 'a/b': not a plain file name" in proc.stderr
-            and not (corpus / "top" / "analysis" / "a").exists(),
-        )
-
+def test_run_analysis_exit_status() -> None:
+    """Each cause of exit 1 on its own, against the same run without it."""
+    clean = run_analysis_run(("t1",), ("k1",))
+    check(
+        "run_analysis: a clean run over both corpora exits 0",
+        clean.proc.returncode == 0
+        and clean.proc.stderr == ""
+        and clean.proc.stdout.endswith("done\n")
+        and clean.seen == ["'t1'", "'k1'"]
+        and "t1                       findings=2 toxic=0" in clean.proc.stdout
+        and {"top/analysis/t1.json", "known-bad/analysis/k1.json"} <= clean.paths
+        and no_partials(clean),
+    )
+    skipped = run_analysis_run(("t1", "a/b"), ("k1",))
+    check(
+        "run_analysis: a skipped name alone exits 1, not used as a path",
+        skipped.proc.returncode == 1
+        and skipped.seen == ["'t1'", "'k1'"]
+        and "[skip] 'a/b': not a plain file name" in skipped.proc.stderr
+        and "[FAIL]" not in skipped.proc.stdout + skipped.proc.stderr
+        and "top/analysis/a" not in skipped.paths,
+    )
+    failed = run_analysis_run(("t1", "boom"), ("k1",))
+    check(
+        "run_analysis: a failed server alone exits 1 and leaves no file",
+        failed.proc.returncode == 1
+        and "[FAIL] boom: analyzer exited 1: Error: boom" in failed.proc.stdout
+        and "[skip]" not in failed.proc.stderr
+        and "top/analysis/boom.json" not in failed.paths
+        and no_partials(failed),
+    )
+    missing = run_analysis_run(None, ("k1",))
+    check(
+        "run_analysis: a missing config alone exits 1, and the other corpus runs",
+        missing.proc.returncode == 1
+        and "no server list from top/config.json" in missing.proc.stderr
+        and missing.seen == ["'k1'"]
+        and "known-bad/analysis/k1.json" in missing.paths,
+    )
     with tempfile.TemporaryDirectory(prefix="vld8-corpus-") as tmp_s:
         tmp = Path(tmp_s)
         corpus = make_tree(tmp)
@@ -284,16 +380,28 @@ def test_run_analysis() -> None:
         write_json(corpus / "known-bad" / "config.json", config("k1"))
         write_json(corpus / "known-bad" / "tools" / "k1.json", {"tools": []})
         proc = run(tmp, "run_analysis.sh")
-        k1 = corpus / "known-bad" / "analysis" / "k1.json"
+        k1 = json.loads(
+            (corpus / "known-bad" / "analysis" / "k1.json").read_text(encoding="utf-8")
+        )
         check(
-            "run_analysis: a clean run over both corpora exits 0",
-            proc.returncode == 0
-            and proc.stdout.endswith("done\n")
-            and analyzed(tmp) == ["'t1'", "'k1'"]
-            and json.loads(k1.read_text(encoding="utf-8"))["data_profile"][
-                "surface_assessed"
-            ]
-            is True,
+            "run_analysis: a server with a tools file is analyzed with it",
+            proc.returncode == 0 and k1["data_profile"]["surface_assessed"] is True,
+        )
+
+
+def test_run_analysis_interrupted() -> None:
+    with tempfile.TemporaryDirectory(prefix="vld8-corpus-") as tmp_s:
+        tmp = Path(tmp_s)
+        corpus = make_tree(tmp)
+        write_json(corpus / "top" / "config.json", config("t1", "stop"))
+        write_json(corpus / "known-bad" / "config.json", config("k1"))
+        proc = run(tmp, "run_analysis.sh")
+        check(
+            "run_analysis: a run stopped part way removes its partial files",
+            proc.returncode == -signal.SIGTERM
+            and analyzed(tmp) == ["'t1'", "'stop'"]
+            and not leftovers(corpus / "top" / "analysis")
+            and not list((tmp / "tmpdir").iterdir()),
         )
 
 
@@ -372,25 +480,49 @@ def test_validate_all() -> None:
 # server_names.py
 
 
-def test_server_names_usage() -> None:
-    proc = subprocess.run(
-        [sys.executable, str(CORPUS / "server_names.py")],
+def server_names(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(CORPUS / "server_names.py"), *args],
         capture_output=True,
         text=True,
         timeout=60,
     )
+
+
+def test_server_names() -> None:
+    proc = server_names()
     check(
         "server_names: no config argument exits 1 with usage",
         proc.returncode == 1 and proc.stderr.startswith("usage:"),
     )
+    with tempfile.TemporaryDirectory(prefix="vld8-corpus-") as tmp_s:
+        cfg = Path(tmp_s) / "config.json"
+        write_json(cfg, config("good", "also.ok_1"))
+        proc = server_names(str(cfg))
+        check(
+            "server_names: plain names print NUL-separated and exit 0",
+            proc.returncode == 0
+            and proc.stdout == "good\0also.ok_1\0"
+            and proc.stderr == "",
+        )
+        write_json(cfg, config("good", "bad/x"))
+        proc = server_names(str(cfg))
+        check(
+            "server_names: one bad name exits 2 and still prints the good one",
+            proc.returncode == 2
+            and proc.stdout == "good\0"
+            and "[skip] 'bad/x': not a plain file name" in proc.stderr,
+        )
 
 
 test_top100_names_and_failures()
-test_top100_clean_run()
+test_top100_exit_status()
 test_top100_bad_config()
-test_run_analysis()
+test_top100_interrupted()
+test_run_analysis_exit_status()
+test_run_analysis_interrupted()
 test_validate_all()
-test_server_names_usage()
+test_server_names()
 
 # ----------------------------------------------------------------------------
 fails = [n for n, ok in _results if not ok]

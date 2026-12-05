@@ -76,23 +76,34 @@ regenerated set is a new snapshot, and those two write-ups describe the old one.
 ## Regenerate
 
 From this directory. The tool surfaces are committed, so the analyses
-regenerate offline from them; capture again only to refresh the surfaces.
+regenerate offline from them.
 
-```bash
-bash run_analysis.sh                  # top/ and known-bad/ analysis/ (offline)
-bash top100/run_analysis_top100.sh    # top100/analysis/ (offline)
-# The Pass-4 sweep skips files it already validated, so clear them first.
-# It runs `claude -p` for each captured server, which needs the network.
-rm -rf top100/analysis_validated && bash top100/validate_all.sh
-python3 top100/survey_build.py        # top100/SURVEY.md, leaderboard.csv, stats.json
+1. Optional: re-capture the tool surfaces first, to refresh them. This launches
+   every server and needs the network.
 
-# Re-capture (launches every server; needs the network)
-bash capture_all.sh                   # top/tools/ (node/npx, uv/uvx)
-bash top100/run_capture_parallel.sh   # top100/tools/, in containers (docker)
-```
+   ```bash
+   bash capture_all.sh                   # top/tools/ (node/npx, uv/uvx)
+   bash top100/run_capture_parallel.sh   # top100/tools/, in containers (docker)
+   ```
 
-The analysis scripts and `validate_all.sh` exit 1 if anything fails, and a
-server the analyzer fails on keeps its previous analysis file. Server names in
-each `config.json` must be plain file names (a letter or digit, then letters,
-digits, `.`, `_` or `-`), since they name files under `tools/` and `analysis/`;
-the analysis scripts skip any other name and exit 1.
+2. Regenerate the analyses, the validated set and the survey. Each step runs
+   only if the one before it succeeded, so a failed run never feeds a partial
+   `analysis_validated/` to the survey build. The Pass-4 sweep skips files it
+   has already validated, so the chain clears them first; the sweep runs
+   `claude -p` for each captured server, which needs the network.
+
+   ```bash
+   bash run_analysis.sh &&                # top/ and known-bad/ analysis/ (offline)
+   bash top100/run_analysis_top100.sh &&  # top100/analysis/ (offline)
+   rm -rf top100/analysis_validated &&
+   bash top100/validate_all.sh &&         # top100/analysis_validated/
+   python3 top100/survey_build.py         # top100/SURVEY.md, leaderboard.csv, stats.json
+   ```
+
+The analysis scripts and `validate_all.sh` exit 1 if anything fails. A server
+the analyzer fails on keeps its previous analysis file, and a run stopped part
+way removes the partial file it was writing.
+
+Server names in each `config.json` must be plain file names (a letter or digit,
+then letters, digits, `.`, `_` or `-`), since they name files under `tools/` and
+`analysis/`; the analysis scripts skip any other name and exit 1.

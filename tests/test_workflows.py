@@ -7,10 +7,11 @@ Dependency-free aside from PyYAML; run from the repo root with:
 
 Tests YAML structure, pinned action SHAs, shell syntax via ``bash -n``,
 strict ``vld8`` floor extraction on real and synthetic manifests, the publish
-steps' failure paths (run with stub ``git``, ``python`` and ``curl`` on a PATH
-with no other network tool, so nothing is built, fetched or published), the
-diff-coverage gate and its coverage config, and Dependabot coverage without
-running workflows or creating tags/releases.
+steps' failure paths (run with stub ``git``, ``python`` and ``curl``, on a PATH
+where no tool a step calls by name can reach the network; ``python -`` runs the
+step's floor heredoc on the real interpreter), the diff-coverage gate and its
+coverage config, and Dependabot coverage without running workflows or creating
+tags/releases.
 """
 
 from __future__ import annotations
@@ -93,8 +94,6 @@ exit "$CURL_EXIT"
 # steps and stubs run as well. A changed step that calls any other tool by name
 # (pip, python3, uv) gets "command not found" before it can reach the network.
 _STEP_TOOLS = ("ls", "mkdir", "rm", "touch")
-# Found on the real PATH, since the step's PATH has no bash.
-_BASH = shutil.which("bash") or "bash"
 _FLOOR_MANIFEST = '[project]\nname = "scrutineer"\ndependencies = ["vld8>=2.0.0,<3"]\n'
 
 
@@ -142,6 +141,14 @@ def _check_action_pin_detection() -> None:
         )
 
 
+def _real_tool(name: str) -> str:
+    """Where `name` is on the real PATH, for a step whose PATH won't find it."""
+    path = shutil.which(name)
+    if path is None:
+        raise RuntimeError(f"{name} is not on PATH")
+    return path
+
+
 def _run_publish_step(
     step: dict,
     tag: str,
@@ -167,10 +174,7 @@ def _run_publish_step(
             (stubs / name).write_text(body, encoding="utf-8")
             (stubs / name).chmod(0o755)
         for name in _STEP_TOOLS:
-            real = shutil.which(name)
-            if real is None:
-                raise RuntimeError(f"{name} is not on PATH")
-            (stubs / name).symlink_to(real)
+            (stubs / name).symlink_to(_real_tool(name))
         repo = work / "repo"
         legacy = repo / "legacy" / "scrutineer" / "pyproject.toml"
         legacy.parent.mkdir(parents=True)
@@ -188,7 +192,8 @@ def _run_publish_step(
             "GIT_MERGE_BASE_EXIT": "0" if on_main else "1",
         }
         proc = subprocess.run(
-            [_BASH, "-e", str(script)],
+            # bash isn't on the step's PATH either.
+            [_real_tool("bash"), "-e", str(script)],
             cwd=repo,
             env=env,
             capture_output=True,

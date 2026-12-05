@@ -7,7 +7,10 @@ set -u
 cd "$(dirname "$0")"
 ANALYZER=../../analyze_mcp.py
 NAMES=$(mktemp) || exit 1
-trap 'rm -f "$NAMES"' EXIT
+# The files of the analysis in progress, removed too if the run stops early.
+partial=()
+cleanup () { rm -f "$NAMES" ${partial[@]+"${partial[@]}"}; }
+trap cleanup EXIT
 status=0
 
 run_set () {
@@ -28,6 +31,7 @@ run_set () {
   for s in ${servers[@]+"${servers[@]}"}; do
     local tl="$toolsdir/$s.json" out="$outdir/$s.json" err="$outdir/$s.err"
     # Written aside and moved into place only on success.
+    partial=("$out.tmp" "$err")
     if [ -f "$tl" ]; then
       python3 "$ANALYZER" --config "$cfg" --server="$s" --tools-list "$tl" > "$out.tmp" 2>"$err"
     else
@@ -36,11 +40,11 @@ run_set () {
     rc=$?
     if [ "$rc" -ne 0 ]; then
       echo "  [FAIL] $s: analyzer exited $rc: $(head -1 "$err")"
-      rm -f "$out.tmp" "$err"; status=1; continue
+      rm -f "$out.tmp" "$err"; partial=(); status=1; continue
     fi
     mv "$out.tmp" "$out"
     if [ -s "$err" ]; then echo "  [warn] $s: $(head -1 "$err")"; fi
-    rm -f "$err"
+    rm -f "$err"; partial=()
     # python3 -c takes the file as an argument; nothing is pasted into its source.
     local findings
     findings=$(python3 -c 'import json, sys
