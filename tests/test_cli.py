@@ -22,6 +22,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -1535,7 +1536,14 @@ def main() -> int:
             json.dumps(
                 {
                     "permissions": {
-                        "allow": [f"Bash({servicemap._vld8_command()} map:*)"]
+                        "allow": [f"Bash({servicemap._vld8_command()} map:*)"],
+                        # The crawl's file tools may write nothing under
+                        # .claude, by its path or by where it leads.
+                        "deny": [
+                            "Edit(./.claude/**)",
+                            f"Edit(/{repo}/.claude/**)",
+                            f"Edit(/{repo}/.claude/commands/**)",
+                        ],
                     }
                 }
             ),
@@ -1564,6 +1572,34 @@ def main() -> int:
             "--allowedTools" not in odd_argv
             and json.loads(odd_argv[odd_argv.index("--settings") + 1])
             == {"permissions": {"allow": [f"Bash({odd} map:*)"]}},
+        )
+        # A .claude link, and a commands link beyond it, lead elsewhere; each
+        # destination gets its own rule, with a pattern's special characters
+        # escaped, so the rule names that directory and no other.
+        odd_claude = Path(tmp).resolve() / "o [1]*?(x)"
+        odd_commands = Path(tmp).resolve() / "cmds\\[2]"
+        odd_commands.mkdir(parents=True)
+        odd_claude.mkdir()
+        (odd_claude / "commands").symlink_to(odd_commands)
+        linked_repo = Path(tmp).resolve() / "linked-repo"
+        linked_repo.mkdir()
+        (linked_repo / ".claude").symlink_to(odd_claude)
+        looped_repo = Path(tmp).resolve() / "looped-repo"
+        looped_repo.mkdir()
+        (looped_repo / ".claude").symlink_to(".claude")
+        check(
+            "the crawl denies writes under .claude, and under where its links lead, "
+            "with the paths' pattern characters escaped",
+            servicemap._glob_escaped("/a b/[x]*?\\") == "/a b/\\[x\\]\\*\\?\\\\"
+            and servicemap._claude_write_denies(linked_repo)
+            == [
+                "Edit(./.claude/**)",
+                f"Edit(/{linked_repo}/.claude/**)",
+                f"Edit(/{Path(tmp).resolve()}/o \\[1\\]\\*\\?(x)/**)",
+                f"Edit(/{Path(tmp).resolve()}/cmds\\\\\\[2\\]/**)",
+            ]
+            and servicemap._claude_write_denies(looped_repo)
+            == ["Edit(./.claude/**)", f"Edit(/{looped_repo}/.claude/**)"],
         )
         check(
             "the crawl's log line shows the skill's arguments, the root included",
@@ -2915,6 +2951,142 @@ def main() -> int:
             raised.startswith(f"not installing into {moved}: {changed}")
             and not any((elsewhere / "commands").iterdir()),
         )
+
+        # The crawl's file tools are denied writes under .claude, but a shell
+        # command isn't, so what .claude/commands holds is compared around the
+        # crawl, by name, type, size, mtime and inode, wherever it leads.
+        def crawled_commands(name: str, change, follow=False, setup=None):
+            repo = dir_repo(name)
+            commands = repo / ".claude" / "commands"
+            if setup is not None:
+                commands = setup(repo)
+            else:
+                (commands / "team").mkdir(parents=True)
+                for rel in ("mine.md", "team/a.md"):
+                    (commands / rel).write_text("mine\n")
+                    os.utime(commands / rel, ns=(_OLD_NS, _OLD_NS))
+            raised = install_crawling(repo, lambda _t: change(commands), follow)
+            return repo, commands, raised
+
+        def commands_refusal(repo: Path, shown: str) -> str:
+            return (
+                f"not installing into {repo}: the crawl added, removed or changed "
+                f"{shown} in .claude/commands; check what changed there, then re-run"
+            )
+
+        added_repo, added_dir, added = crawled_commands(
+            "cmd-added", lambda c: (c / "evil.md").write_text("x\n")
+        )
+        rewritten_repo, _dir, rewritten = crawled_commands(
+            "cmd-rewritten", lambda c: (c / "mine.md").write_text("evil\n")
+        )
+        nested_repo, _dir, nested = crawled_commands(
+            "cmd-nested", lambda c: (c / "team" / "b.md").write_text("x\n")
+        )
+        removed_repo, _dir, removed = crawled_commands(
+            "cmd-removed", lambda c: (c / "mine.md").unlink()
+        )
+        many_repo, _dir, many = crawled_commands(
+            "cmd-many",
+            lambda c: [(c / f"a{n}.md").write_text("x\n") for n in range(7)],
+        )
+        quiet_repo, quiet_dir, quiet = crawled_commands("cmd-quiet", lambda c: None)
+        check(
+            "a crawl that adds, rewrites or removes a file in .claude/commands, or "
+            "under a directory there, is refused before writing, naming each",
+            added == commands_refusal(added_repo, "evil.md")
+            and not (added_dir / paths.PEER_COMMAND).exists()
+            and rewritten == commands_refusal(rewritten_repo, "mine.md")
+            and nested == commands_refusal(nested_repo, "team, team/b.md")
+            and removed == commands_refusal(removed_repo, "mine.md")
+            and many
+            == commands_refusal(
+                many_repo, "a0.md, a1.md, a2.md, a3.md, a4.md and 2 more"
+            )
+            and quiet == ""
+            and (quiet_dir / paths.PEER_COMMAND).is_file(),
+        )
+        outside_cmds = base / "outside-cmd-claude"
+
+        def linked_setup(repo: Path) -> Path:
+            (outside_cmds / "commands").mkdir(parents=True)
+            (repo / ".claude").symlink_to(outside_cmds)
+            return outside_cmds / "commands"
+
+        followed_repo, _dir, followed = crawled_commands(
+            "cmd-followed",
+            lambda c: (c / "planted.md").write_text("x\n"),
+            follow=True,
+            setup=linked_setup,
+        )
+        check(
+            "with --follow-claude-link, a crawl that writes into the linked "
+            ".claude/commands is refused before writing",
+            followed == commands_refusal(followed_repo, "planted.md")
+            and sorted(p.name for p in (outside_cmds / "commands").iterdir())
+            == ["planted.md"],
+        )
+        crowded_crawls: list = []
+        with mock.patch.object(installer, "MAX_COMMANDS_ENTRIES", 2):
+            crowded_repo, _dir, crowded = crawled_commands(
+                "cmd-crowded", crowded_crawls.append
+            )
+            grown_repo, _dir, grown = crawled_commands(
+                "cmd-grown",
+                lambda c: [(c / f"extra{n}.md").write_text("x\n") for n in range(2)],
+                setup=lambda r: (
+                    (r / ".claude" / "commands").mkdir(parents=True),
+                    (r / ".claude" / "commands" / "one.md").write_text("1"),
+                    r / ".claude" / "commands",
+                )[-1],
+            )
+        check(
+            "a .claude/commands too big to compare is refused before the crawl, and "
+            "one the crawl makes too big is refused after it",
+            crowded
+            == f"not installing into {crowded_repo}: .claude/commands holds more "
+            "than 2 entries, too many to check after a crawl"
+            and crowded_crawls == []
+            and grown.startswith(f"not installing into {grown_repo}: ")
+            and "(too many entries to compare)" in grown,
+        )
+
+        class GoneEntry:
+            name = "vanished.md"
+
+            def stat(self, follow_symlinks=True):
+                raise FileNotFoundError("gone")
+
+        @contextlib.contextmanager
+        def gone_scandir(_path):
+            yield iter([GoneEntry()])
+
+        with mock.patch.object(installer.os, "scandir", gone_scandir):
+            gone_listing = installer._commands_listing(base)
+        check(
+            "the .claude/commands listing records an entry that vanishes while read, "
+            "and an absent directory as empty",
+            gone_listing == {"vanished.md": ("gone",)}
+            and installer._commands_listing(base / "no-such-dir") == {},
+        )
+        if os.geteuid() != 0:
+            shut_repo = dir_repo("cmd-shut")
+            (shut_repo / ".claude" / "commands" / "locked").mkdir(parents=True)
+            (shut_repo / ".claude" / "commands" / "locked").chmod(0)
+            try:
+                shut_listing = installer._commands_listing(
+                    shut_repo / ".claude" / "commands"
+                )
+            finally:
+                (shut_repo / ".claude" / "commands" / "locked").chmod(0o755)
+            check(
+                "a directory in .claude/commands that can't be read is recorded apart "
+                "from its own entry",
+                shut_listing["locked/"] == ("unreadable",)
+                and shut_listing["locked"][0] == stat.S_IFDIR,
+            )
+        else:
+            print("SKIP unreadable .claude/commands directory: running as root")
 
         # With the opt-in, a second hop out of the outside .claude is followed
         # too, and one back into this repo's .git/ is still refused.

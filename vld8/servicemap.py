@@ -25,6 +25,7 @@ import contextlib
 import heapq
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -336,28 +337,63 @@ def _deny_rule(cmd: str) -> str:
     return f"Bash({cmd}:*)"
 
 
+def _glob_escaped(path: str) -> str:
+    """``path`` with the characters a permission rule's path pattern treats as
+    special escaped. Those patterns follow gitignore's rules."""
+    return re.sub(r"([\\*?\[\]])", r"\\\1", path)
+
+
+def _claude_write_denies(target: Path) -> list[str]:
+    """Rules that deny the crawl's file tools any write under ``.claude``.
+
+    The crawl writes only the map, and anything it wrote under ``.claude``
+    would land where a ``.claude`` or ``.claude/commands`` link leads, such as
+    the user's dotfiles. A rule on the ``.claude`` path doesn't cover a write
+    to the path such a link leads to, so each destination gets a rule of its
+    own. One that can't be resolved is left out: the install has refused it.
+    """
+    rules = ["Edit(./.claude/**)"]
+    spots = [target / ".claude"]
+    for path in (target / ".claude", target / ".claude" / "commands"):
+        try:
+            spots.append(checks.resolve_links(path))
+        except OSError:
+            continue
+    for spot in dict.fromkeys(spots):
+        rules.append(f"Edit(/{_glob_escaped(str(spot))}/**)")
+    return rules
+
+
 def _crawl_argv(
-    claude: str, run_build_tools: bool, *, deny_go: bool = False
+    claude: str,
+    run_build_tools: bool,
+    *,
+    deny_go: bool = False,
+    target: Path | None = None,
 ) -> list[str]:
     """The command line for a crawl, with ``claude`` the CLI's path.
 
     The skill's ``vld8 map`` commands are allowed, so the crawl needs no user
     rule naming this vld8's path for them. The rule goes in as JSON settings:
     on the command line, ``--allowedTools`` ends a rule at its first ``)``,
-    which a path can hold. ``deny_go`` denies ``go`` itself, for a ``go`` on
-    PATH that can't be trusted (see :func:`_crawl_go`).
+    which a path can hold. So do the rules that deny writes under the
+    ``target``'s ``.claude`` (see :func:`_claude_write_denies`). ``deny_go``
+    denies ``go`` itself, for a ``go`` on PATH that can't be trusted (see
+    :func:`_crawl_go`).
     """
     denied = NEVER_RUN_COMMANDS + NEVER_RUN_FLAGS + COMMAND_RUNNERS
     if not run_build_tools:
         denied = BUILD_TOOL_COMMANDS + denied
     if deny_go:
         denied += ("go",)
-    allow = {"permissions": {"allow": [f"Bash({_vld8_command()} map:*)"]}}
+    settings: dict = {"permissions": {"allow": [f"Bash({_vld8_command()} map:*)"]}}
+    if target is not None:
+        settings["permissions"]["deny"] = _claude_write_denies(target)
     return [
         claude,
         *CRAWL_OPTIONS,
         "--settings",
-        json.dumps(allow),
+        json.dumps(settings),
         "--disallowedTools",
         *(_deny_rule(cmd) for cmd in denied),
     ]
@@ -969,7 +1005,8 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     No slash command is used, and the target's project settings, skills and
     commands aren't loaded (see :data:`CRAWL_OPTIONS`). :data:`NEVER_RUN_COMMANDS`,
     :data:`NEVER_RUN_FLAGS` and :data:`COMMAND_RUNNERS` are denied, and so are
-    :data:`BUILD_TOOL_COMMANDS` unless ``run_build_tools`` is set. ``claude``
+    :data:`BUILD_TOOL_COMMANDS` unless ``run_build_tools`` is set, and writes
+    under ``.claude`` (see :func:`_claude_write_denies`). ``claude``
     and the tools the crawl runs are looked up in :func:`_search_path`, with
     the real ``go`` first (see :func:`_crawl_go`), and PYTHONPATH is dropped.
     A crawl still running after :data:`CRAWL_TIMEOUT_HOURS`, one the user
@@ -1000,7 +1037,7 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
                 "Code instead"
             )
     go_dir, deny_go = _crawl_go(target)
-    argv = _crawl_argv(claude, run_build_tools, deny_go=deny_go)
+    argv = _crawl_argv(claude, run_build_tools, deny_go=deny_go, target=target)
     if go_dir is not None:
         go_note = f", and its go as {shlex.quote(os.path.join(go_dir, 'go'))}"
     elif deny_go:
