@@ -10,14 +10,19 @@ TOOLS=tools
 OUT=analysis
 mkdir -p "$OUT"
 
-servers=$(python3 -c "import json;print('\n'.join(json.load(open('$CONFIG'))['mcpServers'].keys()))")
+# Each python3 -c takes its file as an argument; nothing is pasted into its source.
+servers=$(python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    print("\n".join(json.load(fh)["mcpServers"]))' "$CONFIG")
 ok=0; n=0
 while IFS= read -r s; do
   [ -z "$s" ] && continue
   n=$((n+1))
   tl="$TOOLS/$s.json"
   has_surface=0
-  if [ -s "$tl" ] && python3 -c "import json,sys;sys.exit(0 if json.load(open('$tl')).get('tools') else 1)" 2>/dev/null; then
+  if [ -s "$tl" ] && python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    sys.exit(0 if json.load(fh).get("tools") else 1)' "$tl" 2>/dev/null; then
     has_surface=1
     python3 "$ANALYZER" --config "$CONFIG" --server "$s" --tools-list "$tl" > "$OUT/$s.json" 2>"$OUT/$s.err"
   else

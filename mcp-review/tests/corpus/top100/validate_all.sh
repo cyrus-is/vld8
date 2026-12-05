@@ -12,11 +12,37 @@ MODEL="${MODEL:-haiku}"
 PAR="${PAR:-6}"
 mkdir -p "$DST"
 
+# Each helper takes its file as an argument; nothing is pasted into Python source.
+has_surface() {  # exit 0 if analysis $1 assessed a tool surface
+  python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+sys.exit(0 if d.get("data_profile", {}).get("surface_assessed") else 1)' "$1" 2>/dev/null
+}
+validated() {  # exit 0 if $1 already carries a validation block
+  python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    d = json.load(fh)
+sys.exit(0 if d.get("validation") else 1)' "$1" 2>/dev/null
+}
+validate_one() {  # validate slug $1 unless it's already done
+  local s="$1" out="$DST/$1.json"
+  if [ -s "$out" ] && validated "$out"; then
+    echo "  skip $s (already validated)"; return 0
+  fi
+  echo "  validating $s ..."
+  if python3 "$VALIDATOR" --analysis "$SRC/$s.json" --run --model "$MODEL" --out "$out" >/dev/null 2>&1; then
+    echo "  done $s"
+  else
+    echo "  FAIL $s"
+  fi
+}
+
 # Partition: captured (has tool surface) vs config-only.
 captured=(); configonly=()
 for f in "$SRC"/*.json; do
   s=$(basename "$f" .json)
-  if python3 -c "import json,sys;d=json.load(open('$f'));sys.exit(0 if d.get('data_profile',{}).get('surface_assessed') else 1)" 2>/dev/null; then
+  if has_surface "$f"; then
     captured+=("$s")
   else
     configonly+=("$s")
@@ -25,15 +51,9 @@ for f in "$SRC"/*.json; do
 done
 echo "captured=${#captured[@]} config-only=${#configonly[@]} (copied through)"
 
-printf '%s\n' "${captured[@]}" | xargs -P "$PAR" -I {} bash -c '
-  s="{}"
-  out="'"$DST"'/$s.json"
-  if [ -s "$out" ] && python3 -c "import json,sys;sys.exit(0 if json.load(open(\"$out\")).get(\"validation\") else 1)" 2>/dev/null; then
-    echo "  skip $s (already validated)"; exit 0
-  fi
-  echo "  validating $s ..."
-  python3 '"$VALIDATOR"' --analysis "'"$SRC"'/$s.json" --run --model '"$MODEL"' --out "$out" >/dev/null 2>&1 \
-    && echo "  done $s" || echo "  FAIL $s"
-'
+# Each slug reaches validate_one as an argument, not as part of the script.
+export -f validated validate_one
+export VALIDATOR SRC DST MODEL
+printf '%s\n' "${captured[@]}" | xargs -P "$PAR" -I {} bash -c 'validate_one "$1"' _ {}
 echo "=== validation complete -> $DST/ ==="
 ls "$DST" | wc -l

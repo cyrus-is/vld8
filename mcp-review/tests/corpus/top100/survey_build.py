@@ -2,7 +2,8 @@
 """Aggregate per-server analyses + the manifest into the shareable survey.
 
 Inputs (all under OUTDIR):
-  manifest.json        rank/stars/repo/identifier per slug (from build_top100.py)
+  manifest.json        rank/stars/repo/identifier per slug (from the registry pull,
+                       a committed snapshot; its script isn't in this repo)
   analysis/<slug>.json  full analyze_mcp.py output (one server each)
 
 Outputs:
@@ -26,6 +27,8 @@ from collections import Counter
 # Import the validator's claim extractor so we can recompute ratings from the
 # claims that survive Pass-4 (apply_triage records validated_out but does not
 # re-aggregate data_profile — recomputing here is the reviewer's final step).
+# A failed import stops the build: falling back to the analyzer's own ratings
+# would quietly publish different numbers.
 sys.path.insert(
     0,
     os.path.abspath(
@@ -37,10 +40,7 @@ sys.path.insert(
         )
     ),
 )
-try:
-    import validate_findings as vf
-except Exception:
-    vf = None
+import validate_findings as vf  # noqa: E402
 
 # Manual-review suppressions: residual semantic FPs caught by human review that
 # the agentic Pass-4 (haiku) missed. Each is a (slug -> {category}) drop with a
@@ -65,8 +65,6 @@ def recompute_after_validation(d, vout, drop_categories=frozenset()):
     survive Pass-4 (and any manual-review category drops). Matches the analyzer's
     rule: rating = highest tier with a surviving HIGH-confidence hit. Conservative
     when nothing high-confidence survives (MINIMAL if a surface was assessed)."""
-    if vf is None:
-        return d.get("data_profile", {}).get("rating", "UNKNOWN"), {}
     if not d.get("data_profile", {}).get("surface_assessed"):
         return "UNKNOWN", {}
     claims = [
@@ -107,7 +105,7 @@ ANALYSIS_DIR = (
     )
 )
 SNAPSHOT = "2026-05-26"
-# Universe facts from the registry pull (build_top100.py --phase pull, snapshot date).
+# Universe facts from the registry pull on the snapshot date.
 UNIVERSE = {
     "records": 29652,
     "latest": 9853,
@@ -463,10 +461,11 @@ coordinates and `event`/`schedule`→*calendar* (v1.6.4). The ratings here are p
 
 ## Reproduce
 
-Everything is in the repo under `mcp-review/tests/corpus/top100/`:
-`build_top100.py` (registry pull + star ranking → `config.json` + `manifest.json`),
-`run_capture_parallel.sh` (containerized `tools/list` capture), `run_analysis_top100.sh`
-(deterministic analysis), `survey_build.py` (this file → leaderboard + stats + survey).
+Everything after the registry pull is in the repo under `mcp-review/tests/corpus/top100/`:
+`config.json` and `manifest.json` (the registry pull + star ranking, committed as a
+snapshot; the script that pulled them isn't in the repo), `run_capture_parallel.sh`
+(containerized `tools/list` capture), `run_analysis_top100.sh` (deterministic
+analysis), `survey_build.py` (this file → leaderboard + stats + survey).
 `manifest.json` carries the per-server stars, repo, and registry identifier for audit.
 """)
     with open(f"{OUTDIR}/SURVEY.md", "w", encoding="utf-8") as fh:

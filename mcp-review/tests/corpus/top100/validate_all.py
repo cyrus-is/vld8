@@ -92,8 +92,11 @@ def main():
         validation = (load_json_object(os.path.join(DST, f"{s}.json")) or {}).get(
             "validation"
         )
-        if isinstance(validation, dict):
-            tot += len(validation.get("validated_out") or [])
+        suppressed = (
+            validation.get("validated_out") if isinstance(validation, dict) else None
+        )
+        if isinstance(suppressed, list):
+            tot += len(suppressed)
     print(f"=== done. total FPs suppressed across captured corpus: {tot} ===")
 
 
