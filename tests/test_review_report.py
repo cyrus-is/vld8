@@ -2729,6 +2729,27 @@ def test_out_and_input_files_refuse_symlinks() -> None:
             err.getvalue(),
         )
 
+        kept_mode = root / "kept-mode.md"
+        kept_mode.write_text("old" + chr(10), encoding="utf-8")
+        os.chmod(kept_mode, 0o640)
+        fresh = root / "fresh.md"
+        umask = os.umask(0o022)
+        try:
+            codes = [
+                report.run_report(findings_path=model, repo_path=repo, out_path=path)
+                for path in (kept_mode, fresh)
+            ]
+        finally:
+            os.umask(umask)
+        check(
+            "--out keeps an existing file's mode; a new one gets the umask's",
+            codes == [1, 1]
+            and kept_mode.stat().st_mode & 0o777 == 0o640
+            and fresh.stat().st_mode & 0o777 == 0o644
+            and kept_mode.read_text(encoding="utf-8") != "old" + chr(10),
+            json.dumps(codes),
+        )
+
         model_link = root / "m-link.json"
         model_link.symlink_to(model)
         prep_link = root / "p-link.json"
@@ -2763,7 +2784,7 @@ def test_out_and_input_files_refuse_symlinks() -> None:
 
 def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
     """#224: bidi and other hidden characters, and backslashes in prose."""
-    hidden = "a‮b​c­d\U000e0041e\x85f g"
+    hidden = "a\u202eb\u200bc\u00add\U000e0041e\x85f\u2028g"
     check(
         "_sanitize_text escapes bidi, zero-width, soft hyphen, tag, C1 and separators",
         report._sanitize_text(hidden)
@@ -2791,18 +2812,44 @@ def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
         and report._md_escape_inline("a\\\\b", escape_backslash=False) == "a\\\\\\\\b",
     )
 
+    refs = "see &#x202e;gnp.exe &#8203; &#xE0041; now"
+    check(
+        "a character reference can't bring back an escaped character",
+        report._md_escape_inline(refs)
+        == "see &amp;#x202e;gnp.exe &amp;#8203; &amp;#xE0041; now"
+        and report._md_escape_cell("a|&#x202e;") == "a&#124;&amp;#x202e;",
+    )
+    # "p \\d+" is already escaped once, so Markdown alone doubles it.
+    check(
+        "_md_escape_cell can leave an already-escaped backslash alone",
+        report._md_escape_cell("p \\\\d+", escape_backslash=False) == "p \\\\\\\\d+"
+        and report._md_escape_cell("p \\d+") == "p \\\\\\\\d+",
+    )
+    check(
+        "_md_list_text keeps a leading block marker from starting a block",
+        [report._md_list_text(t) for t in ("# h", "- l", "+ l", "12) l", "  1. l")]
+        == ["\\# h", "\\- l", "\\+ l", "12\\) l", "1\\. l"]
+        and report._md_list_text("2024 was") == "2024 was",
+    )
+    tags = "a" * 5 + "\U000e0041" * 3
+    check(
+        "_sanitize_text with max_len cuts between escapes, never inside one",
+        report._sanitize_text(tags, max_len=12) == "aaaaa..."
+        and report._sanitize_text(tags, max_len=40) == report._sanitize_text(tags),
+    )
+
     with tempfile.TemporaryDirectory(prefix="vld8-hidden-test-") as tmp:
         root = Path(tmp)
         repo = root / "repo"
         repo.mkdir()
-        _write_repo_file(repo, "a‮cp.py", "x = 1\n")
+        _write_repo_file(repo, "a\u202ecp.py", "x = 1\n")
         model = _write_json(
             root / "m.json",
             _make_doc(
                 [
                     _make_finding(
-                        file="a‮cp.py",
-                        claim="Spoofed ⁦name⁩ and \\u202e text",
+                        file="a\u202ecp.py",
+                        claim="Spoofed \u2066name\u2069 and \\u202e text",
                         quote="x = 1",
                     )
                 ]
@@ -2812,18 +2859,64 @@ def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
         md = report.render_markdown(built)
         rendered = report.render_json(built)
         sarif = report.render_sarif(built)
+        uri = json.loads(sarif)["runs"][0]["results"][0]["locations"][0][
+            "physicalLocation"
+        ]["artifactLocation"]["uri"]
+        check(
+            "SARIF names the cited file with a percent-encoded URI",
+            uri == "a%E2%80%AEcp.py",
+            uri,
+        )
         check(
             "rendered reports carry no bidi control, and prose backslashes double",
-            not any(ch in out for out in (md, rendered, sarif) for ch in "‮⁦")
+            not any(ch in out for out in (md, rendered, sarif) for ch in "\u202e\u2066")
             and "a\\u202ecp.py" in md
             and "Spoofed \\\\u2066name\\\\u2069 and \\\\\\\\u202e text" in md
             and json.loads(rendered)["findings"][0]["file"] == "a\\u202ecp.py",
             md,
         )
 
+        prep = _write_json(
+            root / "p.json",
+            {
+                "schemaVersion": "1.0",
+                "candidates": [{"candidateId": "c1"}],
+                "unruled": [
+                    "# Forged heading",
+                    "- forged item",
+                    {"note": 'say "hi" \\ bye'},
+                ],
+            },
+        )
+        dismissed = _write_json(
+            root / "d.json",
+            _make_doc(
+                [_make_finding(file="a\u202ecp.py", quote="x = 1", claim="&#x202e;x")],
+                dismissals=[{"candidateId": "c1", "reason": "see &#8203;here"}],
+            ),
+        )
+        md = report.render_markdown(
+            report.build_report(
+                findings_path=dismissed, prepare_path=prep, repo_path=repo
+            )
+        )
+        md_lines = md.splitlines()
+        # The JSON item's own escapes (\" and \\) are doubled once, for
+        # Markdown, and no more.
+        check(
+            "character references, unruled block markers and JSON escape once",
+            "&amp;#x202e;x" in md
+            and "&amp;#8203;here |" in md
+            and "&#x202e;" not in md.replace("&amp;#x202e;", "")
+            and "  - \\# Forged heading" in md_lines
+            and "  - \\- forged item" in md_lines
+            and '  - {"note": "say \\\\"hi\\\\" \\\\\\\\ bye"}' in md_lines,
+            md,
+        )
+
         bad = _write_json(
             root / "bad.json",
-            _make_doc([_make_finding(file="gone‮.py", quote="x = 1")]),
+            _make_doc([_make_finding(file="gone\u202e.py", quote="x = 1")]),
         )
         err = io.StringIO()
         code = report.run_report(
@@ -2832,7 +2925,7 @@ def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
         check(
             "error messages escape a bidi control in a cited path",
             code == 2
-            and "‮" not in err.getvalue()
+            and "\u202e" not in err.getvalue()
             and "cited file not found: gone\\u202e.py" in err.getvalue(),
             err.getvalue(),
         )

@@ -17,7 +17,6 @@ import re
 import shlex
 import stat
 import subprocess
-import tempfile
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
@@ -779,9 +778,10 @@ def atomic_write_bytes(out_path: Path, data: bytes) -> None:
 
     A symlink at ``out_path`` is refused rather than replaced, and so is a
     directory. The rename never writes through a link that appears after the
-    check: it replaces the link. A failed write leaves any old file whole and
-    removes the temp file. Raises ValueError for a path vld8 won't write, and
-    OSError when the write fails.
+    check: it replaces the link. An existing file keeps its mode; a new one
+    gets the umask's. A failed write leaves any old file whole and removes the
+    temp file. Raises ValueError for a path vld8 won't write, and OSError when
+    the write fails.
     """
     raw = os.fspath(out_path)
     if (
@@ -790,35 +790,32 @@ def atomic_write_bytes(out_path: Path, data: bytes) -> None:
         or findings._has_surrogate(raw)
     ):
         raise ValueError("invalid output file path")
+    name = safe_error_text(out_path.name or raw)
     try:
-        mode = os.lstat(out_path).st_mode
+        mode: int | None = os.lstat(out_path).st_mode
     except FileNotFoundError:
         mode = None
+    except OSError as exc:
+        raise ValueError(f"cannot inspect {name}: {safe_error_text(exc)}") from exc
     if mode is not None and stat.S_ISLNK(mode):
-        raise ValueError("output file must not be a symlink")
+        raise ValueError(f"{name} must not be a symlink")
     if mode is not None and stat.S_ISDIR(mode):
-        raise ValueError("output path must not be a directory")
-    tmp_name: str | None = None
+        raise ValueError(f"{name} must not be a directory")
+    tmp = out_path.with_name(f".vld8-tmp-{os.urandom(8).hex()}.tmp")
+    fd = os.open(
+        tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666
+    )
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=out_path.parent,
-            prefix=".vld8-tmp-",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_name = handle.name
+        with os.fdopen(fd, "wb") as handle:
+            if mode is not None:
+                os.fchmod(handle.fileno(), stat.S_IMODE(mode))
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, out_path)
-        tmp_name = None
-    finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
+        os.replace(tmp, out_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def repo_relative(path: Path, root: Path) -> Path | None:

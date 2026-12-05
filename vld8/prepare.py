@@ -1335,8 +1335,13 @@ def render_prompt_markdown(
                 if sr.get("ruleId")
                 else "`-`"
             )
-            lvl_s = report._md_escape_cell(sr.get("level") or "-")
-            msg_s = report._md_escape_cell(sr.get("message") or "")
+            # Escaped with safe_error_text when the evidence was loaded.
+            lvl_s = report._md_escape_cell(
+                sr.get("level") or "-", escape_backslash=False
+            )
+            msg_s = report._md_escape_cell(
+                sr.get("message") or "", escape_backslash=False
+            )
             lines.append(f"| {rule_s} | {lvl_s} | {msg_s} |")
 
     code_findings = prepare_doc.get("codeFindings", [])

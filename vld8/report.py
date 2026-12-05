@@ -8,12 +8,14 @@ Markdown / JSON / SARIF 2.1.0 rendering using only the Python standard library.
 
 import copy
 import errno
+import functools
 import json
 import math
 import os
 import re
 import stat
 import sys
+import urllib.parse
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
@@ -97,8 +99,17 @@ _ANSI_FULL_RE = re.compile(
 )
 
 
+# checks.is_hidden_char, remembered per character: each call reads the
+# character's category and scans the ignorable ranges.
+_is_hidden_char = functools.lru_cache(maxsize=1 << 16)(checks.is_hidden_char)
+
+
 def _sanitize_text(
-    value: Any, *, allow_newlines: bool = False, escape_backslash: bool = False
+    value: Any,
+    *,
+    allow_newlines: bool = False,
+    escape_backslash: bool = False,
+    max_len: int | None = None,
 ) -> str:
     """Strip ANSI escapes and escape every hidden character.
 
@@ -109,7 +120,8 @@ def _sanitize_text(
     else each becomes a space. ``escape_backslash`` turns a backslash into
     ``\\\\``, so untrusted prose can't pass for one of those escapes. It is
     off by default: quoted code and other content stays verbatim, and text
-    built from _safe_label pieces is already escaped.
+    built from _safe_label pieces is already escaped. With ``max_len``, longer
+    output ends in "..." and is cut between escapes, never inside one.
     """
     text = value if isinstance(value, str) else str(value)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -123,7 +135,7 @@ def _sanitize_text(
             out.append(ch)
         elif ch in ("\n", "\t"):
             out.append(ch if allow_newlines else " ")
-        elif not checks.is_hidden_char(ch):
+        elif not _is_hidden_char(ch):
             out.append(ch)
         elif code <= 0xFF:
             out.append(f"\\x{code:02x}")
@@ -131,6 +143,15 @@ def _sanitize_text(
             out.append(f"\\u{code:04x}")
         else:
             out.append(f"\\U{code:08x}")
+    if max_len is not None and sum(map(len, out)) > max_len:
+        budget = max_len - 3
+        kept = 0
+        for piece in out:
+            if budget < len(piece):
+                break
+            budget -= len(piece)
+            kept += 1
+        return "".join(out[:kept]) + "..."
     return "".join(out)
 
 
@@ -138,13 +159,16 @@ def _md_escape_inline(value: Any, *, escape_backslash: bool = True) -> str:
     """Sanitize untrusted text for single-line Markdown prose.
 
     Pass ``escape_backslash=False`` for text that is already escaped, such as
-    an error message built from _safe_label pieces.
+    an error message built from _safe_label pieces. ``&`` is escaped too, so a
+    character reference such as ``&#x202e;`` can't bring back a character
+    _sanitize_text escaped.
     """
     cleaned = _sanitize_text(
         value, allow_newlines=False, escape_backslash=escape_backslash
     )
     return (
         cleaned.replace("\\", "\\\\")
+        .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("[", "\\[")
@@ -156,9 +180,30 @@ def _md_escape_inline(value: Any, *, escape_backslash: bool = True) -> str:
     )
 
 
-def _md_escape_cell(value: Any) -> str:
-    """Sanitize untrusted text for a Markdown table cell."""
-    return _md_escape_inline(value).replace("|", "&#124;")
+def _md_escape_cell(value: Any, *, escape_backslash: bool = True) -> str:
+    """Sanitize untrusted text for a Markdown table cell (see _md_escape_inline)."""
+    return _md_escape_inline(value, escape_backslash=escape_backslash).replace(
+        "|", "&#124;"
+    )
+
+
+_MD_BLOCK_START_RE = re.compile(r"(?:[#+-]|\d{1,9}(?=[.)]))")
+
+
+def _md_list_text(text: str) -> str:
+    """Escaped inline text that starts a list item, kept from starting a block.
+
+    A leading ``#``, ``-``, ``+`` or ``1.`` would make a heading or a nested
+    list; ``>``, ``*``, backticks and ``~`` are already escaped.
+    """
+    text = text.lstrip(" ")
+    match = _MD_BLOCK_START_RE.match(text)
+    if match is None:
+        return text
+    if text[0].isdigit():
+        end = match.end()
+        return f"{text[:end]}\\{text[end:]}"
+    return f"\\{text}"
 
 
 def _md_code_span(value: Any, *, in_table: bool = False) -> str:
@@ -2026,12 +2071,15 @@ def render_markdown(report: dict[str, Any]) -> str:
         if report["unruled"]:
             lines.append(f"- **Unruled items ({len(report['unruled'])}):**")
             for u in report["unruled"]:
-                rendered = (
-                    u
-                    if isinstance(u, str)
-                    else json.dumps(u, sort_keys=True, ensure_ascii=False)
-                )
-                lines.append(f"  - {_md_escape_inline(rendered)}")
+                if isinstance(u, str):
+                    rendered = _md_list_text(_md_escape_inline(u))
+                else:
+                    # JSON's own escapes are already unambiguous.
+                    rendered = _md_escape_inline(
+                        json.dumps(u, sort_keys=True, ensure_ascii=False),
+                        escape_backslash=False,
+                    )
+                lines.append(f"  - {rendered}")
         if report["coverage"] is not None:
             cov_json = json.dumps(
                 report["coverage"], indent=2, sort_keys=True, ensure_ascii=False
@@ -2115,7 +2163,7 @@ def render_sarif(report: dict[str, Any]) -> str:
                 {
                     "physicalLocation": {
                         "artifactLocation": {
-                            "uri": _sanitize_text(item["file"]),
+                            "uri": urllib.parse.quote(item["file"], safe="/"),
                             "uriBaseId": "%SRCROOT%",
                         },
                         "region": {

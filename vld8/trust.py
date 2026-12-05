@@ -299,8 +299,9 @@ def _atomic_write_bytes(out_path: Path, data: bytes) -> None:
     except ValueError as exc:
         raise TrustError(str(exc)) from exc
     except OSError as exc:
+        name = checks.safe_error_text(out_path.name)
         raise TrustError(
-            f"cannot write output file: {checks.safe_error_text(exc)}"
+            f"cannot write output file {name}: {checks.safe_error_text(exc)}"
         ) from exc
 
 

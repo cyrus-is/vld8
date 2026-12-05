@@ -170,10 +170,7 @@ def _decode_and_sanitize_text(raw: bytes) -> tuple[str, str]:
 
 def _append_warning(warnings: list[str], msg: str) -> None:
     if len(warnings) < MAX_WARNINGS:
-        clean = report._sanitize_text(msg, allow_newlines=False)
-        if len(clean) > 512:
-            clean = clean[:509] + "..."
-        warnings.append(clean)
+        warnings.append(report._sanitize_text(msg, allow_newlines=False, max_len=512))
 
 
 def _record_skip(

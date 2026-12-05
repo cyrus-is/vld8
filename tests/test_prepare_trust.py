@@ -1029,7 +1029,7 @@ def test_extended_trust_and_edge_branches() -> None:
             trust.atomic_write_text,
             root / "out-link.txt",
             "abc",
-            needle="output file must not be a symlink",
+            needle="out-link.txt must not be a symlink",
         )
         check(
             "the refused symlink's target is unchanged",
@@ -1040,7 +1040,14 @@ def test_extended_trust_and_edge_branches() -> None:
             trust.atomic_write_text,
             root / "no-such-dir" / "x.txt",
             "abc",
-            needle="cannot write output file",
+            needle="cannot write output file x.txt: ",
+        )
+        _expect_error(
+            "atomic_write_text names a path it can't inspect",
+            trust.atomic_write_text,
+            link_target / "x.txt",
+            "abc",
+            needle="cannot inspect x.txt: ",
         )
 
         # load_trusted_config requires explicit base_ref XOR external_config.
