@@ -15,6 +15,7 @@ a seam (resolve_*/http_get) and is exercised only under --fetch in real use.
 """
 
 import base64
+import contextlib
 import hashlib
 import io
 import json
@@ -505,6 +506,14 @@ check(
     _from_analysis_error("[]") == "--analysis file must contain a JSON object",
 )
 
+check(
+    "from_analysis: server entries of the wrong shape are skipped, not a crash",
+    all(
+        (_from_analysis_error(body) or "").startswith("server 'gh' not found in ")
+        for body in ('{"servers": [1]}', '{"servers": 5}', '{"servers": [{"name": 1}]}')
+    ),
+)
+
 
 def _from_analysis_with(server: dict, name: str = "gh"):
     p, d = _analysis([server])
@@ -516,6 +525,28 @@ def _from_analysis_with(server: dict, name: str = "gh"):
         shutil.rmtree(d, ignore_errors=True)
 
 
+check(
+    "from_analysis: a provenance that isn't an object reads as unknown",
+    _from_analysis_with({"name": "gh", "provenance": 5})[0] == "unknown",
+)
+check(
+    "from_analysis: a provenance spec that isn't a string is refused",
+    _from_analysis_with(
+        {"name": "gh", "provenance": {"source_type": "registry", "spec": ["x"]}}
+    )
+    == "server 'gh': provenance source_type and spec must be strings",
+)
+check(
+    "from_analysis: a command that isn't a string reads as the npm default",
+    _from_analysis_with(
+        {
+            "name": "gh",
+            "command": 5,
+            "provenance": {"source_type": "registry", "spec": "pkg@1.0.0"},
+        }
+    )[0]
+    == "npm",
+)
 _err = _from_analysis_with({"name": "gh"}, name="g\x1b[2Jh\u202e")
 check(
     "from_analysis: a server that isn't found is named escaped",
@@ -523,6 +554,72 @@ check(
     and _err.startswith("server 'g\\x1b[2Jh\\u202e' not found in ")
     and "\x1b" not in _err,
 )
+
+# --- registry JSON gets the depth cap and one-line errors -------------------
+_saved_get = F.http_get
+try:
+    for _label, _body, _expected in (
+        (
+            "nesting that crashes json",
+            b"[" * 200_000 + b"]" * 200_000,
+            "registry response nests JSON too deeply (over 256 levels)",
+        ),
+        (
+            "nesting past the cap",
+            b'{"a": ' + b"[" * 300 + b"]" * 300 + b"}",
+            "registry response nests JSON too deeply (over 256 levels)",
+        ),
+        (
+            "a 5000-digit integer",
+            b'{"n": ' + b"9" * 5000 + b"}",
+            "registry response is not valid JSON (Exceeds the limit (4300 digits) "
+            "for integer string conversion)",
+        ),
+        ("a top-level array", b"[]", "registry response must contain a JSON object"),
+    ):
+        F.http_get = lambda url, max_bytes=0, _b=_body: _b
+        try:
+            F.http_get_json("https://registry.invalid/pkg")
+            _rerr = None
+        except ValueError as exc:
+            _rerr = str(exc)
+        check(
+            f"registry JSON with {_label} is a one-line ValueError", _rerr == _expected
+        )
+
+    # main reports it as one line, not a RecursionError traceback.
+    F.http_get = lambda url, max_bytes=0: b"[" * 200_000 + b"]" * 200_000
+    _mdir = Path(tempfile.mkdtemp(prefix="fetch-main-"))
+    _saved_argv = sys.argv
+    sys.argv = [
+        "fetch_source.py",
+        "--npm",
+        "pkg@1.0.0",
+        "--fetch",
+        "--dest",
+        str(_mdir),
+    ]
+    _merr = io.StringIO()
+    try:
+        with (
+            contextlib.redirect_stderr(_merr),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            F.main()
+        _mcode = 0
+    except SystemExit as exc:
+        _mcode = exc.code
+    finally:
+        sys.argv = _saved_argv
+        shutil.rmtree(_mdir, ignore_errors=True)
+    check(
+        "main: deeply nested registry JSON exits 1 with one line",
+        _mcode == 1
+        and _merr.getvalue()
+        == "Error: registry response nests JSON too deeply (over 256 levels)\n",
+    )
+finally:
+    F.http_get = _saved_get
 
 # --- resolver layer with a stubbed registry (no network) --------------------
 _saved = F.http_get_json

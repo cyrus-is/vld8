@@ -60,7 +60,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from analyze_mcp import load_json_file, terminal_safe  # noqa: E402
+from analyze_mcp import load_json_file, parse_json, terminal_safe  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Caps — a fetched artifact is untrusted input; bound it before it bounds you.
@@ -260,7 +260,10 @@ def http_get(url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
 
 
 def http_get_json(url: str) -> dict:
-    return json.loads(http_get(url, max_bytes=32 * 1024 * 1024).decode("utf-8"))
+    """GET a registry's JSON object. It gets the depth cap and one-line errors
+    of every mcp-review input (parse_json), which raise ValueError."""
+    raw = http_get(url, max_bytes=32 * 1024 * 1024)
+    return parse_json(raw.decode("utf-8"), "registry response")
 
 
 def verify_npm_integrity(data: bytes, integrity: str):
@@ -661,21 +664,34 @@ def from_analysis(analysis_path: Path, server_name: str) -> tuple[str, dict]:
     Uses the server's provenance.source_type + spec and its launch command to
     distinguish npm (npx/bunx/pnpm/yarn) from pypi (uvx/pipx/pip)."""
     data = load_json_file(analysis_path, "--analysis")
+    servers = data.get("servers")
     server = next(
-        (s for s in data.get("servers", []) if s.get("name") == server_name), None
+        (
+            s
+            for s in (servers if isinstance(servers, list) else [])
+            if isinstance(s, dict) and s.get("name") == server_name
+        ),
+        None,
     )
     if server is None:
         raise ValueError(
             f"server '{terminal_safe(server_name)}' not found in "
             f"{terminal_safe(str(analysis_path))}"
         )
-    prov = server.get("provenance", {})
+    prov = server.get("provenance")
+    prov = prov if isinstance(prov, dict) else {}
     stype, spec = prov.get("source_type"), prov.get("spec")
+    if any(v is not None and not isinstance(v, str) for v in (stype, spec)):
+        raise ValueError(
+            f"server '{terminal_safe(server_name)}': provenance source_type and "
+            "spec must be strings"
+        )
     if stype == "github":
         owner, repo, ref = parse_github_spec(spec)
         return "github", plan_github(owner, repo, ref)
     if stype == "registry":
-        cmd = os.path.basename((server.get("command") or "").lower())
+        command = server.get("command")
+        cmd = os.path.basename(command.lower() if isinstance(command, str) else "")
         if cmd in ("uvx", "uv", "pipx", "pip", "pip3", "python", "python3"):
             return "pypi", plan_pypi(spec)
         return "npm", plan_npm(spec)  # npx/bunx/pnpm/yarn (default registry runner)

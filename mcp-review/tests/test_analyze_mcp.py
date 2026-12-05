@@ -1829,10 +1829,68 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
             and "\x1b" not in _aerr,
         )
 
-    # A behavioral record's schema is repeated clipped and escaped.
+    # Suppressions of the wrong shape are one line, not a traceback in reconcile.
+    _sfile = _sdir / "suppressions.json"
+    for _label, _body, _expected in (
+        ("a number", "5", "--suppressions file must hold a JSON array of suppressions"),
+        (
+            "an object whose suppressions is a number",
+            '{"suppressions": 5}',
+            "--suppressions file must hold a JSON array of suppressions",
+        ),
+        (
+            "a number entry",
+            "[1]",
+            "--suppressions entry 0 must be an object whose scope, code and digest "
+            "are strings",
+        ),
+        (
+            "an entry with a list scope",
+            '[{"scope": "tool", "code": "x", "digest": null}, {"scope": []}]',
+            "--suppressions entry 1 must be an object whose scope, code and digest "
+            "are strings",
+        ),
+    ):
+        _sfile.write_text(_body, encoding="utf-8")
+        _acode, _aout, _aerr = _amain(
+            "--tools-list", _tools, "--suppressions", str(_sfile)
+        )
+        check(
+            f"analyzer CLI: suppressions holding {_label} exit 1 with one line",
+            _acode == 1 and _aerr == f"Error: {_expected}\n",
+        )
+    _sfile.write_text("{}", encoding="utf-8")
+    _acode, _aout, _aerr = _amain("--tools-list", _tools, "--suppressions", str(_sfile))
+    check(
+        "analyzer CLI: an object without suppressions suppresses nothing",
+        _acode == 0 and json.loads(_aout)["stale_suppressions"] == [],
+    )
+
+    # A behavioral record of the wrong shape is one line, and its schema is
+    # repeated clipped and escaped.
     _bfile = _sdir / "behavioral.json"
     _unusable = "Error: behavioral record is unusable: "
     for _label, _record, _expected in (
+        (
+            "mixed-type observed_capabilities",
+            {"observed_capabilities": ["file_read", 1]},
+            "observed_capabilities must be a list of strings",
+        ),
+        (
+            "findings that aren't a list",
+            {"findings": 5},
+            "findings must be a list of objects with a string severity",
+        ),
+        (
+            "a finding that isn't an object",
+            {"findings": [1]},
+            "findings must be a list of objects with a string severity",
+        ),
+        (
+            "a finding with a list severity",
+            {"captured": True, "findings": [{"severity": None}, {"severity": []}]},
+            "findings must be a list of objects with a string severity",
+        ),
         (
             "a schema of another type",
             {"schema": {"a": 1}},
@@ -1855,6 +1913,95 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
             f"analyzer CLI: a behavioral record with {_label} exits 1 with one line",
             _acode == 1 and _aerr == f"{_unusable}{_expected}\n",
         )
+
+    # Guidance of the wrong shape, a bad regex and a base-60 integer are one line.
+    _gfile = _sdir / "guidance.yaml"
+    _mapping = "must be a mapping with string keys"
+    for _label, _yaml_text, _expected in (
+        ("lists as a list", "lists: []\n", f"lists {_mapping}"),
+        (
+            "a list that is a string",
+            "lists:\n  shell_binaries: sh\n",
+            "lists.shell_binaries must be a list of strings",
+        ),
+        ("a number key", "config_smells:\n  1: {}\n", f"config_smells {_mapping}"),
+        (
+            "an entry that is a number",
+            "dangerous_capabilities:\n  x: 5\n",
+            f"dangerous_capabilities.x {_mapping}",
+        ),
+        (
+            "a list severity",
+            "dangerous_capabilities:\n  x:\n    severity: [HIGH]\n",
+            "dangerous_capabilities.x.severity must be a string",
+        ),
+        (
+            "a bad capability regex",
+            "dangerous_capabilities:\n  x:\n    patterns: ['a', '(b']\n",
+            "dangerous_capabilities.x.patterns[1] is not a valid regex (",
+        ),
+        (
+            "a bad env-key regex",
+            "sensitive_env_key_patterns: ['[']\n",
+            "sensitive_env_key_patterns[0] is not a valid regex (",
+        ),
+        (
+            "tool_injection as a number",
+            "tool_injection: 5\n",
+            f"tool_injection {_mapping}",
+        ),
+        (
+            "a bad probe regex",
+            "behavioral_probe:\n  url_param_patterns: ['(?P<']\n",
+            "behavioral_probe.url_param_patterns[0] is not a valid regex (",
+        ),
+        (
+            "a probe filler that isn't a string",
+            "behavioral_probe:\n  benign_string: 5\n",
+            "behavioral_probe.benign_string must be a string",
+        ),
+        (
+            "an argument name that isn't a string",
+            "tool_schema_signals:\n  arbitrary_arg_names: [1]\n",
+            "tool_schema_signals.arbitrary_arg_names must be a list of strings",
+        ),
+        (
+            "a hostile entry name",
+            'data_sensitivity:\n  "a\\e[31m": 5\n',
+            f"data_sensitivity.a\\x1b[31m {_mapping}",
+        ),
+    ):
+        _gfile.write_text(_yaml_text, encoding="utf-8")
+        _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+        # A regex error ends with re's own reason, so only its start is pinned.
+        check(
+            f"analyzer CLI: guidance with {_label} exits 1 with one line",
+            _acode == 1
+            and _aerr.startswith(f"Error: guidance file: {_expected}")
+            and _aerr.endswith(")\n" if _expected.endswith("(") else f"{_expected}\n")
+            and _aerr.count("\n") == 1,
+        )
+    # PyYAML builds a base-60 integer in quadratic time, so it is refused.
+    for _label, _yaml_text in (
+        ("a long base-60 integer", "n: " + "1:" * 80_000 + "0\n"),
+        ("an explicit base-60 integer", "n: !!int '1:0'\n"),
+    ):
+        _gfile.write_text(_yaml_text, encoding="utf-8")
+        _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+        check(
+            f"analyzer CLI: guidance with {_label} is refused at its position",
+            _acode == 1
+            and _aerr
+            == "Error: guidance file has a base-60 integer at line 1 column 4\n",
+        )
+    _gfile.write_text(
+        "n: 10\nf: 1:30.5\nlists:\n  shell_binaries: [sh]\n", encoding="utf-8"
+    )
+    _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+    check(
+        "analyzer CLI: guidance with only some sections, and other numbers, runs",
+        _acode == 0 and json.loads(_aout)["summary"]["tool_count"] > 0,
+    )
 
     # --out: a symlink to /dev/stdout, and stdout's own file, are appended to
     # when stdout is a file, so a >> redirect keeps its earlier content.

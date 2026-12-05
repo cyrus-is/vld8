@@ -331,7 +331,18 @@ class MCPSession:
                 msg = json.loads(line)
             except json.JSONDecodeError:
                 continue  # servers routinely log noise to stdout
+            except (ValueError, RecursionError) as e:
+                # Valid JSON that Python won't build: an integer past the
+                # digit limit, or nesting past the recursion limit.
+                raise SessionError(
+                    "server sent a JSON line too large to parse "
+                    "(an over-long integer or too much nesting)"
+                ) from e
             if isinstance(msg, dict) and msg.get("id") == want_id:
+                if A._nests_deeper_than(msg, A.MAX_JSON_DEPTH):
+                    raise SessionError(
+                        f"server response nests JSON more than {A.MAX_JSON_DEPTH} levels"
+                    )
                 return msg
         raise SessionError(f"timeout waiting for response id={want_id}")
 
@@ -656,14 +667,17 @@ def baseline_from_analysis(path: Path, server: str | None) -> dict:
     """Per-tool digests out of an analyze_mcp.py record."""
     data = A.load_json_file(path, "--baseline", require_object=False)
     tools = data.get("tools", []) if isinstance(data, dict) else []
+    if not isinstance(tools, list):
+        raise A.InputError("--baseline file's tools must be a JSON array")
     out = {}
     for t in tools:
         if not isinstance(t, dict):
             continue
         if server and t.get("server") and t["server"] != server:
             continue
-        if t.get("name") and t.get("digest"):
-            out[t["name"]] = t["digest"]
+        name, tool_digest = t.get("name"), t.get("digest")
+        if name and isinstance(name, str) and tool_digest:
+            out[name] = tool_digest
     return out
 
 

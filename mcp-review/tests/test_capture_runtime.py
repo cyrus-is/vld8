@@ -22,6 +22,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -662,6 +663,114 @@ with tempfile.TemporaryDirectory() as td:
             f"input: {label} is named escaped",
             esc_proc.returncode == 1 and esc_proc.stderr == expected,
         )
+
+    # A baseline whose tools aren't a list is refused; bad entries are skipped.
+    shaped = Path(td) / "shaped.json"
+    shaped.write_text('{"tools": 5}', encoding="utf-8")
+    try:
+        C.baseline_from_analysis(shaped, None)
+        shape_err = None
+    except A.InputError as e:
+        shape_err = str(e)
+    check(
+        "baseline: tools that aren't a list are refused with one line",
+        shape_err == "--baseline file's tools must be a JSON array",
+    )
+    shaped.write_text(
+        json.dumps(
+            {
+                "tools": [
+                    3,
+                    {"name": ["x"], "digest": "sha256:0"},
+                    {"name": "ok", "digest": "sha256:1"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    check(
+        "baseline: entries without a string name are skipped",
+        C.baseline_from_analysis(shaped, None) == {"ok": "sha256:1"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# A stdout line Python can't build ends the session; the capture still emits
+# its uncaptured record
+# ---------------------------------------------------------------------------
+
+
+def _await(*lines):
+    """Feed lines to a session's reader queue and await response id 1."""
+    s = C.MCPSession("unused", [], {})
+    for line in (*lines, None):
+        s._q.put(line)
+    try:
+        return s._await(1, time.time() + 60)
+    except C.SessionError as e:
+        return str(e)
+
+
+_too_large = (
+    "server sent a JSON line too large to parse "
+    "(an over-long integer or too much nesting)"
+)
+_deep = "[" * 300 + "]" * 300
+check(
+    "session: a line with a 5000-digit integer ends the session",
+    _await('{"id": 1, "result": ' + "9" * 5000 + "}") == _too_large,
+)
+check(
+    "session: a line nested past the recursion limit ends the session",
+    _await("[" * 200_000 + "]" * 200_000) == _too_large,
+)
+check(
+    "session: a response nested past the depth cap ends the session",
+    _await('{"id": 1, "result": ' + _deep + "}")
+    == f"server response nests JSON more than {A.MAX_JSON_DEPTH} levels",
+)
+check(
+    "session: noise and other ids are skipped, then the response is returned",
+    _await("log noise", '{"id": 2, "x": ' + _deep + "}", '{"id": 1, "result": {}}')
+    == {"id": 1, "result": {}},
+)
+
+_HUGE_INT_SERVER = """
+import sys
+for line in sys.stdin:
+    sys.stdout.write('{"jsonrpc": "2.0", "id": 1, "result": ' + '9' * 5000 + '}\\n')
+    sys.stdout.flush()
+"""
+with tempfile.TemporaryDirectory() as td:
+    server = Path(td) / "huge_int_server.py"
+    server.write_text(_HUGE_INT_SERVER, encoding="utf-8")
+    cfg = Path(td) / "config.json"
+    cfg.write_text(json.dumps({"mcpServers": {"huge": entry_for(str(server))}}))
+    out = Path(td) / "behavioral.json"
+    huge_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "capture_runtime.py"),
+            "--config",
+            str(cfg),
+            "--server",
+            "huge",
+            "--run",
+            "--out",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    huge = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+    check(
+        "failure: a server sending a 5000-digit integer gets an uncaptured record",
+        huge_proc.returncode == 2
+        and huge.get("captured") is False
+        and huge.get("error") == _too_large
+        and "Traceback" not in huge_proc.stderr,
+    )
 
 
 # ----------------------------------------------------------------------------
