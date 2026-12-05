@@ -7,9 +7,10 @@ Dependency-free aside from PyYAML; run from the repo root with:
 
 Tests YAML structure, pinned action SHAs, shell syntax via ``bash -n``,
 strict ``vld8`` floor extraction on real and synthetic manifests, the publish
-steps' failure paths (run with stub ``git``, ``python`` and ``curl``, so nothing
-is built, fetched or published), the diff-coverage gate and its coverage config,
-and Dependabot coverage without running workflows or creating tags/releases.
+steps' failure paths (run with stub ``git``, ``python`` and ``curl`` on a PATH
+with no other network tool, so nothing is built, fetched or published), the
+diff-coverage gate and its coverage config, and Dependabot coverage without
+running workflows or creating tags/releases.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import ast
 import fnmatch
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -73,7 +75,7 @@ esac
 """
 _STUB_PYTHON = """#!/bin/sh
 # pip and build are faked and only the floor heredoc (`python -`) runs for real.
-# Any other call fails closed, so a changed step can't reach the network.
+# Any other python call fails closed.
 case "$1 $2" in
   "-m pip") exit 0 ;;
   "-m build")
@@ -87,6 +89,12 @@ _STUB_CURL = """#!/bin/sh
 printf '%s\\n' "$@" > "$STUB_LOG/curl.args"
 exit "$CURL_EXIT"
 """
+# A step's PATH holds only the stubs and links to these real tools, which the
+# steps and stubs run as well. A changed step that calls any other tool by name
+# (pip, python3, uv) gets "command not found" before it can reach the network.
+_STEP_TOOLS = ("ls", "mkdir", "rm", "touch")
+# Found on the real PATH, since the step's PATH has no bash.
+_BASH = shutil.which("bash") or "bash"
 _FLOOR_MANIFEST = '[project]\nname = "scrutineer"\ndependencies = ["vld8>=2.0.0,<3"]\n'
 
 
@@ -158,6 +166,11 @@ def _run_publish_step(
         ):
             (stubs / name).write_text(body, encoding="utf-8")
             (stubs / name).chmod(0o755)
+        for name in _STEP_TOOLS:
+            real = shutil.which(name)
+            if real is None:
+                raise RuntimeError(f"{name} is not on PATH")
+            (stubs / name).symlink_to(real)
         repo = work / "repo"
         legacy = repo / "legacy" / "scrutineer" / "pyproject.toml"
         legacy.parent.mkdir(parents=True)
@@ -166,7 +179,7 @@ def _run_publish_step(
         script.write_text(step.get("run", ""), encoding="utf-8")
         env = {
             **os.environ,
-            "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+            "PATH": str(stubs),
             "TAG": tag,
             "STUB_LOG": str(work),
             "REAL_PYTHON": sys.executable,
@@ -175,7 +188,7 @@ def _run_publish_step(
             "GIT_MERGE_BASE_EXIT": "0" if on_main else "1",
         }
         proc = subprocess.run(
-            ["bash", "-e", str(script)],
+            [_BASH, "-e", str(script)],
             cwd=repo,
             env=env,
             capture_output=True,
@@ -288,6 +301,15 @@ def _check_publish_steps(steps: list[dict]) -> None:
         "publish.yml: a scrutineer build with no vld8 floor fails before the lookup",
         proc.returncode != 0 and curl_args is None,
     )
+
+    # A step changed to install or fetch with a tool other than the stubbed
+    # python must fail before it runs, not reach the network.
+    for cmd in ("python3 -m pip install build", "pip install build", "uv --version"):
+        proc, _ = _run_publish_step({"run": cmd}, "v2.0.1")
+        check(
+            f"publish step stubs: `{cmd}` finds no real tool on PATH",
+            proc.returncode == 127 and "not found" in proc.stderr,
+        )
 
 
 def _check_bash_syntax(workflow_path: Path, steps: list[dict]) -> None:
@@ -520,8 +542,8 @@ def _check_coverage_gate(test_wf: dict) -> None:
         ],
     )
     # The report only feeds the gate. Run unconditionally, an error in it (a
-    # never-run .py file that doesn't parse) would fail pushes too, and the
-    # coverage-override label couldn't skip it.
+    # never-run .py or .pyw file that doesn't parse) would fail pushes too, and
+    # the coverage-override label couldn't skip it.
     check(
         "test.yml: the report runs exactly when the gate does",
         report and report.get("if") == gate_if,
