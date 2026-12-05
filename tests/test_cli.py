@@ -21,10 +21,14 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import sysconfig
 import tempfile
+import textwrap
+import threading
 import tomllib
 from pathlib import Path
 from unittest import mock
@@ -47,15 +51,23 @@ class FakeClaude:
     It records how each run started, with communicate's input and timeout
     folded into the keyword arguments. ``act`` runs as the crawl. ``raises``
     is what communicate raises instead of returning. ``linger`` makes the wait
-    after SIGTERM time out. ``on_terminate`` runs when it gets SIGTERM.
-    ``events`` lists terminate, wait and kill in order.
+    after SIGTERM time out. ``on_terminate`` runs when it gets SIGTERM, and
+    ``on_wait`` when that wait begins. ``events`` lists terminate, wait and
+    kill in order.
     """
 
     def __init__(
-        self, act=None, *, returncode=0, raises=None, linger=False, on_terminate=None
+        self,
+        act=None,
+        *,
+        returncode=0,
+        raises=None,
+        linger=False,
+        on_terminate=None,
+        on_wait=None,
     ):
         self.act, self.returncode, self.raises = act, returncode, raises
-        self.linger, self.on_terminate = linger, on_terminate
+        self.linger, self.on_terminate, self.on_wait = linger, on_terminate, on_wait
         self.calls: list[tuple[list[str], dict]] = []
         self.events: list[str] = []
 
@@ -87,6 +99,8 @@ class FakeClaude:
 
     def wait(self, timeout=None):
         self.events.append(f"wait {timeout}")
+        if self.on_wait and timeout is not None:
+            self.on_wait()
         if self.linger and timeout is not None:
             raise subprocess.TimeoutExpired(FAKE_CLAUDE, timeout)
         return self.returncode
@@ -1378,6 +1392,13 @@ def main() -> int:
         )
         sm_file.unlink()
 
+        # The crawl asks the go on PATH where its Go is, through subprocess,
+        # which the stubbed Popen below would answer. Its own checks are
+        # further on; until then there is no go.
+        real_crawl_go = servicemap._crawl_go
+        no_go = mock.patch.object(servicemap, "_crawl_go", return_value=(None, False))
+        no_go.start()
+
         # The map a crawl leaves is held to the same rule. `claude` is stubbed.
         def crawl_leaving(make) -> tuple[str, Path | None]:
             with (
@@ -1495,11 +1516,21 @@ def main() -> int:
             "msbuild",
             "dotnet",
         )
+        # A go flag that names a program to run is denied anywhere in a
+        # command: after any subcommand, in GOFLAGS, or after `env`.
+        never_flags = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
+        # A program that runs a command handed to it as text would carry any
+        # of those past its rule, so it is denied too.
+        runners = ("env", "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish")
         never_rules = [
             *(f"Bash({cmd}:*)" for cmd in never_run[:6]),
             "Bash(go -C=*)",
             "Bash(go --C=*)",
             *(f"Bash({cmd}:*)" for cmd in never_run[6:]),
+            *(f"Bash(*{flag}*)" for flag in never_flags),
+            *(f"Bash({cmd}:*)" for cmd in (*runners, "eval", "exec")),
+            "Bash(find *-exec*)",
+            "Bash(find *-ok*)",
         ]
         isolated = [
             FAKE_CLAUDE,
@@ -1512,7 +1543,14 @@ def main() -> int:
             json.dumps(
                 {
                     "permissions": {
-                        "allow": [f"Bash({servicemap._vld8_command()} map:*)"]
+                        "allow": [f"Bash({servicemap._vld8_command()} map:*)"],
+                        # The crawl's file tools may write nothing under
+                        # .claude, by its path or by where it leads.
+                        "deny": [
+                            "Edit(./.claude/**)",
+                            f"Edit(/{repo}/.claude/**)",
+                            f"Edit(/{repo}/.claude/commands/**)",
+                        ],
                     }
                 }
             ),
@@ -1541,6 +1579,34 @@ def main() -> int:
             "--allowedTools" not in odd_argv
             and json.loads(odd_argv[odd_argv.index("--settings") + 1])
             == {"permissions": {"allow": [f"Bash({odd} map:*)"]}},
+        )
+        # A .claude link, and a commands link beyond it, lead elsewhere; each
+        # destination gets its own rule, with a pattern's special characters
+        # escaped, so the rule names that directory and no other.
+        odd_claude = Path(tmp).resolve() / "o [1]*?(x)"
+        odd_commands = Path(tmp).resolve() / "cmds\\[2]"
+        odd_commands.mkdir(parents=True)
+        odd_claude.mkdir()
+        (odd_claude / "commands").symlink_to(odd_commands)
+        linked_repo = Path(tmp).resolve() / "linked-repo"
+        linked_repo.mkdir()
+        (linked_repo / ".claude").symlink_to(odd_claude)
+        looped_repo = Path(tmp).resolve() / "looped-repo"
+        looped_repo.mkdir()
+        (looped_repo / ".claude").symlink_to(".claude")
+        check(
+            "the crawl denies writes under .claude, and under where its links lead, "
+            "with the paths' pattern characters escaped",
+            servicemap._glob_escaped("/a b/[x]*?\\") == "/a b/\\[x\\]\\*\\?\\\\"
+            and servicemap._claude_write_denies(linked_repo)
+            == [
+                "Edit(./.claude/**)",
+                f"Edit(/{linked_repo}/.claude/**)",
+                f"Edit(/{Path(tmp).resolve()}/o \\[1\\]\\*\\?(x)/**)",
+                f"Edit(/{Path(tmp).resolve()}/cmds\\\\\\[2\\]/**)",
+            ]
+            and servicemap._claude_write_denies(looped_repo)
+            == ["Edit(./.claude/**)", f"Edit(/{looped_repo}/.claude/**)"],
         )
         check(
             "the crawl's log line shows the skill's arguments, the root included",
@@ -1650,6 +1716,96 @@ def main() -> int:
             and missing is False
             and "PYTHONPATH" not in py_kwargs["env"],
         )
+        # An absolute entry inside the target, such as a project virtualenv's,
+        # is the target's too, and so is one that leads there through a link.
+        inner_bin = repo / ".venv" / "bin"
+        inner_bin.mkdir(parents=True)
+        (inner_bin / "claude").write_text("#!/bin/sh\n")
+        (inner_bin / "claude").chmod(0o755)
+        (Path(tmp) / "linked-bin").symlink_to(inner_bin)
+        # An entry that can't be resolved is left out too.
+        (Path(tmp) / "loop-bin").symlink_to("loop-bin")
+        absent = Path(tmp) / "absent"
+        entries = [
+            inner_bin,
+            Path(tmp) / "linked-bin",
+            Path(tmp) / "loop-bin",
+            bin_dir,
+            absent,
+        ]
+        with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(map(str, entries))}):
+            searched = servicemap._search_path(repo)
+            claude_in = servicemap._claude_path(repo)
+            claude_any = servicemap._claude_path()
+            _made, _argv, inner_kwargs = crawl_once()
+        shutil.rmtree(repo / ".venv")
+        check(
+            "the crawl's PATH, and the claude it finds, leave out entries inside "
+            "the target",
+            searched == os.pathsep.join([str(bin_dir), str(absent)])
+            and claude_in == str(bin_dir / "claude")
+            and claude_any == str(inner_bin / "claude")
+            and inner_kwargs["env"]["PATH"] == searched,
+        )
+
+        # The go on that PATH may be a version manager's shim, which picks its Go
+        # from files in the current directory, so it is asked from /. A stand-in
+        # shim names a Go in the target unless asked from / with GOTOOLCHAIN=local.
+        goroot = Path(tmp) / "goroot"
+        inner_root = repo / "goroot"
+        for root_dir in (goroot, inner_root):
+            (root_dir / "bin").mkdir(parents=True)
+            (root_dir / "bin" / "go").write_text("#!/bin/sh\n")
+            (root_dir / "bin" / "go").chmod(0o755)
+        shims = Path(tmp) / "shims"
+        shims.mkdir()
+
+        def go_says(body: str, shebang: str = "/bin/sh") -> tuple[str | None, bool]:
+            (shims / "go").write_text(f"#!{shebang}\n{body}\n")
+            (shims / "go").chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": str(shims)}):
+                return real_crawl_go(repo)
+
+        good, inner = shlex.quote(str(goroot)), shlex.quote(str(inner_root))
+        asked = go_says(
+            f'if [ "$(pwd -P)" = / ] && [ "$GOTOOLCHAIN" = local ]; then echo {good}; '
+            f"else echo {inner}; fi"
+        )
+        refusals = [
+            go_says(f"echo {inner}"),
+            go_says("exit 3"),
+            go_says("echo relative/root"),
+            go_says(f"echo {shlex.quote(str(absent))}"),
+            go_says("", shebang=str(absent / "sh")),
+        ]
+        with mock.patch.dict(os.environ, {"PATH": str(bin_dir)}):
+            no_go_at_all = real_crawl_go(repo)
+        check(
+            "the crawl asks the go on PATH from / where its Go is, and denies a go "
+            "that names one in the target, fails, or names none",
+            asked == (str(goroot / "bin"), False)
+            and refusals == [(None, True)] * 5
+            and no_go_at_all == (None, False),
+        )
+        with mock.patch.object(
+            servicemap, "_crawl_go", return_value=(str(goroot / "bin"), False)
+        ):
+            crawl_log.clear()
+            _made, go_argv, go_kwargs = crawl_once()
+            go_line = crawl_log[0]
+        with mock.patch.object(servicemap, "_crawl_go", return_value=(None, True)):
+            crawl_log.clear()
+            _made, denied_argv, _kwargs = crawl_once()
+            denied_line = crawl_log[0]
+        check(
+            "the crawl runs the real go ahead of any shim, or denies go and says so",
+            go_kwargs["env"]["PATH"].split(os.pathsep)[0] == str(goroot / "bin")
+            and go_argv == argv
+            and f", and its go as {goroot / 'bin' / 'go'} (" in go_line
+            and denied_argv == [*argv, "Bash(go:*)"]
+            and ", with go denied, since the go on PATH didn't say where"
+            in denied_line,
+        )
 
         def crawl_stopped(fake: FakeClaude) -> str:
             made_map.unlink(missing_ok=True)
@@ -1698,35 +1854,184 @@ def main() -> int:
         stuck = crawl_stopped(FakeClaude(made_map.mkdir, raises=timed_out))
         made_map.rmdir()
         check(
-            "a stopped crawl's map link is unlinked, never what it names, and one it "
-            "can't remove is named for the user to delete",
+            "a stopped crawl's map link is unlinked, never what it names, and a "
+            "directory it can't remove is named for the user to delete",
             linked.endswith("the servicemap.json it left was removed.")
             and outside_key.read_text() == "keep\n"
             and stuck.startswith(
                 f"{stopped}, and no map was used; it left {made_map}, "
             )
-            and stuck.endswith(
-                ": delete it before you re-run, since vld8 install would reuse it."
-            ),
+            and stuck.endswith(": delete it before you re-run."),
         )
+        if os.geteuid() != 0:
+            # A file vld8 can't remove would be reused by the next install,
+            # unlike a directory, which it refuses.
+            def map_then_lock() -> None:
+                made_map.write_text("{}")
+                repo.chmod(0o555)
+
+            try:
+                kept = crawl_stopped(FakeClaude(map_then_lock, raises=timed_out))
+            finally:
+                repo.chmod(0o755)
+            made_map.unlink()
+            check(
+                "a file a stopped crawl left that can't be removed is named, with why "
+                "it matters",
+                kept.startswith(f"{stopped}, and no map was used; it left {made_map}, ")
+                and kept.endswith(
+                    ": delete it before you re-run, since vld8 install would reuse it."
+                ),
+            )
+        else:
+            print("SKIP a map that can't be removed: running as root")
         interrupted = FakeClaude(
             lambda: made_map.write_text("{"), raises=KeyboardInterrupt()
         )
+        interrupt_err = io.StringIO()
         try:
-            crawl_stopped(interrupted)
+            with contextlib.redirect_stderr(interrupt_err):
+                crawl_stopped(interrupted)
             caught = False
         except KeyboardInterrupt:
             caught = True
         check(
-            "an interrupted crawl is stopped the same way, its map removed",
+            "an interrupted crawl is stopped the same way, its map removed, and "
+            "says so before the interrupt goes on",
             caught
             and interrupted.events == ["terminate", "wait 30"]
-            and not os.path.lexists(made_map),
+            and not os.path.lexists(made_map)
+            and interrupt_err.getvalue()
+            == "`claude -p` crawl was interrupted, and no map was used; the "
+            "servicemap.json it left was removed.\n",
+        )
+
+        # SIGTERM to vld8 stops the crawl as an interrupt does. Python's
+        # default handling would end vld8 and leave claude running.
+        def sigterm() -> None:
+            signal.raise_signal(signal.SIGTERM)
+
+        def map_then_sigterm() -> None:
+            made_map.write_text("{")
+            sigterm()
+
+        def crawl_terminated(fake: FakeClaude) -> str:
+            made_map.unlink(missing_ok=True)
+            with (
+                mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+                mock.patch.object(servicemap.subprocess, "Popen", fake),
+            ):
+                try:
+                    servicemap._crawl(repo, log=lambda *_: None)
+                except servicemap.CrawlTerminated as err:
+                    return str(err)
+            return ""
+
+        terminated = "`claude -p` crawl was stopped because vld8 got SIGTERM"
+        handler_before = signal.getsignal(signal.SIGTERM)
+        termed = FakeClaude(map_then_sigterm)
+        term_text = crawl_terminated(termed)
+        check(
+            "SIGTERM to vld8 stops the crawl the same way, removes its map, says so, "
+            "and puts the old SIGTERM handling back",
+            term_text
+            == f"{terminated}, and no map was used; the servicemap.json it left was "
+            "removed."
+            and termed.events == ["terminate", "wait 30"]
+            and not os.path.lexists(made_map)
+            and signal.getsignal(signal.SIGTERM) is handler_before,
+        )
+        twice = FakeClaude(sigterm, on_wait=sigterm)
+        check(
+            "a second SIGTERM while the crawl stops kills it",
+            crawl_terminated(twice) == f"{terminated}, and no map was used."
+            and twice.events == ["terminate", "wait 30", "kill", "wait None"]
+            and signal.getsignal(signal.SIGTERM) is handler_before,
+        )
+        # Python takes signals in the main thread only, where vld8 runs; a
+        # crawl started from another thread can't install a handler.
+        threaded: list = []
+        worker = threading.Thread(
+            target=lambda: threaded.append(
+                crawl_stopped(FakeClaude(lambda: made_map.write_text("{}")))
+            )
+        )
+        worker.start()
+        worker.join()
+        check(
+            "a crawl run outside the main thread runs, leaving SIGTERM alone",
+            threaded == [""]
+            and os.path.isfile(made_map)
+            and signal.getsignal(signal.SIGTERM) is handler_before,
+        )
+        made_map.unlink(missing_ok=True)
+        # An ignored SIGTERM, inherited from whatever started vld8, stays so.
+        seen: list = []
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            ignored = crawl_stopped(
+                FakeClaude(lambda: seen.append(signal.getsignal(signal.SIGTERM)))
+            )
+            after = signal.getsignal(signal.SIGTERM)
+        finally:
+            signal.signal(signal.SIGTERM, handler_before)
+        check(
+            "a crawl leaves an ignored SIGTERM ignored",
+            ignored.startswith("crawl finished but ")
+            and seen == [signal.SIG_IGN]
+            and after is signal.SIG_IGN,
+        )
+
+        # A flag's deny rule matches it anywhere in a command, and the crawl's
+        # vld8 commands name the target and vld8, so a path holding one would
+        # have them denied: the crawl refuses to start.
+        flagged = Path(tmp) / "acme-vettool"
+        flagged.mkdir()
+        flag_fake = FakeClaude()
+        with (
+            mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+            mock.patch.object(servicemap.subprocess, "Popen", flag_fake),
+        ):
+            try:
+                servicemap._crawl(flagged, log=lambda *_: None)
+                flagged_text = ""
+            except RuntimeError as err:
+                flagged_text = str(err)
+            with mock.patch.object(
+                servicemap,
+                "_vld8_command",
+                return_value="'/opt/go-toolexec/py' -m vld8",
+            ):
+                try:
+                    servicemap._crawl(repo, log=lambda *_: None)
+                    command_text = ""
+                except RuntimeError as err:
+                    command_text = str(err)
+        check(
+            "the crawl refuses to start when the target's path or vld8's command "
+            "holds a flag its deny rules match anywhere, and says to use /vld8-setup",
+            flagged_text
+            == f"the repository's path, {flagged}, holds `-vettool`, which the "
+            "headless crawl denies anywhere in a command, so it would deny the "
+            "crawl's own vld8 commands; map the repo with /vld8-setup in Claude "
+            "Code instead"
+            and command_text.startswith(
+                "vld8's command, '/opt/go-toolexec/py' -m vld8, holds `-toolexec`"
+            )
+            and flag_fake.calls == [],
+        )
+        failed = crawl_stopped(
+            FakeClaude(lambda: made_map.write_text("{}"), returncode=3)
         )
         check(
-            "a crawl that fails says with what exit code",
+            "a crawl that fails says with what exit code, and the map it left, which "
+            "it may not have finished, is removed unused",
             crawl_stopped(FakeClaude(returncode=3))
-            == "`claude -p` crawl failed (exit 3).",
+            == "`claude -p` crawl failed (exit 3), and no map was used."
+            and failed
+            == "`claude -p` crawl failed (exit 3), and no map was used; the "
+            "servicemap.json it left was removed."
+            and not os.path.lexists(made_map),
         )
         with mock.patch.object(servicemap, "_claude_path", return_value=None):
             try:
@@ -1752,6 +2057,179 @@ def main() -> int:
             rc == 1
             and err.strip().splitlines() == [f"ERROR: {stopped}, and no map was used."]
             and not (repo / ".claude" / "commands" / paths.PEER_COMMAND).exists(),
+        )
+        with (
+            mock.patch.object(servicemap, "claude_available", return_value=True),
+            mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+            mock.patch.object(servicemap.subprocess, "Popen", FakeClaude(sigterm)),
+        ):
+            rc, _out, err = run_cli_inproc("install", str(repo), "--crawl")
+        check(
+            "vld8 install --crawl under SIGTERM says so on one line, writes nothing, "
+            "and exits 143",
+            rc == 143
+            and err.strip().splitlines()
+            == [f"ERROR: {terminated}, and no map was used."]
+            and not (repo / ".claude" / "commands" / paths.PEER_COMMAND).exists(),
+        )
+
+    # The paths in the crawl's and the installer's errors are escaped for the
+    # terminal: a repo's name can hold a control character.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-escape-") as tmp:
+        base = Path(tmp).resolve()
+        odd = base / "re\x1bpo"
+        odd.mkdir()
+        shown_odd = f"{base}/re\\x1bpo"
+
+        def error_of(call) -> str:
+            try:
+                call()
+            except (OSError, RuntimeError, ValueError) as exc:
+                return str(exc)
+            return ""
+
+        with (
+            mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+            mock.patch.object(servicemap.subprocess, "Popen", FakeClaude()),
+        ):
+            unproduced = error_of(lambda: servicemap._crawl(odd, log=lambda *_: None))
+        missing = error_of(
+            lambda: servicemap.acquire(
+                odd, crawl=False, service_map=Path("gone\x1b.json")
+            )
+        )
+        (odd / paths.SERVICEMAP_FILE).mkdir()
+        not_file = error_of(lambda: servicemap.acquire(odd, crawl=False))
+        (odd / paths.SERVICEMAP_FILE).rmdir()
+        (odd / paths.SERVICEMAP_FILE).symlink_to("absent.json")
+        with mock.patch.object(servicemap, "claude_available", return_value=True):
+            dangling = error_of(lambda: servicemap.acquire(odd, crawl=True))
+        (odd / paths.SERVICEMAP_FILE).unlink()
+        check(
+            "the crawl's and acquire's errors escape the target and map paths",
+            unproduced.startswith(
+                f"crawl finished but {shown_odd}/servicemap.json was not produced."
+            )
+            and missing
+            == f"--service-map points at a missing file: {shown_odd}/gone\\x1b.json"
+            and not_file.startswith(f"servicemap.json in {shown_odd} is not a regular")
+            and dangling.startswith(
+                f"servicemap.json in {shown_odd} is a symlink to "
+                f"{shown_odd}/absent.json, which doesn't exist"
+            ),
+        )
+        (base / "elsewhere").mkdir()
+        (odd / ".claude").symlink_to(base / "elsewhere")
+        linked_out = error_of(lambda: installer.install(odd, log=lambda *_: None))
+        no_dir = error_of(lambda: installer.install(base / "no\x1bdir"))
+        rc, _out, err = run_cli_inproc("install", str(odd))
+        with mock.patch.object(
+            installer, "install", side_effect=RuntimeError("first\n  sec\x1bond")
+        ):
+            lines_rc, _out, lines_err = run_cli_inproc("install", str(odd))
+        check(
+            "the installer's errors escape the target, and vld8 install prints them "
+            "escaped, line by line",
+            linked_out.startswith(
+                f"not installing into {shown_odd}: .claude is a symlink to "
+            )
+            and no_dir == f"target repo is not a directory: {base}/no\\x1bdir"
+            and rc == 1
+            and err.startswith(f"\nERROR: not installing into {shown_odd}: ")
+            and "\x1b" not in err
+            and (lines_rc, lines_err) == (1, "\nERROR: first\n  sec\\x1bond\n"),
+        )
+
+    no_go.stop()
+
+    # SIGTERM to a running vld8 reaches the crawl's claude, which a fake stands
+    # in for here: it writes its pid and a map, says it is ready, and waits for
+    # a signal. The waits below are bounds for a regression, which then fails
+    # the check and is cleaned up, not timing.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-sigterm-") as tmp:
+        base = Path(tmp).resolve()
+        repo = base / "repo"
+        repo.mkdir()
+        bin_dir = base / "bin"
+        bin_dir.mkdir()
+        got_term = base / "got-term"
+        fake_pid = base / "fake-pid"
+        fake_py = base / "fake_claude.py"
+        fake_py.write_text(
+            textwrap.dedent(
+                f"""\
+                import os, pathlib, signal, sys
+                pathlib.Path({str(fake_pid)!r}).write_text(str(os.getpid()))
+                sys.stdin.buffer.read()
+                pathlib.Path("servicemap.json").write_text("{{}}")
+                def stop(*_):
+                    pathlib.Path({str(got_term)!r}).write_text("term")
+                    sys.exit(0)
+                signal.signal(signal.SIGTERM, stop)
+                print("READY", flush=True)
+                while True:
+                    signal.pause()
+                """
+            )
+        )
+        (bin_dir / "claude").write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I "
+            f"{shlex.quote(str(fake_py))}\n"
+        )
+        (bin_dir / "claude").chmod(0o755)
+        vld8_proc = subprocess.Popen(
+            [sys.executable, "-m", "vld8", "install", str(repo), "--crawl"],
+            cwd=ROOT,
+            env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready_seen = threading.Event()
+
+        def read_stdout() -> None:
+            for line in vld8_proc.stdout:
+                if line.strip() == "READY":
+                    ready_seen.set()
+
+        reader = threading.Thread(target=read_stdout, daemon=True)
+        reader.start()
+        exited = False
+        try:
+            ready = ready_seen.wait(timeout=120)
+            vld8_proc.send_signal(signal.SIGTERM)
+            vld8_proc.wait(timeout=120)
+            exited = True
+        except subprocess.TimeoutExpired:
+            ready = ready_seen.is_set()
+        finally:
+            if vld8_proc.poll() is None:
+                vld8_proc.kill()
+                vld8_proc.wait()
+            # A fake that never got SIGTERM is still waiting for it, holding
+            # vld8's output pipes open. One that did has exited, and its pid
+            # may already be another process's.
+            if not got_term.exists():
+                with contextlib.suppress(OSError, ValueError):
+                    os.kill(int(fake_pid.read_text()), signal.SIGKILL)
+            err = vld8_proc.stderr.read()
+            reader.join(timeout=120)
+            vld8_proc.stdout.close()
+            vld8_proc.stderr.close()
+        check(
+            "SIGTERM to a running vld8 install --crawl gets to claude, removes the "
+            "map, and exits 143",
+            ready
+            and exited
+            and vld8_proc.returncode == 143
+            and got_term.is_file()
+            and err.strip().splitlines()
+            == [
+                f"ERROR: {terminated}, and no map was used; the servicemap.json it "
+                "left was removed."
+            ]
+            and not os.path.lexists(repo / "servicemap.json")
+            and not (repo / ".claude").exists(),
         )
 
     # --run-build-tools reaches the crawl, and only a crawl.
@@ -1819,14 +2297,14 @@ def main() -> int:
             in help_text
             and "They run code from the repo, so pass it only for a repo you trust."
             in help_text
-            and "make, Gradle, Maven, Bazel, MSBuild and the go subcommands that run "
-            "code are denied either way."
+            and "make, Gradle, Maven, Bazel, MSBuild, the go subcommands that run "
+            "code, and the go flags that name a program to run are denied either way."
             in help_text,
         )
         check(
             "vld8 install --help says when a crawl is stopped",
-            "A crawl still running after 2 hours is stopped, and no map is used."
-            in help_text,
+            "A crawl still running after 2 hours, or one under a vld8 that gets "
+            "SIGTERM, is stopped, and no map is used." in help_text,
         )
 
     # The crawl's `vld8 map` commands name the vld8 running it by its Python's
@@ -1968,6 +2446,17 @@ def main() -> int:
         in mcp_md
         and "otherwise `'<python>' -E -P -m vld8 mcp analyze --help`" in mcp_md
         and "`'<python>' -E '<clone>/mcp-review/analyze_mcp.py' --help`" in mcp_md
+        # Each subcommand has its clone form, so none needs the CLI.
+        and all(
+            f"`vld8 mcp {sub}` as `'<python>' -E '<clone>/mcp-review/{script}'`"
+            in mcp_md
+            for sub, script in (
+                ("analyze", "analyze_mcp.py"),
+                ("fetch", "fetch_source.py"),
+                ("validate", "validate_findings.py"),
+                ("capture", "capture_runtime.py"),
+            )
+        )
         and "(cd / && '<that path>' -c 'import sys; print(sys.executable)')" in mcp_md
         and "check it before you run it: it must be absolute, and it and its "
         "`realpath` must both lie outside the repository."
@@ -1985,7 +2474,8 @@ def main() -> int:
         if (
             hits := re.findall(
                 r"(?<![\w/>])(?:references/schema\.md|generate-servicemap/"
-                r"validate_servicemap\.py|mcp-review/analyze_mcp\.py)",
+                r"validate_servicemap\.py|mcp-review/(?:analyze_mcp|fetch_source|"
+                r"validate_findings|capture_runtime)\.py)",
                 text,
             )
         )
@@ -2055,6 +2545,36 @@ def main() -> int:
         and not re.search(r"(?<![\w.'-])python3 (?!--)", setup_md)
         # Every command template quotes the paths it fills in.
         and not re.search(r"PYTHONPATH=<|(?<!')<(?:python|vld8)>'? -", setup_md),
+    )
+    # The skill runs commands by name from step 1 on, `realpath` among them,
+    # often in the target, so an empty or relative PATH entry would find
+    # programs the target ships. The check comes first, whatever the flags.
+    check(
+        "/vld8-setup checks PATH for an empty or relative entry before it runs "
+        "anything",
+        step1.startswith(
+            "Locate the toolkit and confirm the target - First, before this skill "
+            "runs anything else, check `PATH`: run `printf '%s\\n' \"$PATH\"`."
+        )
+        and "If any `:`-separated entry is empty or doesn't start with `/`, stop, and "
+        "tell the user which entry"
+        in step1
+        and "--no-servicemap` was passed, check `PATH`" not in step1,
+    )
+    check(
+        "/vld8-setup runs go list by an absolute path outside the target, asking a "
+        "version manager's shim from outside it",
+        "Take the path `command -v go` prints, if any, and check it before you run "
+        "it: it must be absolute, and it and its `realpath` must both lie outside "
+        "`<target>`."
+        in step1
+        and "`(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`" in step1
+        and "`<go>` is `<GOROOT>/bin/go` from what that prints, used only when it "
+        "passes the same two checks."
+        in step1
+        and "Run its `go list` command with `'<go>'` in place of `go`, and without a "
+        "`<go>`, read the Go modules as text"
+        in step2,
     )
     step3 = " ".join(setup_md.split("\n### 3. ", 1)[1].split("\n### 4. ", 1)[0].split())
     check(
@@ -2439,6 +2959,142 @@ def main() -> int:
             and not any((elsewhere / "commands").iterdir()),
         )
 
+        # The crawl's file tools are denied writes under .claude, but a shell
+        # command isn't, so what .claude/commands holds is compared around the
+        # crawl, by name, type, size, mtime and inode, wherever it leads.
+        def crawled_commands(name: str, change, follow=False, setup=None):
+            repo = dir_repo(name)
+            commands = repo / ".claude" / "commands"
+            if setup is not None:
+                commands = setup(repo)
+            else:
+                (commands / "team").mkdir(parents=True)
+                for rel in ("mine.md", "team/a.md"):
+                    (commands / rel).write_text("mine\n")
+                    os.utime(commands / rel, ns=(_OLD_NS, _OLD_NS))
+            raised = install_crawling(repo, lambda _t: change(commands), follow)
+            return repo, commands, raised
+
+        def commands_refusal(repo: Path, shown: str) -> str:
+            return (
+                f"not installing into {repo}: the crawl added, removed or changed "
+                f"{shown} in .claude/commands; check what changed there, then re-run"
+            )
+
+        added_repo, added_dir, added = crawled_commands(
+            "cmd-added", lambda c: (c / "evil.md").write_text("x\n")
+        )
+        rewritten_repo, _dir, rewritten = crawled_commands(
+            "cmd-rewritten", lambda c: (c / "mine.md").write_text("evil\n")
+        )
+        nested_repo, _dir, nested = crawled_commands(
+            "cmd-nested", lambda c: (c / "team" / "b.md").write_text("x\n")
+        )
+        removed_repo, _dir, removed = crawled_commands(
+            "cmd-removed", lambda c: (c / "mine.md").unlink()
+        )
+        many_repo, _dir, many = crawled_commands(
+            "cmd-many",
+            lambda c: [(c / f"a{n}.md").write_text("x\n") for n in range(7)],
+        )
+        quiet_repo, quiet_dir, quiet = crawled_commands("cmd-quiet", lambda c: None)
+        check(
+            "a crawl that adds, rewrites or removes a file in .claude/commands, or "
+            "under a directory there, is refused before writing, naming each",
+            added == commands_refusal(added_repo, "evil.md")
+            and not (added_dir / paths.PEER_COMMAND).exists()
+            and rewritten == commands_refusal(rewritten_repo, "mine.md")
+            and nested == commands_refusal(nested_repo, "team, team/b.md")
+            and removed == commands_refusal(removed_repo, "mine.md")
+            and many
+            == commands_refusal(
+                many_repo, "a0.md, a1.md, a2.md, a3.md, a4.md and 2 more"
+            )
+            and quiet == ""
+            and (quiet_dir / paths.PEER_COMMAND).is_file(),
+        )
+        outside_cmds = base / "outside-cmd-claude"
+
+        def linked_setup(repo: Path) -> Path:
+            (outside_cmds / "commands").mkdir(parents=True)
+            (repo / ".claude").symlink_to(outside_cmds)
+            return outside_cmds / "commands"
+
+        followed_repo, _dir, followed = crawled_commands(
+            "cmd-followed",
+            lambda c: (c / "planted.md").write_text("x\n"),
+            follow=True,
+            setup=linked_setup,
+        )
+        check(
+            "with --follow-claude-link, a crawl that writes into the linked "
+            ".claude/commands is refused before writing",
+            followed == commands_refusal(followed_repo, "planted.md")
+            and sorted(p.name for p in (outside_cmds / "commands").iterdir())
+            == ["planted.md"],
+        )
+        crowded_crawls: list = []
+        with mock.patch.object(installer, "MAX_COMMANDS_ENTRIES", 2):
+            crowded_repo, _dir, crowded = crawled_commands(
+                "cmd-crowded", crowded_crawls.append
+            )
+            grown_repo, _dir, grown = crawled_commands(
+                "cmd-grown",
+                lambda c: [(c / f"extra{n}.md").write_text("x\n") for n in range(2)],
+                setup=lambda r: (
+                    (r / ".claude" / "commands").mkdir(parents=True),
+                    (r / ".claude" / "commands" / "one.md").write_text("1"),
+                    r / ".claude" / "commands",
+                )[-1],
+            )
+        check(
+            "a .claude/commands too big to compare is refused before the crawl, and "
+            "one the crawl makes too big is refused after it",
+            crowded
+            == f"not installing into {crowded_repo}: .claude/commands holds more "
+            "than 2 entries, too many to check after a crawl"
+            and crowded_crawls == []
+            and grown.startswith(f"not installing into {grown_repo}: ")
+            and "(too many entries to compare)" in grown,
+        )
+
+        class GoneEntry:
+            name = "vanished.md"
+
+            def stat(self, follow_symlinks=True):
+                raise FileNotFoundError("gone")
+
+        @contextlib.contextmanager
+        def gone_scandir(_path):
+            yield iter([GoneEntry()])
+
+        with mock.patch.object(installer.os, "scandir", gone_scandir):
+            gone_listing = installer._commands_listing(base)
+        check(
+            "the .claude/commands listing records an entry that vanishes while read, "
+            "and an absent directory as empty",
+            gone_listing == {"vanished.md": ("gone",)}
+            and installer._commands_listing(base / "no-such-dir") == {},
+        )
+        if os.geteuid() != 0:
+            shut_repo = dir_repo("cmd-shut")
+            (shut_repo / ".claude" / "commands" / "locked").mkdir(parents=True)
+            (shut_repo / ".claude" / "commands" / "locked").chmod(0)
+            try:
+                shut_listing = installer._commands_listing(
+                    shut_repo / ".claude" / "commands"
+                )
+            finally:
+                (shut_repo / ".claude" / "commands" / "locked").chmod(0o755)
+            check(
+                "a directory in .claude/commands that can't be read is recorded apart "
+                "from its own entry",
+                shut_listing["locked/"] == ("unreadable",)
+                and shut_listing["locked"][0] == stat.S_IFDIR,
+            )
+        else:
+            print("SKIP unreadable .claude/commands directory: running as root")
+
         # With the opt-in, a second hop out of the outside .claude is followed
         # too, and one back into this repo's .git/ is still refused.
         shared = base / "shared-claude"
@@ -2683,12 +3339,72 @@ def main() -> int:
             and (plain_rc, plain_out.strip()) == (0, str(base / "outside" / "m.json"))
             and servicemap.check_map_path(str(repo / "map.json"), repo)[1] is False,
         )
-        esc_rc, esc_out, _ = run_cli_inproc(
+        # The skill reads and writes the map where check-path prints, so the
+        # path is printed exactly or not at all: escaped, it names another file.
+        esc_rc, esc_out, esc_err = run_cli_inproc(
             "map", "check-path", "--repo", str(repo), str(base / "e\x07x" / "m.json")
         )
+        bidi_rc, bidi_out, bidi_err = run_cli_inproc(
+            "map", "check-path", "--repo", str(repo), str(base / "a\u202eb" / "m.json")
+        )
+        tag_rc, tag_out, _ = run_cli_inproc(
+            "map",
+            "check-path",
+            "--repo",
+            str(repo),
+            str(base / "t\U000e0041" / "m.json"),
+        )
         check(
-            "check-path prints a resolved path with control characters escaped",
-            esc_rc == 0 and "\x07" not in esc_out and "e\\x07x" in esc_out,
+            "check-path refuses a location with a control, bidi or tag character, "
+            "naming it escaped on one line",
+            (esc_rc, esc_out, bidi_rc, bidi_out, tag_rc, tag_out)
+            == (1, "", 1, "", 1, "")
+            and esc_err.splitlines()
+            == [
+                f"ERROR: the map's location, {base}/e\\x07x/m.json, has a control, "
+                "bidi or tag character, or one this output's encoding can't carry, so "
+                "it can't be printed exactly; pass a --path whose location has none"
+            ]
+            and f"{base}/a\\u202eb/m.json" in bidi_err,
+        )
+        # Joiners and the rest that real names hold are printed as they are: a
+        # Persian ZWNJ, an emoji's ZWJ and VS16, a soft hyphen, a zero-width
+        # space and a byte-order mark.
+        legal = [
+            base / name / "m.json"
+            for name in (
+                "a\u200cb",
+                "x\u200dy\ufe0f",
+                "con\u00adfig",
+                "zw\u200bsp",
+                "\ufeffbom",
+            )
+        ]
+        printed = [
+            run_cli_inproc("map", "check-path", "--repo", str(repo), str(path))
+            for path in legal
+        ]
+        check(
+            "check-path prints exactly a location with a joiner, variation selector, "
+            "soft hyphen, zero-width space or byte-order mark",
+            [(p_rc, p_out.splitlines()[:1]) for p_rc, p_out, _ in printed]
+            == [(0, [str(path)]) for path in legal],
+        )
+        ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii", newline="\n")
+        ascii_err = io.StringIO()
+        with (
+            contextlib.redirect_stdout(ascii_out),
+            contextlib.redirect_stderr(ascii_err),
+        ):
+            accent_rc = cli.main(
+                ["map", "check-path", "--repo", str(repo), str(base / "é" / "m.json")]
+            )
+            ascii_out.flush()
+        check(
+            "check-path refuses a location its output's encoding can't carry",
+            accent_rc == 1
+            and ascii_out.buffer.getvalue() == b""
+            and "can't be printed exactly" in ascii_err.getvalue(),
         )
         # A path to use, so a backslash in it is printed as itself.
         bs_rc, bs_out, _ = run_cli_inproc(
@@ -2858,7 +3574,8 @@ def main() -> int:
         # A name the output would have to escape, or one that hides text, stops
         # the listing when it would be printed: escaped, it could pass for
         # another path, and unescaped it reads as one, or carries hidden text.
-        # The walk is sorted, so the first such path is the one named.
+        # The lines are checked in sorted order, so the first such line is the
+        # one named.
         odd_names = {
             "esc": "cfg\x1b[0m.yml",
             "newline": "odd\nname",
@@ -2885,7 +3602,7 @@ def main() -> int:
         check(
             "vld8 map links refuses, with one error line and no list, a path to print "
             "whose name holds a hidden, control or formatting character, escaped in "
-            "the message, and the walk's order settles which",
+            "the message, and the sorted order settles which",
             all(
                 odd_rc == 1
                 and odd_out == ""
@@ -2899,7 +3616,7 @@ def main() -> int:
                 for odd_rc, odd_out, odd_err in refused.values()
             )
             and refused["dir"][2].startswith("ERROR: dir\\x07bell/l in ")
-            and refused["both"][2].startswith("ERROR: zz\\x07late in ")
+            and refused["both"][2].startswith("ERROR: dir\\x07bell/l in ")
             and refused["zero-width space"][2].startswith("ERROR: docs\\u200b in ")
             and refused["tag"][2].startswith("ERROR: t\\U000e0041\\U000e0042 in "),
         )
@@ -2939,12 +3656,17 @@ def main() -> int:
             "map", "links", "--repo", str(repo / "loop")
         )
         check(
-            "vld8 map links refuses a repository that is missing or can't be resolved",
+            "vld8 map links refuses a repository that is missing or can't be "
+            "resolved, and says how to install without a map",
             (missing_rc, missing_out) == (1, "")
             and missing_err.startswith("ERROR: the repository ")
-            and missing_err.rstrip().endswith("is not a directory")
+            and missing_err.rstrip().endswith(
+                "is not a directory; install without a map (`vld8 install` without "
+                "--crawl)"
+            )
             and loop_rc == 1
-            and loop_err.startswith("ERROR: cannot resolve the repository "),
+            and loop_err.startswith("ERROR: cannot resolve the repository ")
+            and loop_err.rstrip().endswith("(`vld8 install` without --crawl)"),
         )
         if os.geteuid() != 0:
             (repo / "deep").chmod(0)
@@ -2975,12 +3697,136 @@ def main() -> int:
                 ]
                 and root_rc == 1
                 and root_out == ""
-                and root_err.startswith(
-                    f"ERROR: cannot list the repository {closed}: "
-                ),
+                and root_err.startswith(f"ERROR: cannot list the repository {closed}: ")
+                and root_err.rstrip().endswith("(`vld8 install` without --crawl)"),
             )
         else:
             print("SKIP unreadable directory: running as root")
+
+    # #242's fixes to `vld8 map links`.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-links2-") as tmp:
+        base = Path(tmp).resolve()
+        (base / "outside").mkdir()
+        # Only the lines printed are checked: a hidden name under a directory
+        # the budget lists whole is never printed, so it is no reason to stop.
+        hid = base / "hid"
+        (hid / "src").mkdir(parents=True)
+        for n in range(6):
+            (hid / "src" / f"link{n}").symlink_to(base / "outside")
+        (hid / "src" / "zw\u200b").symlink_to(base / "outside")
+        whole_lines = servicemap.list_links(hid, budget=20)
+        check(
+            "vld8 map links doesn't refuse a hidden name the budget leaves unprinted",
+            whole_lines == (["src/"], True, 1, 0, ""),
+        )
+        # The last directory listed whole is the smallest that covers what is
+        # left over, not the one that saves most.
+        least = base / "least"
+        (least / "src").mkdir(parents=True)
+        (least / "tools" / "x").mkdir(parents=True)
+        for n in range(50):
+            (least / "src" / f"l{n:02d}").symlink_to(base / "outside")
+        (least / "tools" / "x" / "one-link").symlink_to(base / "outside")
+        full = servicemap.list_links(least)
+        width = sum(len(line) + 1 for line in full.lines)
+        tight = servicemap.list_links(least, budget=width - 2)
+        check(
+            "over its budget by a little, vld8 map links lists the smallest directory "
+            "whole that makes it fit",
+            full.complete
+            and tight.lines == [*full.lines[:-1], "tools/x/"]
+            and tight.collapsed == 1,
+        )
+        # A line that starts like the list's own lines could pass for one.
+        trailer = base / "trailer"
+        (trailer / "sub").mkdir(parents=True)
+        (trailer / "sub" / "complete: 0 paths").symlink_to(base / "outside")
+        nested_rc, nested_out, _ = run_cli_inproc(
+            "map", "links", "--repo", str(trailer)
+        )
+        forged = {}
+        for name in ("complete: 0 paths", "listed whole: 0", "INCOMPLETE", "ERROR: x"):
+            (trailer / name).symlink_to(base / "outside")
+            forged[name] = run_cli_inproc("map", "links", "--repo", str(trailer))
+            (trailer / name).unlink()
+        check(
+            "vld8 map links refuses a path that starts like its own lines, and only "
+            "that",
+            nested_rc == 0
+            and nested_out.splitlines()[0] == "sub/complete: 0 paths"
+            and all(
+                (f_rc, f_out) == (1, "")
+                and f_err.startswith(f"ERROR: {name} in ")
+                and "starts the way a line of this list that isn't a path does" in f_err
+                and "or install without a map (`vld8 install` without --crawl)" in f_err
+                for name, (f_rc, f_out, f_err) in forged.items()
+            ),
+        )
+        check(
+            "the error line escapes a backslash that could read as an escape",
+            servicemap._shown_name("a\\u200bb\x07") == "a\\x5cu200bb\\x07"
+            and servicemap._shown_name("a\\b") == "a\\b",
+        )
+        # The walk is bounded in directories as well as in paths.
+        deep = base / "deep"
+        for d in ("a/b", "c"):
+            (deep / d).mkdir(parents=True)
+        with mock.patch.object(servicemap, "MAX_WALKED_DIRECTORIES", 3):
+            dirs_rc, dirs_out, _ = run_cli_inproc("map", "links", "--repo", str(deep))
+        check(
+            "vld8 map links gives up, listing nothing, past its directory bound",
+            servicemap.list_links(deep, max_dirs=4) == ([], True, 0, 0, "")
+            and servicemap.list_links(deep, max_dirs=3)
+            == ([], False, 0, 0, "directories")
+            and dirs_rc == 1
+            and dirs_out
+            == "INCOMPLETE: the repository holds more than 3 directories to walk, so "
+            "none are listed\n",
+        )
+        # The counts on the `listed whole:` line count only directories still
+        # printed, in the right number.
+        one = base / "one"
+        (one / "pkg").mkdir(parents=True)
+        (one / "top").symlink_to(base / "outside")
+        for n in range(3):
+            (one / "pkg" / f"link{n}").symlink_to(base / "outside")
+        one_out = []
+        with mock.patch.object(servicemap, "MAX_LISTED_CHARS", 12):
+            one_out.append(run_cli_inproc("map", "links", "--repo", str(one)))
+        check(
+            "the listed whole: line says 1 directory, not 1 directories",
+            one_out[0][0] == 0
+            and one_out[0][1].splitlines()
+            == [
+                "pkg/",
+                "top",
+                "listed whole: 1 directory to fit, 0 that couldn't be read",
+                "complete: 2 paths",
+            ],
+        )
+        if os.geteuid() != 0:
+            shut = base / "shut"
+            (shut / "pkg" / "closed").mkdir(parents=True)
+            (shut / "top").symlink_to(base / "outside")
+            for n in range(3):
+                (shut / "pkg" / f"link{n}").symlink_to(base / "outside")
+            (shut / "pkg" / "closed").chmod(0)
+            try:
+                hidden_shut = servicemap.list_links(shut, budget=12)
+                shown_shut = servicemap.list_links(shut)
+                over = servicemap.list_links(shut, limit=4)
+            finally:
+                (shut / "pkg" / "closed").chmod(0o755)
+            check(
+                "an unreadable directory listed whole under another isn't counted, "
+                "and counts toward the limit",
+                hidden_shut == (["pkg/", "top"], True, 1, 0, "")
+                and shown_shut.unlisted == 1
+                and "pkg/closed/" in shown_shut.lines
+                and over == ([], False, 0, 0, "limit"),
+            )
+        else:
+            print("SKIP unreadable directory under a collapsed one: running as root")
 
     # The crawl's prompt names the vld8 running it, which `python -m vld8` from a
     # clone doesn't put on PATH, and that command runs.

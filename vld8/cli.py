@@ -11,6 +11,7 @@ Reachable two ways, both running the same shared core:
 
 import argparse
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -160,6 +161,7 @@ def _cmd_links(args: argparse.Namespace) -> int:
             Path(args.repo),
             budget=servicemap.MAX_LISTED_CHARS,
             limit=servicemap.MAX_GATHERED_LINKS,
+            max_dirs=servicemap.MAX_WALKED_DIRECTORIES,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
@@ -169,6 +171,13 @@ def _cmd_links(args: argparse.Namespace) -> int:
             "INCOMPLETE: the repository holds more than "
             f"{servicemap.MAX_GATHERED_LINKS} symlinks and directories to list, so "
             "none are listed"
+        )
+        return 1
+    if found.reason == "directories":
+        print(
+            "INCOMPLETE: the repository holds more than "
+            f"{servicemap.MAX_WALKED_DIRECTORIES} directories to walk, so none are "
+            "listed"
         )
         return 1
     if not found.complete:
@@ -196,7 +205,8 @@ def _cmd_links(args: argparse.Namespace) -> int:
             return 1
     sys.stdout.write("".join(f"{line}\n" for line in found.lines))
     print(
-        f"listed whole: {found.collapsed} directories to fit, "
+        f"listed whole: {found.collapsed} "
+        f"{'directory' if found.collapsed == 1 else 'directories'} to fit, "
         f"{found.unlisted} that couldn't be read"
     )
     print(f"complete: {len(found.lines)} paths")
@@ -209,9 +219,21 @@ def _cmd_check_path(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    # A path to read and write, not an error: a doubled backslash would name
-    # a different file.
-    print(checks.safe_error_text(str(where), max_len=4096, escape_backslash=False))
+    # A path to read and write, printed exactly: an escaped or cut path
+    # would name a different file, so one that can't be printed as it is is
+    # refused.
+    text = str(where)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    shown = servicemap.unprintable_path(text, encoding)
+    if shown is not None:
+        print(
+            f"ERROR: the map's location, {shown}, has a control, bidi or tag "
+            "character, or one this output's encoding can't carry, so it can't be "
+            "printed exactly; pass a --path whose location has none",
+            file=sys.stderr,
+        )
+        return 1
+    print(text)
     if redirected:
         print(
             "note: this path is outside the repository, and a symlink sends it here "
@@ -263,8 +285,8 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             "If no servicemap.json exists, create one with a headless `claude -p` "
             "crawl that runs vld8's own map skill, with the repo's project "
             "settings, skills and commands turned off. A crawl still running "
-            f"after {servicemap.CRAWL_TIMEOUT_HOURS} hours is stopped, and no map "
-            "is used."
+            f"after {servicemap.CRAWL_TIMEOUT_HOURS} hours, or one under a vld8 "
+            "that gets SIGTERM, is stopped, and no map is used."
         ),
     )
     sm.add_argument(
@@ -297,8 +319,8 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             "its module graph exactly. They run code from the repo, so pass it "
             "only for a repo you trust. Without it the crawl reads the build "
             "manifests as text and those tools are denied. make, Gradle, Maven, "
-            "Bazel, MSBuild and the go subcommands that run code are denied "
-            "either way."
+            "Bazel, MSBuild, the go subcommands that run code, and the go flags "
+            "that name a program to run are denied either way."
         ),
     )
     p.add_argument(
@@ -331,6 +353,19 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
     p.set_defaults(func=_cmd_install)
 
 
+def _error_text(exc: BaseException) -> str:
+    """An install error for the terminal, line by line.
+
+    vld8 escapes the paths it puts in a message, so a backslash there is
+    already an escape and isn't doubled. This catches a control character
+    anything else let through, without cutting a long message short.
+    """
+    return "\n".join(
+        checks.safe_error_text(line, max_len=1 << 16, escape_backslash=False)
+        for line in str(exc).split("\n")
+    )
+
+
 def _cmd_install(args: argparse.Namespace) -> int:
     try:
         result = installer.install(
@@ -344,8 +379,12 @@ def _cmd_install(args: argparse.Namespace) -> int:
             run_build_tools=args.run_build_tools,
         )
     except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError) as exc:
-        print(f"\nERROR: {exc}", file=sys.stderr)
+        print(f"\nERROR: {_error_text(exc)}", file=sys.stderr)
         return 1
+    except servicemap.CrawlTerminated as exc:
+        print(f"\nERROR: {_error_text(exc)}", file=sys.stderr)
+        # The status a shell reports for a process SIGTERM ended.
+        return 128 + signal.SIGTERM
 
     print("\n" + "─" * 60)
     if result.installed:

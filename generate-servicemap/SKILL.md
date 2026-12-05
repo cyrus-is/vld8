@@ -80,7 +80,8 @@ below.
    - It refuses a `--path` that is a symlink, even one that names nothing, or isn't a regular file.
    - It refuses a relative `--path`, the default included, or an absolute one inside the
      repository, that leads outside the repository or into its `.git/`, through `..` or links.
-   - Otherwise it prints the location where the map will be read and written.
+   - Otherwise it prints the location where the map will be read and written, exactly as it is.
+     It refuses a location it can't print exactly: one holding a control, bidi or tag character.
 
    Read and write the map only at the location it printed, never at `<path>` as typed. If it
    refuses, or the command can't run, stop and tell the user what it printed; don't check the
@@ -341,7 +342,9 @@ GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none go list -buildvcs=false -e -f '{{.I
   otherwise fetch from its host. A module that isn't already on this machine shows up as an error on
   the package that imports it, and `-e` keeps the listing going.
 - Never run `go run`, `go test`, `go generate` or `go tool` in a crawl: they run the repository's
-  code.
+  code. Never pass any `go` command `-toolexec`, `-vettool` or `-fixtool`, or `-extld`,
+  `-extldflags` or `-extar` in its `-ldflags`, whether on the command line or in `GOFLAGS`: each
+  names a program for `go` to run.
 - If `go` isn't installed, the command is denied, or it exits non-zero (for example, because `go.mod`
   needs a newer Go than this machine has), read `go.mod` (the module path, `require`, and any `replace` that names a
   local directory) and each package's `import` block as text.
