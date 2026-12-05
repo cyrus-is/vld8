@@ -1085,12 +1085,13 @@ def test_phase_1_service_signals() -> None:
         and "ENRICHMENT AVAILABLE" in fallback,
     )
     check(
-        "Phase 1b flags a scan-found component of an unknown stack, at one confidence",
+        "Phase 1b flags a scan-found component of an unknown stack, keeping one record",
         "For any component discovered via fallback, or found by Phase 1's "
         "service-signal scan in a stack not in the primary heuristics"
         in flat_fallback
         and "Where step 2 classifies a component the scan already recorded, record "
-        "it once, with step 2's confidence in place of the scan's."
+        "it once: keep the higher of the two confidences and the scan's `evidence[]`, "
+        "and add this note to the scan's `discovery_method`."
         in flat_fallback
         and "if step 3 flagged any components" in flat_fallback,
     )
@@ -1121,13 +1122,45 @@ def test_phase_1_service_signals() -> None:
         and "an `evidence[]` entry for the file and lines" in record,
     )
     check(
-        "Phase 1 gives a signal's component a repo-relative path",
-        "a `path` relative to the repository root: the file or directory the signal "
-        "names, resolved from where it is named"
+        "Phase 1 writes every component's path in the form vld8 checks requires",
+        "Write `path` relative to the repository root in the form `vld8 checks` "
+        "requires: forward slashes, no leading `./` or `/`, and no `.`, `..` or empty "
+        "segments (`lambda/worker`, not `./lambda/worker` or `infra/../lambda/worker`)"
+        in flat,
+    )
+    # The skill's examples agree with the check `vld8 checks` applies to a path.
+    from vld8 import checks
+
+    def accepted(path: str) -> bool:
+        try:
+            checks.validate_repo_relative_path(path)
+        except checks.ChecksError:
+            return False
+        return True
+
+    examples = re.findall(
+        r"\(`([^`]+)`, not `([^`]+)` or `([^`]+)`\)",
+        between(flat, "in the form `vld8 checks` requires:", "repository root."),
+    )
+    check(
+        "Phase 1's path examples are ones vld8 checks accepts and refuses",
+        len(examples) == 1
+        and accepted(examples[0][0])
+        and not any(accepted(bad) for bad in examples[0][1:]),
+    )
+    check(
+        "Phase 1 gives a signal's component a repo-relative path in the checkout",
+        "a `path`: the file or directory the signal names, resolved from where it is "
+        "named (a stack names paths relative to its own file or to the app's root) "
+        "and written in the form above."
         in record
-        and "If that path is absolute, leads outside the repository, or there is none "
-        "(inline code, or a unit whose `ExecStart` names an installed program), use "
-        "the file that holds the signal"
+        and "If that path is absolute, leads outside the repository, or isn't in the "
+        "checkout (a build output such as `dist/`, or a unit whose `ExecStart` names "
+        "an installed program), use the file that holds the signal"
+        in record
+        and "A function whose code is inline in a stack has no path of its own: add an "
+        "`evidence[]` entry for it to the stack's component instead of recording a "
+        "new one"
         in record,
     )
     check(
@@ -1149,8 +1182,23 @@ def test_phase_1_service_signals() -> None:
         "that component; - a route: it is one of the component's endpoints, which "
         "Phase 2 traces; - an entry-point file: there is nothing more to record."
         in fold_in
-        and "The exception is a separate process, such as a second binary "
-        "(`cmd/<name>/main.go`), another `Procfile` process type"
+        and "A listen call outside every recorded component, in code a recorded "
+        "component is seen to call, belongs to the components that call it: add the "
+        "`evidence[]` entry to each of them."
+        in fold_in,
+    )
+    check(
+        "Phase 1 makes a separate process its own component, but not a framework route",
+        "The test is the process. A separate process is a component of its own, even "
+        "inside a recorded component: a second binary (`cmd/<name>/main.go`), another "
+        "`Procfile` process type"
+        in fold_in
+        and "an app extension, XPC service or helper, which runs as its own process "
+        "even inside the app's bundle."
+        in fold_in
+        and "Next.js `app/api/` and `pages/api/` routes inside a recorded app are that "
+        "app's endpoints, even where the platform deploys each route as its own "
+        "function."
         in fold_in,
     )
     check(

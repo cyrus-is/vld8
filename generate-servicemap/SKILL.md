@@ -152,7 +152,10 @@ command, and don't read it if it is absolute or leads outside the repository, th
 symlink.
 
 For each component discovered, record:
-- `name`, `type`, `path` (relative to repo root), `language`, `framework`, `platform`
+- `name`, `type`, `path`, `language`, `framework`, `platform`. Write `path` relative to the
+  repository root in the form `vld8 checks` requires: forward slashes, no leading `./` or `/`, and
+  no `.`, `..` or empty segments (`lambda/worker`, not `./lambda/worker` or
+  `infra/../lambda/worker`); `.` alone is the repository root.
 - `confidence`: How certain you are this is correctly classified (0.0–1.0)
 - `discovery_method`: What heuristic identified it (e.g., "Dockerfile present", "Kubernetes Deployment manifest")
 
@@ -162,19 +165,27 @@ already recorded. A signal inside a recorded component belongs to that component
 - a route: it is one of the component's endpoints, which Phase 2 traces;
 - an entry-point file: there is nothing more to record.
 
-The exception is a separate process, such as a second binary (`cmd/<name>/main.go`), another
-`Procfile` process type, or a function or extension built and deployed on its own: it is a
-component of its own.
+A listen call outside every recorded component, in code a recorded component is seen to call,
+belongs to the components that call it: add the `evidence[]` entry to each of them.
+
+The test is the process. A separate process is a component of its own, even inside a recorded
+component: a second binary (`cmd/<name>/main.go`), another `Procfile` process type, a functions
+directory with its own handlers (a Vercel `api/` directory, Netlify or Firebase functions), or an
+app extension, XPC service or helper, which runs as its own process even inside the app's bundle.
+A framework's routes are not: Next.js `app/api/` and `pages/api/` routes inside a recorded app are
+that app's endpoints, even where the platform deploys each route as its own function.
 
 A component that only the service signals find gets:
 - a `discovery_method` that names the signal and where it is, such as `"Procfile: worker"` or
   `"uvicorn.run in metrics/server.py"`;
 - an `evidence[]` entry for the file and lines, with `lines` and `sha256` as Phase 3 describes;
-- a `path` relative to the repository root: the file or directory the signal names, resolved from
-  where it is named (a stack names paths relative to its own file or to the app's root). If that
-  path is absolute, leads outside the repository, or there is none (inline code, or a unit whose
-  `ExecStart` names an installed program), use the file that holds the signal, such as the stack
-  file or the unit, and say so in `discovery_method`;
+- a `path`: the file or directory the signal names, resolved from where it is named (a stack names
+  paths relative to its own file or to the app's root) and written in the form above. If that path
+  is absolute, leads outside the repository, or isn't in the checkout (a build output such as
+  `dist/`, or a unit whose `ExecStart` names an installed program), use the file that holds the
+  signal, such as the stack file or the unit, and say so in `discovery_method`. A function whose
+  code is inline in a stack has no path of its own: add an `evidence[]` entry for it to the
+  stack's component instead of recording a new one;
 - a confidence below 1.0 that reflects how direct the signal is: 0.8–0.9 for a signal close to a
   declaration, one that names a program or function to run (a process-manager entry, a function
   defined in infrastructure code or by convention, an Apple extension, XPC or helper target);
@@ -274,8 +285,8 @@ uses a stack not covered by the heuristics above, run a fallback discovery pass:
    "discovery_method": "Fallback: .csproj with Program.cs entrypoint — stack not in primary heuristics"
    ```
    This helps downstream consumers know where the map is less certain. Where step 2 classifies a
-   component the scan already recorded, record it once, with step 2's confidence in place of the
-   scan's.
+   component the scan already recorded, record it once: keep the higher of the two confidences and
+   the scan's `evidence[]`, and add this note to the scan's `discovery_method`.
 
 4. **Self-heal suggestion**: At the end of the crawl, if step 3 flagged any components, include
    a message to the user:
