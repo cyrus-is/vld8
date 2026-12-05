@@ -70,14 +70,32 @@ If several exist, ask the user which to review rather than guessing.
 
 ## Before you start
 
-1. **Locate the analyzer.** The `vld8` CLI runs it: `vld8 mcp analyze --help` should print
-   its options. Every command below uses that form (`vld8 mcp analyze|fetch|validate|capture`).
-   If `vld8` isn't on PATH, try `python3 -P -m vld8 mcp analyze --help` (`-P` keeps Python from
-   importing a `vld8/` folder in the current directory); from a clone of the
-   vld8 repo outside the current repository, `<clone>/mcp-review/analyze_mcp.py` can also be run
-   directly, but never a copy inside the current repository. If none of these works, tell the
-   user (`pip install vld8` fixes it) and fall back to doing the config/tool parsing yourself by
-   hand — but note that digest-bound suppression won't work without the analyzer.
+1. **Locate the analyzer.** The `vld8` CLI runs it, and every command below uses that form
+   (`vld8 mcp analyze|fetch|validate|capture`). Run vld8 from an absolute path outside the current
+   repository, never by a name your PATH might find inside it, and never with a `PYTHONPATH` that
+   could lead it into the repository. Put each path you fill into a command in single quotes,
+   writing a `'` inside it as `'\''`. In order:
+   - the `vld8` CLI, when `command -v vld8` prints an absolute path that lies outside the current
+     repository, as its `realpath` does: `PYTHONPATH= '<vld8>' mcp analyze --help` should print
+     its options, and every command below runs the same way;
+   - otherwise `'<python>' -E -P -m vld8 mcp analyze --help`, when vld8 is installed for that
+     Python;
+   - or, from a clone of the vld8 repo outside the current repository,
+     `'<python>' -E '<clone>/mcp-review/analyze_mcp.py' --help`, never a copy inside the current
+     repository.
+
+   `<python>` is Python 3.14 or later, which vld8 needs. Take the path `command -v python3.14`,
+   or else `command -v python3`, prints, and check it before you run it: it must be absolute, and
+   it and its `realpath` must both lie outside the repository. A version manager's shim there
+   picks its interpreter from files in the current directory, so then ask it from outside the
+   repository: `(cd / && '<that path>' -c 'import sys; print(sys.executable)')`. Use the path
+   that prints only when it passes the same two checks and `'<python>' --version` says 3.14 or
+   later. `-P` keeps Python from importing a `vld8/` folder in the current directory, and `-E`
+   from following a `PYTHONPATH` into it.
+
+   If none of these works, tell the user (`pip install vld8` fixes it) and fall back to doing the
+   config/tool parsing yourself by hand — but note that digest-bound suppression won't work
+   without the analyzer.
 2. **Redaction.** The review artifact should stay shareable. Never paste raw secret values into your
    output. The analyzer already refuses to echo live secret values — preserve that discipline in your
    own prose. If you had to read an unredacted config, treat any live secret as a HIGH finding

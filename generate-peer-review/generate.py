@@ -881,7 +881,9 @@ _ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 # Unicode 16's Default_Ignorable_Code_Point ranges, inclusive: characters that
 # render as nothing, so two names that differ by one look the same. Most are
 # format characters (Cf), but variation selectors and Hangul fillers are not,
-# and some of these code points are unassigned.
+# and some of these code points are unassigned. These two are vld8's
+# checks.HIDDEN_CATEGORIES and checks.IGNORABLE_RANGES, which a standalone
+# generator can't import; tests/test_generators.py holds them equal.
 _IGNORABLE_RANGES = (
     (0x00AD, 0x00AD),
     (0x034F, 0x034F),

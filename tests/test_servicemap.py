@@ -983,11 +983,26 @@ def test_docs_and_skill_alignment() -> None:
 
     before = skill_section("Before You Start")
     check(
-        "SKILL.md checks --path with `vld8 map check-path` before reading it",
-        "run `vld8 map check-path -- <path>`. If `vld8` isn't on PATH, use "
-        "`python3 -P -m vld8 map check-path -- <path>` when vld8 is installed for "
-        "that Python, or run it from a vld8 clone outside the repository: "
-        "`PYTHONPATH=<clone> python3 -P -m vld8 map check-path -- <path>`."
+        "SKILL.md takes the repository root from --repo or the start directory, "
+        "never from git, and quotes the paths it fills in",
+        "**The repository root** is the `--repo` argument when one is given, and "
+        "otherwise the directory this skill started in. Never take it from git"
+        in before
+        and "put each path you fill in, such as the repository root or `<path>`, in "
+        "single quotes, writing a `'` inside it as `'\\''`."
+        in before
+        and skill_md.count("rev-parse") == 1,
+    )
+    check(
+        "SKILL.md checks --path with `vld8 map check-path` before reading it, from "
+        "where it started and against the repository root",
+        "From the directory this skill started in, without changing directory, run "
+        "`vld8 map check-path --repo '<repository root>' -- '<path>'`, with `<path>` "
+        "exactly as given (`servicemap.json` by default). Run it from that directory "
+        "each time this skill says to run it again."
+        in before
+        and "Read and write the map only at the location it printed, never at "
+        "`<path>` as typed."
         in before
         and "If it refuses, or the command can't run, stop and tell the user what it "
         "printed; don't check the path another way."
@@ -996,18 +1011,59 @@ def test_docs_and_skill_alignment() -> None:
         "somewhere else, show the user where it leads and ask before going on."
         in before,
     )
+    # Every way to run vld8 is in one marked paragraph, which the headless
+    # crawl replaces, so the crawl isn't offered a `python3` to look up.
+    run_vld8 = skill_md.split("<!-- vld8-command: start -->\n", 1)[1].split(
+        "<!-- vld8-command: end -->\n", 1
+    )[0]
+    flat_run = " ".join(run_vld8.split())
+    check(
+        "SKILL.md says once, in a marked paragraph, how to run vld8, each way by an "
+        "absolute path outside the repository and with no PYTHONPATH into it",
+        skill_md.count("<!-- vld8-command: start -->\n") == 1
+        and skill_md.count("<!-- vld8-command: end -->\n") == 1
+        and "the `vld8` CLI, when `command -v vld8` prints an absolute path that lies "
+        "outside the repository root, as its `realpath` does: run it as `PYTHONPATH= "
+        "'<vld8>' …`, with that path;"
+        in flat_run
+        and "otherwise `'<python>' -E -P -m vld8 …` when vld8 is installed for that "
+        "Python, or `PYTHONPATH='<clone>' '<python>' -P -m vld8 …` with a clone of "
+        "the vld8 repo outside the repository, run from where you are, not from "
+        "inside the clone."
+        in flat_run
+        and "`<python>` is Python 3.14 or later, which vld8 needs. Take the path "
+        "`command -v python3.14`, or else `command -v python3`, prints, and check it "
+        "before you run it: it must be absolute, and it and its `realpath` must both "
+        "lie outside the repository root. A version manager's shim there picks its "
+        "interpreter from files in the current directory, so then ask it from "
+        "outside the repository: `(cd / && '<that path>' -c 'import sys; "
+        "print(sys.executable)')`. Use the path that prints only when it passes the "
+        "same two checks and `'<python>' --version` says 3.14 or later."
+        in flat_run
+        and "python3" not in skill_md.replace(run_vld8, ""),
+    )
     assemble = skill_section("Phase 4: Assemble and Validate")
     check(
         "SKILL.md checks --path again right before writing the map",
-        assemble.split("Write to the `--path` location.", 1)[1].startswith(
-            " Run `vld8 map check-path -- <path>` again first; if it refuses now, "
-            "don't write"
+        assemble.split("Write to the location `vld8 map check-path` printed.", 1)[
+            1
+        ].startswith(
+            " Run the same command again first; if it refuses now, or prints another "
+            "location, don't write"
         ),
     )
     check(
-        "SKILL.md checks --path again before re-reading the map to merge",
-        "Before you read it again, run `vld8 map check-path -- <path>` again"
-        in assemble,
+        "SKILL.md checks --path again before re-reading the map to merge, and stops "
+        "if it now refuses or moves",
+        "Before you read it again, run the same `vld8 map check-path` command again; "
+        "if it refuses now, or prints another location, don't read it: stop and tell "
+        "the user" in assemble,
+    )
+    check(
+        "SKILL.md validates the printed location against the repository root",
+        "Run `vld8 map validate '<location>' --check-evidence --repo "
+        "'<repository root>'` when you are done, where `<location>` is what "
+        "`vld8 map check-path` printed" in " ".join(skill_md.split()),
     )
     philosophy = skill_section("Crawl Philosophy")
     check(
@@ -1018,16 +1074,440 @@ def test_docs_and_skill_alignment() -> None:
         and "The same goes for an existing map you merge into, wherever it is"
         in philosophy,
     )
+    check(
+        "SKILL.md keeps every read inside the repository, in one rule",
+        "**Every read stays inside the repository.** This rule covers each file you "
+        "read and each directory you list, in every phase"
+        in philosophy
+        and "don't read it if it is absolute, starts with `~`, or uses `..` to climb "
+        "out of the repository."
+        in philosophy
+        and "It is defence in depth, not a sandbox: it holds only as far as you "
+        "follow it."
+        in philosophy
+        and "Before Phase 1, run `vld8 map links --repo '<repository root>'`. It "
+        "prints the repository's symlinks, one path per line relative to the root, "
+        "exactly as named (nothing is escaped), then a `listed whole:` line and "
+        "`complete: N paths`. A path ending in `/` is a directory that stands for "
+        "everything beneath it: every `node_modules`, any directory that couldn't be "
+        "read, and directories listed whole so the output fits, which the `listed "
+        "whole:` line counts. If the command fails, its last line isn't `complete: "
+        "…`, or you can't see every line of its output, stop and tell the user what "
+        "it printed; don't look for links another way."
+        in philosophy
+        and "Never read or list a path it prints, or any path beneath one, wherever "
+        "the link leads"
+        in philosophy
+        and "A path is beneath a printed path when any leading part of it, as written "
+        "and before any `..` is applied, is a printed path: `v/l/../key` goes "
+        "through a printed `v/l`, since the link is followed first. Only then "
+        "collapse `.`, `..` and repeated `/`, and compare again, ignoring case and "
+        "Unicode normalisation"
+        in philosophy
+        and "A command reads everything it expands or walks to. So don't use a shell "
+        "glob that a printed path could match, never use a search or listing that "
+        "follows links (`grep -R`, `rg -L` or `--follow`, `find -L`, `ls -L`, "
+        "`tree -l`), and drop any result beneath a printed path."
+        in philosophy
+        and "Don't read anything under a `.git` directory, the root's or another"
+        in philosophy
+        and "-exec realpath" not in skill_md
+        and "The only files outside the repository you read are vld8's schema, at "
+        "the path `vld8 map schema` printed, and an existing map at the location "
+        "`vld8 map check-path` printed."
+        in philosophy
+        and skill_md.count("**Every read stays inside the repository.**") == 1,
+    )
+    pointer = "Every read stays inside the repository (see Crawl Philosophy)."
+    # Each phase's goal, the paragraph after its heading.
+    goals = [
+        " ".join(skill_md.split(f"\n## {heading}", 1)[1].split("\n\n", 2)[1].split())
+        for heading in (
+            "Phase 1: Discovery",
+            "Phase 2: Deep Dive",
+            "Phase 3: Trace Connections",
+        )
+    ]
+    check(
+        "Phases 1, 2 and 3 point to the read rule from their goals",
+        all(goal.startswith("**Goal**:") and pointer in goal for goal in goals),
+    )
 
     sm_readme = (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8")
     check(
         "servicemap README locates the schema with `vld8 map schema`",
         "`vld8 map schema`" in sm_readme,
     )
+    flat_readme = " ".join(sm_readme.split())
+    check(
+        "servicemap README says the read rule is defence in depth, and when the crawl "
+        "stops",
+        "defence in depth, not a sandbox. #230 tracks" in flat_readme
+        and "**A name it won't print:**" in flat_readme
+        and "**`INCOMPLETE`:**" in flat_readme
+        and "**An encoding error:**" in flat_readme
+        and "install without a map (`vld8 install` without `--crawl`)" in flat_readme
+        and "A directory listed whole, other than a `node_modules`, is left out of the "
+        "map, and the crawl's report names each one."
+        in flat_readme
+        and "without the crawl" not in flat_readme,
+    )
+    output = skill_section("Output")
+    check(
+        "SKILL.md's report names every directory listed whole as left out of the map",
+        "**Left out of the map**: every path ending in `/` that `vld8 map links` "
+        "printed, other than a `node_modules` one." in output,
+    )
     check(
         "servicemap README no longer asks for a schema copy beside the output",
         "relative to the output directory" not in sm_readme
         and "tools/references/schema.md" not in sm_readme,
+    )
+
+
+def test_phase_1_service_signals() -> None:
+    """Phase 1 looks for services nothing declares in every crawl.
+
+    These keep the rules from being dropped; they can't test what a model does.
+    Sections and markers are cut with partition, so a missing one fails the
+    checks below rather than raising.
+    """
+
+    def between(text: str, start: str, stop: str) -> str:
+        return text.partition(start)[2].partition(stop)[0]
+
+    def flatten(text: str) -> str:
+        return " ".join(text.split())
+
+    skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
+    phase = between(
+        skill_md,
+        "\n## Phase 1: Discovery — Identify All Components\n",
+        "\n### Phase 1a: ",
+    )
+    flat = flatten(phase)
+    manifests = flatten(between(skill_md, "\n### Phase 1a: ", "\n### "))
+    fallback = between(skill_md, "\n### Phase 1b: ", "\n## ")
+    flat_fallback = flatten(fallback)
+    context = flatten(between(skill_md, "\n## Context Management\n", "\n## "))
+
+    scan = between(flat, "**Scan for service signals in every crawl.**", "Skip matches")
+    groups = dict(re.findall(r"- \*\*([^*]+):\*\* (.+?)(?= - \*\*|$)", scan))
+    expected = {
+        "Entry points, listeners and routes": (
+            "`main.*`",
+            "`Program.cs`",
+            "`index.*`",
+            "`EXPOSE`",
+            "`ports:`",
+            "`listen` calls",
+            "register routes, handlers or controllers",
+        ),
+        "Process-manager files": (
+            "`Procfile`",
+            "systemd units, timers and sockets",
+            "`*.socket` with its `ListenStream=`",
+            "launchd plists",
+            "crontabs",
+            "supervisord",
+            "Celery, Sidekiq or RQ workers",
+        ),
+        "Infrastructure defined in code": (
+            "CDK, Pulumi or SST",
+            "TypeScript, Python, Go, Java or C# rather than YAML",
+            "or evidence on the recorded component whose program it deploys",
+        ),
+        "Functions defined by convention": (
+            "Next.js `app/api/`",
+            "`pages/api/`",
+            "Vercel `api/` directory where a `vercel.json` shows",
+            "Netlify",
+            "Firebase",
+        ),
+        "Servers started inside a program": (
+            "HTTP, gRPC, metrics or debug server",
+            "`http.ListenAndServe`",
+            "`http.server`",
+            "`app.listen`",
+            "`uvicorn.run`",
+            "`NWListener`",
+        ),
+        "Apple extension points": (
+            "`NSExtension`",
+            "`.appex`",
+            "`.xpc`",
+            "`NSXPCListener`",
+            "`SMAppService`",
+            "`Contents/Library/LaunchAgents`",
+            "a local server inside an app",
+        ),
+    }
+    check("Phase 1 names each group of service signals", list(groups) == list(expected))
+    for group, tokens in expected.items():
+        check(
+            f"Phase 1's service signals: {group.lower()} name their cases",
+            all(token in groups.get(group, "") for token in tokens),
+        )
+    check(
+        "Phase 1's signal scan skips tests, fixtures, examples and vendored code",
+        "Skip matches in tests, fixtures, examples and vendored code." in flat,
+    )
+    check(
+        "Phase 1's service-signal scan runs in every crawl, not only the fallback",
+        "So in every crawl, not only when Phase 1b's fallback runs, search the "
+        "repository for these signals once Phase 1a has read the manifests"
+        in flat
+        and "fewer components" not in scan
+        and manifests.endswith("Then run Phase 1's service-signal scan."),
+    )
+    check(
+        "Phase 1b keeps the unknown-stack pass but not the listen, route and "
+        "entry-point scan",
+        bool(fallback)
+        and not any(
+            token in fallback
+            for token in ("listen", "route", "Entrypoint", "Entry point", "EXPOSE")
+            + ("`main.*`", "`index.*`")
+        )
+        and "If Phase 1, with its service-signal scan, discovers fewer components"
+        in flat_fallback
+        and "**Look for build system files not already matched**" in fallback
+        and '"inferred from project structure."' in flat_fallback
+        and "ENRICHMENT AVAILABLE" in fallback,
+    )
+    check(
+        "Phase 1b flags a scan-found component of an unknown stack, keeping one record",
+        "For any component discovered via fallback, or found by Phase 1's "
+        "service-signal scan in a stack not in the primary heuristics"
+        in flat_fallback
+        and "Where step 2 classifies a component the scan already recorded, record "
+        "it once: keep the higher of the two confidences and the scan's `evidence[]`, "
+        "add this note to the scan's `discovery_method`, and use step 2's directory "
+        "as `path`."
+        in flat_fallback
+        and "if step 3 flagged any components" in flat_fallback,
+    )
+    check(
+        "Phase 1 looks for connection strings and ORM configuration in every crawl",
+        "seed data, connection strings and ORM configuration." in flat,
+    )
+    check(
+        "Phase 1's service-signal scan reads files and runs nothing",
+        "**The scan reads files and runs nothing.**" in phase
+        and "Run no build, framework or infrastructure tool, and not the program "
+        "itself; `--run-build-tools` doesn't change that"
+        in flat
+        and "never put it into a shell command, and don't read it if it is absolute "
+        "or leads outside the repository, through `..` or a symlink."
+        in flat,
+    )
+
+    record = between(flat, "**Recording what the service signals find.**", "Write the")
+    tiers = between(record, "how direct the signal is:", " Schema 1.2")
+    bounds = [float(n) for n in re.findall(r"\b[01]\.\d+\b", tiers)]
+    ranges = list(zip(bounds[::2], bounds[1::2], strict=False))
+    check(
+        "Phase 1 records a signal's component with its signal and an evidence[] entry",
+        "A separate program, or a signal that no rule above places in a recorded "
+        "component, is a new component, which gets: - a `discovery_method` that names "
+        "the signal and where it is"
+        in record
+        and "an `evidence[]` entry for the file and lines" in record,
+    )
+    check(
+        "Phase 1 writes every component's path in the form vld8 checks requires",
+        "Write `path` relative to the repository root in the form `vld8 checks` "
+        "requires: forward slashes, no leading `./` or `/`, and no `.`, `..` or empty "
+        "segments (`lambda/worker`, not `./lambda/worker` or `infra/../lambda/worker`)"
+        in flat,
+    )
+    # The skill's examples agree with the check `vld8 checks` applies to a path.
+    from vld8 import checks
+
+    def accepted(path: str) -> bool:
+        try:
+            checks.validate_repo_relative_path(path)
+        except checks.ChecksError:
+            return False
+        return True
+
+    examples = re.findall(
+        r"\(`([^`]+)`, not `([^`]+)` or `([^`]+)`\)",
+        between(flat, "in the form `vld8 checks` requires:", "repository root."),
+    )
+    check(
+        "Phase 1's path examples are ones vld8 checks accepts and refuses",
+        len(examples) == 1
+        and accepted(examples[0][0])
+        and not any(accepted(bad) for bad in examples[0][1:]),
+    )
+    check(
+        "Phase 1 gives a new component a repo-relative path in the checkout",
+        "a `path`, written in the form above: - where the signal names a path in the "
+        "checkout that isn't a build output (a `Procfile` command, a unit's "
+        "`ExecStart`, a handler or asset path), that file or directory, resolved from "
+        "where it is named"
+        in record
+        and "- where it names no path (a `listen` call, `uvicorn.run`, an entry-point "
+        "file such as `cmd/<name>/main.go`), the file that holds it, or that file's "
+        "directory when the directory holds only this program;"
+        in record
+        and "- where the named path is absolute, leads outside the repository or isn't "
+        "in the checkout (a unit whose `ExecStart` names an installed program), where "
+        "it is a build output built from nothing in the checkout, or where the "
+        "function's code is inline in a stack, the file that holds the signal"
+        in record
+        and "- where it names a build output (such as `lambda/worker/dist`), whether "
+        "or not the output is in the checkout, the directory it is built from, when "
+        "that is in the checkout;"
+        in record
+        and "that is accepted." in record
+        and "has no path of its own" not in record,
+    )
+    check(
+        "Phase 1 gives a signal's component a confidence below 1.0, by directness",
+        "a confidence below 1.0 that reflects how direct the signal is:" in record
+        and len(bounds) == 6
+        and max(bounds) < 1.0
+        and all(low <= high for low, high in ranges)
+        and all(ranges[i][0] > ranges[i + 1][1] for i in range(len(ranges) - 1))
+        and "close to a declaration" in tiers
+        and "a `listen` call or a route in library code, outside every recorded "
+        "component, that no recorded service or app is seen to call."
+        in tiers,
+    )
+    rules = between(
+        record,
+        "taking the first of these rules that applies.",
+        "A separate program, or a signal that no rule above",
+    )
+    rule_text = dict(re.findall(r"(\d)\. (\*\*.+?)(?= \d\. \*\*|$)", rules))
+    headings = re.findall(r"(?:^| )\d\. \*\*(.+?)\*\*", rules)
+    check(
+        "Phase 1 takes the first of four recording rules that applies, in order",
+        headings
+        == [
+            "It runs or deploys the program a recorded service or app already is,",
+            "It is a separate program:",
+            "It sits inside a recorded component,",
+            "It is a listen call or a route that rule 3 doesn't place, in code a "
+            "recorded service or app is seen to call:",
+        ],
+    )
+    check(
+        "Phase 1 takes programs, then what runs or deploys them, then other listeners",
+        "Take the signals in three passes, so that each rule finds what it matches "
+        "already recorded: - first, the programs' own entry points and targets, "
+        "including functions defined by convention, with any listen call or route in a "
+        "file that starts a program (a `main` function, an "
+        '`if __name__ == "__main__"` block, or top-level code that starts a server, in '
+        "a file that is run rather than imported);"
+        in record
+        and "- then, the signals that run or deploy a program: process-manager files, "
+        "infrastructure in code, launchd plists, `SMAppService`, a Dockerfile's "
+        "`EXPOSE` and a compose service's `ports:`;"
+        in record
+        and "- last, every other listen call and route, which becomes a new component "
+        "only if no rule places it then. A top-level listen call in a module that "
+        "other code imports or preloads waits for this pass, and rule 4 counts "
+        "importing or preloading it as calling it."
+        in record,
+    )
+    check(
+        "Phase 1 keeps the higher confidence when a signal joins a scan's component",
+        "Whenever a signal is added to a component the scan recorded, keep the higher "
+        "of that component's confidence and the one the tiers below give the signal."
+        in record
+        and "keep the higher" not in rule_text.get("1", ""),
+    )
+    check(
+        "Phase 1 folds a signal that deploys a recorded program into that component",
+        "a build output built from it (such as `services/worker/dist`), the binary it "
+        "builds"
+        in rule_text.get("1", "")
+        and "or the image it builds (its Dockerfile, or a compose service's `build:`)."
+        in rule_text.get("1", "")
+        and "A route that infrastructure code wires to that program (an API Gateway "
+        "method with a Lambda integration, a Pulumi or SST route map) is one of its "
+        "endpoints, which Phase 2 traces."
+        in rule_text.get("1", "")
+        and "as shown by a path to that component's own entry point or code,"
+        in rule_text.get("1", "")
+        and "Add an `evidence[]` entry for the signal to that component."
+        in rule_text.get("1", "")
+        and "Another program from the same code, such as a second binary or another "
+        "`Procfile` process type, falls under rule 2."
+        in rule_text.get("1", ""),
+    )
+    check(
+        "Phase 1 makes a separate program its own component, but not a route or fork",
+        "one built or started on its own, with its own entry point, target or "
+        "process-manager entry, that no recorded component already is."
+        in rule_text.get("2", "")
+        and "a second binary (`cmd/<name>/main.go`), a `Procfile` process type other "
+        "than the one a recorded component runs as"
+        in rule_text.get("2", "")
+        and "a function a stack defines, with its code inline or elsewhere"
+        in rule_text.get("2", "")
+        and "an app extension, XPC service or helper, which runs as its own process "
+        "even inside the app's bundle."
+        in rule_text.get("2", "")
+        and "A thread, worker or child that a component forks from its own code is "
+        "not a separate program"
+        in rule_text.get("2", "")
+        and "Next.js `app/api/` and `pages/api/` routes inside a recorded app are that "
+        "app's endpoints, even where the platform deploys each route as its own "
+        "function."
+        in rule_text.get("2", ""),
+    )
+    check(
+        "Phase 1 folds a signal inside a recorded component into the innermost one",
+        "the innermost one where components nest. In a service or app, a listener "
+        "gets an `evidence[]` entry for the listen call, and a route is one of its "
+        "endpoints, which Phase 2 traces. An entry-point file adds nothing more."
+        in rule_text.get("3", ""),
+    )
+    check(
+        "Phase 1 hands other components' listeners and routes, and nested callers, on",
+        "Rule 4 applies instead to a listen call or route in any other kind of "
+        "component, such as a library or a stack, and to one in code that a service or "
+        "app nested inside this component is seen to call." in rule_text.get("3", ""),
+    )
+    check(
+        "Phase 1 puts a listen call or route in called code on each caller",
+        "code outside every recorded component, code in a component that isn't a "
+        "service or app, or code that a service or app nested inside the enclosing "
+        "component calls. Add the `evidence[]` entry, or for a route the endpoint, to "
+        "each service or app that calls it, directly or through a library. A listen "
+        "call or route in a component that isn't a service or app, and that no "
+        "service or app is seen to call, stays an `evidence[]` entry on that component."
+        in rule_text.get("4", ""),
+    )
+    check(
+        "Phase 1 records a compose service on a published image as a data store",
+        "A compose service that only runs a published image, such as `postgres`, is "
+        "no component of this scan: record it as a data store or external dependency"
+        in rule_text.get("2", ""),
+    )
+    check(
+        "Phase 1's infrastructure heuristic covers CDK and SST apps",
+        "Terraform/OpenTofu/Pulumi/CloudFormation directories, and CDK or SST apps "
+        "(`cdk.json`, `sst.config.ts`). Each module, stack or app is a component."
+        in flat,
+    )
+    check(
+        "Phase 1 adds no port field to schema 1.2",
+        "Schema 1.2 has no field for a component's ports beyond "
+        "`container.exposed_ports`"
+        in record
+        and "don't add one, and don't copy a listen call's port into it." in record
+        and "`listeners" not in skill_md,
+    )
+    check(
+        "Context Management lets Phase 1 read what its content searches find",
+        "apart from the build manifests Phase 1a reads and what the service-signal "
+        "scan and the search for connection strings and ORM configuration read."
+        in context,
     )
 
 
@@ -1055,7 +1535,8 @@ def test_phase_1a_build_tools() -> None:
 
     check(
         "SKILL.md's invocation offers --run-build-tools for a trusted repository",
-        "/vld8-map --path <output-path> [--run-build-tools]" in invocation
+        "/vld8-map --path <output-path> [--repo <repository-root>] [--run-build-tools]"
+        in invocation
         and "Those tools run code from the repository, so the user passes this only "
         "for a repository they trust"
         in flat_invocation
@@ -1152,7 +1633,8 @@ def test_phase_1a_build_tools() -> None:
         "Phase 1a expands manifest globs without a shell, and stays in the repository",
         "Expand a manifest's globs with your file tools, never by putting text from "
         "a manifest into a shell command. Skip a member, path or directory that is "
-        "absolute or leads outside the repository: don't read it." in flat,
+        "absolute or leads outside the repository, through `..` or a symlink: don't "
+        "read it." in flat,
     )
 
     go = shutil.which("go")
@@ -2190,6 +2672,7 @@ def main() -> int:
     test_findings_warning_and_terminal_escaping()
     test_offline_drift_and_security()
     test_docs_and_skill_alignment()
+    test_phase_1_service_signals()
     test_phase_1a_build_tools()
     test_api_and_cli_edge_cases()
     test_main_bounded_open()

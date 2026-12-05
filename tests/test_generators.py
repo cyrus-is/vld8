@@ -39,7 +39,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import vld8  # noqa: E402
-from vld8 import paths  # noqa: E402  (the preview milestone table)
+from vld8 import checks, paths  # noqa: E402  (the preview milestone table)
 
 GENERATORS = {
     "peer": ROOT / "generate-peer-review" / "generate.py",
@@ -1349,6 +1349,11 @@ def check_generator_path_hardening() -> None:
         alias.symlink_to(root)
         for g, path in GENERATORS.items():
             mod = load_generator(path)
+            check(
+                f"{g}: the characters it escapes are vld8's hidden characters",
+                mod._ESCAPED_CATEGORIES == checks.HIDDEN_CATEGORIES
+                and mod._IGNORABLE_RANGES == checks.IGNORABLE_RANGES,
+            )
             check(
                 f"{g}: the repo check finds the root by identity and refuses every .git/",
                 mod._repo_relative(alias / "new" / "x", root) == Path("new") / "x"

@@ -182,6 +182,12 @@ def test_assets_and_validation() -> None:
             123,  # type: ignore[arg-type]
         )
 
+    hidden = "\x00\x1b\x85\u00ad\u034f\u115f\u200b\u2028\u202e\ufe0f\ufeff\U000e0041"
+    check(
+        "is_hidden_char takes controls, format characters and default ignorables",
+        all(checks.is_hidden_char(ch) for ch in hidden)
+        and not any(checks.is_hidden_char(ch) for ch in "aZ9 /\\é\u4e2d-_."),
+    )
     sanitized = checks.safe_error_text("\x1b[31mboom\x1b[0m\nnext")
     check(
         "safe_error_text strips ANSI and escapes control chars",
