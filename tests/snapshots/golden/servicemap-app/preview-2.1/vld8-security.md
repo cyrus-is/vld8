@@ -492,7 +492,7 @@ positive filtering rules. If no findings survive filtering, say so cleanly.
 ```
 ## Security Review — `<branch-name or component-name>`
 
-**PR:** #<number> — <title> (<url>)  (Mode 2 only)
+**PR:** <url> — #<number> <title>  (Mode 2 only)
 **Verdict: PASS** — no security-relevant findings.
 ```
 
@@ -503,7 +503,7 @@ That's it. Do not produce empty sections or filler.
 ```
 ## Security Review — `<branch-name or component-name>`
 
-**PR:** #<number> — <title> (<url>)  (Mode 2 only)
+**PR:** <url> — #<number> <title>  (Mode 2 only)
 **Verdict:** PASS / BLOCK
 **Findings:** N total (X CRITICAL, Y HIGH, Z MEDIUM)
 
