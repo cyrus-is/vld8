@@ -34,6 +34,12 @@ def _exc_text(exc: BaseException) -> str:
     return checks.safe_error_text(str(exc), escape_backslash=False)
 
 
+def _shown(path: Path) -> str:
+    """A path for an error message, escaped for the terminal: a repo's name
+    can hold a control character."""
+    return checks.safe_error_text(str(path))
+
+
 def _default_log(msg: str = "") -> None:
     # Flush so our logs stay interleaved in order with subprocess (generator) output.
     print(msg, flush=True)
@@ -134,7 +140,7 @@ def _refuse_claude_dirs(target: Path, follow_link: bool) -> None:
     """Raise ValueError when :func:`_claude_dir_problem` finds a problem."""
     problem = _claude_dir_problem(target, follow_link=follow_link)
     if problem is not None:
-        raise ValueError(f"not installing into {target}: {problem}")
+        raise ValueError(f"not installing into {_shown(target)}: {problem}")
 
 
 def _claude_dir_dests(target: Path) -> tuple[Path, Path] | None:
@@ -467,7 +473,7 @@ def install(
     """
     target = Path(target).resolve()
     if not target.is_dir():
-        raise NotADirectoryError(f"target repo is not a directory: {target}")
+        raise NotADirectoryError(f"target repo is not a directory: {_shown(target)}")
 
     missing = paths.missing_assets()
     if missing:
@@ -511,7 +517,8 @@ def install(
         # check above. Any change is refused, --follow-claude-link or not: the
         # user approved the link they made, not one the crawl made.
         raise ValueError(
-            f"not installing into {target}: .claude or .claude/commands changed "
+            f"not installing into {_shown(target)}: .claude or .claude/commands "
+            "changed "
             "during the crawl; check what changed there, then re-run"
         )
 

@@ -80,7 +80,8 @@ below.
    - It refuses a `--path` that is a symlink, even one that names nothing, or isn't a regular file.
    - It refuses a relative `--path`, the default included, or an absolute one inside the
      repository, that leads outside the repository or into its `.git/`, through `..` or links.
-   - Otherwise it prints the location where the map will be read and written.
+   - Otherwise it prints the location where the map will be read and written, exactly as it is.
+     It refuses a location it can't print exactly, such as one holding a control character.
 
    Read and write the map only at the location it printed, never at `<path>` as typed. If it
    refuses, or the command can't run, stop and tell the user what it printed; don't check the
