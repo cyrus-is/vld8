@@ -260,7 +260,10 @@ class MCPSession:
                 bufsize=1,
             )
         except (FileNotFoundError, PermissionError, OSError) as e:
-            raise SessionError(f"launch failed: {e}") from e
+            detail = e.strerror or A.terminal_safe(str(e))
+            raise SessionError(
+                f"launch failed: {A.terminal_safe(str(self.command))}: {detail}"
+            ) from e
         threading.Thread(target=self._drain_stdout, daemon=True).start()
         threading.Thread(target=self._drain_stderr, daemon=True).start()
         return self
@@ -891,7 +894,8 @@ def run_capture(
     command = entry.get("command")
     if not command:
         raise SessionError(
-            f"server '{server}' has no command — it is a remote/url server. "
+            f"server '{A.terminal_safe(server)}' has no command — it is a remote/url "
+            "server. "
             f"Behavioral capture is stdio-only in this phase; there is no local "
             f"process to launch or observe."
         )
@@ -1167,14 +1171,18 @@ def print_plan(server: str, entry: dict, g: A.Guidance, probe: bool, relaunch: b
     command = entry.get("command")
     args = A.mask_args(entry.get("args") or [])
     sensitive = [k for k in (entry.get("env") or {}) if g.is_sensitive_key(k)]
-    print(f"Behavioral capture plan — server '{server}' (NOTHING HAS RUN)\n")
+    print(
+        f"Behavioral capture plan — server '{A.terminal_safe(server)}' "
+        "(NOTHING HAS RUN)\n"
+    )
     if not command:
         print(
             "  REFUSED: remote/url server — no local process to launch.\n"
             "  Behavioral capture is stdio-only in this phase."
         )
         return
-    print(f"  Would launch : {command} {' '.join(map(str, args))}")
+    shown = [A.terminal_safe(str(a), 200) for a in [command, *args]]
+    print(f"  Would launch : {' '.join(shown)}")
     print(
         f"  Launches     : {2 if relaunch else 1}"
         f"{'  (second launch diffed against the first)' if relaunch else ''}"
@@ -1186,7 +1194,7 @@ def print_plan(server: str, entry: dict, g: A.Guidance, probe: bool, relaunch: b
     if sensitive:
         print(
             f"                 credential-shaped keys seeded with canaries, "
-            f"never real values: {', '.join(sensitive)}"
+            f"never real values: {', '.join(A.terminal_safe(k, 64) for k in sensitive)}"
         )
     print(
         f"  HOME         : throwaway temp dir seeded with decoy credential files "
@@ -1268,7 +1276,15 @@ def main():
 
     servers = A.find_server_map(cfg)
     if args.server not in servers:
-        available = A.terminal_safe(", ".join(sorted(servers))) or "(none)"
+        # Each name clipped, and the list cut once it passes 1000 characters.
+        shown, size = [], 0
+        for name in sorted(servers):
+            if size > 1000:
+                shown.append(f"and {len(servers) - len(shown)} more")
+                break
+            shown.append(A.terminal_safe(name, 64))
+            size += len(shown[-1]) + 2
+        available = ", ".join(shown) or "(none)"
         print(
             f"Error: server '{A.terminal_safe(args.server)}' not found in "
             f"{A.terminal_safe(str(cfg_path))}. Available: {available}",
@@ -1320,7 +1336,7 @@ def main():
     text = json.dumps(record, indent=args.indent)
     if args.out:
         try:
-            A.write_atomic(args.out, text)
+            A.write_atomic(args.out, text + "\n")
         except (OSError, ValueError) as e:
             detail = getattr(e, "strerror", None) or e
             print(f"Error: cannot write --out file: {detail}", file=sys.stderr)

@@ -621,6 +621,50 @@ try:
 finally:
     F.http_get = _saved_get
 
+
+# --- registry and spec values in errors are escaped -------------------------
+def _error_of(fn, *args):
+    try:
+        fn(*args)
+    except ValueError as exc:
+        return str(exc)
+    return ""
+
+
+_saved_json, _saved_get = F.http_get_json, F.http_get
+try:
+    F.http_get_json = lambda url: {
+        "versions": {},
+        "dist-tags": {"latest": "\x1b[2J"},
+        "info": {"version": "\u202e1"},
+        "releases": {"\u202e1": [{"packagetype": "wheel"}]},
+    }
+    F.http_get = lambda url, max_bytes=0: b"not the published bytes"
+    _escaped = [
+        _error_of(F.parse_github_spec, "\x1b[2J"),
+        _error_of(F.resolve_npm, "pkg@latest"),
+        _error_of(F.resolve_pypi, "pkg"),
+        _error_of(F.resolve_pypi, "pkg==\u202e9"),
+        _error_of(F.plan_to_resolved, {"ecosystem": "e\u202e"}),
+        _error_of(F.safe_cleanup, "/tmp/x\x1b[2J"),
+        _error_of(
+            F.fetch_and_extract,
+            {
+                "artifact_url": "https://files.invalid/\x1b[2J.tar.gz",
+                "ecosystem": "pypi",
+                "integrity": "sha256-00",
+            },
+            Path(tempfile.gettempdir()) / "unused",
+        ),
+    ]
+finally:
+    F.http_get_json, F.http_get = _saved_json, _saved_get
+check(
+    "spec, registry and path values in errors are escaped",
+    all(e and "\x1b" not in e and "\u202e" not in e for e in _escaped)
+    and all(("\\x1b" in e or "\\u202e" in e) for e in _escaped),
+)
+
 # --- resolver layer with a stubbed registry (no network) --------------------
 _saved = F.http_get_json
 try:

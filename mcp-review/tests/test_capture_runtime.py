@@ -567,6 +567,10 @@ with tempfile.TemporaryDirectory() as td:
         timeout=60,
     )
     failed = json.loads(out.read_text())
+    check(
+        "failure: the --out record ends with a newline",
+        out.read_text().endswith("}\n"),
+    )
     check("failure: exits non-zero", proc.returncode == 2)
 
     check("failure: record is explicitly uncaptured", failed["captured"] is False)
@@ -692,6 +696,75 @@ with tempfile.TemporaryDirectory() as td:
     check(
         "baseline: entries without a string name are skipped",
         C.baseline_from_analysis(shaped, None) == {"ok": "sha256:1"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Server names, commands and arguments from the config are printed escaped
+# ---------------------------------------------------------------------------
+
+with tempfile.TemporaryDirectory() as td:
+    cfg = Path(td) / "config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "a\u202eb": {
+                        "command": str(Path(td) / "gone\x1b[2J"),
+                        "args": ["--x\u200b"],
+                        "env": {"API_TOKEN\u202e": "v"},
+                    },
+                    "r\u202e": {"url": "https://mcp.invalid/"},
+                    **{f"s{i:03d}" + "n" * 100: {"command": "x"} for i in range(40)},
+                }
+            }
+        )
+    )
+
+    def run_cli(*argv):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "capture_runtime.py"), "--config", str(cfg)]
+            + list(argv),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def inert(text):
+        return not any(ch in text for ch in "\x1b\u202e\u200b")
+
+    code, text = run_cli("--server", "a\u202eb")
+    check(
+        "plan: the server name, command, arguments and env keys are escaped",
+        code == 0
+        and inert(text)
+        and "server 'a\\u202eb'" in text
+        and "gone\\x1b[2J --x\\u200b" in text
+        and "API_TOKEN\\u202e" in text,
+    )
+    code, text = run_cli("--server", "a\u202eb", "--run")
+    check(
+        "failure: a launch failure names the command escaped",
+        code == 2
+        and inert(text)
+        and "Behavioral capture failed: launch failed: " in text
+        and "gone\\x1b[2J: No such file or directory" in text,
+    )
+    code, text = run_cli("--server", "r\u202e", "--run")
+    check(
+        "failure: a server with no command is named escaped",
+        code == 2 and inert(text) and "server 'r\\u202e' has no command" in text,
+    )
+    code, text = run_cli("--server", "missing")
+    listed = text.split("Available: ", 1)[-1]
+    check(
+        "input: the available servers are each clipped, and the list cut",
+        code == 1
+        and inert(text)
+        and "a\\u202eb, r\\u202e, s000" + "n" * 60 + "..." in listed
+        and listed.rstrip("\n").endswith(" more")
+        and len(listed) < 1200,
     )
 
 

@@ -1399,6 +1399,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             _vcode == 0
             and _rlink.is_symlink()
             and "validation" in json.loads(_rreal.read_text(encoding="utf-8"))
+            and _rreal.read_text(encoding="utf-8").endswith("}\n")
             and stat.S_IMODE(_rreal.stat().st_mode) == 0o640,
         )
         # A trailing separator names a directory: refused, nothing created.
@@ -1783,12 +1784,12 @@ finally:
     _tmp.unlink(missing_ok=True)
 
 # --- terminal-safe text: vld8's hidden characters, held equal to its table ---
-sys.path.append(str(ROOT.parent))
+sys.path.insert(0, str(ROOT.parent))
 from vld8 import checks  # noqa: E402
 
 check(
     "terminal_safe escapes vld8's hidden characters (copy held equal)",
-    A._HIDDEN_CATEGORIES == checks.HIDDEN_CATEGORIES
+    A._ESCAPED_CATEGORIES == checks.HIDDEN_CATEGORIES
     and A._IGNORABLE_RANGES == checks.IGNORABLE_RANGES,
 )
 _hidden = [chr(c) for c in range(0x10000) if not 0xD800 <= c <= 0xDFFF]
@@ -2098,6 +2099,21 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         and _wlog.stat().st_ino == _winode
         and _wlink.is_symlink()
         and not [p for p in _sdir.iterdir() if p.name.startswith(".vld8-")],
+    )
+    # The file stdin reads is replaced, not appended to: `--out x < x`.
+    _wstdin = _sdir / "stdin.json"
+    _wstdin.write_text("old\n", encoding="utf-8")
+    _saved_fd0 = os.dup(0)
+    with open(_wstdin, "rb") as _wfh:
+        os.dup2(_wfh.fileno(), 0)
+    try:
+        A.write_atomic(str(_wstdin), "new\n")
+    finally:
+        os.dup2(_saved_fd0, 0)
+        os.close(_saved_fd0)
+    check(
+        "write_atomic replaces the file stdin has open",
+        _wstdin.read_text(encoding="utf-8") == "new\n",
     )
     check(
         "is_fd_alias matches a thread's descriptor under /proc",

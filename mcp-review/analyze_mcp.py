@@ -202,8 +202,10 @@ def load_or_exit(load, *args, **kwargs):
 
 
 # ---------------------------------------------------------------------------
-# Terminal-safe text. A path, server name or model reply that these scripts
-# repeat in a message goes through terminal_safe first.
+# Terminal-safe text. Untrusted text these scripts print to the terminal (a
+# path, a server name, command or argument, a registry value, a model reply)
+# goes through terminal_safe first. JSON output needs no escaping: json.dumps
+# writes ASCII only.
 # ---------------------------------------------------------------------------
 
 # Characters that hide text or change how it reads: controls, format
@@ -213,7 +215,7 @@ def load_or_exit(load, *args, **kwargs):
 # and Hangul fillers. These two are vld8's checks.HIDDEN_CATEGORIES and
 # checks.IGNORABLE_RANGES, which these standalone scripts can't import;
 # tests/test_analyze_mcp.py holds them equal.
-_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _IGNORABLE_RANGES = (
     (0x00AD, 0x00AD),
     (0x034F, 0x034F),
@@ -239,7 +241,7 @@ MAX_SHOWN_CHARS = 300
 
 def _is_hidden(ch: str) -> bool:
     code = ord(ch)
-    return unicodedata.category(ch) in _HIDDEN_CATEGORIES or any(
+    return unicodedata.category(ch) in _ESCAPED_CATEGORIES or any(
         lo <= code <= hi for lo, hi in _IGNORABLE_RANGES
     )
 
@@ -289,11 +291,12 @@ def is_fd_alias(path: str) -> bool:
 def _reaches_open_stream(path: str, st: os.stat_result) -> bool:
     """True if ``path`` reaches an open descriptor by another name: through a
     symlink to one (realpath stops at macOS's /dev/fd/N, which isn't a link),
-    or as the file stdin, stdout or stderr has open (Linux's /proc/self/fd/N
-    stats as that file, and so does the file's own name)."""
+    or as the file stdout or stderr has open (Linux's /proc/self/fd/N stats as
+    that file, and so does the file's own name). Not stdin: replacing the file
+    it reads loses nothing, and appending to it would corrupt the input."""
     if is_fd_alias(os.path.realpath(path)):
         return True
-    for fd in (0, 1, 2):
+    for fd in (1, 2):
         try:
             if os.path.samestat(st, os.fstat(fd)):
                 return True
@@ -308,11 +311,14 @@ def write_atomic(path: str, text: str) -> None:
     A regular file, or a new one, is written to a temp file beside it and
     renamed into place, so a reader never sees a half-written file. A symlink
     is followed to the file it names, and an existing file keeps its mode.
-    A descriptor alias (/dev/stdout and the like), the file stdin, stdout or
-    stderr has open, whatever name reaches it (a symlink to /dev/stdout, say),
+    A descriptor alias (/dev/stdout and the like), the file stdout or stderr
+    has open, whatever name reaches it (a symlink to /dev/stdout, say),
     and anything else that exists but isn't a regular file, such as a FIFO,
     is written to directly. A path that names a directory, or a new file whose
     directory is missing, is refused, as open() would refuse it.
+
+    One case is still replaced: on Linux, a symlink to /dev/fd/N, for N of 3 or
+    more, whose descriptor is a regular file.
     """
     if os.path.basename(path) in ("", ".", ".."):
         raise IsADirectoryError(errno.EISDIR, "path names a directory")

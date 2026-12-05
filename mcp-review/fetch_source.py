@@ -164,7 +164,9 @@ def parse_github_spec(spec: str) -> tuple[str, str, str]:
     s = re.sub(r"\.git$", "", s).strip("/")
     parts = s.split("/")
     if len(parts) < 2 or not parts[0] or not parts[1]:
-        raise ValueError(f"cannot parse owner/repo from github spec: {spec!r}")
+        raise ValueError(
+            f"cannot parse owner/repo from github spec: '{terminal_safe(str(spec))}'"
+        )
     return parts[0], parts[1], ref
 
 
@@ -255,7 +257,9 @@ def http_get(url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
                 break
             buf.write(chunk)
             if buf.tell() > max_bytes:
-                raise ValueError(f"download exceeded {max_bytes} bytes: {url}")
+                raise ValueError(
+                    f"download exceeded {max_bytes} bytes: {terminal_safe(url)}"
+                )
     return buf.getvalue()
 
 
@@ -305,7 +309,8 @@ def resolve_npm(spec: str) -> dict:
         resolved = dist_tags.get("latest")
     if not resolved or resolved not in versions:
         raise ValueError(
-            f"could not resolve npm version for {spec!r} (resolved={resolved})"
+            f"could not resolve npm version for '{terminal_safe(spec)}' "
+            f"(resolved={terminal_safe(str(resolved))})"
         )
     dist = versions[resolved].get("dist", {})
     return {
@@ -332,14 +337,18 @@ def resolve_pypi(spec: str) -> dict:
         # pinned string while reviewing different bytes.
         files = releases.get(resolved)
         if not files:
-            raise ValueError(f"version {ver} not found on PyPI for {name}")
+            raise ValueError(
+                f"version {terminal_safe(ver)} not found on PyPI for "
+                f"{terminal_safe(name)}"
+            )
     else:
         resolved = meta.get("info", {}).get("version")
         files = releases.get(resolved) or meta.get("urls", []) or []
     sdist = next((f for f in files if f.get("packagetype") == "sdist"), None)
     if sdist is None:
         raise ValueError(
-            f"no source distribution (sdist) published for {name} {resolved}"
+            f"no source distribution (sdist) published for {terminal_safe(name)} "
+            f"{terminal_safe(str(resolved))}"
         )
     url = sdist.get("url", "")
     return {
@@ -626,7 +635,10 @@ def fetch_and_extract(resolved: dict, dest: Path) -> dict:
         integrity_verified = hashlib.sha1(data).hexdigest() == shasum
     if integrity_verified is False:
         # A digest mismatch means the bytes are not what the registry published.
-        raise ValueError(f"integrity check FAILED for {url} (registry digest mismatch)")
+        raise ValueError(
+            f"integrity check FAILED for {terminal_safe(str(url))} "
+            "(registry digest mismatch)"
+        )
 
     extraction = safe_extract(data, dest, resolved.get("archive_kind", "tar"))
     match = compute_match(resolved, extraction, integrity_verified)
@@ -718,7 +730,7 @@ def plan_to_resolved(plan: dict) -> dict:
         return resolve_pypi(plan["requested"])
     if eco == "github":
         return resolve_github(plan["_owner"], plan["_repo"], plan["_ref"])
-    raise ValueError(f"nothing fetchable for ecosystem {eco!r}")
+    raise ValueError(f"nothing fetchable for ecosystem '{terminal_safe(str(eco))}'")
 
 
 # ---------------------------------------------------------------------------
@@ -735,7 +747,8 @@ def safe_cleanup(path: str) -> dict:
     p = Path(path)
     if not p.name.startswith("mcp-review-src-"):
         raise ValueError(
-            f"refusing to delete {path!r}: not a fetch_source temp dir (its name "
+            f"refusing to delete '{terminal_safe(path)}': not a fetch_source temp "
+            "dir (its name "
             "must start with 'mcp-review-src-'). If you passed your own --dest, "
             "remove it yourself."
         )
