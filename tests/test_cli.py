@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -1688,12 +1689,10 @@ def main() -> int:
     )
     check(
         "/vld8-setup runs the map skill's vld8 commands with the vld8 step 1 found",
-        "Run that skill's `vld8 map …` commands with the vld8 step 1 found: by the "
-        "CLI's path, or from a clone as `PYTHONPATH=<toolkit> <python> -P -m vld8 map "
-        "…`." in step2,
+        "Run that skill's `vld8 map …` commands with the vld8 step 1 found: as "
+        "`PYTHONPATH= '<vld8>' map …`, or from a clone as `PYTHONPATH='<toolkit>' "
+        "'<python>' -P -m vld8 map …`." in step2,
     )
-    # A relative PATH entry would find a `vld8` the target ships, and the
-    # target may not be the current directory.
     check(
         "/vld8-setup takes the target's root from realpath, never from git, and "
         "quotes the paths it fills in",
@@ -1704,11 +1703,14 @@ def main() -> int:
         and "--show-toplevel` can name a repository that encloses the target" in step1,
     )
     check(
-        "/vld8-setup uses a vld8 CLI only at an absolute path outside the target",
+        "/vld8-setup uses a vld8 CLI only at an absolute path outside the target, "
+        "with an empty PYTHONPATH",
         "Run `command -v vld8`. If it prints an absolute path whose `realpath` lies "
         "outside `<target>`, use that CLI"
         in step1
-        and "run it by that path wherever this skill says `vld8`" in step1
+        and "run it as `PYTHONPATH= '<vld8>' …`, with that path, wherever this skill "
+        "says `vld8`"
+        in step1
         and "A relative path, or one inside `<target>`, is a file the target ships, "
         "found through PATH: don't run it"
         in step1
@@ -1716,14 +1718,20 @@ def main() -> int:
         and "`which vld8`" not in setup_md,
     )
     check(
-        "/vld8-setup finds Python 3.14 by an absolute path outside the target, "
-        "before it changes directory, and runs it by that path",
-        "`<python>` is Python 3.14 or later, which vld8 needs, found now, before step "
-        "2 changes directory: the path `command -v python3.14`, or else `command -v "
-        "python3`, prints, used only when it is absolute, its `realpath` lies outside "
-        "`<target>`, and `<python> --version` says 3.14 or later."
+        "/vld8-setup finds Python 3.14 by an absolute path outside the target, asks "
+        "a version manager's shim from outside it, before it changes directory, and "
+        "runs it by that path",
+        "Take the path `command -v python3.14`, or else `command -v python3`, prints. "
+        "A version manager's shim there picks its interpreter from files in the "
+        "current directory, so ask it from outside the target: `(cd / && '<that "
+        "path>' -c 'import sys; print(sys.executable)')`. Use the path that prints "
+        "only when it is absolute, its `realpath` lies outside `<target>`, and "
+        "`'<python>' --version` says 3.14 or later."
         in step1
-        and not re.search(r"(?<![\w.-])python3 (?!--)", setup_md),
+        and "found now, before step 2 changes directory" in step1
+        and not re.search(r"(?<![\w.'-])python3 (?!--)", setup_md)
+        # Every command template quotes the paths it fills in.
+        and not re.search(r"PYTHONPATH=<|(?<!')<(?:python|vld8)>'? -", setup_md),
     )
     step3 = " ".join(setup_md.split("\n### 3. ", 1)[1].split("\n### 4. ", 1)[0].split())
     check(
@@ -1737,6 +1745,7 @@ def main() -> int:
         and "`vld8 map validate '<target>/servicemap.json'`" in step2
         and "-P -m vld8 map validate '<target>/servicemap.json'`" in step2
         and step3.count("--service-map '<target>/servicemap.json' --force") == 2
+        and "PYTHONPATH= '<vld8>' install '<target>'" in step3
         and "--service-map servicemap.json" not in setup_md
         and "test -L servicemap.json" not in setup_md,
     )
@@ -2299,7 +2308,7 @@ def main() -> int:
         (base / "outside").mkdir()
         (base / "outside" / "key").write_text("secret\n")
         repo = base / "repo"
-        for d in ("src", "docs", ".git", "sub/.git", "odd\nname", "deep/er"):
+        for d in ("src", "docs", ".git", "sub/.git", "deep/er", "café"):
             (repo / d).mkdir(parents=True)
         (repo / "src" / "app.py").write_text("x = 1\n")
         (repo / "loop").symlink_to("loop")
@@ -2309,39 +2318,96 @@ def main() -> int:
         (repo / "dangling").symlink_to("missing")
         (repo / ".git" / "hook").symlink_to(base / "outside" / "key")
         (repo / "sub" / ".git" / "nested").symlink_to(base / "outside")
-        (repo / "odd\nname" / "l").symlink_to(Path("..", "src"))
+        (repo / "café" / "l").symlink_to(Path("..", "src"))
         (repo / "deep" / "er" / "out").symlink_to(base / "outside")
+        listed = [
+            "alias",
+            "café/l",
+            "dangling",
+            "deep/er/out",
+            "docs/setup.md",
+            "loop",
+            "src/creds",
+            "sub/.git/nested",
+        ]
         rc, out, err = run_cli_inproc("map", "links", "--repo", str(repo))
-        check(
-            "vld8 map links lists every symlink but the root .git's, sorted and "
-            "escaped one per line, then a count",
-            (rc, err) == (0, "")
-            and out.splitlines()
-            == [
-                "alias",
-                "dangling",
-                "deep/er/out",
-                "docs/setup.md",
-                "loop",
-                "odd\\x0aname/l",
-                "src/creds",
-                "sub/.git/nested",
-                "complete: 8 symlinks",
-            ],
+        (base / "root-link").symlink_to(repo)
+        via_rc, via_out, _ = run_cli_inproc(
+            "map", "links", "--repo", str(base / "root-link")
         )
-        links, complete = servicemap.list_links(repo, limit=3)
-        with mock.patch.object(servicemap, "MAX_LISTED_LINKS", 3):
-            cap_rc, cap_out, _ = run_cli_inproc("map", "links", "--repo", str(repo))
         check(
-            "vld8 map links stops at its cap, says the list is incomplete and exits 1",
-            len(links) == 3
+            "vld8 map links lists every symlink but the root .git's, sorted one per "
+            "line as they are, then a count, through a root that is itself a link too",
+            (rc, err) == (0, "")
+            and out.splitlines() == [*listed, "complete: 8 paths"]
+            and (via_rc, via_out) == (0, out),
+        )
+        ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii", newline="\n")
+        with contextlib.redirect_stdout(ascii_out):
+            ascii_rc = cli.main(["map", "links", "--repo", str(repo)])
+            ascii_out.flush()
+        ascii_text = ascii_out.buffer.getvalue().decode("ascii")
+        check(
+            "vld8 map links still ends with its count when stdout can't encode a name",
+            ascii_rc == 0
+            and "caf\\xe9/l\n" in ascii_text
+            and ascii_text.endswith("complete: 8 paths\n"),
+        )
+
+        # A directory full of links is listed once, and not walked.
+        modules = repo / "node_modules"
+        (modules / ".pnpm" / "pkg").mkdir(parents=True)
+        (modules / ".pnpm" / "pkg" / "dep").symlink_to(base / "outside")
+        for n in range(servicemap.LINKS_PER_DIRECTORY):
+            (modules / f"p{n}").symlink_to(Path(".pnpm", "pkg"))
+        full_rc, full_out, _ = run_cli_inproc("map", "links", "--repo", str(repo))
+        check(
+            "vld8 map links lists a directory that holds many links once, with a /",
+            full_rc == 0
+            and full_out.splitlines()
+            == sorted([*listed, "node_modules/"]) + ["complete: 9 paths"],
+        )
+        links, complete = servicemap.list_links(repo, budget=30)
+        with mock.patch.object(servicemap, "MAX_LISTED_CHARS", 30):
+            cap_rc, cap_out, _ = run_cli_inproc("map", "links", "--repo", str(repo))
+        cap_lines = cap_out.splitlines()
+        check(
+            "vld8 map links stops at its character budget, says the list is "
+            "incomplete and exits 1",
+            complete is False
             and links == sorted(links)
-            and complete is False
+            and sum(len(line) + 1 for line in links) <= 30
             and cap_rc == 1
-            and len(cap_out.splitlines()) == 4
-            and cap_out.splitlines()[-1]
-            == "INCOMPLETE: stopped after 3 symlinks; the repository has more, which "
-            "are not listed",
+            and cap_lines[:-1] == links
+            and cap_lines[-1]
+            == f"INCOMPLETE: the list passes 30 characters, more than the crawl can be "
+            f"sure to see; {len(links)} paths are above",
+        )
+        shutil.rmtree(modules)
+
+        # A name the output would have to escape stops the listing: escaped, it
+        # could pass for another path, or hide part of the output.
+        odd_names = {"esc": "cfg\x1b[0m.yml", "newline": "odd\nname", "bidi": "a‮b"}
+        refused = {}
+        for label, name in odd_names.items():
+            (repo / name).symlink_to("src")
+            refused[label] = run_cli_inproc("map", "links", "--repo", str(repo))
+            (repo / name).unlink()
+        (repo / "dir\x07bell").mkdir()
+        refused["dir"] = run_cli_inproc("map", "links", "--repo", str(repo))
+        (repo / "dir\x07bell").rmdir()
+        check(
+            "vld8 map links refuses, with one error line and no list, a name holding "
+            "a control or formatting character, on a link or a directory",
+            all(
+                odd_rc == 1
+                and odd_out == ""
+                and len(odd_err.splitlines()) == 1
+                and odd_err.startswith("ERROR: ")
+                and "has a name with a control or formatting character" in odd_err
+                and "\x1b" not in odd_err
+                for odd_rc, odd_out, odd_err in refused.values()
+            ),
         )
         missing_rc, missing_out, missing_err = run_cli_inproc(
             "map", "links", "--repo", str(base / "absent")

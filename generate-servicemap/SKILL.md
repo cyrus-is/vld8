@@ -45,18 +45,24 @@ it as `'\''`.
 
 <!-- vld8-command: start -->
 **Running vld8.** This skill's commands are written as `vld8 …`. Run vld8 from an absolute path
-outside the repository root, never by a name your PATH might find inside it:
+outside the repository root, never by a name your PATH might find inside it, and never with a
+`PYTHONPATH` that could lead it into the repository:
 - the `vld8` CLI, when `command -v vld8` prints an absolute path whose `realpath` lies outside the
-  repository root: run it by that path;
-- otherwise `<python> -E -P -m vld8 …` when vld8 is installed for that Python, or
-  `PYTHONPATH=<clone> <python> -P -m vld8 …` with a clone of the vld8 repo outside the repository,
-  run from where you are, not from inside the clone. `<python>` is Python 3.14 or later, which vld8
-  needs: the path `command -v python3.14`, or else `command -v python3`, prints, used only when it
-  is absolute, its `realpath` lies outside the repository root, and `<python> --version` says 3.14
-  or later.
+  repository root: run it as `PYTHONPATH= '<vld8>' …`, with that path;
+- otherwise `'<python>' -E -P -m vld8 …` when vld8 is installed for that Python, or
+  `PYTHONPATH='<clone>' '<python>' -P -m vld8 …` with a clone of the vld8 repo outside the
+  repository, run from where you are, not from inside the clone.
 
-`-P` keeps Python from importing a `vld8/` folder in the current directory, and `-E` from following
-a `PYTHONPATH` into the repository. Use the same form for every `vld8` command below.
+`<python>` is Python 3.14 or later, which vld8 needs. Take the path `command -v python3.14`, or else
+`command -v python3`, prints. A version manager's shim there picks its interpreter from files in
+the current directory, so ask it from outside the repository:
+`(cd / && '<that path>' -c 'import sys; print(sys.executable)')`. Use the path that prints only
+when it is absolute, its `realpath` lies outside the repository root, and `'<python>' --version`
+says 3.14 or later.
+
+`-P` keeps Python from importing a `vld8/` folder in the current directory, and `-E`, or an empty
+`PYTHONPATH`, from following one into the repository. Use the same form for every `vld8` command
+below.
 <!-- vld8-command: end -->
 
 1. **Locate the schema**: run `vld8 map schema`, which prints the path of the schema bundled with
@@ -100,17 +106,25 @@ note that as an observation in your report, outside the map.
 
 **Every read stays inside the repository.** This rule covers each file you read and each directory
 you list, in every phase, with your file tools or a shell command; the phases below rely on it
-rather than repeat it.
+rather than repeat it. It is defence in depth, not a sandbox: it holds only as far as you follow
+it.
 - Read only paths inside the repository root. A path you take from the repository's text (a
   manifest, a config file, a script, an import, a document) is relative to the repository: don't
   read it if it is absolute, starts with `~`, or uses `..` to climb out of the repository.
 - Your file tools follow symlinks, and a cloned repository can carry links to anywhere on this
   machine, such as to your credentials. Before Phase 1, run
-  `vld8 map links --repo '<repository root>'`. It prints every symlink in the repository, one path
-  per line relative to the root, then `complete: N symlinks`. Never read or list a path it prints,
-  or any path beneath one, wherever the link leads: a link to a directory inside the repository
-  can still reach a link out. If the command fails, or its last line isn't `complete: …`, stop
-  and tell the user what it printed; don't look for links another way.
+  `vld8 map links --repo '<repository root>'`. It prints the repository's symlinks, one path per
+  line relative to the root, with a directory that holds many of them printed once, ending in `/`,
+  then `complete: N paths`. If the command fails, its last line isn't `complete: …`, or you can't
+  see every line of its output, stop and tell the user what it printed; don't look for links
+  another way.
+- Never read or list a path it prints, or any path beneath one, wherever the link leads: a link to
+  a directory inside the repository can still reach a link out. Compare paths after collapsing
+  `.`, `..` and repeated `/`, and ignore case and Unicode normalisation: on many file systems
+  `SECRETS/key` reaches a printed `secrets`.
+- A command reads everything it expands or walks to. So don't use a shell glob that a printed path
+  could match, never use a search or listing that follows links (`grep -R`, `rg -L` or
+  `--follow`, `find -L`, `ls -L`, `tree -l`), and drop any result beneath a printed path.
 - Don't read anything under a `.git` directory, the root's or another: `vld8 map links` doesn't
   look inside the root's.
 - The only files outside the repository you read are vld8's schema, at the path `vld8 map schema`

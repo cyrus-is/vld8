@@ -260,19 +260,36 @@ def _crawl_args(run_build_tools: bool, target: Path | None = None) -> str:
     return f"{args} {RUN_BUILD_TOOLS_ARG}" if run_build_tools else args
 
 
-# How many symlinks `vld8 map links` lists before it stops and says the list
-# is incomplete. A repository with more is one the crawl can't check.
-MAX_LISTED_LINKS = 10_000
+# `vld8 map links` output beyond this many characters wouldn't all reach the
+# crawl: Claude Code shows about 30,000 characters of a command's output and
+# previews the rest. Past it the listing stops and says it is incomplete.
+MAX_LISTED_CHARS = 20_000
+# A directory that directly holds this many symlinks, such as a node_modules
+# a package manager fills with links, is listed once, as a whole, rather than
+# link by link: the crawl reads nothing beneath a listed path either way.
+LINKS_PER_DIRECTORY = 50
 
 
-def list_links(repo: Path, *, limit: int = MAX_LISTED_LINKS) -> tuple[list[str], bool]:
+def list_links(
+    repo: Path,
+    *,
+    budget: int = MAX_LISTED_CHARS,
+    per_directory: int = LINKS_PER_DIRECTORY,
+) -> tuple[list[str], bool]:
     """Every symlink under ``repo``, and whether that is all of them.
 
     The paths are relative to ``repo``, sorted. Symlinked directories are
-    listed, not followed, and nothing in the tree is skipped but ``repo``'s
-    own ``.git``. The walk stops once more than ``limit`` are found, and the
-    list then holds ``limit`` and comes back marked incomplete. ValueError
-    when ``repo`` isn't a directory or part of the tree can't be read.
+    listed, not followed. A directory below the root that directly holds
+    ``per_directory`` or more symlinks is listed instead, with a trailing
+    ``/``, and not walked. Nothing else is skipped but ``repo``'s own
+    ``.git``. Once the lines, each with its newline, pass ``budget``
+    characters, the walk stops, and the list comes back cut to the budget
+    and marked incomplete.
+
+    ValueError when ``repo`` isn't a directory, part of the tree can't be
+    read, or a name holds a character that :func:`checks.safe_error_text`
+    would escape: the list is printed as it is, and such a name could pass for
+    another path or hide part of the output.
     """
     shown = checks.safe_error_text(str(repo))
     try:
@@ -284,28 +301,51 @@ def list_links(repo: Path, *, limit: int = MAX_LISTED_LINKS) -> tuple[list[str],
         ) from None
     if not root.is_dir():
         raise ValueError(f"the repository {shown} is not a directory")
-    links: list[str] = []
+    found: list[str] = []
+    used = 0
     pending = [root]
     while pending:
         here = pending.pop()
         try:
-            with os.scandir(here) as entries:
-                for entry in entries:
-                    if here == root and entry.name == ".git":
-                        continue
-                    if entry.is_symlink():
-                        links.append(os.path.relpath(entry.path, root))
-                        if len(links) > limit:
-                            return sorted(links)[:limit], False
-                    elif entry.is_dir(follow_symlinks=False):
-                        pending.append(Path(entry.path))
+            with os.scandir(here) as scan:
+                entries = list(scan)
+            links, dirs = [], []
+            for entry in entries:
+                if here == root and entry.name == ".git":
+                    continue
+                rel = os.path.relpath(entry.path, root)
+                if checks.safe_error_text(entry.name, max_len=1 << 16) != entry.name:
+                    raise ValueError(
+                        f"{checks.safe_error_text(rel)} in {shown} has a name with a "
+                        "control or formatting character, so its links can't be "
+                        "listed as plain text; rename it, or map the repository "
+                        "without the crawl"
+                    )
+                if entry.is_symlink():
+                    links.append(rel)
+                elif entry.is_dir(follow_symlinks=False):
+                    dirs.append(Path(entry.path))
         except OSError as exc:
             where = checks.safe_error_text(os.path.relpath(here, root))
             raise ValueError(
                 f"cannot list {where} in {shown}: "
                 f"{checks.safe_error_text(exc.strerror or exc)}"
             ) from None
-    return sorted(links), True
+        if here != root and len(links) >= per_directory:
+            links = [f"{os.path.relpath(here, root)}/"]
+        else:
+            pending.extend(dirs)
+        for line in links:
+            found.append(line)
+            used += len(line) + 1
+        if used > budget:
+            listed, used = [], 0
+            for line in sorted(found):
+                used += len(line) + 1
+                if used > budget:
+                    return listed, False
+                listed.append(line)
+    return sorted(found), True
 
 
 def _names_root(typed: Path, root: Path) -> bool:

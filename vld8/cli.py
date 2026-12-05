@@ -91,7 +91,8 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
     links = actions.add_parser(
         "links",
         help="List every symlink in a repository, as /vld8-map does before it "
-        "reads anything, so the crawl can leave them all unread.",
+        "reads anything, so the crawl can leave them all unread. A directory "
+        "full of links is listed once, with a trailing /.",
     )
     links.add_argument("--repo", required=True, help="The repository being mapped.")
     links.set_defaults(func=_cmd_links)
@@ -100,22 +101,28 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
 def _cmd_links(args: argparse.Namespace) -> int:
     try:
         links, complete = servicemap.list_links(
-            Path(args.repo), limit=servicemap.MAX_LISTED_LINKS
+            Path(args.repo),
+            budget=servicemap.MAX_LISTED_CHARS,
+            per_directory=servicemap.LINKS_PER_DIRECTORY,
         )
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    # One line per link: escaping turns a newline in a name into \x0a.
-    for link in links:
-        print(checks.safe_error_text(link, max_len=1 << 16))
-    if not complete:
-        print(
-            f"INCOMPLETE: stopped after {len(links)} symlinks; the repository has "
-            "more, which are not listed"
+    # The paths go out as they are: list_links refuses a name that would need
+    # escaping. backslashreplace keeps an encoding error from ending the
+    # output early, before the last line.
+    lines = list(links)
+    if complete:
+        lines.append(f"complete: {len(links)} paths")
+    else:
+        lines.append(
+            f"INCOMPLETE: the list passes {servicemap.MAX_LISTED_CHARS} characters, "
+            f"more than the crawl can be sure to see; {len(links)} paths are above"
         )
-        return 1
-    print(f"complete: {len(links)} symlinks")
-    return 0
+    text = "".join(f"{line}\n" for line in lines)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    sys.stdout.write(text.encode(encoding, "backslashreplace").decode(encoding))
+    return 0 if complete else 1
 
 
 def _cmd_check_path(args: argparse.Namespace) -> int:

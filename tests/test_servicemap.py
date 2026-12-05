@@ -962,21 +962,25 @@ def test_docs_and_skill_alignment() -> None:
     flat_run = " ".join(run_vld8.split())
     check(
         "SKILL.md says once, in a marked paragraph, how to run vld8, each way by an "
-        "absolute path outside the repository",
+        "absolute path outside the repository and with no PYTHONPATH into it",
         skill_md.count("<!-- vld8-command: start -->\n") == 1
         and skill_md.count("<!-- vld8-command: end -->\n") == 1
         and "the `vld8` CLI, when `command -v vld8` prints an absolute path whose "
-        "`realpath` lies outside the repository root: run it by that path;"
+        "`realpath` lies outside the repository root: run it as `PYTHONPATH= "
+        "'<vld8>' …`, with that path;"
         in flat_run
-        and "otherwise `<python> -E -P -m vld8 …` when vld8 is installed for that "
-        "Python, or `PYTHONPATH=<clone> <python> -P -m vld8 …` with a clone of the "
-        "vld8 repo outside the repository, run from where you are, not from inside "
-        "the clone."
+        and "otherwise `'<python>' -E -P -m vld8 …` when vld8 is installed for that "
+        "Python, or `PYTHONPATH='<clone>' '<python>' -P -m vld8 …` with a clone of "
+        "the vld8 repo outside the repository, run from where you are, not from "
+        "inside the clone."
         in flat_run
-        and "`<python>` is Python 3.14 or later, which vld8 needs: the path "
-        "`command -v python3.14`, or else `command -v python3`, prints, used only "
+        and "`<python>` is Python 3.14 or later, which vld8 needs. Take the path "
+        "`command -v python3.14`, or else `command -v python3`, prints. A version "
+        "manager's shim there picks its interpreter from files in the current "
+        "directory, so ask it from outside the repository: `(cd / && '<that path>' "
+        "-c 'import sys; print(sys.executable)')`. Use the path that prints only "
         "when it is absolute, its `realpath` lies outside the repository root, and "
-        "`<python> --version` says 3.14 or later."
+        "`'<python>' --version` says 3.14 or later."
         in flat_run
         and "python3" not in skill_md.replace(run_vld8, ""),
     )
@@ -1020,17 +1024,30 @@ def test_docs_and_skill_alignment() -> None:
         and "don't read it if it is absolute, starts with `~`, or uses `..` to climb "
         "out of the repository."
         in philosophy
-        and "Before Phase 1, run `vld8 map links --repo '<repository root>'`. It "
-        "prints every symlink in the repository, one path per line relative to the "
-        "root, then `complete: N symlinks`. Never read or list a path it prints, or "
-        "any path beneath one, wherever the link leads"
+        and "It is defence in depth, not a sandbox: it holds only as far as you "
+        "follow it."
         in philosophy
-        and "If the command fails, or its last line isn't `complete: …`, stop and "
-        "tell the user what it printed; don't look for links another way."
+        and "Before Phase 1, run `vld8 map links --repo '<repository root>'`. It "
+        "prints the repository's symlinks, one path per line relative to the root, "
+        "with a directory that holds many of them printed once, ending in `/`, then "
+        "`complete: N paths`. If the command fails, its last line isn't `complete: "
+        "…`, or you can't see every line of its output, stop and tell the user what "
+        "it printed; don't look for links another way."
+        in philosophy
+        and "Never read or list a path it prints, or any path beneath one, wherever "
+        "the link leads"
+        in philosophy
+        and "Compare paths after collapsing `.`, `..` and repeated `/`, and ignore "
+        "case and Unicode normalisation"
+        in philosophy
+        and "A command reads everything it expands or walks to. So don't use a shell "
+        "glob that a printed path could match, never use a search or listing that "
+        "follows links (`grep -R`, `rg -L` or `--follow`, `find -L`, `ls -L`, "
+        "`tree -l`), and drop any result beneath a printed path."
         in philosophy
         and "Don't read anything under a `.git` directory, the root's or another"
         in philosophy
-        and "`find " not in skill_md
+        and "-exec realpath" not in skill_md
         and "The only files outside the repository you read are vld8's schema, at "
         "the path `vld8 map schema` printed, and an existing map at the location "
         "`vld8 map check-path` printed."

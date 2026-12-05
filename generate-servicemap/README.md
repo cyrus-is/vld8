@@ -31,15 +31,17 @@ From Claude Code in your repo:
 The skill checks `--path` with `vld8 map check-path --repo <repo root>`, run from where you started
 `/vld8-map`, before it reads or writes the map, and then uses only the location that prints. The repo
 root is `--repo` when you pass it, and otherwise the directory you started in; `vld8 install --crawl`
-and `/vld8-setup` pass it. From a clone without the CLI, the skill runs
-`PYTHONPATH=<clone> <python> -P -m vld8 map check-path`, with Python 3.14 or later. A relative
+and `/vld8-setup` pass it. Without the CLI, the skill runs `<python> -E -P -m vld8 map check-path`
+for an installed vld8, or `PYTHONPATH=<clone> <python> -P -m vld8 map check-path` from a clone,
+with Python 3.14 or later. A relative
 `--path`, or an absolute one inside the repo, must stay inside the repo, outside `.git/`. A `--path`
 that is a symlink is refused; replace the link with a regular file or pass another `--path`.
 
 The skill tells the crawl to read only inside the repo, apart from vld8's schema and the map at
 `--path`: to skip a path from the repo's text that is absolute, starts with `~` or climbs out with
 `..`, and to read nothing under `.git/` or through any symlink that `vld8 map links` lists. That is
-an instruction to the model, not a sandbox.
+an instruction to the model, and defence in depth, not a sandbox. #230 tracks crawling a copy of
+the tree that holds no symlinks, which would make it structural.
 
 The crawl reads the repo's build manifests (`Package.swift`, Xcode projects, `package.json`
 workspaces, `Cargo.toml`) as text. Running build tools such as `swift package dump-package` runs
