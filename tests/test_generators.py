@@ -1242,6 +1242,23 @@ def check_generator_path_hardening() -> None:
             not detection_line(sec_text, "JWT Authentication"),
         )
 
+        # The copy of vld8's in_repo_tree finds the root by file identity, so
+        # another spelling of it counts, and refuses a nested repo's .git/ too.
+        root = repos["walk"]
+        alias = base / "walk-alias"
+        alias.symlink_to(root)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            check(
+                f"{g}: the repo check finds the root by identity and refuses every .git/",
+                mod._repo_relative(alias / "new" / "x", root) == Path("new") / "x"
+                and not mod._in_repo_tree(alias / ".git" / "x", root)
+                and not mod._in_repo_tree(root / "src" / ".Git" / "x", root)
+                and mod._in_repo_tree(root / "src" / "real.py", root)
+                and mod._repo_relative(outside, root) is None
+                and mod._repo_relative(outside, base / "missing") is None,
+            )
+
         # The text cache is bounded by entries and by bytes.
         cache_repo = make_repo(
             base, "cache", {f"{n}.py": "x = 1\n" for n in "abcd"}, git=False
