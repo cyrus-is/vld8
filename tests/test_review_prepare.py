@@ -544,7 +544,9 @@ def test_component_deep_fast_tier_and_security_lens() -> None:
                                 {
                                     "ruleId": "py.subproc",
                                     "level": "warning",
-                                    "message": {"text": "Check argv handling"},
+                                    "message": {
+                                        "text": "Check argv handling, pattern \\d+"
+                                    },
                                 }
                             ],
                         }
@@ -571,6 +573,9 @@ def test_component_deep_fast_tier_and_security_lens() -> None:
             "deep security prompt includes both platforms, SARIF, and neutral wording",
             "node_modules/ignored/bad.js" not in sec_prompt
             and "py.subproc" in sec_prompt
+            # Escaped once when loaded, then for Markdown: not a third time.
+            and "pattern \\\\\\\\d+" in sec_prompt
+            and "pattern \\\\\\\\\\" not in sec_prompt
             and "Universal Security Verification Areas" in sec_prompt
             and "attacker" not in universal_slice.lower()
             and "exploit" not in universal_slice.lower()

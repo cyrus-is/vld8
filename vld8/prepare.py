@@ -1301,7 +1301,7 @@ def render_prompt_markdown(
         for rej in ev["rejectedFiles"]:
             lines.append(
                 f"  - {report._md_code_span(rej['file'])}: "
-                f"{report._md_escape_inline(rej['reason'])}"
+                f"{report._md_escape_inline(rej['reason'], escape_backslash=False)}"
             )
     if ev.get("tools"):
         lines.append(
@@ -1335,8 +1335,13 @@ def render_prompt_markdown(
                 if sr.get("ruleId")
                 else "`-`"
             )
-            lvl_s = report._md_escape_cell(sr.get("level") or "-")
-            msg_s = report._md_escape_cell(sr.get("message") or "")
+            # Escaped with safe_error_text when the evidence was loaded.
+            lvl_s = report._md_escape_cell(
+                sr.get("level") or "-", escape_backslash=False
+            )
+            msg_s = report._md_escape_cell(
+                sr.get("message") or "", escape_backslash=False
+            )
             lines.append(f"| {rule_s} | {lvl_s} | {msg_s} |")
 
     code_findings = prepare_doc.get("codeFindings", [])
@@ -1525,7 +1530,7 @@ def render_prompt_markdown(
     if warnings:
         lines.extend(["", "## Warnings", ""])
         for warn in warnings:
-            lines.append(f"- {report._md_escape_inline(warn)}")
+            lines.append(f"- {report._md_escape_inline(warn, escape_backslash=False)}")
 
     return "\n".join(lines).rstrip() + "\n"
 
