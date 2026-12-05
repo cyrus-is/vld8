@@ -28,6 +28,12 @@ from pathlib import Path
 from . import checks, paths, servicemap
 
 
+def _exc_text(exc: BaseException) -> str:
+    """An exception's message for a log line. Its str is already escaped text
+    (an OSError repr()s its file name), so backslashes aren't doubled again."""
+    return checks.safe_error_text(str(exc), escape_backslash=False)
+
+
 def _default_log(msg: str = "") -> None:
     # Flush so our logs stay interleaved in order with subprocess (generator) output.
     print(msg, flush=True)
@@ -181,7 +187,7 @@ def _copy_skill(src: Path, dest: Path, *, force: bool, log) -> str:
         dest.parent.mkdir(parents=True, exist_ok=True)
         _replace_file(dest, data, mode)
     except (OSError, ValueError) as exc:
-        log(f"  ✗ cannot write {dest.name}: {checks.safe_error_text(str(exc))}")
+        log(f"  ✗ cannot write {dest.name}: {_exc_text(exc)}")
         return "failed"
     log(f"  ✓ copied {dest.name}")
     return "installed"
@@ -248,7 +254,7 @@ def _retire_legacy(target: Path, cmd_dir: Path, log) -> list[str]:
                 old_path, max_bytes=MAX_SKILL_FILE_BYTES
             )
         except (OSError, ValueError) as exc:
-            log(f"  kept {old} (could not read it: {checks.safe_error_text(str(exc))})")
+            log(f"  kept {old} (could not read it: {_exc_text(exc)})")
             continue
         if marker not in raw.decode("utf-8", errors="replace"):
             log(
@@ -259,7 +265,7 @@ def _retire_legacy(target: Path, cmd_dir: Path, log) -> list[str]:
         try:
             dest = _move_to_backup(old_path, backup_dir)
         except (OSError, ValueError) as exc:
-            log(f"  kept {old} (could not move it: {checks.safe_error_text(str(exc))})")
+            log(f"  kept {old} (could not move it: {_exc_text(exc)})")
             continue
         log(f"  ✓ moved {old} → {dest.relative_to(target)} (replaced by {new})")
         retired.append(old)
@@ -295,7 +301,7 @@ def _migrate_suppressions(target: Path, log) -> bool:
     except OSError as exc:
         log(
             f"  kept {paths.LEGACY_SUPPRESSIONS_FILE} (could not rename it: "
-            f"{checks.safe_error_text(str(exc))})"
+            f"{_exc_text(exc)})"
         )
         return False
     log(f"  ✓ moved {paths.LEGACY_SUPPRESSIONS_FILE} → {paths.SUPPRESSIONS_FILE}")

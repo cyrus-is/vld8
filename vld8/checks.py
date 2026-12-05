@@ -122,9 +122,17 @@ class _FileStat:
     binary: bool = False
 
 
-def safe_error_text(value: Any, *, max_len: int = 240) -> str:
-    """Render untrusted strings safely without terminal escape or control chars."""
-    return findings._safe_label(value, max_len=max_len)
+def safe_error_text(
+    value: Any, *, max_len: int = 240, escape_backslash: bool = True
+) -> str:
+    """Render untrusted strings safely without terminal escape or control chars.
+
+    ``escape_backslash=False`` is for already-escaped text, such as the str of a
+    ChecksError; see findings._safe_label.
+    """
+    return findings._safe_label(
+        value, max_len=max_len, escape_backslash=escape_backslash
+    )
 
 
 def validate_repo_relative_path(path_str: Any) -> str:

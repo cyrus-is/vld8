@@ -831,8 +831,11 @@ def collect_evidence(
             rejected_files.append(
                 {
                     "file": safe_base,
+                    # Built by trust.load_evidence from escaped parts.
                     "reason": checks.safe_error_text(
-                        ev_res.get("reason") or "rejected", max_len=512
+                        ev_res.get("reason") or "rejected",
+                        max_len=512,
+                        escape_backslash=False,
                     ),
                     "treeId": ev_res.get("treeId"),
                 }

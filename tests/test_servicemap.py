@@ -19,6 +19,7 @@ import os
 import re
 import shlex
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -620,6 +621,21 @@ def test_findings_warning_and_terminal_escaping() -> None:
         "sanitize_terminal escapes bidi embeddings, overrides, isolates and marks",
         SM.sanitize_terminal(f"x{bidi}y")
         == "x" + "".join(f"\\u{ord(ch):04x}" for ch in bidi) + "y",
+    )
+    # Timestamp errors are escaped once: the reason carries the raw value and
+    # the sink escapes the whole line.
+    m_ts = _base_v12_map()
+    m_ts["generated_at"] = "a\\b\x07c"
+    m_ts["components"][0]["last_crawled"] = "d\\e\x07f"
+    ts_errs = "\n".join(SM.validate_map(m_ts).errors)
+    SM.check_iso_timestamp("g\\h\x07i", "ts")
+    check(
+        "timestamp errors escape a backslash and a control character once",
+        "a\\\\b\\x07c" in ts_errs
+        and "d\\\\e\\x07f" in ts_errs
+        and "\\\\\\\\" not in ts_errs
+        and SM.errors[-1]
+        == "ERROR: ts is not a valid ISO 8601 timestamp: g\\\\h\\x07i",
     )
     # A literal "\u2028" in the input must not look like an escaped separator.
     check(
@@ -2014,16 +2030,21 @@ def test_main_bounded_open() -> None:
         )
 
         if hasattr(os, "geteuid") and os.geteuid() != 0:
-            locked = tmp_path / "locked.json"
+            locked = tmp_path / "lo\\cked.json"
             locked.write_text("{}", encoding="utf-8")
             locked.chmod(0)
             try:
                 rc_locked, out_locked = _run_main(str(locked))
             finally:
                 locked.chmod(0o600)
+            # The path is escaped once; the reason is the OS's, not str(exc),
+            # which would repeat the path already escaped by repr().
             check(
-                "SM.main reports an unopenable map",
-                rc_locked == 2 and "FATAL: Cannot open" in out_locked,
+                "SM.main reports an unopenable map, escaping its path once",
+                rc_locked == 2
+                and out_locked.strip()
+                == f"FATAL: Cannot open {SM.sanitize_terminal(str(locked))}: "
+                "Permission denied",
             )
 
 
@@ -2119,6 +2140,42 @@ def test_bounded_walks_and_reads() -> None:
                 "evidence read reports an unopenable file as unreadable",
                 res_locked == ("unreadable", None),
             )
+
+        # A symlink swapped in at the last component after the checks is not
+        # followed: O_NOFOLLOW fails the open and it reports as an escape.
+        outside = tmp_path / "outside.txt"
+        outside.write_text("secret\n", encoding="utf-8")
+        cited.write_text("line1\n", encoding="utf-8")
+        os.open = swap_cited(lambda: cited.symlink_to(outside))
+        try:
+            res_link = SM._safe_read_evidence_lines(repo, "src/a.py", {})
+        finally:
+            os.open = real_open
+        check(
+            "evidence read refuses a symlink swapped in at open",
+            res_link == ("escape", None),
+        )
+        cited.unlink()
+
+        # A socket (like a device or FIFO) is reported without being opened.
+        sock_path = repo / "src" / "s.sock"
+        opened: list[str] = []
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.bind(str(sock_path))
+
+            def record_open(path, flags, *args, **kwargs):
+                opened.append(os.fspath(path))
+                return real_open(path, flags, *args, **kwargs)
+
+            os.open = record_open
+            try:
+                res_sock = SM._safe_read_evidence_lines(repo, "src/s.sock", {})
+            finally:
+                os.open = real_open
+        check(
+            "evidence read reports a socket as nonregular without opening it",
+            res_sock == ("nonregular", None) and opened == [],
+        )
 
 
 def main() -> int:

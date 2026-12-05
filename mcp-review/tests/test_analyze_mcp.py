@@ -1262,7 +1262,8 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             "validator run: invalid JSON is refused with its position",
             (_run_error() or "").startswith("model output is not valid JSON ("),
         )
-        _fake_reply(out='{"triage": []}' + " " * 100)
+        # Far past the cap, so the reader has to drain the rest of the pipe.
+        _fake_reply(out='{"triage": []}' + " " * (1024 * 1024))
         _saved_cap = V.MAX_MODEL_OUTPUT_BYTES
         V.MAX_MODEL_OUTPUT_BYTES = 64
         try:
@@ -1270,7 +1271,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         finally:
             V.MAX_MODEL_OUTPUT_BYTES = _saved_cap
         check(
-            "validator run: output over the cap is refused",
+            "validator run: 1 MiB of output over a 64-byte cap is refused",
             _rbig == "model output is over the 64-byte limit",
         )
         check(
@@ -1346,14 +1347,66 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         )
         _rdir_out = _rdir / "is-a-dir"
         (_rdir_out / "child").mkdir(parents=True)
-        _vcode, _vout, _verr = _vmain(
-            "--analysis", str(_ranalysis), "--run", "--out", str(_rdir_out)
-        )
+        for _bad_out, _why in ((str(_rdir_out), "a directory"), ("a\0b", "a NUL")):
+            _vcode, _vout, _verr = _vmain(
+                "--analysis", str(_ranalysis), "--run", "--out", _bad_out
+            )
+            check(
+                f"validator CLI: --out naming {_why} exits 1 with one line",
+                _vcode == 1
+                and _verr.startswith("Error: cannot write --out file: ")
+                and _verr.count("\n") == 1,
+            )
+        _real_replace = os.replace
+
+        def _failing_replace(src, dst):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        os.replace = _failing_replace
+        try:
+            _vcode, _vout, _verr = _vmain(
+                "--analysis", str(_ranalysis), "--run", "--out", str(_rdir / "x.json")
+            )
+        finally:
+            os.replace = _real_replace
         check(
             "validator CLI: a failed --out rename removes its temp file",
             _vcode == 1
-            and _verr.startswith("Error: cannot write --out file: ")
+            and _verr == "Error: cannot write --out file: Invalid cross-device link\n"
             and sorted(p.name for p in _rdir.iterdir() if p.name.startswith(".")) == [],
+        )
+        # A special file is written to directly, not replaced.
+        _vcode, _vout, _verr = _vmain(
+            "--analysis", str(_ranalysis), "--run", "--out", os.devnull
+        )
+        check(
+            "validator CLI: --out naming a device writes to it",
+            _vcode == 0 and stat.S_ISCHR(os.stat(os.devnull).st_mode),
+        )
+        # A symlink is written through, and the file keeps its mode.
+        _rreal = _rdir / "real.json"
+        _rreal.write_text("old", encoding="utf-8")
+        _rreal.chmod(0o640)
+        _rlink = _rdir / "link.json"
+        _rlink.symlink_to(_rreal)
+        _vcode, _vout, _verr = _vmain(
+            "--analysis", str(_ranalysis), "--run", "--out", str(_rlink)
+        )
+        check(
+            "validator CLI: --out through a symlink writes its target, mode kept",
+            _vcode == 0
+            and _rlink.is_symlink()
+            and "validation" in json.loads(_rreal.read_text(encoding="utf-8"))
+            and stat.S_IMODE(_rreal.stat().st_mode) == 0o640,
+        )
+        # The temp name is short, so a name at NAME_MAX still works.
+        _rlong = _rdir / ("v" * 250 + ".json")
+        _vcode, _vout, _verr = _vmain(
+            "--analysis", str(_ranalysis), "--run", "--out", str(_rlong)
+        )
+        check(
+            "validator CLI: a 255-character --out name works",
+            _vcode == 0 and _rlong.is_file(),
         )
         _vcode, _vout, _verr = _vmain("--analysis", str(_ranalysis), "--emit-prompt")
         check(
@@ -1472,6 +1525,23 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-in-") as _atmp:
         _acode == 1
         and _aerr.startswith("Error: guidance file is not valid UTF-8 (byte 12:"),
     )
+    _deep_yaml = "a: " + "[" * 50_000 + "]" * 50_000
+    for _yaml_text, _expected in (
+        ("SEKRET: [b", "is not valid YAML at line 1 column 11"),
+        ("", "must contain a YAML mapping"),
+        ("- 1\n", "must contain a YAML mapping"),
+        (_deep_yaml, f"nests YAML too deeply (over {A.MAX_JSON_DEPTH} levels)"),
+    ):
+        _aguide.write_text(_yaml_text, encoding="utf-8")
+        _acode, _aout, _aerr = _amain(
+            "--tools-list", _tools, "--guidance", str(_aguide)
+        )
+        check(
+            f"analyzer CLI: guidance that {_expected.split(' (')[0]} is one line",
+            _acode == 1
+            and _aerr == f"Error: guidance file {_expected}\n"
+            and "SEKRET" not in _aerr,
+        )
 
 # --- Phase 10: behavioral plumbing (basis="observed", schema@4) ---
 # This module stays static: it never produces an observed finding, it only

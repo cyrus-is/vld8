@@ -349,10 +349,32 @@ BASIS_RANK = {"declared": 0, "implemented": 1, "observed": 2}
 # ---------------------------------------------------------------------------
 
 
+def load_guidance_yaml(path) -> dict:
+    """Read the guidance YAML through read_bounded; it must be a mapping.
+
+    Errors give the line and column, never the text: a YAMLError's str quotes
+    a snippet of the file.
+    """
+    text = decode_utf8(read_bounded(path, "guidance"), "guidance")
+    too_deep = f"guidance file nests YAML too deeply (over {MAX_JSON_DEPTH} levels)"
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1} column {mark.column + 1}" if mark else ""
+        raise InputError(f"guidance file is not valid YAML{where}") from exc
+    except RecursionError as exc:
+        raise InputError(too_deep) from exc
+    if _nests_deeper_than(data, MAX_JSON_DEPTH):
+        raise InputError(too_deep)
+    if not isinstance(data, dict):
+        raise InputError("guidance file must contain a YAML mapping")
+    return data
+
+
 class Guidance:
     def __init__(self, path: Path):
-        text = decode_utf8(read_bounded(path, "guidance"), "guidance")
-        self.data = yaml.safe_load(text)
+        self.data = load_guidance_yaml(path)
         self.smells = self.data.get("config_smells", {})
         lists = self.data.get("lists", {})
         self.shell_binaries = set(s.lower() for s in lists.get("shell_binaries", []))
@@ -1792,26 +1814,31 @@ def main():
         description="Analyze an MCP config and/or tools/list for /vld8-mcp.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--config", help="Path to a (redacted) MCP client config JSON")
+    cap = f" (at most {MAX_JSON_BYTES // (1024 * 1024)} MiB)"
     parser.add_argument(
-        "--tools-list", dest="tools_list", help="Path to a tools/list response JSON"
+        "--config", help="Path to a (redacted) MCP client config JSON" + cap
+    )
+    parser.add_argument(
+        "--tools-list",
+        dest="tools_list",
+        help="Path to a tools/list response JSON" + cap,
     )
     parser.add_argument(
         "--server",
         help="Server name to scope/label the tools-list "
         "to, and to filter the config to one server",
     )
-    parser.add_argument("--suppressions", help="Path to a suppressions JSON file")
+    parser.add_argument("--suppressions", help="Path to a suppressions JSON file" + cap)
     parser.add_argument(
         "--allowlist",
         help="Path to a settings.json / .mcp.json whose "
-        "permission rules are checked for approval drift",
+        "permission rules are checked for approval drift" + cap,
     )
     parser.add_argument(
         "--behavioral",
         help="Path to a behavioral capture JSON produced by "
         "capture_runtime.py (basis=observed). This analyzer "
-        "never runs a server — it only reads the record.",
+        "never runs a server — it only reads the record." + cap,
     )
     parser.add_argument("--guidance", help="Override path to mcp_risk_guidance.yaml")
     parser.add_argument("--indent", type=int, default=2, help="JSON output indent")

@@ -350,9 +350,11 @@ costs more than keeping a little noise); high-confidence (name/param-zone) hits 
 This pass may only **suppress or downgrade** — it can never escalate a finding or invent one (escalation needs
 source, which is Pass 3's job). Pass-1 config findings are deterministic facts and are not subject to it.
 
-The bundled `validate_findings.py` (`vld8 mcp validate`) runs this pass programmatically — `--run` shells to `claude -p`, or
-`--emit-prompt` to drive your own agent — and applies the triage back onto the analysis as a `validation`
-block with an auditable `validated_out` list. In an interactive review, do the same reasoning inline.
+The bundled `validate_findings.py` (`vld8 mcp validate`) runs this pass programmatically — `--run` shells to
+`claude -p` with no tools and no MCP servers (it needs a `claude` CLI that has `--tools` and
+`--strict-mcp-config`), or `--emit-prompt` to drive your own agent — and applies the triage back onto the
+analysis as a `validation` block with an auditable `validated_out` list. In an interactive review, do the
+same reasoning inline.
 
 ## Pass 5 — Behavioral capture (opt-in, `basis: observed`) — RUNS THE SERVER
 

@@ -28,7 +28,9 @@ Usage:
   # 1. emit the prompt for your own agent / piping
   python validate_findings.py --analysis analysis.json --emit-prompt
 
-  # 2. run the agentic sweep directly (needs the `claude` CLI on PATH)
+  # 2. run the agentic sweep directly. Needs a `claude` CLI on PATH that has
+  #    --tools and --strict-mcp-config: the model runs with no tools and no
+  #    MCP servers, because the prompt carries the reviewed server's text.
   python validate_findings.py --analysis analysis.json --run --model haiku --out validated.json
 
   # 3. apply a triage produced elsewhere
@@ -39,6 +41,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -345,13 +348,30 @@ def _model_arg(value: str) -> str:
 
 
 def write_atomic(path: str, text: str) -> None:
-    """Write ``text`` as UTF-8 to a sibling temp file, then rename it over
-    ``path``, so a reader never sees a half-written file."""
-    target = Path(path)
-    tmp = target.with_name(f".{target.name}.{os.urandom(8).hex()}.tmp")
+    """Write ``text`` to ``path`` as UTF-8. Raises OSError or ValueError.
+
+    A regular file, or a new one, is written to a temp file beside it and
+    renamed into place, so a reader never sees a half-written file. A symlink
+    is followed to the file it names, and an existing file keeps its mode.
+    Anything else that exists, such as /dev/stdout or a FIFO, is written to
+    directly, and a directory fails as it would for open().
+    """
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        st = None
+    if st is not None and not stat.S_ISREG(st.st_mode):
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        return
+    target = Path(os.path.realpath(path))
+    # A short temp name, so a long target name can't push it past NAME_MAX.
+    tmp = target.with_name(f".vld8-{os.urandom(8).hex()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            if st is not None:
+                os.fchmod(fh.fileno(), stat.S_IMODE(st.st_mode))
             fh.write(text)
         os.replace(tmp, target)
     except BaseException:
@@ -411,8 +431,8 @@ def main(argv: list[str] | None = None):
     if args.out:
         try:
             write_atomic(args.out, text)
-        except OSError as exc:
-            _fail(f"cannot write --out file: {exc.strerror or exc}")
+        except (OSError, ValueError) as exc:
+            _fail(f"cannot write --out file: {getattr(exc, 'strerror', None) or exc}")
         v = result["validation"]["counts"]
         print(f"validated: {v}", file=sys.stderr)
     else:

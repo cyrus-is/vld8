@@ -1474,6 +1474,11 @@ def test_file_loading() -> None:
             and findings._safe_label("a\\u2028b") != findings._safe_label("a\u2028b"),
         )
         check(
+            "_safe_label(escape_backslash=False) keeps backslashes, escapes controls",
+            findings._safe_label("a\\\\b\x07\u202e", escape_backslash=False)
+            == "a\\\\b\\x07\\u202e",
+        )
+        check(
             "_safe_label leaves a repr's escaped backslash as the repr wrote it",
             findings._safe_label(["a\\b"]) == repr(["a\\b"]),
         )

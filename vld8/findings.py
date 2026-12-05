@@ -166,11 +166,14 @@ def load_schema() -> dict[str, Any]:
     return copy.deepcopy(_load_schema_cached())
 
 
-def _safe_label(value: Any, *, max_len: int = 64) -> str:
+def _safe_label(value: Any, *, max_len: int = 64, escape_backslash: bool = True) -> str:
     """Render untrusted input safely in O(1) without terminal control escapes.
 
     A backslash in a string becomes ``\\\\``, so the input can't pass for one of
     the escapes added here. A non-string's repr already escapes its backslashes.
+    Pass ``escape_backslash=False`` for text that is already escaped: a message
+    built from _safe_label pieces, or an OSError's str, which repr()s its file
+    name. Its escapes then aren't doubled, and controls are still escaped.
     """
     is_str = isinstance(value, str)
     if is_str:
@@ -183,7 +186,7 @@ def _safe_label(value: Any, *, max_len: int = 64) -> str:
     cleaned: list[str] = []
     for ch in text:
         code = ord(ch)
-        if ch == "\\" and is_str:
+        if ch == "\\" and is_str and escape_backslash:
             cleaned.append("\\\\")
         elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
             cleaned.append(f"\\x{code:02x}")

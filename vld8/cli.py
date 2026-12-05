@@ -30,7 +30,8 @@ def _run_script(script: Path, args: list[str]) -> int:
         return subprocess.run([sys.executable, str(script), *args]).returncode
     except OSError as exc:
         print(
-            f"ERROR: cannot run {script.name}: {checks.safe_error_text(str(exc))}",
+            f"ERROR: cannot run {script.name}: "
+            f"{checks.safe_error_text(str(exc), escape_backslash=False)}",
             file=sys.stderr,
         )
         return 1
@@ -95,7 +96,9 @@ def _cmd_check_path(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    print(checks.safe_error_text(str(where), max_len=4096))
+    # A path to read and write, not an error: a doubled backslash would name
+    # a different file.
+    print(checks.safe_error_text(str(where), max_len=4096, escape_backslash=False))
     if redirected:
         print(
             "note: this path is outside the repository, and a symlink sends it here "
@@ -369,7 +372,9 @@ def _cmd_checks(args: argparse.Namespace) -> int:
             repo=args.repo,
         )
     except checks.ChecksError as exc:
-        print(f"ERROR: {checks.safe_error_text(str(exc))}", file=sys.stderr)
+        # The message's parts are already escaped; don't double their escapes.
+        msg = checks.safe_error_text(str(exc), escape_backslash=False)
+        print(f"ERROR: {msg}", file=sys.stderr)
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
     return 0
@@ -620,7 +625,9 @@ def _cmd_review_size(args: argparse.Namespace) -> int:
             service_map=args.service_map,
         )
     except checks.ChecksError as exc:
-        print(f"ERROR: {checks.safe_error_text(str(exc))}", file=sys.stderr)
+        # The message's parts are already escaped; don't double their escapes.
+        msg = checks.safe_error_text(str(exc), escape_backslash=False)
+        print(f"ERROR: {msg}", file=sys.stderr)
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
     return 0

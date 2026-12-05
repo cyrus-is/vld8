@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import errno
 import hashlib
 import json
 import math
@@ -228,6 +229,8 @@ def _parse_schema_version(sv: object) -> tuple[int, int, int] | None:
 
 
 def _is_valid_iso_timestamp(value: object) -> tuple[bool, str]:
+    """(ok, reason). The reason holds the raw value: each caller escapes the
+    whole message once, so an escape added here would be escaped again."""
     if not isinstance(value, str):
         return False, f"must be a string, got {type(value).__name__}"
     # Normalize trailing 'z' to 'Z'; Python 3.14 rejects date-only 'YYYY-MM-DDZ'.
@@ -236,13 +239,13 @@ def _is_valid_iso_timestamp(value: object) -> tuple[bool, str]:
         datetime.fromisoformat(normalized)
         return True, ""
     except ValueError:
-        return False, f"is not a valid ISO 8601 timestamp: {sanitize_terminal(value)}"
+        return False, f"is not a valid ISO 8601 timestamp: {value}"
 
 
 def check_iso_timestamp(value: object, field_name: str) -> bool:
     ok, reason = _is_valid_iso_timestamp(value)
     if not ok:
-        errors.append(f"ERROR: {sanitize_terminal(field_name)} {reason}")
+        errors.append(f"ERROR: {sanitize_terminal(f'{field_name} {reason}')}")
     return ok
 
 
@@ -983,26 +986,39 @@ def _safe_read_evidence_lines(
 
     try:
         resolved = cur.resolve()
-    except OSError, RuntimeError:
-        res = ("unreadable", None)
-        cache[rel_posix] = res
-        return res
-    if not resolved.is_relative_to(repo_root):
-        res = ("escape", None)
-        cache[rel_posix] = res
-        return res
-
-    # Open first, then check the open descriptor, as main() does: O_NONBLOCK
-    # keeps a FIFO swapped in after the walk from blocking the open, and fstat
-    # sees the file that is read.
-    try:
-        fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        st = resolved.stat()
     except FileNotFoundError:
         res = ("missing", None)
         cache[rel_posix] = res
         return res
-    except OSError:
+    except OSError, RuntimeError:
         res = ("unreadable", None)
+        cache[rel_posix] = res
+        return res
+
+    if not resolved.is_relative_to(repo_root):
+        res = ("escape", None)
+        cache[rel_posix] = res
+        return res
+    # A device, socket or FIFO is reported without ever being opened.
+    if not stat.S_ISREG(st.st_mode):
+        res = ("nonregular", None)
+        cache[rel_posix] = res
+        return res
+
+    # Then open the checked path and check the descriptor too, in case the file
+    # was swapped after the stat. O_NONBLOCK keeps a FIFO from blocking the
+    # open, O_NOFOLLOW refuses a symlink at the last component, and fstat sees
+    # the file that is read.
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(resolved, flags)
+    except FileNotFoundError:
+        res = ("missing", None)
+        cache[rel_posix] = res
+        return res
+    except OSError as exc:
+        res = ("escape" if exc.errno == errno.ELOOP else "unreadable", None)
         cache[rel_posix] = res
         return res
     try:
@@ -1351,7 +1367,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"FATAL: File not found: {safe_p}")
         return 2
     except OSError as exc:
-        print(f"FATAL: Cannot open {safe_p}: {sanitize_terminal(str(exc))}")
+        # strerror, not str(exc): str() repeats the path, already repr()-escaped.
+        detail = sanitize_terminal(exc.strerror or str(exc))
+        print(f"FATAL: Cannot open {safe_p}: {detail}")
         return 2
 
     try:
@@ -1369,7 +1387,8 @@ def main(argv: list[str] | None = None) -> int:
             fd = -1
             raw = fh.read(MAX_MAP_BYTES + 1)
     except OSError as exc:
-        print(f"FATAL: Cannot read {safe_p}: {sanitize_terminal(str(exc))}")
+        detail = sanitize_terminal(exc.strerror or str(exc))
+        print(f"FATAL: Cannot read {safe_p}: {detail}")
         return 2
     finally:
         if fd != -1:
