@@ -535,7 +535,7 @@ Links any component or connection to exact source lines so `vld8 map validate --
 | `repo` | string | yes | Repository name matching `repositories[].name`. Citations to other repos are reported as unverifiable when validating one checkout. |
 | `file` | string | yes | Safe repo-relative POSIX path (no leading `/`, no `..`, no backslashes). |
 | `lines` | `[int, int]` | yes | 1-based inclusive `[start, end]` line range (`1 <= start <= end`). |
-| `sha256` | string | yes | 64-char lowercase hex SHA-256 of `"\n".join(lines[start-1:end]).encode("utf-8")` after splitting lines with `.splitlines()`. |
+| `sha256` | string | yes | 64-char lowercase hex SHA-256 of `"\n".join(lines[start-1:end]).encode("utf-8")`, where `lines` is the file decoded with `.decode("utf-8", errors="replace")` and then split with `.splitlines()`. `vld8 map hash` computes it; a crawl never hashes by hand. |
 
 ---
 
