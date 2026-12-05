@@ -116,6 +116,9 @@ jobs:
           "$work/wheel-venv/bin/vld8" review size --help > /dev/null
           "$work/wheel-venv/bin/vld8" review report --help > /dev/null
           test -f "$("$work/wheel-venv/bin/vld8" map schema)"
+          # `map hash` loads the bundled validator, which a wheel keeps under _assets/.
+          echo '{"schema_version": "1.2.0", "repositories": [{"name": "target"}], "components": [{"evidence": [{"repo": "target", "file": "index.ts", "lines": [1, 1]}]}]}' > cited.json
+          test "$("$work/wheel-venv/bin/vld8" map hash --repo . --map cited.json)" = "2bf28849cade87113ec4170ef2bf9ffb1179fc9a276afa675c9de2424349560b  components[0].evidence[0]  index.ts:1-1"
           echo '{}' > bad.json
           if "$work/wheel-venv/bin/vld8" map validate bad.json > /dev/null; then exit 1; fi
           # An installed vld8 names itself to a crawl by its Python, without PYTHONPATH,
