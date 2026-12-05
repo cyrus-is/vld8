@@ -1475,7 +1475,8 @@ def main() -> int:
         )
         # Go takes -C as --C too, and either joined to its directory with =,
         # which `:*` doesn't match. A wrapper's rule also covers one in a
-        # subdirectory, such as android/gradlew.
+        # subdirectory, such as android/gradlew. The infrastructure and hosting
+        # CLIs run the repo's code (`cdk synth`, `pulumi preview`), flag or not.
         never_run = (
             "go run",
             "go test",
@@ -1494,6 +1495,12 @@ def main() -> int:
             "bazelisk",
             "msbuild",
             "dotnet",
+            "cdk",
+            "pulumi",
+            "sst",
+            "firebase",
+            "netlify",
+            "vercel",
         )
         never_rules = [
             *(f"Bash({cmd}:*)" for cmd in never_run[:6]),
@@ -1819,8 +1826,9 @@ def main() -> int:
             in help_text
             and "They run code from the repo, so pass it only for a repo you trust."
             in help_text
-            and "make, Gradle, Maven, Bazel, MSBuild and the go subcommands that run "
-            "code are denied either way."
+            and "make, Gradle, Maven, Bazel, MSBuild, the go subcommands that run "
+            "code and the infrastructure and hosting CLIs (cdk, pulumi, sst, "
+            "firebase, netlify, vercel) are denied either way."
             in help_text,
         )
         check(

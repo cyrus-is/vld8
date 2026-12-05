@@ -1295,6 +1295,141 @@ def _run_evidence_checks(
     return counts, details
 
 
+# Credentials a crawl could copy into the map from a connection string or a
+# configuration file: a URL's userinfo password, and a password setting such as
+# ADO.NET's `Password=…`, compose's `POSTGRES_PASSWORD: …` or JSON's
+# `"password": "…"`, quoted or not. A comparison (`==`) isn't a setting. A value
+# that names where the secret comes from doesn't count (_names_no_secret), and
+# neither does a URL whose "host" is an image digest (`docker://a:3.18@sha256:…`).
+URL_PASSWORD_RE = re.compile(
+    r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://[^\s/?#@:]*:([^\s/?#@]+)@"
+    r"(?![a-z0-9]+:[0-9A-Fa-f]{32,})"
+)
+PASSWORD_SETTING_RE = re.compile(
+    r"(?<![\w-])(?:[\w-]*[_-])?(?:password|passwd|pwd)[\"']?\s*(?:=>|=(?!=)|:(?!:))\s*"
+    r"(?:\"([^\"\n]*)\"|'([^'\n]*)'|([^\s;&,'\"}]+))",
+    re.IGNORECASE,
+)
+# A map field whose own name ends in one of these holds a password.
+PASSWORD_KEY_RE = re.compile(r"(?:password|passwd|pwd)\Z", re.IGNORECASE)
+# A value that names where a secret comes from rather than holding it: an
+# environment variable or constant (`DB_PASSWORD`), an accessor
+# (`settings.DB_PASSWORD`, `process.env.DB_PASSWORD`), or a boolean.
+REFERENCE_RE = re.compile(
+    r"[A-Z_][A-Z0-9_]*|[A-Za-z_]\w*(?:\.\w+)+|(?i:true|false|yes|no|on|off|none|null)"
+)
+PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+# Where a token may start: not after a letter, digit, `_` or `-`, except right
+# after an attached short option (`-k`) or a percent-escape (`%20`, `%3D`). No
+# token's run of characters can then start inside another's, so the token
+# patterns run in linear time.
+TOKEN_GUARD = r"(?:(?<![\w-])|(?<=(?<![\w-])-[A-Za-z])|(?<=%[0-9A-Fa-f]{2}))"
+# Live-token shapes: the ones mcp-review/analyze_mcp.py's _SECRET_VALUE_RE
+# masks, split by kind. The scripts run standalone, so each keeps its own copy,
+# and tests/test_servicemap.py checks that the two agree. The `sk-` and JWT
+# shapes carry the guard themselves, as mcp-review needs it for them too. Here
+# every shape gets it, so the `sk-` in `svc-task-runner` isn't one. An `sk-`
+# key may have dashed parts (`sk-proj-…`), and ends in a run of 20 or more
+# characters, which a kebab-case name such as `sk-prod-database` doesn't have.
+TOKEN_SHAPES: tuple[tuple[str, str], ...] = (
+    ("GitHub token", r"gh[opusr]_|github_pat_"),
+    ("Slack token", r"xox[baprs]-"),
+    ("secret key", TOKEN_GUARD + r"sk-(?:[A-Za-z0-9_]+-)*[A-Za-z0-9_]{20,}"),
+    ("AWS access key ID", r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}"),
+    ("Google API key", r"AIza[0-9A-Za-z_\-]{10,}"),
+    ("JSON Web Token", TOKEN_GUARD + r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."),
+)
+TOKEN_PATTERNS = tuple(
+    (kind, re.compile(f"{TOKEN_GUARD}(?:{shape})")) for kind, shape in TOKEN_SHAPES
+)
+CREDENTIAL_ADVICE = (
+    "name the secret by where it is read from, such as an environment variable, "
+    "not by its value"
+)
+
+
+def _names_no_secret(value: str) -> bool:
+    """True for a value that holds no secret.
+
+    That is an empty value; a variable, template, format verb or redaction
+    mark (`${DB_PASSWORD}`, `{{ … }}`, `%s`, `%(db)s`, `#{db}`, `<…>`, `***`);
+    a path; a call or subscript (`os.getenv(…)`, `os.environ[…]`); or a
+    reference or boolean (REFERENCE_RE).
+    """
+    return (
+        not value
+        or value.startswith(("$", "{", "<", "*", "[", "/", "~", "%", "#{"))
+        or "(" in value
+        or "[" in value
+        or REFERENCE_RE.fullmatch(value) is not None
+    )
+
+
+def credential_kind(text: str) -> str | None:
+    """The kind of credential ``text`` seems to hold, or None."""
+    if any(not _names_no_secret(m[1]) for m in URL_PASSWORD_RE.finditer(text)):
+        return "URL with a password"
+    for m in PASSWORD_SETTING_RE.finditer(text):
+        if not _names_no_secret(m[m.lastindex]):
+            return "password setting"
+    if PRIVATE_KEY_RE.search(text):
+        return "private key"
+    for kind, pattern in TOKEN_PATTERNS:
+        if pattern.search(text):
+            return kind
+    return None
+
+
+def _check_credentials(validator: _Validator, data: object) -> None:
+    """Warn about each string in the map that looks like a credential.
+
+    The map is read by reviews, PR descriptions and other repos, so a secret in
+    it spreads. The warning names the field and the kind, never the text. A
+    field is named by its path through field names and list indexes, not by an
+    id or a name, which could hold the credential themselves; a field name that
+    looks like one is warned about at its object and called ``<field>`` below
+    it. A field whose own name ends in password, passwd or pwd is warned about
+    when it holds a value that _names_no_secret passes over. Like
+    _nests_deeper_than, the walk keeps one iterator per open
+    container, and it goes no deeper than main() allows.
+    """
+
+    def members(value: dict | list, path: str):
+        if isinstance(value, list):
+            yield from (
+                (f"{path}[{idx}]", child, "") for idx, child in enumerate(value)
+            )
+            return
+        for key, child in value.items():
+            name = _clip(str(key))
+            kind = credential_kind(str(key))
+            if kind:
+                where = path or "the map's root"
+                validator.warn(
+                    f"a field name in {where} looks like a credential ({kind}); "
+                    f"{CREDENTIAL_ADVICE}"
+                )
+                name = "<field>"
+            yield (f"{path}.{name}" if path else name), child, str(key)
+
+    stack = [members(data, "")] if isinstance(data, (dict, list)) else []
+    while stack:
+        for path, child, key in stack[-1]:
+            if isinstance(child, str):
+                kind = credential_kind(child)
+                if not kind and PASSWORD_KEY_RE.search(key):
+                    kind = None if _names_no_secret(child) else "password field"
+                if kind:
+                    validator.warn(
+                        f"{path} looks like a credential ({kind}); {CREDENTIAL_ADVICE}"
+                    )
+            elif isinstance(child, (dict, list)) and len(stack) < MAX_MAP_DEPTH:
+                stack.append(members(child, path))
+                break
+        else:
+            stack.pop()
+
+
 def validate_map(
     data: object,
     *,
@@ -1306,6 +1441,7 @@ def validate_map(
     """Validate a parsed service map and optionally verify evidence hashes offline."""
     validator = _Validator()
     is_v1_1_plus = validator.validate(data)
+    _check_credentials(validator, data)
     res = ValidationResult(errors=validator.errors, warnings=validator.warnings)
 
     if check_evidence and isinstance(data, dict):
