@@ -2483,6 +2483,25 @@ def test_component_paths_match_vld8_checks() -> None:
         SM.MAX_REPO_PATH_CHARS == findings.MAX_PATH_LENGTH,
     )
 
+    # The copied rules agree with vld8's on every code point inside a path:
+    # the BMP, the ignorable ranges, and other format characters past it. A
+    # rule either side adds or drops for one character fails here. The extra
+    # strings check the length limit and the drive prefix.
+    codes = [*range(0x10000), *range(0x13430, 0x13440), 0x110BD, 0x110CD]
+    codes += [c for lo, hi in checks.IGNORABLE_RANGES for c in range(lo, hi + 1)]
+    strings = [f"a{chr(c)}b" for c in codes]
+    strings += ["a" * 1024, "a" * 1025, "a/" * 512, "c:/x", "C:/x", "1:/x"]
+    disagree = [
+        p
+        for p in strings
+        if (SM._repo_path_error(p) is None)
+        != findings._validate_repo_relative_path(p, "p", [])
+    ]
+    check(
+        "map validate's path rules match vld8's for every code point",
+        not disagree,
+    )
+
     def checks_refuses(comp: dict) -> bool:
         try:
             checks._extract_component_prefixes({"components": [comp]})
@@ -2535,6 +2554,7 @@ def test_component_paths_match_vld8_checks() -> None:
 
     # The same paths, under each key vld8 checks reads, give the same verdict.
     samples = [p for p, _ in bad.values()] + good + [" ../x ", "x/./y", "x/ "]
+    samples += ["a" * 1025, "c:/x"]
     # A hidden character inside a path: each end of every ignorable range, a
     # bidi override, NEL and a line separator. If vld8 starts refusing these,
     # the copy has to follow.
