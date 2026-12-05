@@ -72,14 +72,16 @@ case "$1" in
 esac
 """
 _STUB_PYTHON = """#!/bin/sh
-# pip and build are faked; anything else (the floor heredoc) runs for real.
+# pip and build are faked and only the floor heredoc (`python -`) runs for real.
+# Any other call fails closed, so a changed step can't reach the network.
 case "$1 $2" in
   "-m pip") exit 0 ;;
   "-m build")
     mkdir -p dist && touch "dist/$FAKE_BUILT-py3-none-any.whl" "dist/$FAKE_BUILT.tar.gz"
     exit 0 ;;
 esac
-exec "$REAL_PYTHON" "$@"
+if [ "$#" -eq 1 ] && [ "$1" = - ]; then exec "$REAL_PYTHON" -; fi
+exit 99
 """
 _STUB_CURL = """#!/bin/sh
 printf '%s\\n' "$@" > "$STUB_LOG/curl.args"
@@ -199,6 +201,16 @@ def _check_publish_steps(steps: list[dict]) -> None:
         f"publish.yml: no ::error:: message puts the unescaped $TAG in {raw_tag}",
         not raw_tag,
     )
+    escapes = [
+        line.strip()
+        for step in (main_step, build_step)
+        for line in step.get("run", "").splitlines()
+        if line.strip().startswith("tag_msg=")
+    ]
+    check(
+        "publish.yml: both steps escape the tag with the same line",
+        len(escapes) == 2 and escapes[0] == escapes[1],
+    )
 
     # The runner decodes %25, %0D and %0A in a command's message, so each must
     # come out escaped, on one line.
@@ -218,20 +230,22 @@ def _check_publish_steps(steps: list[dict]) -> None:
         proc.returncode == 0 and "::error::" not in proc.stdout,
     )
 
-    proc, curl_args = _run_publish_step(build_step, "x%0A")
+    proc, curl_args = _run_publish_step(build_step, "x%0A::warning::x\r\ny")
     check(
         "publish.yml: a tag that is neither form fails, escaped in ::error::",
         proc.returncode == 1
         and proc.stdout
-        == "::error::tag 'x%250A' is neither vX.Y.Z nor scrutineer-vX.Y.Z\n"
+        == "::error::tag 'x%250A::warning::x%0D%0Ay' is neither vX.Y.Z nor "
+        "scrutineer-vX.Y.Z\n"
         and curl_args is None,
     )
-    proc, _ = _run_publish_step(build_step, "v9.9.9%", built="vld8-2.0.1")
+    # The hostile tag starts with v, so it is built as vld8 and can't match.
+    proc, _ = _run_publish_step(build_step, hostile, built="vld8-2.0.1")
     check(
         "publish.yml: a tag that doesn't match the build fails, escaped in ::error::",
         proc.returncode == 1
         and proc.stdout.startswith(
-            "::error::tag v9.9.9%25 does not match the built version:\n"
+            f"::error::tag {escaped} does not match the built version:\n"
         ),
     )
     proc, curl_args = _run_publish_step(build_step, "v2.0.1", built="vld8-2.0.1")
@@ -543,7 +557,8 @@ def _check_coverage_config() -> None:
     )
     measured = [d.removeprefix(_SOURCE_ANCHOR) + "/" for d in source_dirs]
     tracked = subprocess.run(
-        ["git", "ls-files", "-z", "--", "*.py"],
+        # Coverage finds .pyw files under the source dirs too.
+        ["git", "ls-files", "-z", "--", "*.py", "*.pyw"],
         cwd=ROOT,
         capture_output=True,
         text=True,
