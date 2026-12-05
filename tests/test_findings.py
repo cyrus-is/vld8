@@ -289,11 +289,41 @@ def test_schema_and_parity() -> None:
         ("a\u2028b.py", False),
         ("a\ud800b.py", False),
         ("a\udfffb.py", False),
+        ("caf\u00e9/\u4e16\u754c.py", True),
+        ("smile\U0001f600.py", True),
+        ("a\u202eyp.exe", False),
+        ("a\u2066b.py", False),
+        ("a\u200bb.py", False),
+        ("a\u00adb.py", False),
+        ("a\ufeffb.py", False),
+        ("a\ufe0fb.py", False),
+        ("a\U000e0041b.py", False),
+        ("a\U0001d173b.py", False),
+        ("a\u2029b.py", False),
     ]:
         errs: list[str] = []
         py_ok = findings._validate_repo_relative_path(sample, "p", errs)
         re_ok = path_re.match(sample) is not None
         check(f"path parity ({sample!r})", py_ok == expected and re_ok == expected)
+
+    # The schema's path pattern refuses exactly the characters is_hidden_char
+    # flags, besides "/" and "\\", across every code point.
+    path_mismatch = [
+        cp
+        for cp in range(0x110000)
+        if (path_re.match("ab" + chr(cp)) is not None)
+        != (not findings.is_hidden_char(chr(cp)) and chr(cp) not in "/\\")
+    ]
+    check(
+        "path pattern refuses exactly the hidden characters",
+        not path_mismatch,
+    )
+    hidden_errs: list[str] = []
+    findings._validate_repo_relative_path("src/a\u200db.py", "p", hidden_errs)
+    check(
+        "path validator names the invisible or formatting character",
+        len(hidden_errs) == 1 and "invisible or formatting" in hidden_errs[0],
+    )
 
     for sample, expected in [
         ("py-sec-01", True),
@@ -386,6 +416,15 @@ def test_schema_and_parity() -> None:
         ("a\n\ud800", False),
         ("\ud800", False),
         ("a\udfff", False),
+        ("tab\tand\r\nCRLF", True),
+        ("a\x7fb", False),
+        ("a\x80b", False),
+        ("a\x85b", False),
+        ("\x85leading NEL", False),
+        ("a\x9fb", False),
+        ("a\u2028b", False),
+        ("\u2029", False),
+        ("a\n\u2029", False),
     ]:
         short_errs: list[str] = []
         long_errs: list[str] = []
@@ -402,6 +441,12 @@ def test_schema_and_parity() -> None:
             and re_short_ok == expected
             and re_long_ok == expected,
         )
+    text_errs = findings.validate_finding(_minimal_finding(claim="fine\x9b31m"))
+    check(
+        "a C1 control in a claim names the rule",
+        len(text_errs) == 1
+        and text_errs[0].startswith("finding.claim: DEL, C1 control characters"),
+    )
 
 
 def test_valid_documents() -> None:
@@ -1500,6 +1545,55 @@ def test_file_loading() -> None:
             and "\udfff" not in safe_out
             and "\u2028" not in safe_out
             and "\u2029" not in safe_out,
+        )
+
+        # Every other invisible character is escaped too: zero-width and word
+        # joiners, the BOM, the soft hyphen, variation selectors and tags.
+        invisible = {
+            "\u200b": "\\u200b",
+            "\u200d": "\\u200d",
+            "\u2060": "\\u2060",
+            "\u2064": "\\u2064",
+            "\ufeff": "\\ufeff",
+            "\u00ad": "\\xad",
+            "\ufe0f": "\\ufe0f",
+            "\U000e0041": "\\U000e0041",
+            "\U0001d173": "\\U0001d173",
+        }
+        for ch, tag in invisible.items():
+            check(
+                f"_safe_label escapes U+{ord(ch):04X}",
+                findings._safe_label(f"a{ch}b") == f"a{tag}b"
+                and findings._safe_label(f"a{ch}b", escape_backslash=False)
+                == f"a{tag}b",
+            )
+        every_hidden = "".join(
+            chr(cp) for lo, hi in findings.IGNORABLE_RANGES for cp in (lo, hi)
+        ) + "".join(
+            chr(cp)
+            for cp in (0x0600, 0x06DD, 0x110BD, 0x13430, 0xFFF9, 0xE0001, 0xE007F)
+        )
+        hidden_out = findings._safe_label(every_hidden, max_len=4096)
+        check(
+            "_safe_label leaves no hidden character unescaped",
+            all(findings.is_hidden_char(ch) for ch in every_hidden)
+            and not any(findings.is_hidden_char(ch) for ch in hidden_out),
+        )
+        check(
+            "_safe_label keeps visible non-ASCII text",
+            findings._safe_label("caf\u00e9 \u4e16\u754c \U0001f600")
+            == "caf\u00e9 \u4e16\u754c \U0001f600",
+        )
+        # DCS, SOS, PM and APC strings and two-character escapes are stripped,
+        # as report.py strips them.
+        check(
+            "_safe_label strips DCS, SOS, PM, APC and two-character escapes",
+            findings._safe_label("a\x1bPq#0;2\x1b\\b") == "a b"
+            and findings._safe_label("a\x1bXsos\x1b\\b") == "a b"
+            and findings._safe_label("a\x1b^pm\x1b\\b") == "a b"
+            and findings._safe_label("a\x1b_Gf=1\x1b\\b") == "a b"
+            and findings._safe_label("a\x1bMb\x1b7c") == "a b\\x1b7c"
+            and findings._safe_label("a\x1bPno terminator") == "a no terminator",
         )
 
         surrogate_key_file = root / "surrogate_key.json"
