@@ -17,6 +17,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
@@ -782,13 +783,56 @@ def test_run_command_bounds_output() -> None:
         == b"ok\n",
     )
     # Blocks on an event nothing sets, so it only ends when killed.
-    _expect_error(
-        "a command that never exits times out",
-        checks._run_command,
-        py("import threading\nthreading.Event().wait()"),
-        cwd=ROOT,
-        timeout=0.2,
-        needle="timed out",
+    hang = py("import threading\nthreading.Event().wait()")
+    spawned: list[subprocess.Popen] = []
+    real_popen = subprocess.Popen
+
+    def spy_popen(*args, **kwargs):
+        spawned.append(real_popen(*args, **kwargs))
+        return spawned[-1]
+
+    with mock.patch("vld8.checks.subprocess.Popen", spy_popen):
+        _expect_error(
+            "a command that never exits times out",
+            checks._run_command,
+            hang,
+            cwd=ROOT,
+            timeout=0.2,
+            needle="timed out",
+        )
+    check(
+        "a timed-out command is killed and reaped",
+        len(spawned) == 1 and spawned[0].poll() is not None,
+    )
+    # A reader thread that can't start must not leave the command running.
+    real_start = threading.Thread.start
+    starts: list[threading.Thread] = []
+
+    def second_start_fails(self):
+        starts.append(self)
+        if len(starts) == 2:
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    spawned.clear()
+    with (
+        mock.patch("vld8.checks.subprocess.Popen", spy_popen),
+        mock.patch.object(threading.Thread, "start", second_start_fails),
+    ):
+        _expect_error(
+            "a thread that can't start is a ChecksError, not a traceback",
+            checks._run_command,
+            hang,
+            cwd=ROOT,
+            timeout=30,
+            needle="can't start new thread",
+        )
+    check(
+        "a thread that can't start leaves the command killed and reaped",
+        len(spawned) == 1
+        and spawned[0].poll() is not None
+        and spawned[0].stderr is not None
+        and spawned[0].stderr.closed,
     )
     _expect_error(
         "an exit after closing stdout early still reports its status",

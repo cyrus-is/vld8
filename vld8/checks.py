@@ -8,6 +8,7 @@ partitioning.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import functools
 import itertools
@@ -265,21 +266,24 @@ def _read_pipe_capped(
 
     With ``stop_at_cap`` the read ends once ``out`` passes ``cap``. Without it
     the rest is read and dropped, so a command that writes more isn't left
-    blocked on a full pipe.
+    blocked on a full pipe. The pipe is closed either way.
     """
-    while chunk := pipe.read1(_PIPE_READ_CHUNK):
-        if len(out) <= cap:
-            out += chunk[: cap + 1 - len(out)]
-        if stop_at_cap and len(out) > cap:
-            return
+    with pipe:
+        while chunk := pipe.read1(_PIPE_READ_CHUNK):
+            if len(out) <= cap:
+                out += chunk[: cap + 1 - len(out)]
+            if stop_at_cap and len(out) > cap:
+                return
 
 
 def _write_stdin(pipe: IO[bytes], data: bytes) -> None:
     try:
         pipe.write(data)
-        pipe.close()
     except OSError:
         pass  # The command exited without reading all of it.
+    finally:
+        with contextlib.suppress(OSError):
+            pipe.close()
 
 
 def _run_bounded(
@@ -295,11 +299,13 @@ def _run_bounded(
     """Run ``argv``, holding at most ``max + 1`` bytes of each output stream.
 
     Output is read as it arrives. Once stdout passes its cap the command is
-    killed, so a command that prints without end costs neither memory nor the
-    whole timeout; stderr past its cap is read and dropped. Raises what Popen
-    raises, and TimeoutExpired when the command or its output outlasts
-    ``timeout``. A pipe a lingering child still holds open is left to its
-    reader thread, which ends when that child does.
+    killed and the call returns, so a command that prints without end costs
+    neither memory nor the whole timeout; stderr past its cap is read and
+    dropped. Raises what Popen raises, RuntimeError when a reader thread can't
+    start, and TimeoutExpired when the command or its output outlasts
+    ``timeout``. Whatever is raised, the command is killed and reaped first. A
+    pipe a lingering child still holds open is left to its thread, which
+    closes it when that child is done.
     """
     deadline = time.monotonic() + timeout
     proc = subprocess.Popen(
@@ -312,48 +318,69 @@ def _run_bounded(
     )
     assert proc.stdout is not None and proc.stderr is not None
     out, err = bytearray(), bytearray()
-    reader = threading.Thread(
-        target=_read_pipe_capped,
-        args=(proc.stdout, max_stdout_bytes, out),
-        kwargs={"stop_at_cap": True},
-        daemon=True,
-    )
-    others = [
-        threading.Thread(
-            target=_read_pipe_capped,
-            args=(proc.stderr, max_stderr_bytes, err),
-            kwargs={"stop_at_cap": False},
-            daemon=True,
-        )
-    ]
-    if stdin is not None:
-        assert proc.stdin is not None
-        others.append(
-            threading.Thread(target=_write_stdin, args=(proc.stdin, stdin), daemon=True)
-        )
-    for thread in (reader, *others):
-        thread.start()
+    # (pipe, thread) pairs; a thread that never started holds its pipe open.
+    jobs: list[tuple[IO[bytes], threading.Thread]] = []
 
     def left() -> float:
         return max(deadline - time.monotonic(), 0.0)
 
     try:
+        jobs.append(
+            (
+                proc.stdout,
+                threading.Thread(
+                    target=_read_pipe_capped,
+                    args=(proc.stdout, max_stdout_bytes, out),
+                    kwargs={"stop_at_cap": True},
+                    daemon=True,
+                ),
+            )
+        )
+        jobs.append(
+            (
+                proc.stderr,
+                threading.Thread(
+                    target=_read_pipe_capped,
+                    args=(proc.stderr, max_stderr_bytes, err),
+                    kwargs={"stop_at_cap": False},
+                    daemon=True,
+                ),
+            )
+        )
+        if stdin is not None:
+            assert proc.stdin is not None
+            jobs.append(
+                (
+                    proc.stdin,
+                    threading.Thread(
+                        target=_write_stdin, args=(proc.stdin, stdin), daemon=True
+                    ),
+                )
+            )
+        for _, thread in jobs:
+            thread.start()
+        reader = jobs[0][1]
         reader.join(left())
         if len(out) > max_stdout_bytes:
+            # Over the cap: the result is an error whatever else is written,
+            # so nothing waits for the other streams.
             proc.kill()
-        for thread in others:
-            thread.join(left())
-        if reader.is_alive() or any(thread.is_alive() for thread in others):
-            raise subprocess.TimeoutExpired(argv, timeout)
-        returncode = proc.wait(left())
+            returncode = proc.wait()
+        else:
+            for _, thread in jobs[1:]:
+                thread.join(left())
+            if any(thread.is_alive() for _, thread in jobs):
+                raise subprocess.TimeoutExpired(argv, timeout)
+            returncode = proc.wait(left())
     except BaseException:
         proc.kill()
         proc.wait()
         raise
     finally:
-        for pipe, thread in ((proc.stdout, reader), (proc.stderr, others[0])):
+        for pipe, thread in jobs:
             if not thread.is_alive():
-                pipe.close()
+                with contextlib.suppress(OSError):
+                    pipe.close()
     return subprocess.CompletedProcess(argv, returncode, bytes(out), bytes(err))
 
 
@@ -372,7 +399,8 @@ def _run_command(
     ``stdin`` is written to the command's standard input; without it the
     command reads an empty one, so a config file naming /dev/stdin can't stall
     it. git asks for credentials on the terminal, not on stdin; git_command()
-    turns those prompts off.
+    turns git's terminal prompts off, while ssh's and an askpass program's
+    still apply.
     """
     if (
         not isinstance(argv, list)
@@ -397,7 +425,8 @@ def _run_command(
         raise ChecksError(f"required command not found: {cmd_name}") from exc
     except subprocess.TimeoutExpired as exc:
         raise ChecksError(f"{cmd_name} timed out after {timeout:.0f}s") from exc
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        # RuntimeError: a reader thread couldn't start.
         raise ChecksError(f"{cmd_name} failed: {safe_error_text(exc)}") from exc
 
     stdout = _as_bytes(proc.stdout)
