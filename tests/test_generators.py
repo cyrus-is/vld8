@@ -1347,6 +1347,12 @@ def check_generator_path_hardening() -> None:
         root = repos["walk"]
         alias = base / "walk-alias"
         alias.symlink_to(root)
+        # A link to a nested .git stands in for a name the filesystem takes for
+        # .git, as HFS+ takes one with a zero-width joiner.
+        id_root = base / "git-identity"
+        (id_root / "sub" / ".git").mkdir(parents=True)
+        (id_root / "sub" / "gitlink").symlink_to(".git")
+        (id_root / "sub" / "real").mkdir()
         for g, path in GENERATORS.items():
             mod = load_generator(path)
             check(
@@ -1362,6 +1368,12 @@ def check_generator_path_hardening() -> None:
                 and mod._in_repo_tree(root / "src" / "real.py", root)
                 and mod._repo_relative(outside, root) is None
                 and mod._repo_relative(outside, base / "missing") is None,
+            )
+            check(
+                f"{g}: the repo check refuses a name that is .git by file identity",
+                not mod._in_repo_tree(id_root / "sub" / "gitlink" / "hooks", id_root)
+                and mod._in_repo_tree(id_root / "sub" / "real" / "x", id_root)
+                and mod._in_repo_tree(id_root / "sub" / "new" / "x", id_root),
             )
 
         # The text cache is bounded by entries and by bytes.

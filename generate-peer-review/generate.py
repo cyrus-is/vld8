@@ -223,14 +223,37 @@ def _repo_relative(path: Path, root: Path) -> Path | None:
     return None
 
 
+def _names_git(parent: Path, name: str) -> bool:
+    """True if name in the directory parent is that directory's .git.
+
+    By name, ignoring case, and by file identity, which is exact whatever a
+    filesystem ignores in a name, as HFS+ ignores a zero-width joiner. This
+    is vld8's checks._names_git.
+    """
+    if name.casefold() == ".git":
+        return True
+    try:
+        git = os.stat(parent / ".git")
+        return os.path.samestat(os.stat(parent / name), git)
+    except OSError:
+        return False
+
+
 def _in_repo_tree(path: Path, root: Path) -> bool:
     """True if the resolved path lies inside root but in no .git/.
 
-    That is the repo's own .git/ and a nested repository's. The test ignores
-    case. This is vld8's checks.in_repo_tree.
+    That is the repo's own .git/ and a nested repository's, however the path
+    spells it. This is vld8's checks.in_repo_tree.
     """
     rel = _repo_relative(path, root)
-    return rel is not None and not any(p.casefold() == ".git" for p in rel.parts)
+    if rel is None:
+        return False
+    parent = root
+    for name in rel.parts:
+        if _names_git(parent, name):
+            return False
+        parent = parent / name
+    return True
 
 
 def _resolve(path: Path) -> Path:
