@@ -75,7 +75,7 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         help="Service-map helpers (used by /vld8-map and /vld8-setup).",
         description=(
             "`validate PATH` checks a service map; `schema` prints the schema's path; "
-            "`hash --repo DIR --map PATH` prints the hashes a map's evidence needs; "
+            "`hash --repo DIR --map PATH` prints the hashes new map evidence needs; "
             "`skill` prints the path of vld8's own /vld8-map skill; `check-path PATH` "
             "checks where a map path leads; `links --repo DIR` lists the symlinks "
             "in a repository."
@@ -90,16 +90,17 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
     h = actions.add_parser(
         "hash",
         help="Print the sha256 of each evidence[] citation a map makes in this "
-        "repository, as `validate --check-evidence` recomputes it (used by "
-        "/vld8-map).",
+        "repository that has none yet, as `validate --check-evidence` recomputes "
+        "it (used by /vld8-map).",
         description=(
             "For each evidence[] entry of the map at --map that belongs to this "
-            "repository, print its sha256, its position (such as "
-            "components[2].evidence[0]) and its FILE:START-END, separated by two "
-            "spaces. The map needn't have its hashes yet, and it isn't written. "
-            "Files are relative to --repo, and a symlink is followed only within "
-            "it, outside .git. On the first entry refused, it prints one ERROR "
-            "line and exits 1."
+            "repository and has no sha256 yet (none, null or empty), print its "
+            "sha256, its position (such as components[2].evidence[0]) and its "
+            "FILE:START-END, separated by two spaces. Entries that have a sha256 "
+            "are left alone, and the map isn't written. Files are relative to "
+            "--repo, and a symlink is followed only within it, outside .git. It "
+            "refuses the first malformed entry, or else the first whose file or "
+            "range is refused, with one ERROR line naming it, and exits 1."
         ),
     )
     h.add_argument(

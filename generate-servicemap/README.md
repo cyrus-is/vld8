@@ -101,8 +101,9 @@ arguments.
 
 The skill writes each `evidence[]` entry without its hash, then runs
 `vld8 map hash --repo <repo root> --map <map location>`. That reads the map's citations for this repo
-and prints each one's hash, computed with the validator's own code, so no file name passes through
-a shell command. It reads only files relative to the repo root, follows a symlink only within the
+that have no hash yet and prints each one's hash, computed with the validator's own code, so no file
+name passes through a shell command. An entry that already has a hash, such as one in a stale
+component, is left alone, so `--check-evidence` still reports its drift. It reads only files relative to the repo root, follows a symlink only within the
 repo and outside `.git` (as `--check-evidence` now does too), reads a file only up to the
 validator's 2 MiB cap, and never writes the map.
 

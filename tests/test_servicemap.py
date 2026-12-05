@@ -2795,7 +2795,10 @@ def test_map_hash() -> None:
             and map_file.read_bytes() == before,
         )
 
-        # Copy the hashes in, as the crawl does, and validate.
+        # Keep the map as written, then copy the hashes in, as the crawl does,
+        # and validate.
+        unhashed = repo / "unhashed.json"
+        unhashed.write_bytes(before)
         for key, entries in (
             ("components[0]", good["components"][0]["evidence"]),
             ("connections[0]", good["connections"][0]["evidence"]),
@@ -2820,8 +2823,61 @@ def test_map_hash() -> None:
             in verified.stdout,
         )
         check(
-            "hash_map_evidence returns what the command prints",
-            evidence.hash_map_evidence(repo, str(map_file)) == proc.stdout.splitlines(),
+            "hash_map_evidence returns what the command prints, and nothing once "
+            "every entry has its hash",
+            evidence.hash_map_evidence(repo, str(unhashed)) == proc.stdout.splitlines()
+            and evidence.hash_map_evidence(repo, str(map_file)) == [],
+        )
+
+        # An incremental crawl: entries that already have a sha256, such as a
+        # stale component's, are left alone, even when their file is gone or
+        # their lines changed, so --check-evidence still reports the drift.
+        # Only the new entries, with no sha256 or an empty or null one, are
+        # hashed.
+        (repo / "src" / "gone.py").write_text("old\n", encoding="utf-8")
+        old_digest = SM.hash_lines(["old"])
+        (repo / "src" / "gone.py").unlink()
+        drift_map = _evidence_map(
+            [
+                {**_cite("src/gone.py", 1, 1), "sha256": old_digest},
+                _cite("src/a.py", 1, 2),
+                {**_cite("src/a.py", 1, 1), "sha256": old_digest},
+                {**_cite("src/a.py", 2, 2), "sha256": ""},
+                {**_cite("src/a.py", 4, 4), "sha256": None},
+                _cite("src/main.py", 1, 2, repo="other-repo"),
+            ]
+        )
+        drift_file = repo / "drift.json"
+        drift_file.write_text(json.dumps(drift_map), encoding="utf-8")
+        drift = _run_hash("--repo", str(repo), "--map", str(drift_file))
+        check(
+            "`vld8 map hash` hashes only this repo's entries with no sha256 yet, "
+            "and leaves a stale entry citing a deleted file alone",
+            drift[0] == 0
+            and drift[2] == ""
+            and [line.split("  ")[1:] for line in drift[1].splitlines()]
+            == [
+                ["components[0].evidence[1]", "src/a.py:1-2"],
+                ["components[0].evidence[3]", "src/a.py:2-2"],
+                ["components[0].evidence[4]", "src/a.py:4-4"],
+            ],
+        )
+        for line in drift[1].splitlines():
+            digest, label, _ = line.split("  ")
+            j = int(label.rsplit("[", 1)[1].rstrip("]"))
+            drift_map["components"][0]["evidence"][j]["sha256"] = digest
+        drift_file.write_text(json.dumps(drift_map), encoding="utf-8")
+        drift_check = run_validate_cli(
+            str(drift_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+        )
+        check(
+            "`--check-evidence` still reports the drift `map hash` left alone",
+            "verified=3 moved=0 changed=1 missing=1" in drift_check.stdout,
         )
 
         # Bad entries: one escaped ERROR line naming the entry, nothing on
@@ -2999,13 +3055,13 @@ def test_map_hash() -> None:
         repo.rename(renamed)
         try:
             unsure = _run_hash(
-                "--repo", str(renamed), "--map", str(renamed / "servicemap.json")
+                "--repo", str(renamed), "--map", str(renamed / "unhashed.json")
             )
             named = _run_hash(
                 "--repo",
                 str(renamed),
                 "--map",
-                str(renamed / "servicemap.json"),
+                str(renamed / "unhashed.json"),
                 "--repo-name",
                 "sample-repo",
             )
@@ -3013,7 +3069,7 @@ def test_map_hash() -> None:
                 "--repo",
                 str(renamed),
                 "--map",
-                str(renamed / "servicemap.json"),
+                str(renamed / "unhashed.json"),
                 "--repo-name",
                 "nope‮",
             )
@@ -3021,7 +3077,7 @@ def test_map_hash() -> None:
                 "--repo",
                 str(renamed),
                 "--map",
-                str(renamed / "servicemap.json"),
+                str(renamed / "unhashed.json"),
                 "--repo-name",
                 " ",
             )
@@ -3298,6 +3354,19 @@ def test_map_hash() -> None:
         and "If it refuses an entry, it prints one `ERROR:` line naming it and no "
         "hashes"
         in phase3
+        and "for each of this repository's evidence entries that has no `sha256` yet"
+        in phase3
+        and "It leaves an entry that already has a `sha256` alone, such as one in a "
+        "stale component, so `--check-evidence` can still report its drift."
+        in phase3
+        and "When you correct an entry this crawl wrote, such as one the validator "
+        "reports as changed or moved, fix its `file` or `lines`, delete its "
+        "`sha256`, and run `vld8 map hash` again."
+        in phase3
+        and "add `--repo-name '<name>'` with this repository's name from "
+        "`repositories[]`, and pass the same `--repo-name` when you validate the map."
+        in phase3
+        and "Add `--repo-name '<name>'` if `vld8 map hash` needed it." in flat_skill
         and "Never compute a hash yourself, and never put a file name into a shell "
         "command to hash it"
         in phase3

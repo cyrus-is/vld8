@@ -101,16 +101,24 @@ def _origin_repo_name(validator, root: Path) -> str | None:
     return validator._repo_name_from_url(out.decode("utf-8", "replace"))
 
 
+def _needs_hash(entry: dict) -> bool:
+    """True if an evidence entry has no ``sha256`` yet: none, null or empty."""
+    return entry.get("sha256") in (None, "")
+
+
 def _map_citations(
     validator, data: object, root: Path, repo_name: str | None
 ) -> list[tuple[str, str, int, int]]:
-    """``(label, file, start, end)`` for each evidence entry of this repository.
+    """``(label, file, start, end)`` for each entry of this repo still to hash.
 
     The entries are those of ``components[]`` and ``connections[]``, in map
-    order, labelled by position, such as ``components[2].evidence[0]``. This
-    repository is the one the validator's :func:`resolve_repo_name` names, as
-    `--check-evidence` does, and other repositories' entries are left out.
-    ValueError for the first entry that isn't well formed.
+    order, labelled by position, such as ``components[2].evidence[0]``. An
+    entry that already has a ``sha256`` is left alone, whichever repository it
+    cites: re-hashing it would hide drift that `--check-evidence` reports,
+    such as in a stale component's evidence. Of the rest, those of this
+    repository are taken, the one the validator's :func:`resolve_repo_name`
+    names, as `--check-evidence` does. ValueError for the first entry that
+    isn't well formed.
     """
     if not isinstance(data, dict):
         raise ValueError("the map is not a JSON object")
@@ -144,6 +152,8 @@ def _map_citations(
                 label = f"{key}[{i}].evidence[{j}]"
                 if not isinstance(entry, dict):
                     raise ValueError(f"{label} is not an object")
+                if not _needs_hash(entry):
+                    continue
                 if not validator._is_non_empty_str(entry.get("repo")):
                     raise ValueError(f"{label}.repo must be a non-empty string")
                 if current is None:
@@ -217,12 +227,13 @@ def _cited_lines(validator, root: Path, rel: str) -> list[str]:
 def hash_map_evidence(
     repo: str | Path, map_path: str, repo_name: str | None = None
 ) -> list[str]:
-    """``<sha256>  <label>  <file>:<start>-<end>`` for each of this repo's citations.
+    """``<sha256>  <label>  <file>:<start>-<end>`` for each citation still to hash.
 
     The map at ``map_path`` is held to :func:`check_map_path`'s rule, as
-    /vld8-map holds it, and read within the validator's limits; it needn't
-    have its hashes yet. Its ``evidence[]`` entries for this repository (see
-    :func:`_map_citations`) are hashed in map order, and nothing is written.
+    /vld8-map holds it, and read within the validator's limits. Its
+    ``evidence[]`` entries for this repository that have no ``sha256`` yet
+    (see :func:`_map_citations`) are hashed in map order; the others are left
+    alone, and nothing is written.
     The cited lines are read and hashed by the validator's own code (see
     :func:`_map_validator`), so `vld8 map validate --check-evidence` finds
     each hash verified while the lines are unchanged. A symlink is followed
@@ -230,8 +241,10 @@ def hash_map_evidence(
     once and only up to the validator's size cap, and the ranges hashed stay
     within the validator's budget of hashed lines.
 
-    ValueError, with one line naming the first entry refused and escaping
-    every part taken from the map or the repository; nothing is returned then.
+    ValueError, with one line escaping every part taken from the map or the
+    repository, naming the first malformed entry; else the entry that passes
+    the budget; else the first, in map order, whose file or range is refused.
+    Nothing is returned then.
     """
     root = resolve_repo(repo)
     if repo_name is not None and not repo_name.strip():

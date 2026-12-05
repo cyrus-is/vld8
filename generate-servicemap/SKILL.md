@@ -513,16 +513,19 @@ For each connection:
   checks it. Once Phase 4 has written the map, and before you validate it, run
   `vld8 map hash --repo '<repository root>' --map '<location>'` from the directory this skill
   started in, where `<location>` is what `vld8 map check-path` printed. It prints
-  `<sha256>  <entry>  <file>:<start>-<end>` for each of this repository's evidence entries, where
-  `<entry>` is the entry's position, such as `components[2].evidence[0]`; copy each hash into that
-  entry's `sha256` with your file tools, at that location. If it refuses an entry, it prints one
-  `ERROR:` line naming it and no hashes: fix or remove that entry, then run it again. If it can't
-  tell which of the map's repositories this is, add `--repo-name '<name>'` with this repository's
-  name from `repositories[]`. The command reads the cited files itself, so no file name the map
-  cites ever goes into a shell command. Never compute a hash yourself, and never put a file name
-  into a shell command to hash it (`shasum`, `sha256sum`, `openssl`, a Python one-liner), not even
-  to fix a citation the validator reports as changed or moved: correct the entry in the map and
-  run `vld8 map hash` again.
+  `<sha256>  <entry>  <file>:<start>-<end>` for each of this repository's evidence entries that
+  has no `sha256` yet, where `<entry>` is the entry's position, such as
+  `components[2].evidence[0]`; copy each hash into that entry's `sha256` with your file tools, at
+  that location. It leaves an entry that already has a `sha256` alone, such as one in a stale
+  component, so `--check-evidence` can still report its drift. If it refuses an entry, it prints
+  one `ERROR:` line naming it and no hashes: fix that entry or leave it out, then run it again. If
+  it can't tell which of the map's repositories this is, add `--repo-name '<name>'` with this
+  repository's name from `repositories[]`, and pass the same `--repo-name` when you validate the
+  map. The command reads the cited files itself, so no file name the map cites ever goes into a
+  shell command. Never compute a hash yourself, and never put a file name into a shell command to
+  hash it (`shasum`, `sha256sum`, `openssl`, a Python one-liner). When you correct an entry this
+  crawl wrote, such as one the validator reports as changed or moved, fix its `file` or `lines`,
+  delete its `sha256`, and run `vld8 map hash` again.
 
 **Never put findings or security observations in the map.** Do not write vulnerabilities,
 missing-auth findings, CVE/CWE callouts, or severity tags into `notes` or `description` fields in
@@ -673,7 +676,7 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 
 Run `vld8 map validate '<location>' --check-evidence --repo '<repository root>'` when you are done,
 where `<location>` is what `vld8 map check-path` printed and the repository root is the one Before
-You Start found. Fix what it reports rather than shipping a map that only mostly conforms. Keep security/code findings out of `servicemap.json`
+You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it reports rather than shipping a map that only mostly conforms. Keep security/code findings out of `servicemap.json`
 and list them separately in your final report.
 
 ## Output
