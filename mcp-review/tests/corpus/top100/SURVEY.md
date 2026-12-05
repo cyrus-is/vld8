@@ -239,6 +239,8 @@ Everything after the registry pull is in the repo under `mcp-review/tests/corpus
 `config.json` and `manifest.json` (the registry pull + star ranking, committed as a
 snapshot; the script that pulled them isn't in the repo), `run_capture_parallel.sh`
 (containerized `tools/list` capture), `run_analysis_top100.sh` (deterministic
-analysis), `survey_build.py` (this file → leaderboard + stats + survey).
+analysis → `analysis/`), `validate_all.sh` or `validate_all.py` (the agentic Pass-4
+sweep → `analysis_validated/`, which this survey reads when it's present), and
+`survey_build.py` (this file → leaderboard + stats + survey).
 `manifest.json` carries the per-server stars, repo, and registry identifier for audit.
 

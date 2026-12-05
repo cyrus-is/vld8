@@ -27,7 +27,7 @@ with open(sys.argv[1], encoding="utf-8") as fh:
     d = json.load(fh)
 sys.exit(0 if d.get("validation") else 1)' "$1" 2>/dev/null
 }
-validate_one() {  # validate slug $1 unless it's already done
+validate_one() {  # validate slug $1 unless it's already done; non-zero on failure
   local s="$1" out="$DST/$1.json"
   if [ -s "$out" ] && validated "$out"; then
     echo "  skip $s (already validated)"; return 0
@@ -36,7 +36,7 @@ validate_one() {  # validate slug $1 unless it's already done
   if python3 "$VALIDATOR" --analysis "$SRC/$s.json" --run --model "$MODEL" --out "$out" >/dev/null 2>&1; then
     echo "  done $s"
   else
-    echo "  FAIL $s"
+    echo "  FAIL $s"; return 1
   fi
 }
 
@@ -53,9 +53,20 @@ for f in "$SRC"/*.json; do
 done
 echo "captured=${#captured[@]} config-only=${#configonly[@]} (copied through)"
 
-# Each slug reaches validate_one as an argument, not as part of the script.
+# NUL-separated, so xargs passes each slug through untouched (no quote or
+# backslash parsing, no blank stripping), and as an argument to validate_one,
+# not as part of a script. xargs exits non-zero if any validation failed or it
+# stopped early. The length check keeps bash 3.2's set -u from refusing to
+# expand an empty array.
 export -f validated validate_one
 export VALIDATOR SRC DST MODEL
-printf '%s\n' "${captured[@]}" | xargs -P "$PAR" -I {} bash -c 'validate_one "$1"' _ {}
-echo "=== validation complete -> $DST/ ==="
+status=0
+if [ "${#captured[@]}" -gt 0 ]; then
+  printf '%s\0' "${captured[@]}" | xargs -0 -n 1 -P "$PAR" bash -c 'validate_one "$1"' _ || status=1
+fi
 ls "$DST" | wc -l
+if [ "$status" -ne 0 ]; then
+  echo "=== validation FAILED for at least one server (see FAIL above) -> $DST/ ===" >&2
+  exit 1
+fi
+echo "=== validation complete -> $DST/ ==="

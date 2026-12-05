@@ -1,4 +1,4 @@
-# Behavioral detection for `/scrutineer-mcp` — architecture
+# Behavioral detection for `/vld8-mcp` — architecture
 
 *Design doc. Scope: add runtime/behavioral detection to the MCP auditor. Modifies no existing
 behavior; proposes new, gated modules that sit beside the static analyzer.*
@@ -10,7 +10,7 @@ behavior; proposes new, gated modules that sit beside the static analyzer.*
 > caveats about it still stand.
 >
 > **Phase 4 is a different animal, not a next step.** Phases 0–3 are all one-shot,
-> pre-install audit work — the same shape as everything else `/scrutineer-mcp` does. Phase 4
+> pre-install audit work — the same shape as everything else `/vld8-mcp` does. Phase 4
 > (continuous interception proxy) is a standing *production* component: it stays attached to a
 > server after install and watches real traffic. That's a different problem (an MCP IDS/gateway,
 > not an auditor), a different trust model (it sits in the request path), and a different
@@ -68,8 +68,8 @@ Every assertion the auditor makes is anchored to one of two evidence bases, both
   analyzer). `fetch_source.py` safely acquires the artifact (`fetch_and_extract()`,
   `safe_extract()`) and stamps `source_artifact_match` ∈ `{verified, unverifiable, unfetchable}`.
   `SKILL.md` Pass 3 tells the model to read handlers for injection / secret flow / exfil paths /
-  obfuscation. In the skill's own words (`SKILL.md`, "Pass 2 — Tool-surface review"), `implemented`
-  **overrides** `declared`.
+  obfuscation. In the skill's own words (`SKILL.md`, "Pass 2 — Tool-surface review (consumes
+  tools/list)"), `implemented` **overrides** `declared`.
 
 The verdict layer (`SKILL.md` rubric) then does hard-blockers-first, then a two-axis
 (capability severity × inspection confidence) judgment. **`digest()` / `canonical()`**
@@ -100,10 +100,10 @@ misses fall into five classes:
 
 2. **Rug-pull / manifest drift.** A server advertises a benign `tools/list` for review, then serves
    a different tool surface — or redefines a tool's schema/description — at runtime or on a later
-   launch. `SKILL.md` ("Pass 2 — Tool-surface review") names this explicitly and concedes the audit
-   only makes it *"at least detectable on re-review"* — i.e. it relies on a human re-running the
-   static pass and eyeballing a digest. There is no automated capture-and-diff of the *running*
-   server's manifest.
+   launch. `SKILL.md` ("Pass 2 — Tool-surface review (consumes tools/list)") names this explicitly
+   and concedes the audit only makes it *"at least detectable on re-review"* — i.e. it relies on a
+   human re-running the static pass and eyeballing a digest. There is no automated capture-and-diff
+   of the *running* server's manifest.
 
 3. **Trigger-gated / dormant behavior.** Logic bombs: malice fired only on a specific input, date, or
    invocation count. Even a `verified` static source read can miss a well-hidden trigger; the
@@ -133,7 +133,7 @@ guarantee untouched; behavioral detection is a **separate, gated, opt-in entrypo
 behind `--fetch`. The precedent for *launching* a server already exists in-repo but is deliberately
 walled off from the audit: `tests/corpus/capture_tools.py` does the stdio `initialize →
 notifications/initialized → tools/list` handshake and is documented as *"NOT part of the
-/scrutineer-mcp audit."* Behavioral detection is, essentially, that harness promoted to a
+/vld8-mcp audit."* Behavioral detection is, essentially, that harness promoted to a
 first-class, sandboxed, instrumented citizen.
 
 ### 2.1 Signals to observe
