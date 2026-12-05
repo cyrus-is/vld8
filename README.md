@@ -233,7 +233,7 @@ cp generate-servicemap/SKILL.md /path/to/your-repo/.claude/commands/vld8-map.md
 cp mcp-review/SKILL.md /path/to/your-repo/.claude/commands/vld8-mcp.md
 ```
 
-Both generators use `servicemap.json` at the repo root when it's present and resolves inside the repo, outside `.git/`; one that links out of the repo or into `.git/` is refused. Pass `--service-map PATH` for a map stored somewhere else, which is read wherever it points, or `--no-service-map` to skip it. Both also take `--preview MILESTONE`.
+Both generators use `servicemap.json` at the repo root when it's present and resolves inside the repo, outside `.git/`; one that links out of the repo or into `.git/`, or that can't be resolved, such as a link that loops, is refused. A link to a path in the repo where nothing exists prints a "service map not found" warning, and the generator runs without a map. Pass `--service-map PATH` for a map stored somewhere else, which is read wherever it points, or `--no-service-map` to skip it. Both also take `--preview MILESTONE`.
 
 A relative `--output` follows a symlinked directory on the way only to somewhere else in the repo outside `.git/`, since `git clone` recreates the symlinks a repo tracks; one that leads out of the repo or into `.git/` stops the generator before it writes anything. To write through a link you made yourself, pass an absolute `--output`.
 
