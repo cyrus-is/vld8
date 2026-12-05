@@ -1360,8 +1360,17 @@ def main() -> int:
         repo.mkdir()
         made_map = repo / paths.SERVICEMAP_FILE
         body = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8").split("\n---\n", 1)
-        # Each `vld8 …` command in it names the vld8 running the crawl.
-        expected = body[1].replace("`vld8 map ", f"`{servicemap._vld8_command()} map ")
+        # Each `vld8 …` command in it names the vld8 running the crawl, and the
+        # skill's other ways to run vld8 give way to one line saying so.
+        command = servicemap._vld8_command()
+        head, _start, rest = body[1].partition("<!-- vld8-command: start -->\n")
+        tail = rest.partition("<!-- vld8-command: end -->\n")[2]
+        run_line = (
+            f"**Running vld8.** This crawl's vld8 commands are written as `{command} …`, "
+            "which names the vld8 running it. Run each exactly as written, never a "
+            "`vld8` or `python3` found on PATH in its place.\n"
+        )
+        expected = f"{head}{run_line}{tail}".replace("`vld8 map ", f"`{command} map ")
         expected = f"{expected.rstrip()}\n\nARGUMENTS: --path servicemap.json\n"
         calls: list[tuple[list[str], dict]] = []
 
@@ -1659,9 +1668,42 @@ def main() -> int:
         "that name can load the repo's own copy" in step2,
     )
     check(
-        "/vld8-setup runs the map skill's vld8 commands from a clone when there's no CLI",
-        "run that skill's `vld8 map …` commands as "
-        "`PYTHONPATH=<toolkit> python3 -P -m vld8 map …`" in step2,
+        "/vld8-setup runs the map skill's vld8 commands with the vld8 step 1 found",
+        "Run that skill's `vld8 map …` commands with the vld8 step 1 found: by the "
+        "CLI's path, or from a clone as `PYTHONPATH=<toolkit> python3 -P -m vld8 map …`."
+        in step2,
+    )
+    # A relative PATH entry would find a `vld8` the target ships, and the
+    # target may not be the current directory.
+    step1 = " ".join(setup_md.split("\n### 1. ", 1)[1].split("\n### 2. ", 1)[0].split())
+    check(
+        "/vld8-setup uses a vld8 CLI only at an absolute path outside the target",
+        "Run `command -v vld8`. If it prints an absolute path whose `realpath` lies "
+        "outside the target, use that CLI"
+        in step1
+        and "run it by that path wherever this skill says `vld8`" in step1
+        and "A relative path, or one inside the target, is a file the target ships, "
+        "found through PATH: don't run it"
+        in step1
+        and "which vld8" not in setup_md,
+    )
+    check(
+        "/vld8-setup says a clone needs Python 3.14 or later",
+        "vld8 needs Python 3.14 or later: if `python3 --version` is older, put a 3.14 "
+        "or later interpreter, such as `python3.14`, in place of `python3` wherever "
+        "this skill names it." in step1,
+    )
+    check(
+        "/vld8-setup checks, crawls and validates the target's servicemap.json",
+        "(`test -L <target>/servicemap.json`, true even when the link names nothing)"
+        in step2
+        and "Follow it from the target directory (`cd <target>` first when the user "
+        "named another path), so its repository root and its default `--path`, "
+        "`servicemap.json`, are the target's."
+        in step2
+        and "`vld8 map validate <target>/servicemap.json`" in step2
+        and "validate_servicemap.py <target>/servicemap.json`" in step2
+        and "test -L servicemap.json" not in setup_md,
     )
     check(
         "/vld8-setup lets the crawl run build tools only when the user passed the flag",
@@ -2240,7 +2282,13 @@ def main() -> int:
         "the crawl prompt runs vld8 by the command that launched it",
         "`vld8 map " not in prompt
         and "the rule `vld8 install` uses" in prompt
-        and f"`{command} map check-path -- <path>`" in prompt
+        and f"`{command} map check-path --repo <repository root> -- <path>`" in prompt
+        and "python3"
+        not in prompt.replace(command, "").replace(
+            "never a `vld8` or `python3` found on PATH", ""
+        )
+        and "isn't on PATH" not in prompt
+        and "vld8-command:" not in prompt
         and f"`{command} map schema`" in prompt
         and proc.returncode == 0
         and proc.stdout.strip().endswith("servicemap.json"),

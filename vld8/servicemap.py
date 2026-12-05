@@ -360,20 +360,37 @@ def _vld8_command() -> str:
     return f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8"
 
 
+# The skill's paragraph on how to run vld8 when it isn't on PATH. The crawl
+# replaces it, so the crawl isn't offered a `python3` or `vld8` to look up.
+RUN_VLD8_START = "<!-- vld8-command: start -->\n"
+RUN_VLD8_END = "<!-- vld8-command: end -->\n"
+
+
 def _crawl_prompt(run_build_tools: bool = False) -> str:
     """vld8's own ``/vld8-map`` skill as one prompt, with the crawl's arguments.
 
     The frontmatter goes, and the arguments are filled in as Claude Code fills
     them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
     no such placeholder. Each `vld8 map …` command names the vld8 running the
-    crawl (see :func:`_vld8_command`).
+    crawl (see :func:`_vld8_command`), and the skill's other ways to run vld8
+    give way to a line saying so.
     """
     text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
     if text.startswith("---\n"):
         end = text.find("\n---\n", 4)
         if end != -1:
             text = text[end + len("\n---\n") :]
-    text = text.replace("`vld8 map ", f"`{_vld8_command()} map ")
+    command = _vld8_command()
+    before, start, rest = text.partition(RUN_VLD8_START)
+    _block, end, after = rest.partition(RUN_VLD8_END)
+    if start and end:
+        text = (
+            f"{before}**Running vld8.** This crawl's vld8 commands are written as "
+            f"`{command} …`, which names the vld8 running it. Run each exactly as "
+            "written, never a `vld8` or `python3` found on PATH in its place.\n"
+            f"{after}"
+        )
+    text = text.replace("`vld8 map ", f"`{command} map ")
     args = _crawl_args(run_build_tools)
     if "$ARGUMENTS" in text:
         return text.replace("$ARGUMENTS", args)
