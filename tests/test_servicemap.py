@@ -2476,7 +2476,12 @@ def _path_errors(res) -> list[str]:
 
 
 def test_component_paths_match_vld8_checks() -> None:
-    from vld8 import checks
+    from vld8 import checks, findings
+
+    check(
+        "map validate's path length limit is vld8's",
+        SM.MAX_REPO_PATH_CHARS == findings.MAX_PATH_LENGTH,
+    )
 
     def checks_refuses(comp: dict) -> bool:
         try:
@@ -2530,6 +2535,11 @@ def test_component_paths_match_vld8_checks() -> None:
 
     # The same paths, under each key vld8 checks reads, give the same verdict.
     samples = [p for p, _ in bad.values()] + good + [" ../x ", "x/./y", "x/ "]
+    # A hidden character inside a path: each end of every ignorable range, a
+    # bidi override, NEL and a line separator. If vld8 starts refusing these,
+    # the copy has to follow.
+    hidden = [c for lo, hi in checks.IGNORABLE_RANGES for c in (lo, hi)]
+    samples += [f"a{chr(c)}b" for c in (*hidden, 0x202E, 0x85, 0x2028)]
     agree = True
     for key in ("path", "root_path", "paths"):
         for path in samples:

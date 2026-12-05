@@ -176,6 +176,9 @@ def sanitize_terminal(text: str) -> str:
         code = ord(ch)
         if ch == "\\":
             out.append("\\\\")
+        elif " " <= ch <= "~":
+            # Printable ASCII, most of any map: skip the category lookup.
+            out.append(ch)
         elif unicodedata.category(ch) in _ESCAPED_CATEGORIES or any(
             lo <= code <= hi for lo, hi in _IGNORABLE_RANGES
         ):
