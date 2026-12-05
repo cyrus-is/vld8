@@ -194,6 +194,7 @@ The installed skills reach vld8's bundled scripts through the CLI, so they work 
 ```bash
 vld8 mcp analyze|fetch|validate|capture [args]             # the MCP review scripts
 vld8 map validate servicemap.json [--check-evidence]       # check a map (and optional evidence hashes)
+vld8 map hash --repo DIR -- FILE:START-END...              # print evidence hashes for cited lines, as --check-evidence computes them
 vld8 map schema                                            # print the schema's path
 vld8 map skill                                             # print the path of vld8's own /vld8-map skill
 vld8 map check-path PATH [--repo DIR]                      # check where a map path leads, as /vld8-map does

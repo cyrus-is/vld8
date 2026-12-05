@@ -74,6 +74,11 @@ vld8 map validate path/to/servicemap.json --check-evidence --repo . [--repo-name
 From a clone of the vld8 repo, `python3 generate-servicemap/validate_servicemap.py` takes the same
 arguments.
 
+The skill gets each `evidence[]` hash from `vld8 map hash --repo . -- FILE:START-END...`, which
+reads and hashes the cited lines with the validator's own code, so the crawl never builds a hashing
+command itself. It takes files relative to the repo root only, follows a symlink only within the
+repo and outside `.git`, and reads a file only up to the validator's 2 MiB cap.
+
 ## Incremental updates
 
 Re-running the skill with an existing `servicemap.json` at the target path triggers an incremental update:

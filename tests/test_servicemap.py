@@ -2178,6 +2178,298 @@ def test_bounded_walks_and_reads() -> None:
         )
 
 
+def _run_hash(*argv: str) -> tuple[int, str, str]:
+    """`vld8 map hash ARGV` in this process: its exit code, stdout and stderr."""
+    from vld8 import cli
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = cli.main(["map", "hash", *argv])
+    return rc, out.getvalue(), err.getvalue()
+
+
+def test_map_hash() -> None:
+    """`vld8 map hash` prints the hashes `--check-evidence` verifies, and only those."""
+    from vld8 import servicemap
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-hash-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        repo = tmp_path / "sample-repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / ".git").mkdir()
+        (repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        # Line breaks a hand-rolled split gets wrong: CRLF, a lone CR, a form
+        # feed, NEL and U+2028, which str.splitlines() all splits on; bytes
+        # that aren't UTF-8; and no newline at the end.
+        tricky = (
+            b"alpha\r\nbeta\rgamma\x0cdelta\xc2\x85eps\xe2\x80\xa8zeta\n"
+            b"bad \xff\xfe bytes\nlast"
+        )
+        (repo / "src" / "tricky.txt").write_bytes(tricky)
+        (repo / "src" / "a.py").write_text(
+            "def main():\n    return 1\n\n# HASH-SECRET-CONTENT\n", encoding="utf-8"
+        )
+        (repo / "src" / "a:b.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+        (repo / "-dash.py").write_text("one\ntwo\n", encoding="utf-8")
+        (repo / "naïve.py").write_text("ü = 1\n", encoding="utf-8")
+        (repo / "inner.py").symlink_to("src/a.py")
+        cited = [
+            "src/tricky.txt:1-8",
+            "src/tricky.txt:2-3",
+            "src/a.py:1-2",
+            "src/a:b.py:2-2",
+            "-dash.py:1-2",
+            "naïve.py:1-1",
+            "inner.py:1-2",
+            "src/a.py:1-2",
+        ]
+        check(
+            "the tricky fixture's line breaks are ones a plain split on LF misses",
+            len(tricky.decode("utf-8", "replace").splitlines()) == 8
+            and len(tricky.decode("utf-8", "replace").split("\n")) == 4,
+        )
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "vld8", "map", "hash", "--repo", str(repo), "--"]
+            + cited,
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        printed = proc.stdout.splitlines()
+        digests = [line.split("  ", 1)[0] for line in printed]
+        check(
+            "`vld8 map hash` prints `<sha256>  <citation>` per citation, in order",
+            proc.returncode == 0
+            and proc.stderr == ""
+            and [line.split("  ", 1)[1] for line in printed] == cited
+            and all(SM.SHA256_RE.match(d) for d in digests),
+        )
+        check(
+            "`vld8 map hash` hashes as the validator's hash_lines does",
+            len(digests) == len(cited)
+            and digests[2] == SM.hash_lines(["def main():", "    return 1"])
+            and digests[1]
+            == SM.hash_lines(tricky.decode("utf-8", "replace").splitlines()[1:3])
+            and digests[2] == digests[6] == digests[7],
+        )
+
+        m = _base_v12_map("sample-repo")
+        m["components"][0]["evidence"] = [
+            {
+                "repo": "sample-repo",
+                "file": citation.rpartition(":")[0],
+                "lines": [int(n) for n in citation.rpartition(":")[2].split("-", 1)],
+                "sha256": digest,
+            }
+            for citation, digest in zip(cited, digests, strict=False)
+        ]
+        map_file = tmp_path / "servicemap.json"
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        verified = run_validate_cli(
+            str(map_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+            "--strict",
+        )
+        check(
+            "`vld8 map validate --check-evidence` verifies every hash `map hash` "
+            "printed",
+            verified.returncode == 0
+            and f"verified={len(cited)} moved=0 changed=0 missing=0" in verified.stdout,
+        )
+        check(
+            "hash_citations returns what the command prints",
+            servicemap.hash_citations(repo, cited) == printed,
+        )
+
+        # Refusals: one escaped ERROR line on stderr, nothing on stdout, exit 1.
+        (tmp_path / "outside.txt").write_text("outside\n", encoding="utf-8")
+        (tmp_path / "outside-dir").mkdir()
+        (tmp_path / "outside-dir" / "f.txt").write_text("f\n", encoding="utf-8")
+        (repo / "out.txt").symlink_to(tmp_path / "outside.txt")
+        (repo / "outdir").symlink_to(tmp_path / "outside-dir")
+        (repo / "gone.txt").symlink_to(tmp_path / "missing.txt")
+        (repo / "gitlink").symlink_to(".git")
+        (repo / "loop").symlink_to("loop")
+        (repo / "sub" / ".git").mkdir(parents=True)
+        (repo / "sub" / ".git" / "HEAD").write_text("ref\n", encoding="utf-8")
+        cap = SM.MAX_EVIDENCE_FILE_BYTES
+        (repo / "big.txt").write_bytes(b"HASH-SECRET-CONTENT\n" * (cap // 20 + 1))
+        (repo / "at-cap.txt").write_bytes(b"a" * (cap - 1) + b"\n")
+        refusals = {
+            "/etc/hosts:1-1": "relative",
+            "../outside.txt:1-1": "'..' segments",
+            "src/../src/a.py:1-1": "'..' segments",
+            "src\\a.py:1-1": "backslashes",
+            ":1-1": "must not be empty",
+            "src/a\x07.py:1-1": "control characters",
+            "a‮b.py:1-1": "can't be printed as it is",
+            ".git/config:1-1": "in a .git directory",
+            ".GIT/config:1-1": "in a .git directory",
+            "sub/.git/HEAD:1-1": "in a .git directory",
+            "gitlink/config:1-1": "leads into a .git directory",
+            "out.txt:1-1": "leads outside the repository",
+            "outdir/f.txt:1-1": "leads outside the repository",
+            "gone.txt:1-1": "leads outside the repository",
+            "loop:1-1": "can't be resolved",
+            "missing.py:1-1": "no such file in the repository",
+            "src:1-1": "not a regular file",
+            "big.txt:1-1": f"larger than {cap} bytes",
+            "src/a.py:1-99": "runs past the end of the file, which has 4 lines",
+            "src/a.py:0-1": "expected <file>:<start>-<end>",
+            "src/a.py:01-2": "expected <file>:<start>-<end>",
+            "src/a.py:2-1": "ends before it starts",
+            "src/a.py:1": "expected <file>:<start>-<end>",
+            "src/a.py:1-2-3": "expected <file>:<start>-<end>",
+            "src/a.py: 1-2": "expected <file>:<start>-<end>",
+            "src/a.py:١-٢": "expected <file>:<start>-<end>",
+            "src/a.py:1-1234567890": "expected <file>:<start>-<end>",
+            "src/a.py": "expected <file>:<start>-<end>",
+        }
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            (repo / "locked.txt").write_text("x\n", encoding="utf-8")
+            (repo / "locked.txt").chmod(0)
+            refusals["locked.txt:1-1"] = "cannot be read"
+        wrong: list[str] = []
+        try:
+            for citation, reason in refusals.items():
+                # Each refusal comes after a citation that hashes, so nothing
+                # is printed for the good one either.
+                rc, out, err = _run_hash(
+                    "--repo", str(repo), "--", "src/a.py:1-2", citation
+                )
+                if not (
+                    rc == 1
+                    and out == ""
+                    and err.startswith("ERROR: ")
+                    and err.endswith("\n")
+                    and err.count("\n") == 1
+                    and reason in err
+                    and "HASH-SECRET-CONTENT" not in err
+                    and "\x07" not in err
+                    and "‮" not in err
+                ):
+                    wrong.append(f"{citation!r}: {err!r}")
+        finally:
+            if (repo / "locked.txt").exists():
+                (repo / "locked.txt").chmod(0o600)
+        check(f"`vld8 map hash` refuses each bad citation {wrong}", not wrong)
+        _, _, bidi_err = _run_hash("--repo", str(repo), "--", "a‮b.py:1-1")
+        check(
+            "`vld8 map hash` escapes a citation it repeats in an error",
+            "a\\u202eb.py:1-1" in bidi_err,
+        )
+        rc_cap, out_cap, _ = _run_hash("--repo", str(repo), "--", "at-cap.txt:1-1")
+        check(
+            "`vld8 map hash` reads a file right at the validator's size cap",
+            rc_cap == 0 and out_cap.endswith("  at-cap.txt:1-1\n"),
+        )
+
+        many = ["src/a.py:1-1"] * (servicemap.MAX_HASH_CITATIONS + 1)
+        rc_many, out_many, err_many = _run_hash("--repo", str(repo), "--", *many)
+        rc_max, out_max, _ = _run_hash("--repo", str(repo), "--", *many[1:])
+        check(
+            "`vld8 map hash` takes at most MAX_HASH_CITATIONS citations a run",
+            (rc_many, out_many) == (1, "")
+            and "split them across runs" in err_many
+            and rc_max == 0
+            and len(out_max.splitlines()) == servicemap.MAX_HASH_CITATIONS,
+        )
+        rc_repo, _, err_repo = _run_hash(
+            "--repo", str(tmp_path / "nowhere"), "--", "src/a.py:1-1"
+        )
+        (tmp_path / "repo-loop").symlink_to("repo-loop")
+        rc_loop, _, err_loop = _run_hash(
+            "--repo", str(tmp_path / "repo-loop"), "--", "src/a.py:1-1"
+        )
+        check(
+            "`vld8 map hash` refuses a repository that isn't a directory or can't "
+            "be resolved",
+            rc_repo == 1
+            and err_repo.endswith("is not a directory\n")
+            and rc_loop == 1
+            and err_loop.startswith("ERROR: cannot resolve the repository "),
+        )
+
+        real_validator = servicemap.paths.SERVICEMAP_VALIDATOR
+        servicemap._map_validator.cache_clear()
+        servicemap.paths.SERVICEMAP_VALIDATOR = tmp_path / "no-validator.py"
+        try:
+            rc_gone, _, err_gone = _run_hash("--repo", str(repo), "--", "src/a.py:1-1")
+        finally:
+            servicemap.paths.SERVICEMAP_VALIDATOR = real_validator
+        check(
+            "`vld8 map hash` says so when the bundled validator is missing",
+            rc_gone == 1 and "the bundled map validator is missing" in err_gone,
+        )
+        broken = tmp_path / "broken_validator.py"
+        broken.write_text("raise RuntimeError('broken')\n", encoding="utf-8")
+        servicemap.paths.SERVICEMAP_VALIDATOR = broken
+        try:
+            servicemap._map_validator()
+            raised = False
+        except RuntimeError:
+            raised = True
+        finally:
+            servicemap.paths.SERVICEMAP_VALIDATOR = real_validator
+        check(
+            "a validator that fails to load leaves nothing behind in sys.modules",
+            raised and servicemap._VALIDATOR_MODULE not in sys.modules,
+        )
+        check(
+            "the validator loads again once it is back",
+            servicemap._map_validator().hash_lines(["x"]) == SM.hash_lines(["x"]),
+        )
+
+    skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
+    flat_skill = " ".join(skill_md.split())
+    phase3 = " ".join(
+        skill_md.split("\n## Phase 3: Trace Connections\n", 1)[1]
+        .split("\n## ", 1)[0]
+        .split()
+    )
+    check(
+        "SKILL.md gets every evidence hash from `vld8 map hash`, never by hand",
+        "Every `sha256` comes from `vld8 map hash`, which hashes the lines exactly "
+        "as `vld8 map validate --check-evidence` checks them."
+        in phase3
+        and "From the repository root, run `vld8 map hash --repo . -- "
+        "'<file>:<start>-<end>' …` with up to "
+        f"{servicemap.MAX_HASH_CITATIONS} citations"
+        in phase3
+        and "each citation in single quotes; don't cite a file whose name holds a "
+        "single quote."
+        in phase3
+        and "If it refuses a citation, it prints one `ERROR:` line naming it and no "
+        "hashes"
+        in phase3
+        and "Never compute a hash yourself or build a hashing command (`shasum`, "
+        "`sha256sum`, `openssl`, a Python one-liner) from file names"
+        in phase3
+        and "with each `sha256` from `vld8 map hash` (see Phase 3)." in flat_skill
+        and ".splitlines()" not in skill_md
+        and ".encode(" not in skill_md,
+    )
+    prompt = servicemap._crawl_prompt()
+    command = servicemap._vld8_command()
+    check(
+        "the headless crawl's prompt runs `map hash` by the vld8 running it",
+        f"`{command} map hash --repo . -- '<file>:<start>-<end>' …`" in prompt
+        and "`vld8 map hash" not in prompt,
+    )
+    readme_md = (ROOT / "README.md").read_text(encoding="utf-8")
+    sm_readme = (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8")
+    check(
+        "the READMEs list `vld8 map hash`",
+        "vld8 map hash --repo DIR -- FILE:START-END..." in readme_md
+        and "vld8 map hash --repo . -- FILE:START-END..." in sm_readme,
+    )
+
+
 def main() -> int:
     # Copy-on-read test of legacy validate(data) global state API
     SM.validate({"bad": True})
@@ -2194,6 +2486,7 @@ def main() -> int:
     test_api_and_cli_edge_cases()
     test_main_bounded_open()
     test_bounded_walks_and_reads()
+    test_map_hash()
 
     for name, ok in _results:
         print(("PASS " if ok else "FAIL ") + name)

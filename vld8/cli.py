@@ -66,6 +66,7 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         help="Service-map helpers (used by /vld8-map and /vld8-setup).",
         description=(
             "`validate PATH` checks a service map; `schema` prints the schema's path; "
+            "`hash --repo DIR -- FILE:START-END...` prints evidence hashes; "
             "`skill` prints the path of vld8's own /vld8-map skill; `check-path PATH` "
             "checks where a map path leads."
         ),
@@ -76,6 +77,28 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         "args", nargs=argparse.REMAINDER, help="Arguments for the validator."
     )
     v.set_defaults(func=lambda a: _run_script(paths.SERVICEMAP_VALIDATOR, a.args))
+    h = actions.add_parser(
+        "hash",
+        help="Print the sha256 of each cited line range for a map's evidence[], "
+        "as `validate --check-evidence` recomputes it (used by /vld8-map).",
+        description=(
+            "Print `<sha256>  FILE:START-END` for each citation, in order, hashed "
+            "by the validator's own code. FILE is relative to --repo, and a "
+            "symlink is followed only within it, outside .git. Up to "
+            f"{servicemap.MAX_HASH_CITATIONS} citations a run; on the first one "
+            "refused, it prints one ERROR line and exits 1."
+        ),
+    )
+    h.add_argument(
+        "--repo", required=True, help="The root of the repository the files are in."
+    )
+    h.add_argument(
+        "citations",
+        nargs="+",
+        metavar="FILE:START-END",
+        help="A file and its 1-based, inclusive line range; put them after --.",
+    )
+    h.set_defaults(func=_cmd_map_hash)
     s = actions.add_parser("schema", help="Print the path of the service-map schema.")
     s.set_defaults(func=lambda a: _print_asset("schema", paths.SERVICEMAP_SCHEMA))
     k = actions.add_parser(
@@ -110,6 +133,17 @@ def _cmd_check_path(args: argparse.Namespace) -> int:
             "note: this path is outside the repository, and a symlink sends it here "
             "rather than where it was given; confirm it with the user"
         )
+    return 0
+
+
+def _cmd_map_hash(args: argparse.Namespace) -> int:
+    try:
+        hashed = servicemap.hash_citations(Path(args.repo), args.citations)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    for line in hashed:
+        print(line)
     return 0
 
 

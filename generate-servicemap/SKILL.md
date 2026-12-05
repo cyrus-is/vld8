@@ -319,8 +319,16 @@ For each connection:
 - `auth_required`: what auth the connection uses
 - `confidence`: how certain you are this connection exists
 - `evidence[]`: `{ "repo", "file", "lines": [start, end], "sha256" }` pointing at the source lines
-  supporting the edge (also attach `evidence[]` on components). Compute `sha256` as SHA-256 over
-  `"\n".join(lines[start-1:end]).encode("utf-8")` after `.splitlines()`.
+  supporting the edge (also attach `evidence[]` on components). Every `sha256` comes from
+  `vld8 map hash`, which hashes the lines exactly as `vld8 map validate --check-evidence` checks
+  them. From the repository root, run `vld8 map hash --repo . -- '<file>:<start>-<end>' …` with up
+  to 100 citations, each `<file>` relative to the repository root and each citation in single
+  quotes; don't cite a file whose name holds a single quote. It prints
+  `<sha256>  <file>:<start>-<end>` per citation, in order: copy each hash into its entry. If it
+  refuses a citation, it prints one `ERROR:` line naming it and no hashes: fix the range or leave
+  that entry out, then run it again. Never compute a hash yourself or build a hashing command
+  (`shasum`, `sha256sum`, `openssl`, a Python one-liner) from file names, not even to fix a
+  citation the validator reports as changed or moved: hash its new range with `vld8 map hash`.
 
 **Never put findings or security observations in the map.** Do not write vulnerabilities,
 missing-auth findings, CVE/CWE callouts, or severity tags into `notes` or `description` fields in
@@ -460,7 +468,8 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 - `ipc` requires `channel` (`unix_socket`/`stdio`/`pipe`/`signal`) and `channel_auth`.
 - `file` requires `path_expr` and `mode` (`read`/`write`/`read_write`/`append`/`lock`/`watch`).
 - `http` allows optional `via` (`gh`, `git`, `docker`, etc.); `infrastructure` allows optional `mounts`.
-- Both components and connections accept `evidence[]` (`repo`, `file`, `lines: [start, end]`, `sha256`).
+- Both components and connections accept `evidence[]` (`repo`, `file`, `lines: [start, end]`, `sha256`),
+  with each `sha256` from `vld8 map hash` (see Phase 3).
 
 **`metadata` requires:** `total_components`, `total_connections`, `total_stubs`,
 `component_counts`, `low_confidence_components`, `shared_datastores`,
