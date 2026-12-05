@@ -124,7 +124,12 @@ jobs:
           test -f "$("$work/wheel-venv/bin/scrutineer" servicemap schema 2>/dev/null)"
           "$work/wheel-venv/bin/scrutineer" mcp analyze --help > /dev/null
       - name: Coverage report
-        if: matrix.coverage
+        # Feeds only the gate, so it runs exactly when the gate does: a report
+        # error can't fail a push, and the coverage-override label skips it too.
+        if: >-
+          matrix.coverage
+          && github.event_name == 'pull_request'
+          && !contains(github.event.pull_request.labels.*.name, 'coverage-override')
         run: |
           coverage combine
           coverage xml
