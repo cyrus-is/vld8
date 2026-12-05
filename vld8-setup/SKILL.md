@@ -68,6 +68,19 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
      `(cd / && '<that path>' -c 'import sys; print(sys.executable)')`. Use the path that prints
      only when it passes the same two checks and `'<python>' --version` says 3.14 or later. Run it
      by that path wherever this skill says `<python>`.
+- Unless `--no-servicemap` was passed, check `PATH` before step 2 runs anything in `<target>`.
+  The crawl runs commands there by name, such as `ls`, `grep` and `go`, and an empty `PATH`
+  entry, `.`, or any other relative entry is looked up from the current directory, which is then
+  the target: through one, a command could run a program the target ships. Run `printf '%s\n' "$PATH"`. If any `:`-separated entry is
+  empty or doesn't start with `/`, stop, and tell the user which entry, and that they can take it
+  out of `PATH` and restart Claude Code.
+- Find `<go>` now as well, since the map skill runs `go list` in every crawl. Take the path
+  `command -v go` prints, if any, and check it before you run it: it must be absolute, and it and
+  its `realpath` must both lie outside `<target>`. A version manager's shim picks its Go from files
+  in the current directory, so then ask it from outside the target:
+  `(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`. `<go>` is `<GOROOT>/bin/go` from what
+  that prints, used only when it passes the same two checks. If `go` isn't found, or a check
+  fails, there is no `<go>`, and step 2 treats Go as not installed.
 - Confirm target and toolkit paths with the user before writing anything outside the target's
   `.claude/commands/`.
 
@@ -99,7 +112,9 @@ Unless `--no-servicemap` was passed:
   `--repo '<target>'` among its arguments, so its repository root and its default `--path`,
   `servicemap.json`, are the target's. Run that skill's `vld8 map …` commands with the vld8 step 1
   found: as `PYTHONPATH= '<vld8>' map …`, or from a clone as
-  `PYTHONPATH='<toolkit>' '<python>' -P -m vld8 map …`. Follow it with `--run-build-tools` among its
+  `PYTHONPATH='<toolkit>' '<python>' -P -m vld8 map …`. Run its `go list` command with `'<go>'` in
+  place of `go`, and without a `<go>`, read the Go modules as text, as it says to when `go` isn't
+  installed. Follow it with `--run-build-tools` among its
   arguments only when the user passed `--run-build-tools` to this skill; otherwise its Phase 1a reads
   the build manifests as text and runs no build tool.
 

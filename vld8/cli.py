@@ -11,6 +11,7 @@ Reachable two ways, both running the same shared core:
 
 import argparse
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -289,6 +290,10 @@ def _cmd_install(args: argparse.Namespace) -> int:
     except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError) as exc:
         print(f"\nERROR: {exc}", file=sys.stderr)
         return 1
+    except servicemap.CrawlTerminated as exc:
+        print(f"\nERROR: {exc}", file=sys.stderr)
+        # The status a shell reports for a process SIGTERM ended.
+        return 128 + signal.SIGTERM
 
     print("\n" + "─" * 60)
     if result.installed:

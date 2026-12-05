@@ -21,16 +21,19 @@ running, so it does the crawl itself and then hands the resulting path to the
 installer via ``service_map=``.
 """
 
+import contextlib
 import heapq
 import json
 import os
 import shlex
 import shutil
+import signal
 import site
 import stat
 import subprocess
 import sys
 import sysconfig
+import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -265,6 +268,12 @@ NEVER_RUN_COMMANDS = (
     "msbuild",
     "dotnet",
 )
+# The go flags that name a program for go to run, which the repository can
+# ship: `-toolexec` (on build, `list -export`, vet, fix and the rest),
+# `-vettool`, `-fixtool`, and the linker's `-extld` and `-extldflags`, which
+# go in `-ldflags`. Each is denied anywhere in a command, so with one dash or
+# two, joined with `=` or not, in GOFLAGS, and after `env`.
+NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld")
 RUN_BUILD_TOOLS_ARG = "--run-build-tools"
 
 # A deep crawl of a large repo can take an hour or more. One still running
@@ -276,8 +285,11 @@ def _deny_rule(cmd: str) -> str:
     """The rule that denies the crawl ``cmd``, with or without arguments.
 
     ``:*`` matches whole words, so ``go -C:*`` misses ``go -C=dir``: a
-    command ending in ``=`` takes a plain wildcard instead.
+    command ending in ``=`` takes a plain wildcard instead. A flag, starting
+    with ``-``, is denied wherever it appears in a command.
     """
+    if cmd.startswith("-"):
+        return f"Bash(*{cmd}*)"
     return f"Bash({cmd}*)" if cmd.endswith("=") else f"Bash({cmd}:*)"
 
 
@@ -289,9 +301,9 @@ def _crawl_argv(claude: str, run_build_tools: bool) -> list[str]:
     on the command line, ``--allowedTools`` ends a rule at its first ``)``,
     which a path can hold.
     """
-    denied = NEVER_RUN_COMMANDS
+    denied = NEVER_RUN_COMMANDS + NEVER_RUN_FLAGS
     if not run_build_tools:
-        denied = BUILD_TOOL_COMMANDS + NEVER_RUN_COMMANDS
+        denied = BUILD_TOOL_COMMANDS + denied
     allow = {"permissions": {"allow": [f"Bash({_vld8_command()} map:*)"]}}
     return [
         claude,
@@ -683,22 +695,57 @@ def _crawl_env() -> dict[str, str]:
     return env
 
 
+class CrawlTerminated(BaseException):
+    """vld8 got SIGTERM during a crawl, which was stopped.
+
+    Like KeyboardInterrupt, it isn't an Exception, so a handler for those
+    doesn't swallow it.
+    """
+
+
+def _raise_terminated(_signum, _frame):
+    raise CrawlTerminated
+
+
+@contextlib.contextmanager
+def _sigterm_raises():
+    """While active, SIGTERM raises :class:`CrawlTerminated`.
+
+    Python's default handling of SIGTERM ends vld8 at once, which would leave
+    ``claude`` running with no time limit. Python takes signals only in the
+    main thread, so elsewhere this changes nothing.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = signal.signal(signal.SIGTERM, _raise_terminated)
+    try:
+        yield
+    finally:
+        # None: a handler set outside Python, which can't be put back.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
 def _run_crawl(argv: list[str], *, input: bytes, cwd: str, env, timeout) -> int:
     """Run the crawl's ``claude`` and return its exit status.
 
-    When it runs past ``timeout``, or the user interrupts, it gets SIGTERM, so
-    it ends the tool shells it started, and a kill only after
-    :data:`CRAWL_STOP_GRACE_SECONDS`. The exception is raised again once it
-    has exited.
+    When it runs past ``timeout``, or the user interrupts, or vld8 gets
+    SIGTERM, it gets SIGTERM, so it ends the tool shells it started, and a
+    kill only after :data:`CRAWL_STOP_GRACE_SECONDS`. The exception is raised
+    again once it has exited.
     """
-    with subprocess.Popen(argv, stdin=subprocess.PIPE, cwd=cwd, env=env) as proc:
+    stops = (subprocess.TimeoutExpired, KeyboardInterrupt, CrawlTerminated)
+    with (
+        _sigterm_raises(),
+        subprocess.Popen(argv, stdin=subprocess.PIPE, cwd=cwd, env=env) as proc,
+    ):
         try:
             proc.communicate(input, timeout=timeout)
-        except subprocess.TimeoutExpired, KeyboardInterrupt:
+        except stops:
             proc.terminate()
             try:
                 proc.wait(timeout=CRAWL_STOP_GRACE_SECONDS)
-            except subprocess.TimeoutExpired, KeyboardInterrupt:
+            except stops:
                 proc.kill()
                 proc.wait()
             raise
@@ -729,12 +776,14 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
 
     No slash command is used, and the target's project settings, skills and
     commands aren't loaded (see :data:`CRAWL_OPTIONS`). :data:`NEVER_RUN_COMMANDS`
-    are denied, and so are :data:`BUILD_TOOL_COMMANDS` unless ``run_build_tools``
-    is set. ``claude`` and the tools the crawl runs are looked up in PATH's
-    absolute entries only, and PYTHONPATH is dropped. A crawl still running
-    after :data:`CRAWL_TIMEOUT_HOURS`, or one the user interrupts, is stopped
-    (see :func:`_run_crawl`), and any map it left is removed, not used. The
-    map a finished crawl leaves is held to :func:`_existing_map`'s rule.
+    and :data:`NEVER_RUN_FLAGS` are denied, and so are :data:`BUILD_TOOL_COMMANDS`
+    unless ``run_build_tools`` is set. ``claude`` and the tools the crawl runs
+    are looked up in PATH's absolute entries only, and PYTHONPATH is dropped. A
+    crawl still running after :data:`CRAWL_TIMEOUT_HOURS`, one the user
+    interrupts, or one whose vld8 gets SIGTERM, is stopped (see
+    :func:`_run_crawl`), and any map it left is removed, not used; SIGTERM
+    raises :class:`CrawlTerminated`. The map a finished crawl leaves is held
+    to :func:`_existing_map`'s rule.
     """
     out = target / SERVICEMAP_FILE
     claude = _claude_path()
@@ -760,6 +809,11 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     except KeyboardInterrupt:
         _drop_left_map(out)
         raise
+    except CrawlTerminated:
+        raise CrawlTerminated(
+            "`claude -p` crawl was stopped because vld8 got SIGTERM, and no map "
+            f"was used{_drop_left_map(out)}."
+        ) from None
     except subprocess.TimeoutExpired:
         raise RuntimeError(
             f"`claude -p` crawl was stopped after {CRAWL_TIMEOUT_HOURS} hours "
