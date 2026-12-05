@@ -264,7 +264,7 @@ def resolve_repo_root(
     With ``toplevel`` the path is the top level of the git working tree that
     holds ``repo``, as the paths git prints are relative to it; a ``--repo``
     naming a subdirectory would otherwise read each file under that
-    subdirectory instead.
+    subdirectory instead. The label then names the top level too.
     """
     if isinstance(repo, Path):
         raw = str(repo)
@@ -299,12 +299,18 @@ def resolve_repo_root(
 
 
 def _git_toplevel(repo: Path, env: Mapping[str, str] | None) -> Path:
-    """The top level of the git working tree that holds ``repo``."""
+    """The top level of the git working tree that holds ``repo``, else ``repo``.
+
+    A directory in no working tree, such as a bare repository or a .git
+    directory, is used as given: a range diff reads only objects, and gh can
+    find its repository from GH_REPO. A git that can't run fails the next
+    command just the same.
+    """
     argv, git_env = git_command(repo, "rev-parse", "--show-toplevel", env=env)
     try:
         out = _run_command(argv, cwd=repo, env=git_env)
-    except ChecksError as exc:
-        raise ChecksError(f"repo must be inside a git working tree: {exc}") from exc
+    except ChecksError:
+        return repo
     raw = os.fsdecode(out.removesuffix(b"\n"))
     if not raw or findings._has_control_char(raw) or findings._has_surrogate(raw):
         raise ChecksError("git printed an unusable working tree top level")
@@ -1257,18 +1263,27 @@ def _resolve_commit(
     return oid
 
 
-def _diff_target_tree_ref(diff_range: str) -> str | None:
-    """Return right-hand tree ref for range diffs, or None for working-tree diff."""
-    if "..." in diff_range:
-        _, rhs = diff_range.split("...", 1)
-        target = rhs or "HEAD"
-    elif ".." in diff_range:
-        _, rhs = diff_range.split("..", 1)
-        target = rhs or "HEAD"
-    else:
-        return None
-    _validate_diff_range(target)
-    return target
+def _pin_diff_range(
+    repo_root: Path, diff_range: str, *, env: dict[str, str] | None = None
+) -> tuple[str, str | None]:
+    """``diff_range`` with each side resolved to a commit id, and its target.
+
+    Every command for one diff then names the same commits, whatever a fetch
+    does to the refs meanwhile. The target is the right-hand side, whose files
+    a range diff reads; a single ref diffs the working tree, so it has none.
+    """
+    _validate_diff_range(diff_range)
+    for sep in ("...", ".."):
+        if sep in diff_range:
+            lhs, rhs = diff_range.split(sep, 1)
+            if ".." in lhs or ".." in rhs:
+                raise ChecksError(
+                    f"invalid git diff range: {safe_error_text(diff_range)}"
+                )
+            base = _resolve_commit(repo_root, lhs or "HEAD", env=env)
+            target = _resolve_commit(repo_root, rhs or "HEAD", env=env)
+            return f"{base}{sep}{target}", target
+    return _resolve_commit(repo_root, diff_range, env=env), None
 
 
 def _read_git_tree_regular_file(
@@ -1615,19 +1630,18 @@ def select_checks(
         if not changed:
             raise ChecksError("changed must include at least one path")
         mode = "changed"
-        target = None if tree_ref is None else _validate_diff_range(tree_ref)
         changed_paths = sorted({validate_repo_relative_path(p) for p in changed})
+        # Pinned once, so every file is read from the same commit.
+        effective_tree_ref = (
+            None if tree_ref is None else _resolve_commit(repo_root, tree_ref, env=env)
+        )
     else:
         assert diff_range is not None
         if tree_ref is not None:
             raise ChecksError("tree_ref cannot be combined with diff_range")
         mode = "diff"
-        target = _diff_target_tree_ref(diff_range)
-        changed_paths, unsafe_paths = _git_changed_paths(repo_root, diff_range, env=env)
-    # Pinned once, so every file is read from the same commit.
-    effective_tree_ref = (
-        None if target is None else _resolve_commit(repo_root, target, env=env)
-    )
+        pinned, effective_tree_ref = _pin_diff_range(repo_root, diff_range, env=env)
+        changed_paths, unsafe_paths = _git_changed_paths(repo_root, pinned, env=env)
 
     guidance_sources: list[tuple[str, Path]] = []
     if lens in ("code", "both"):
@@ -1792,11 +1806,12 @@ _STRICT_JSON = json.JSONDecoder(
 
 
 def _loads_strict(text: str) -> Any:
-    """``text`` as one JSON value; ValueError (or RecursionError) when it isn't."""
-    value, end = _STRICT_JSON.raw_decode(text)
-    if text[end:].strip():
-        raise ValueError(f"extra data after the JSON value at char {end}")
-    return value
+    """json.loads, refusing duplicate keys and NaN or Infinity."""
+    return json.loads(
+        text,
+        object_pairs_hook=findings._reject_duplicate_keys,
+        parse_constant=findings._reject_json_constant,
+    )
 
 
 def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
@@ -2149,7 +2164,8 @@ def size_review(
     if diff_range is not None:
         mode = "diff"
         target = diff_range
-        entries, commits, unsafe = _git_diff_stats(repo_root, diff_range)
+        pinned, _ = _pin_diff_range(repo_root, diff_range)
+        entries, commits, unsafe = _git_diff_stats(repo_root, pinned)
         unsafe_paths = unsafe.files
         listed_files = len(entries)
         files = listed_files + unsafe_paths

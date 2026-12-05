@@ -204,6 +204,8 @@ vld8 review size (--diff RANGE | --pr NUMBER) [--repo PATH] [--service-map PATH]
 vld8 review report --findings m.json [--prepare p.json] [--prior old.json] [--repo PATH] [--format md|json|sarif] [--out FILE]  # verify, merge, and render findings
 ```
 
+`vld8 checks --diff` and `vld8 review size` take any directory in the working tree as `--repo` and use its top level, which also names the `repo` in `vld8 checks`' output; a directory in no working tree, such as a bare repository, is used as given. `vld8 checks --changed` paths are relative to `--repo` as given.
+
 `vld8 review prepare` writes `prepare.json`, and `prompt.md` for `--tier deep`, to a new directory under `<git-common-dir>/vld8/runs/<tree-id>/<run-id>/` (or under `--state-dir`). It refuses a `--run-id` that already exists.
 
 - **Repository:** `--repo` (default: the current directory) can be any directory in the working tree; vld8 uses its top level.

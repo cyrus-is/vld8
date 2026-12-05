@@ -427,7 +427,11 @@ def _add_checks_parser(sub: argparse._SubParsersAction) -> None:
         "--repo",
         default=".",
         metavar="PATH",
-        help="Repository root directory (default: current directory).",
+        help=(
+            "Repository directory (default: current directory). With --diff, "
+            "any directory in the working tree; its top level is used and "
+            "named. --changed paths are relative to PATH as given."
+        ),
     )
     p.set_defaults(func=_cmd_checks)
 
@@ -604,7 +608,10 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "--repo",
         default=".",
         metavar="PATH",
-        help="Repository root directory (default: current directory).",
+        help=(
+            "Any directory in the repository's working tree; its top level is "
+            "used (default: current directory)."
+        ),
     )
     size_p.add_argument(
         "--service-map",

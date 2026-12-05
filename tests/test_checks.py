@@ -1026,18 +1026,74 @@ def test_toplevel_and_pinned_refs() -> None:
         sub_size = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo / "sub")
         check(
             "a subdirectory --repo finds the service map at the top level",
-            {p["name"] for p in sub_size["partitions"]} == {"app", "root"},
+            {p["name"] for p in sub_size["partitions"]} == {"app", "top.py"},
         )
         top, _ = checks.resolve_repo_root(repo / "sub", toplevel=True)
         check(
             "resolve_repo_root(toplevel=True) is the top level", top == repo.resolve()
         )
+        outside, _ = checks.resolve_repo_root(Path(tmp), toplevel=True)
+        check(
+            "a directory in no working tree is used as given",
+            outside == Path(tmp).resolve(),
+        )
+        bare = Path(tmp) / "bare.git"
+        _git(Path(tmp), "clone", "-q", "--bare", str(repo), str(bare))
+        bare_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=bare)
+        check(
+            "a range diff in a bare repository still works",
+            bare_res["changedPaths"] == ["app/auth.py", "top.py"]
+            and bare_res["repo"] == "bare.git",
+        )
+
+        # Both sides of a range are commit ids before the diff runs, and every
+        # command for one diff names the same ones.
+        ran: list[list[str]] = []
+        real_cmd = checks._run_command
+
+        def record(argv, **kwargs):
+            ran.append(argv)
+            return real_cmd(argv, **kwargs)
+
+        with mock.patch("vld8.checks._run_command", record):
+            checks.select_checks(diff_range="HEAD~1..HEAD", repo=repo)
+            checks.size_review(diff_range="HEAD~1...HEAD", repo=repo)
+        ranges = [
+            argv[argv.index("--") - 1]
+            for argv in ran
+            if ("diff" in argv or "rev-list" in argv) and "--" in argv
+        ]
+        check(
+            "diffs and commit counts run on pinned commit ids, not ref names",
+            len(ranges) == 3
+            and all(
+                re.fullmatch(r"[0-9a-f]{40,64}\.\.\.?[0-9a-f]{40,64}", r)
+                for r in ranges
+            ),
+        )
         _expect_error(
-            "resolve_repo_root(toplevel=True) refuses a directory outside git",
-            checks.resolve_repo_root,
-            Path(tmp),
-            toplevel=True,
-            needle="inside a git working tree",
+            "a range with two separators is refused",
+            checks.select_checks,
+            diff_range="HEAD~2..HEAD~1..HEAD",
+            repo=repo,
+            needle="invalid git diff range",
+        )
+        spaced_map = Path(tmp) / "spaced.json"
+        spaced_map.write_text(
+            "\n  "
+            + json.dumps({"components": [{"name": "app", "path": "app"}]})
+            + "\n\n",
+            encoding="utf-8",
+        )
+        check(
+            "a service map with leading and trailing whitespace is accepted",
+            "app"
+            in {
+                p["name"]
+                for p in checks.size_review(
+                    diff_range="HEAD~1..HEAD", repo=repo, service_map=spaced_map
+                )["partitions"]
+            },
         )
 
         for kwargs, label in [
@@ -1760,6 +1816,10 @@ def test_size_pr_mocked_gh() -> None:
                 "NaN",
             ),
             (b'{"changedFiles": 1} {"x": 1}', "trailing data"),
+            (
+                b'{"changedFiles": 1}\u2028'.decode("unicode_escape").encode(),
+                "U+2028 after it",
+            ),
         ]:
             with mock.patch(
                 "vld8.checks._run_bounded",
