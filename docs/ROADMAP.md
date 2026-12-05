@@ -63,7 +63,7 @@ Every item below traces to one of these:
 | **2.1** | The verbs (`prepare`, the lens prompt, `report`) and precision without a spec | Scan: structured, accounted findings | The held-out test passes its pre-registered rule |
 | **2.2** | Code analysis and the fast tier: facts, code findings, repo rule packs | Scan: code and model together | No regression on the 2.1 eval; fast-tier precision and wall time |
 | **2.3** | Validation and re-review | Triage and validation | A paired run on fresh seeds: precision rises, and recall stays within 2 of the unvalidated arm |
-| **2.4** | Terrain: the crawl accounts for code's edge candidates; business rules as implemented | Scan: system context | Rule-change and cross-module seeds are caught; no regression elsewhere |
+| **2.4** | Terrain: the crawl accounts for code's edge and listener candidates; business rules as implemented | Scan: system context | Rule-change and cross-module seeds are caught; no regression elsewhere |
 | **2.5–2.7** | Coverage for the 90% set: extractors, framework models, checks, ladders | Scan: breadth | Detection snapshots, plus one live review per new block |
 | **2.8+** | MCP as its own tool; measure and prune | All | Per item |
 | **Later** | Suggested fixes; onfire; the improvement pipeline; other agents; vld8.ai; new tools (repo health #116, pentest #117, cvm #119, smartci #121); the test lens; the review in CI (#146) | Suggested fix, and more | After 2.3's validation is measured (#146: set by its design discussion) |
@@ -132,9 +132,10 @@ Every item below traces to one of these:
 | Point vld8.ai at cyrus.is/building/vld8 | Cyrus | Plan D8 |
 | **Release 2.0.2:** schema 1.2, the Python floor, the 2.0.x fixes and hardening, and 2.1's CLI helpers (no skill calls them yet) are on `staging`. Before it ships: decide and record D12 and D16 (#174), and decide whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #170, #172) block it. The notes must name 2.0.1 as the last release for Python 3.10–3.13 | Cyrus | Release train |
 | **The replay** (#125), on consumer loops' recorded history (private):<br>• the candidate lister is frozen before the test changes are chosen, and no change that informed the design is eligible;<br>• three arms: the old prompt, today's thorough prompt, and that prompt plus vld8's code findings and candidates;<br>• win, partial, tie and loss outcomes are fixed before any run.<br>The result decides how much of 2.2's candidate machinery gets built | vld8 | Design §15 |
-| Write `decisions/` records (#49) for: the MCP auditor built instead of the triage layer (April, written up after the fact); the rename (D7); dev-tooling positioning (D3). Also the design's decisions D9–D16, design §17 (#174) | vld8 | STD, CR-8 |
-| **Follow-ups from the 2.0.x fixes and hardening:** <br>• Mode 2 PR review (#179); <br>• the CI and publish workflows (#182, #189); <br>• stale line numbers in a design note (#184); <br>• MCP review and map validator input handling (#187); <br>• generator crashes on null guidance and the git timeout (#190, #191); <br>• the install crawl's timeout and symlink follow-ups (#194, #195) | vld8 | Reviews |
+| Write `decisions/` records (#49) for: the MCP auditor built instead of the triage layer (April, written up after the fact); the rename (D7); dev-tooling positioning (D3). Also the design's decisions D9–D17, design §17 (#174) | vld8 | STD, CR-8 |
+| **Follow-ups from the 2.0.x fixes and hardening:** <br>• Mode 2 PR review (#179); <br>• the CI and publish workflows (#182, #189); <br>• stale line numbers in a design note (#184); <br>• MCP review and map validator input handling (#187); <br>• generator crashes on null guidance and the git timeout (#190, #191); <br>• the install crawl's timeout and symlink follow-ups (#194, #195); <br>• follow-ups from #201, #202, #203 and #207 (#204, #206, #205, #208) | vld8 | Reviews |
 | MCP review file handling (#151) | vld8 | Reviews |
+| **The map crawl finds undeclared services in every crawl,** not only in its fallback: process-manager files, infrastructure in code, convention-defined functions, servers started inside a program, and Apple extension points (#209). Skill text only | vld8 | Cyrus, 2026-12-04 |
 
 ## 2.1: the verbs, and precision without a spec
 
@@ -243,7 +244,7 @@ The service map becomes the system's known terrain, and the reviews read it. Des
 
 | Item | Source |
 |---|---|
-| **The crawl accounts for code's candidate edges** (#141): each one is recorded, or explained, and the crawl adds what code can't see | Design §7 |
+| **The crawl accounts for code's candidate edges and listeners** (#141): each one is recorded, or explained, and the crawl adds what code can't see. Listeners come from `listener` facts (network and local listening endpoints), with an owner code proposes when it can; one outside every component is a candidate component. 2.4's map schema revision adds `listeners[]` to `service` and `app` components (design D17), and `xpc` as an `ipc` edge channel | Design §6, §7 |
 | **Business rules as implemented in the map:** <br>• authorization (who can do what to which resource), including capability grants such as sudoers rules, tool allow-lists and command allow-lists; <br>• tenancy; trust translation points; identifier properties; data classifications. <br>Each comes with evidence and a confidence. Accepted risks are *not* in the map; they're triage decisions | Cyrus, CTX, design §7 |
 | **`vld8 map rules`:** reports the rules as implemented and asks yes / no, bug / not sure for each. Yes is confirmed terrain in the checked-in map. A bug is a finding, stored like findings and never in the map. Not sure stays a hint | Cyrus |
 | **Rule-change detection in reviews:** compare the rules as implemented before and after the diff. A change to a confirmed rule is an ISSUE; a change to an unconfirmed rule is a question | Cyrus |
@@ -252,7 +253,7 @@ The service map becomes the system's known terrain, and the reviews read it. Des
 | **Intent capture,** opt-in: a Claude Code hook that writes the approved plan into the PR description; an experimental reader for local session prompts. **Leak risk:** plans and prompts can name private projects, and a PR description is public in a public repo. The hook shows the text before writing, redacts secrets, and is off by default for public repos | Cyrus |
 | **Intra-component contracts layer:** the map records contracts between modules inside one deployable, which is where the study's cross-module bugs lived | SP (map granularity) |
 | **Terrain eval:** seeded authorization changes and cross-module defects, with expected findings | Gate support |
-| **Map issues** from the old backlog: background and hosted services and job schedulers (#4), transactional outbox and messaging (#5), shared source includes (#6), a documentation / schema-spec component type (#19), cloud provider coverage (#3) | Backlog |
+| **Map issues** from the old backlog: background and hosted services and job schedulers (#4; #209 covers separate worker processes, not in-process ones), transactional outbox and messaging (#5), shared source includes (#6), a documentation / schema-spec component type (#19), cloud provider coverage (#3) | Backlog |
 
 **Gate:**
 - seeded authorization changes are caught as rule changes;
@@ -350,3 +351,4 @@ Most of these are in the plan's future-features list. They wait until validation
 | D11, D14 | Trusted config; runner-neutral prompts (design §17) | 2.1 |
 | D12, D15, D16 | A self-contained map; the Python floor (decided: 3.14); the dependency policy (design §17) | 2.0.2 |
 | D13 | The test lens (design §17) | After 2.3 |
+| D17 | Listeners in the map (design §17) | 2.4 (the map schema revision) |

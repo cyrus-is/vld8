@@ -3,6 +3,7 @@
 **Status:** v2 (2026-11-24), approved by Cyrus when #122 merged on 2026-11-25. Approving it was the design review, per `ENGINEERING.md`. Its §17 recommendations still need decisions and records (#174).
 - v1 went through an independent design review, with the verdict "adopt with changes". This version takes those changes and Cyrus's answers to the review's questions.
 - It builds on the restructure plan (`docs/plans/2026-11-23-restructure.md`) and replaces the shape of roadmap releases 2.1–2.4. §15 has the new order.
+- **Revised 2026-12-04:** Cyrus approved a `listener` fact kind (§6) and candidate listeners in the crawl (§7, §15). After a design review he chose its model: a fact observes only the source text of its arguments, every literal is a derived reading labelled by its source, local servers are listeners too, and the crawl rules on what binds. The map field that records them, `listeners[]` (§7), is recommended as D17 (§17).
 
 **What this supersedes in the restructure plan:**
 - `vld8 context` (plan §4, §7) becomes part of `vld8 review prepare`.
@@ -123,7 +124,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 | Source | Examples | Reported as |
 |---|---|---|
 | **Code findings** (exact proofs) | **Known-bad dependencies** (OSV against lockfiles). **Results of linters and SARIF tools,** run with the base ref's config (§10). **Rule-pack violations** (§8.1): the repo wrote the rule, so a match is the finding (`basis: "written rule"`) | Findings, `source: code` |
-| **Candidates** (code can say where, not whether it's wrong) | **Departure from a followed pattern:** two or more sites follow a pattern and a new one doesn't, such as every route carrying auth middleware except the new one. Health checks and login routes depart on purpose, so the model judges. **The change's effect on the system,** from comparing facts before and after: a route added with no auth, a new process launch, a sensitive value read in a test role, an edge the map doesn't have. Plus: a launch whose argv may carry outside input (`shell=True` needs user input in the command to be a finding); a `raise` inside an `except` whose frame holds a sensitive name; a test double that may ignore its arguments; every path to a sink, so the guards can be compared | A list the model must rule on, item by item |
+| **Candidates** (code can say where, not whether it's wrong) | **Departure from a followed pattern:** two or more sites follow a pattern and a new one doesn't, such as every route carrying auth middleware except the new one. Health checks and login routes depart on purpose, so the model judges. **The change's effect on the system,** from comparing facts before and after: a route added with no auth, a new process launch, a sensitive value read in a test role, an edge the map doesn't have, a new listener or one whose bind scope widens. Plus: a launch whose argv may carry outside input (`shell=True` needs user input in the command to be a finding); a `raise` inside an `except` whose frame holds a sensitive name; a test double that may ignore its arguments; every path to a sink, so the guards can be compared | A list the model must rule on, item by item |
 | **Model findings** (judgment) | absence, intent, severity by need, a guard that can't fail, a class's rule and fix site, the open-ended pass over the change's risk list | Findings, `source: model` |
 
 **How the two sets merge in `report`:**
@@ -148,7 +149,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 - **Every run output lives there too:** `prepare.json`, `prompt.md` and the findings JSON go under `<git-common-dir>/vld8/runs/<tree id>/<run id>/`. This supersedes plan §4's `.vld8/findings.json` in the worktree. `triage.json`, which holds a person's decisions, stays checked in.
 - **Concurrency:** parallel runs from several worktrees share the cache. SQLite runs in WAL mode with a busy timeout, each run writes in its own transaction, and runs never share an output directory.
 - **What it holds:** only `source: code` rows, rebuildable from the code. Human and model content stays in `servicemap.json`.
-- **Columns are split by kind.** *Observed* columns (file, line, the call, its literal arguments) are certain. *Derived* columns are labelled with their method and confidence, never 1.0 by default: sensitivity from a name, `public`, `auth_mechanism`, whether a double `ignores_args`, the file's role.
+- **Columns are split by kind.** *Observed* columns (file, line, the call, its arguments as source text) are certain. *Derived* columns are labelled with their method and confidence, never 1.0 by default: sensitivity from a name, `public`, `auth_mechanism`, whether a double `ignores_args`, the file's role. A literal in the code is observed as text; that it is the value in effect at runtime is a derived reading, since config, the environment or a later write can replace it. Listener facts define the reading sources (below); other kinds adopt the same sources when their extractors are built.
 - **Component is not a fact.** It's an interpretation, so it lives in the map, and facts don't carry it.
 - **Fact keys:** `(extractor id, file path, a normalized anchor such as the enclosing symbol plus a kind-specific signature)`. The file hash goes in the cache key, not the identity, so an unrelated edit in a file doesn't make every fact in it new.
 
@@ -157,14 +158,37 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 | Kind | Observed | Derived |
 |---|---|---|
 | `endpoint` | method, path, handler symbol | auth mechanism, public |
-| `call_out` | client call, target expression | resolved target |
+| `call_out` | client call (including a raw socket connect or dial, and a connect call whose callee serves both network and local families), target expression | resolved target, channel |
 | `db_access` | driver call, DSN source expression | mode, store |
 | `spawn` | call, argv expression, literal program if any | program, as_user, via (sudo, launchd, shell) |
-| `ipc` | socket, stdio or pipe calls, signal sends and handlers | channel role |
+| `ipc` | connection calls whose callee is local only (a unix-domain socket, FIFO or XPC API), stdio, signal sends and handlers | channel (`unix_socket`, `pipe`, `xpc`, `stdio`, `signal`), channel role |
+| `listener` | the call that opens a listening endpoint (a TCP or UDP socket, an HTTP or gRPC server, a unix-domain socket, a named pipe or an XPC listener), and the source text of its address, port, socket-family and socket-type arguments | protocol; readings of the address, port and socket family, each a literal with its source (`literal`, `embedded`, `linked`, `default`); bind scope as written (`loopback`, `all`, `specific`, `local`, `unknown`) |
 | `env_read` | name | sensitivity |
 | `import` / `call` | module, symbol, call site | callers of a changed export |
 | `test_double` | double construction, assertions on it | ignores_args |
 | `tool_result` | tool, rule, status, scope, **tree id** | — |
+
+**Listeners:**
+- **A `listener` fact records what the code says, never what runs.** The address a socket binds at runtime can depend on config, the environment, a command line, another write to the same variable, or a server started some other way (`flask run` skips `app.run`). Syntax can't settle that, so no column claims it. The crawl rules on it (§7).
+- **One fact per call that opens a listening endpoint,** network or local. The callee decides the kind: a call that binds, listens or accepts on a named endpoint is a `listener`, and `ipc` keeps connections from callees that are local only, stdio and signals. The anchor is the call that carries the address or name, or else the call that starts serving or creates the server.
+- **Observed: the call and its arguments as source text:** the address, port, socket family and socket type, whether that's `"127.0.0.1:8080"`, `os.getenv("HOST", "127.0.0.1")` or `cfg.addr`.
+- **Derived: readings.** Each literal code finds for the listener's host, port, endpoint name or socket family is a reading, labelled by where it sits:
+  - `literal`: the argument is only literals;
+  - `embedded`: a fallback or choice form inside the argument, such as `os.getenv("HOST", "127.0.0.1")`;
+  - `linked`: an assignment or field that syntax links to the argument;
+  - `default`: a framework or language model's default.
+
+  Code records every reading and never chooses between them.
+- **Protocol and bind scope as written** are derived from the readings. They're `unknown` when there's no reading to rest on or the readings conflict. A local protocol reads `local`; an endpoint that can accept remote clients never does.
+- **Models name what code reads, and anything else gets a safe default.** A framework or language model lists the calls that open a listener, the argument shapes that isolate one value, and the forms whose literals are readings. An unlisted call isn't a fact (§7 reports it as a blind spot), an unlisted shape means the whole argument supplies the value, and a literal in an unlisted position gives no reading. Each model has fixture tests (§13).
+- **Each source has one fixed confidence, below 1,** and every derived value carries the confidence of what it rests on.
+- **Keys leave out the argument text and the readings,** so a rebinding from `127.0.0.1` to `0.0.0.0` reads as one altered listener, not as one removed and one added. A listener is altered when its argument text, protocol or readings differ.
+- **Four invariants** hold for listener facts and for the map entries made from them (§7), and reviews check against them:
+  1. observed columns hold only text;
+  2. every derived value has a source from a closed list, with a fixed confidence;
+  3. every list has a stated default;
+  4. the map entry shows each value's source and text.
+- **#131 holds the exact rules,** with fixtures: anchors and linking, the protocol values and which are local, how family and type combine, the confidence values and ties, and keys and before-and-after pairing. They're settled when the extractors are built. A new API shape becomes a fixture, not a change to these principles.
 
 **Comparing the facts before and after a change** (base against head) gives the change's risk list: what it adds, removes or alters in each kind. It feeds both the code findings and the model's open-ended pass.
 
@@ -189,7 +213,40 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
   - A crawl of a private repo already cited file and line for 31 of 80 edges, and every citation resolved.
 - **Findings never go in the map.** The crawl skill writes observations to the findings JSON, and `vld8 map validate` warns when notes look like findings.
 
-**Using facts in the crawl (2.4):** code hands the crawl a candidate edge list. The crawl must account for each candidate (record it, or say why not) and can add edges code can't see.
+**2.4's map schema revision (additive)** gives `service` and `app` components `listeners[]` (D17), and adds `xpc` to the `ipc` edge's `channel` values, which the map validator checks. Today the only port field is `container.exposed_ports`, read from a Dockerfile. Each `listeners[]` entry is the crawl's ruling on one listener, and it shows what each value rests on:
+- `protocol` (required): `tcp`, `udp`, `http`, `grpc`, `unix_socket`, `fifo`, `named_pipe`, `xpc` or `unknown`. `unix_socket`, `fifo` and `xpc` are local;
+- `bind_scope` (required): `loopback`, `all`, `specific`, `local` or `unknown`. It rests on `address`: the scope `address` reads, `local` for a local protocol, or `unknown` when `address` has no value. When the repo supports more than one value, it's the widest, and `evidence[]` cites each;
+- `address` (required unless the protocol is local) and `port` (optional), each `{value, source, expr}`:
+  - `value` (optional): the host, interface, socket path, pipe name or service name, or the port number;
+  - `source` (required): `literal`, `embedded`, `linked` or `default` as in §6, where `default` also covers a tool's documented default when nothing in the repo sets the value (gunicorn with no `--bind`); `config` for a config or deployment file, an environment setting or a command line in the repo; or `unknown`, the default for anything else;
+  - `expr`: the source text the value rests on, required for every source except `literal` whenever there is text, so the map reads alone. `127.0.0.1` beside `os.getenv("HOST", "127.0.0.1")` isn't a fixed address;
+- `confidence` (required), as on endpoints and connections: the crawl's confidence in the entry, by its scoring guide;
+- `evidence[]` (required): where the listener was found, whether code, config or a process file;
+- `tls` (optional): when known.
+
+#141 holds the exact rules for the ruling: which value `address` and `port` hold when values disagree, the order of sources for ties, and how pipe names read.
+
+**Using facts in the crawl (2.4):** code hands the crawl two candidate lists. The crawl must account for each candidate (record it, or say why not), and can add edges, components and listeners code can't see.
+- **Candidate edges,** from §6's `call_out`, `db_access`, `spawn` and `ipc` facts.
+- **Candidate listeners,** from `listener` facts. Each candidate carries the call, its argument text, its readings, its protocol and its bind scope as written (§6). A metrics port, a debug server, a helper daemon's socket or a worker that serves a port is a trust boundary the map should show, even when nothing declares it.
+
+**How code builds the listener list:**
+- **When:** after the crawl's Phase 1, including 1a and 1b, against the components that crawl found in the repo it's crawling. The checked-in map may be missing (on a first crawl) or stale. The crawl hands its Phase 1 list to a `vld8 map` command, which 2.4 names. The command first extracts facts for every file in the tree, since the cache may hold only changed files.
+- **Owners:** code proposes owners for each listener when it can. It looks first at the components, of any type, that most closely hold the listener's file by path, and proposes each `service` or `app` among them. If none is one, it proposes each `service` or `app` whose code reaches the anchor call through §6's `import` and `call` facts. A listener with several owners is a candidate for each one's `listeners[]`.
+- **A listener with no proposed owner is still a candidate.** One outside every component is a candidate component, since nothing in the map runs it. One inside a library has its owner unknown, such as a server a framework registers.
+- **The owner is a proposal,** like code's grouping in §5. A directory isn't a process boundary, so the crawl may record a listener as its own component, such as a second binary under its owner's `cmd/debug/`, and say why.
+- **Listeners in test, fixture, example or vendored files** are grouped as proposed dismissals, which the crawl confirms in one ruling or breaks up. Until the file's role (§6) lands in 2.5, code goes by path patterns.
+- **Recorded** means code can check it: a `listeners[]` entry whose `evidence[]` covers the anchor call, on an existing or new `service` or `app` component. A listener with several owners is recorded on each, or dismissed for each with a reason.
+- **#141 drafts the exact rules:** the path match and its ties, the caller walk, the path patterns, and owners for grouped listeners. They're settled when 2.4 is built.
+
+**What the listener list can't see.** The crawl reports these with its candidate lists (#141 settles where):
+- anything that runs without a bind, listen or serve call: queue workers (Celery, Sidekiq, RQ), scheduled jobs (crontabs, systemd timers), serverless and convention-defined functions (Next.js `app/api/`, Vercel, Netlify, Firebase), and infrastructure defined in code (CDK, Pulumi, SST);
+- servers whose bind isn't in the repo's code: an app server started from a command line or config (gunicorn, uvicorn, puma, `next start`, a Dockerfile `CMD`, a compose `command:`), a framework that starts its own server (Spring Boot's `server.port`), or a listener inside a dependency;
+- listen or serve calls no framework or language model lists, since models cover Tier 1 only (§16);
+- process-manager files (`Procfile`s, systemd units, launchd plists, supervisord programs) and Apple extension points;
+- files in a language with no extractor (§12).
+
+These are the crawl's to find from text, and #209 adds most of that to the map skill. A listener inside a dependency, or a port a framework reads from its config, stays off code's list until a framework model covers it.
 
 ## 8. Checks
 
@@ -308,6 +365,7 @@ Three private loops each wrote their own version of these, so they're vld8's fir
 - **The deep tier:** the held-out gates (plan §6).
 - **G2:** the replay, then sites per class and class recurrence in consumer loops.
 - **Edges:** recall against a labelled set, starting with a private crawl whose edges were checked by hand.
+- **Listeners:** recall of undeclared listeners against a labelled set, once 2.4's listener list exists.
 
 ## 14. What stays with the model
 
@@ -315,7 +373,7 @@ Three private loops each wrote their own version of these, so they're vld8's fir
 - Severity by need.
 - Absence.
 - Naming a class and choosing its fix site.
-- Edges code can't resolve.
+- Edges code can't resolve, and components code can't see (§7's blind spots).
 - Rulings on candidates, including departures from a followed pattern and the change's effects on the system.
 - The open-ended pass.
 - Validation.
@@ -368,7 +426,8 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 - **Gate:** a paired run on fresh seeds.
 
 **Phase 4: terrain (2.4).**
-- The crawl accounts for code's candidate edges.
+- The crawl accounts for code's candidate edges and candidate listeners (§7).
+- 2.4's map schema revision: `listeners[]` on `service` and `app` components (D17), and `xpc` as an `ipc` edge channel.
 - Business rules and `vld8 map rules`, including capability grants.
 - The terrain slice in the packet.
 
@@ -405,4 +464,5 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 | D14 | Model stages: vld8's prompt run by any runner; vld8 renders JSON plus an exit code, and the consumer formats its own protocol | Recommended |
 | D15 | **Python floor: 3.14** (released 2025-10-07). CI tests 3.14 and 3.15 (released 2026-10-09, the newest stable). Config can be TOML through `tomllib`.<br>**Rule (Cyrus, 2026-11-24):** "We should never be partial to old tech for the sake of continuity. We can always adopt newer tech provided it meets our supply chain requirements." Any release over a week old is acceptable.<br>**Dependencies:** PyYAML and tree-sitter publish wheels for both versions, and the grammars ship abi3 wheels.<br>**CI:** the required checks change with this, which is Cyrus's setting | **Decided** |
 | D16 | **Dependency policy.** Adopt a newer dependency or runtime whenever it meets the supply-chain bar: at least a week old; pinned with hashes in the constraints file; published with provenance (Trusted Publishing or attestations) where the ecosystem supports it; actively maintained; licence-compatible; covered by Dependabot. tree-sitter and its grammars are checked against this bar before they move from an extra into the default install | Recommended |
+| D17 | **Listeners in the map:** `listeners[]` on `service` and `app` components, in 2.4's map schema revision (§7), so a listener's address, port and bind scope are in the map, each with what it rests on. The alternative records a listener only as an `evidence[]` entry on its component: code can still check the crawl's accounting, but the address, port and bind scope stay out of the map | Recommended; assumed |
 | D1 | (existing) One engine, two lenses | Decided 2026-11-25 (#90), with this design's approval: this is that engine |
