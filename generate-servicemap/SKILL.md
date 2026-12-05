@@ -319,16 +319,19 @@ For each connection:
 - `auth_required`: what auth the connection uses
 - `confidence`: how certain you are this connection exists
 - `evidence[]`: `{ "repo", "file", "lines": [start, end], "sha256" }` pointing at the source lines
-  supporting the edge (also attach `evidence[]` on components). Every `sha256` comes from
-  `vld8 map hash`, which hashes the lines exactly as `vld8 map validate --check-evidence` checks
-  them. From the repository root, run `vld8 map hash --repo . -- '<file>:<start>-<end>' …` with up
-  to 100 citations, each `<file>` relative to the repository root and each citation in single
-  quotes; don't cite a file whose name holds a single quote. It prints
-  `<sha256>  <file>:<start>-<end>` per citation, in order: copy each hash into its entry. If it
-  refuses a citation, it prints one `ERROR:` line naming it and no hashes: fix the range or leave
-  that entry out, then run it again. Never compute a hash yourself or build a hashing command
-  (`shasum`, `sha256sum`, `openssl`, a Python one-liner) from file names, not even to fix a
-  citation the validator reports as changed or moved: hash its new range with `vld8 map hash`.
+  supporting the edge (also attach `evidence[]` on components). Write each entry with your file
+  tools and leave `sha256` out: vld8 computes it, exactly as `vld8 map validate --check-evidence`
+  checks it. Once Phase 4 has written the map, and before you validate it, run
+  `vld8 map hash --repo . --map '<path>'` from the repository root. It prints
+  `<sha256>  <entry>  <file>:<start>-<end>` for each of this repository's evidence entries, where
+  `<entry>` is the entry's position, such as `components[2].evidence[0]`; copy each hash into that
+  entry's `sha256` with your file tools. If it refuses an entry, it prints one `ERROR:` line naming
+  it and no hashes: fix or remove that entry, then run it again. If it can't tell which of the
+  map's repositories this is, add `--repo-name '<name>'` with this repository's name from
+  `repositories[]`. Never compute a hash yourself, and never put a file name into a shell command
+  to hash it (`shasum`, `sha256sum`, `openssl`, a Python one-liner), not even to fix a citation the
+  validator reports as changed or moved: correct the entry in the map and run `vld8 map hash`
+  again.
 
 **Never put findings or security observations in the map.** Do not write vulnerabilities,
 missing-auth findings, CVE/CWE callouts, or severity tags into `notes` or `description` fields in

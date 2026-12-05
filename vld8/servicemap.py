@@ -21,11 +21,8 @@ running, so it does the crawl itself and then hands the resulting path to the
 installer via ``service_map=``.
 """
 
-import functools
-import importlib.util
 import json
 import os
-import re
 import shlex
 import shutil
 import site
@@ -324,8 +321,14 @@ def _names_root(typed: Path, root: Path) -> bool:
     return False
 
 
-def _resolve_repo(repo: Path) -> Path:
-    """``repo`` with its symlinks resolved; ValueError unless it is a directory."""
+def resolve_repo(repo: str | Path) -> Path:
+    """``repo`` with its symlinks resolved; ValueError unless it is a directory.
+
+    An empty or blank name is refused rather than taken as the current
+    directory, as ``Path("")`` would be.
+    """
+    if isinstance(repo, str) and not repo.strip():
+        raise ValueError("the repository path is empty")
     try:
         root = checks.resolve_links(Path(repo))
     except OSError as exc:
@@ -340,7 +343,7 @@ def _resolve_repo(repo: Path) -> Path:
     return root
 
 
-def check_map_path(raw: str, repo: Path) -> tuple[Path, bool]:
+def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
     """Where a map at ``raw`` would be read and written; ValueError to refuse it.
 
     The rule `vld8 install` holds the repo's own servicemap.json to, for a
@@ -354,7 +357,7 @@ def check_map_path(raw: str, repo: Path) -> tuple[Path, bool]:
     confirms with the user.
     """
     shown = checks.safe_error_text(raw)
-    root = _resolve_repo(repo)
+    root = resolve_repo(repo)
     path = Path(raw)
     try:
         mode = os.lstat(path).st_mode
@@ -555,149 +558,3 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
             "then re-run with --service-map servicemap.json --force."
         )
     return produced
-
-
-# `vld8 map hash` takes at most this many citations a run. That bounds its
-# reads at this many times the validator's per-file cap, and keeps its output
-# short enough for the crawl to see whole.
-MAX_HASH_CITATIONS = 100
-# A citation's line range: two line numbers from 1, in ASCII digits. Nine
-# digits is far more lines than a file within the read cap can hold.
-_CITED_RANGE_RE = re.compile(r"([1-9][0-9]{0,8})-([1-9][0-9]{0,8})", re.ASCII)
-_VALIDATOR_MODULE = "_vld8_map_validator"
-
-
-@functools.cache
-def _map_validator():
-    """vld8's bundled map validator, loaded as a module.
-
-    `vld8 map hash` reads and hashes cited lines with the validator's own
-    functions, so the hash it prints is the one `vld8 map validate
-    --check-evidence` recomputes. ValueError if the validator is missing.
-    """
-    script = paths.SERVICEMAP_VALIDATOR
-    if not script.is_file():
-        raise ValueError(
-            "the bundled map validator is missing: "
-            f"{checks.safe_error_text(str(script))}"
-        )
-    spec = importlib.util.spec_from_file_location(_VALIDATOR_MODULE, script)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    # Its dataclasses look their module up in sys.modules as they are built.
-    sys.modules[_VALIDATOR_MODULE] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        del sys.modules[_VALIDATOR_MODULE]
-        raise
-    return module
-
-
-def _parse_citation(citation: str) -> tuple[str, int, int]:
-    """The file and line range of a ``<file>:<start>-<end>`` citation.
-
-    ValueError unless the range is two line numbers from 1, in order, and the
-    file is a repo-relative path that :func:`checks.validate_repo_relative_path`
-    accepts, outside any ``.git`` directory, and printable as it is.
-    """
-    shown = checks.safe_error_text(citation)
-    rel, colon, span = citation.rpartition(":")
-    match = _CITED_RANGE_RE.fullmatch(span)
-    if not colon or match is None:
-        raise ValueError(
-            f"{shown}: expected <file>:<start>-<end>, with line numbers from 1"
-        )
-    start, end = int(match[1]), int(match[2])
-    if end < start:
-        raise ValueError(f"{shown}: the range ends before it starts")
-    try:
-        checks.validate_repo_relative_path(rel)
-    except checks.ChecksError as exc:
-        raise ValueError(f"{shown}: {exc}") from None
-    if any(part.casefold() == ".git" for part in rel.split("/")):
-        raise ValueError(f"{shown}: the file is in a .git directory")
-    # The citation is printed back as it is, so a name that would have to be
-    # escaped to print safely, such as one with a bidi control, is refused.
-    if checks.safe_error_text(rel, max_len=1 << 16) != rel:
-        raise ValueError(
-            f"{shown}: the file name has a character that can't be printed as it is"
-        )
-    return rel, start, end
-
-
-def _cited_lines(validator, root: Path, rel: str, shown: str) -> list[str]:
-    """The lines of ``rel`` in ``root``, as the validator reads them for evidence.
-
-    ValueError when the file, with its symlinks resolved, lies outside ``root``
-    or in a ``.git`` directory, or the validator's reader refuses it: missing,
-    not a regular file, over its size cap, or unreadable.
-    """
-    try:
-        resolved = checks.resolve_links(root / rel)
-    except OSError as exc:
-        raise ValueError(
-            f"{shown}: the file can't be resolved: "
-            f"{checks.safe_error_text(exc.strerror or exc)}"
-        ) from None
-    if not checks.in_repo_tree(resolved, root) or any(
-        part.casefold() == ".git" for part in resolved.relative_to(root).parts
-    ):
-        where = (
-            "into a .git directory"
-            if resolved.is_relative_to(root)
-            else "outside the repository"
-        )
-        raise ValueError(f"{shown}: the file leads {where}")
-    status, lines = validator._safe_read_evidence_lines(root, rel, {})
-    if status == "ok" and lines is not None:
-        return lines
-    reasons = {
-        "missing": "no such file in the repository",
-        "escape": "the file leads outside the repository",
-        "nonregular": "the file is not a regular file",
-        "oversized": "the file is larger than "
-        f"{validator.MAX_EVIDENCE_FILE_BYTES} bytes, the most "
-        "`vld8 map validate --check-evidence` reads",
-    }
-    raise ValueError(f"{shown}: {reasons.get(status, 'the file cannot be read')}")
-
-
-def hash_citations(repo: Path, citations: list[str]) -> list[str]:
-    """``<sha256>  <citation>`` for each ``<file>:<start>-<end>`` citation, in order.
-
-    Each file is relative to ``repo``, and the range is 1-based and inclusive.
-    The lines are read and hashed by the validator's own code (see
-    :func:`_map_validator`), so `vld8 map validate --check-evidence` finds
-    each hash verified while the lines are unchanged. A symlink is followed
-    only within ``repo``, outside any ``.git`` directory, and a file is read
-    only up to the validator's size cap.
-
-    ValueError, with one line whose untrusted parts are escaped, for more than
-    :data:`MAX_HASH_CITATIONS` citations or the first one refused; nothing is
-    returned then.
-    """
-    if len(citations) > MAX_HASH_CITATIONS:
-        raise ValueError(
-            f"{len(citations)} citations is more than the {MAX_HASH_CITATIONS} a "
-            "run takes; split them across runs"
-        )
-    root = _resolve_repo(repo)
-    validator = _map_validator()
-    hashed: list[str] = []
-    # Citations of one file usually come together, so the last file read is
-    # kept, and only that one: memory stays at one file's lines.
-    held: tuple[str, list[str]] | None = None
-    for citation in citations:
-        rel, start, end = _parse_citation(citation)
-        shown = checks.safe_error_text(citation)
-        if held is None or held[0] != rel:
-            held = (rel, _cited_lines(validator, root, rel, shown))
-        lines = held[1]
-        if end > len(lines):
-            raise ValueError(
-                f"{shown}: the range runs past the end of the file, which has "
-                f"{len(lines)} lines"
-            )
-        hashed.append(f"{validator.hash_lines(lines[start - 1 : end])}  {citation}")
-    return hashed

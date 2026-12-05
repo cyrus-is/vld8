@@ -15,7 +15,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__, checks, installer, paths, prepare, report, servicemap
+from . import (
+    __version__,
+    checks,
+    evidence,
+    installer,
+    paths,
+    prepare,
+    report,
+    servicemap,
+)
 
 
 def _run_script(script: Path, args: list[str]) -> int:
@@ -66,7 +75,7 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         help="Service-map helpers (used by /vld8-map and /vld8-setup).",
         description=(
             "`validate PATH` checks a service map; `schema` prints the schema's path; "
-            "`hash --repo DIR -- FILE:START-END...` prints evidence hashes; "
+            "`hash --repo DIR --map PATH` prints the hashes a map's evidence needs; "
             "`skill` prints the path of vld8's own /vld8-map skill; `check-path PATH` "
             "checks where a map path leads."
         ),
@@ -79,24 +88,34 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
     v.set_defaults(func=lambda a: _run_script(paths.SERVICEMAP_VALIDATOR, a.args))
     h = actions.add_parser(
         "hash",
-        help="Print the sha256 of each cited line range for a map's evidence[], "
-        "as `validate --check-evidence` recomputes it (used by /vld8-map).",
+        help="Print the sha256 of each evidence[] citation a map makes in this "
+        "repository, as `validate --check-evidence` recomputes it (used by "
+        "/vld8-map).",
         description=(
-            "Print `<sha256>  FILE:START-END` for each citation, in order, hashed "
-            "by the validator's own code. FILE is relative to --repo, and a "
-            "symlink is followed only within it, outside .git. Up to "
-            f"{servicemap.MAX_HASH_CITATIONS} citations a run; on the first one "
-            "refused, it prints one ERROR line and exits 1."
+            "For each evidence[] entry of the map at --map that belongs to this "
+            "repository, print its sha256, its position (such as "
+            "components[2].evidence[0]) and its FILE:START-END, separated by two "
+            "spaces. The map needn't have its hashes yet, and it isn't written. "
+            "Files are relative to --repo, and a symlink is followed only within "
+            "it, outside .git. On the first entry refused, it prints one ERROR "
+            "line and exits 1."
         ),
     )
     h.add_argument(
-        "--repo", required=True, help="The root of the repository the files are in."
+        "--repo", required=True, help="The root of the repository the map cites."
     )
     h.add_argument(
-        "citations",
-        nargs="+",
-        metavar="FILE:START-END",
-        help="A file and its 1-based, inclusive line range; put them after --.",
+        "--map",
+        required=True,
+        metavar="PATH",
+        help="The service map, held to the rule `check-path` applies.",
+    )
+    h.add_argument(
+        "--repo-name",
+        metavar="NAME",
+        default=None,
+        help="This repository's name in the map, when it can't be told from the "
+        "checkout (as for `validate --check-evidence`).",
     )
     h.set_defaults(func=_cmd_map_hash)
     s = actions.add_parser("schema", help="Print the path of the service-map schema.")
@@ -121,7 +140,7 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
 
 def _cmd_check_path(args: argparse.Namespace) -> int:
     try:
-        where, redirected = servicemap.check_map_path(args.path, Path(args.repo))
+        where, redirected = servicemap.check_map_path(args.path, args.repo)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -138,7 +157,7 @@ def _cmd_check_path(args: argparse.Namespace) -> int:
 
 def _cmd_map_hash(args: argparse.Namespace) -> int:
     try:
-        hashed = servicemap.hash_citations(Path(args.repo), args.citations)
+        hashed = evidence.hash_map_evidence(args.repo, args.map, args.repo_name)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

@@ -951,6 +951,11 @@ class _Validator:
         return is_v1_1_plus
 
 
+def _in_git_dir(parts: list[str] | tuple[str, ...]) -> bool:
+    """True if a path with these parts lies in a .git directory, in any case."""
+    return any(part.casefold() == ".git" for part in parts)
+
+
 def _safe_read_evidence_lines(
     repo_root: Path,
     rel_posix: str,
@@ -958,6 +963,14 @@ def _safe_read_evidence_lines(
 ) -> tuple[str, list[str] | None]:
     if rel_posix in cache:
         return cache[rel_posix]
+
+    # Nothing under a .git directory, the repo's own or a nested one's, is
+    # read: it is git's data, not the repository's code. The test ignores
+    # case, as a case-insensitive filesystem does.
+    if _in_git_dir(rel_posix.split("/")):
+        res = ("gitdir", None)
+        cache[rel_posix] = res
+        return res
 
     cur = repo_root
     for part in rel_posix.split("/"):
@@ -998,6 +1011,10 @@ def _safe_read_evidence_lines(
 
     if not resolved.is_relative_to(repo_root):
         res = ("escape", None)
+        cache[rel_posix] = res
+        return res
+    if _in_git_dir(resolved.relative_to(repo_root).parts):
+        res = ("gitdir", None)
         cache[rel_posix] = res
         return res
     # A device, socket or FIFO is reported without ever being opened.
@@ -1182,6 +1199,10 @@ def _run_evidence_checks(
             validator.error(
                 f"{ctx}: path '{rel_file}' escapes repository root via symlink"
             )
+            continue
+        if status == "gitdir":
+            counts["error"] += 1
+            validator.error(f"{ctx}: path '{rel_file}' is in a .git directory")
             continue
         if status == "missing":
             counts["missing"] += 1
