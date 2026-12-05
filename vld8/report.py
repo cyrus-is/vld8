@@ -357,6 +357,7 @@ def _validate_candidate(
             f"{prefix}.quote",
             errors,
             max_len=findings.MAX_LONG_TEXT_LENGTH,
+            verbatim=True,
         )
     if "classProposal" in value and value["classProposal"] is not None:
         _validate_class_proposal(

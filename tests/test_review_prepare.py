@@ -1308,6 +1308,34 @@ def test_config_service_map_and_component_branches() -> None:
         )
 
 
+def test_format_characters_in_tracked_paths() -> None:
+    """--deep lists names with a ZWNJ or VS16, and refuses a bidi control."""
+    zwnj = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.py"
+    vs16 = "notes \u2764\ufe0f.md"
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-format-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n", zwnj: "Z = 1\n", vs16: "n\n"})
+        deep = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=root / "state", run_id="fmt"
+        ).prepare_doc
+        check(
+            "--deep lists names with a ZWNJ or VS16",
+            deep["coverage"]["scopedPaths"] == sorted(["a.py", zwnj, vs16]),
+            json.dumps(deep["coverage"]["scopedPaths"]),
+        )
+        _commit_files(repo, {"a\u202eyp.exe": "x\n"})
+        _expect_error(
+            "--deep refuses a tracked name with a bidi control",
+            prepare.prepare_review,
+            repo=repo,
+            deep=True,
+            state_dir=root / "state",
+            needle="bidi controls and tag characters",
+        )
+
+
 def test_pr_mode_reads_objects_and_fetches_base() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-prep-pr2-") as tmp:
         root = Path(tmp)
@@ -3014,6 +3042,7 @@ def main() -> int:
     test_skipped_context_marks_partial()
     test_run_dir_reuse_and_internal_errors()
     test_config_service_map_and_component_branches()
+    test_format_characters_in_tracked_paths()
     test_pr_mode_reads_objects_and_fetches_base()
     test_report_verifies_quotes_from_a_checkout_of_the_target()
     test_working_tree_id_branches_and_contract_constants()

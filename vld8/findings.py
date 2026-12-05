@@ -151,6 +151,18 @@ IGNORABLE_RANGES = (
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
+# What a repo-relative path may not hold beyond controls and surrogates: the
+# Bidi_Control set, which reorders a name where it is shown, and the tag
+# characters, which hide text. Joiners, variation selectors, the soft hyphen
+# and the other format characters appear in real file names (an emoji, a
+# Persian word), so they stay legal; error text escapes them.
+PATH_REFUSED_RANGES = (
+    (0x061C, 0x061C),
+    (0x200E, 0x200F),
+    (0x202A, 0x202E),
+    (0x2066, 0x2069),
+    (0xE0000, 0xE007F),
+)
 
 _BOUNDED_REPR = reprlib.Repr()
 _BOUNDED_REPR.maxlevel = 2
@@ -273,6 +285,12 @@ def _has_text_control_char(value: str) -> bool:
     return any(0x7F <= ord(ch) <= 0x9F or ch in ("\u2028", "\u2029") for ch in value)
 
 
+def is_refused_path_char(ch: str) -> bool:
+    """True for a bidi control or tag character (see PATH_REFUSED_RANGES)."""
+    code = ord(ch)
+    return any(lo <= code <= hi for lo, hi in PATH_REFUSED_RANGES)
+
+
 def is_hidden_char(ch: str) -> bool:
     """True if ``ch`` hides text or changes how it reads (see HIDDEN_CATEGORIES)."""
     if " " <= ch <= "~":
@@ -353,7 +371,13 @@ def _validate_non_blank_text(
     errors: list[str],
     *,
     max_len: int = MAX_SHORT_TEXT_LENGTH,
+    verbatim: bool = False,
 ) -> bool:
+    """Validate prose, or with ``verbatim`` a quote copied from the reviewed tree.
+
+    A quote keeps DEL, C1 controls and U+2028/U+2029, which a cited line may
+    hold, as it keeps C0 controls; renderers escape them.
+    """
     if not isinstance(value, str):
         errors.append(f"{label}: expected string, got {type(value).__name__}")
         return False
@@ -363,7 +387,7 @@ def _validate_non_blank_text(
     if "\x00" in value:
         errors.append(f"{label}: NUL byte is not allowed")
         return False
-    if _has_text_control_char(value):
+    if not verbatim and _has_text_control_char(value):
         errors.append(
             f"{label}: DEL, C1 control characters and Unicode line or paragraph "
             "separators are not allowed"
@@ -396,12 +420,9 @@ def _validate_repo_relative_path(value: Any, label: str, errors: list[str]) -> b
     if _has_surrogate(value):
         errors.append(f"{label}: unpaired UTF-16 surrogates are not allowed in paths")
         return False
-    if not value.isascii() and any(is_hidden_char(ch) for ch in value):
-        # ASCII controls are refused above. A bidi control reorders the name
-        # where it is shown, and a zero-width or other ignorable character
-        # makes two names look the same.
+    if not value.isascii() and any(is_refused_path_char(ch) for ch in value):
         errors.append(
-            f"{label}: invisible or formatting characters are not allowed in paths"
+            f"{label}: bidi controls and tag characters are not allowed in paths"
         )
         return False
     if "\\" in value:
@@ -479,7 +500,11 @@ def _validate_site_ref(value: Any, prefix: str, errors: list[str]) -> None:
     _validate_line_range(value, prefix, errors)
     if "quote" in value and value["quote"] is not None:
         _validate_non_blank_text(
-            value["quote"], f"{prefix}.quote", errors, max_len=MAX_LONG_TEXT_LENGTH
+            value["quote"],
+            f"{prefix}.quote",
+            errors,
+            max_len=MAX_LONG_TEXT_LENGTH,
+            verbatim=True,
         )
     if "candidateId" in value and value["candidateId"] is not None:
         _validate_identifier(value["candidateId"], f"{prefix}.candidateId", errors)
@@ -698,7 +723,11 @@ def validate_finding(
     _validate_line_range(finding, prefix, errors)
     if "quote" in finding:
         _validate_non_blank_text(
-            finding["quote"], f"{prefix}.quote", errors, max_len=MAX_LONG_TEXT_LENGTH
+            finding["quote"],
+            f"{prefix}.quote",
+            errors,
+            max_len=MAX_LONG_TEXT_LENGTH,
+            verbatim=True,
         )
 
     lens_val: str | None = None

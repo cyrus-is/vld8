@@ -177,11 +177,12 @@ def test_schema_and_parity() -> None:
         and defs["repoRelativePath"]["maxLength"] == findings.MAX_PATH_LENGTH
         and defs["identifier"]["maxLength"] == findings.MAX_IDENTIFIER_LENGTH
         and defs["treeId"]["maxLength"] == findings.MAX_IDENTIFIER_LENGTH
-        and defs["finding"]["properties"]["quote"]["$ref"] == "#/$defs/nonBlankLongText"
+        and defs["quoteText"]["maxLength"] == findings.MAX_LONG_TEXT_LENGTH
+        and defs["finding"]["properties"]["quote"]["$ref"] == "#/$defs/quoteText"
         and defs["finding"]["properties"]["evidence"]["$ref"]
         == "#/$defs/nonBlankLongText"
         and defs["siteRef"]["properties"]["quote"]["anyOf"][1]["$ref"]
-        == "#/$defs/nonBlankLongText",
+        == "#/$defs/quoteText",
     )
 
     root_all_of = schema["allOf"]
@@ -293,36 +294,50 @@ def test_schema_and_parity() -> None:
         ("smile\U0001f600.py", True),
         ("a\u202eyp.exe", False),
         ("a\u2066b.py", False),
-        ("a\u200bb.py", False),
-        ("a\u00adb.py", False),
-        ("a\ufeffb.py", False),
-        ("a\ufe0fb.py", False),
+        ("a\u200eb.py", False),
+        ("a\u061cb.py", False),
         ("a\U000e0041b.py", False),
-        ("a\U0001d173b.py", False),
+        ("a\U000e007fb.py", False),
         ("a\u2029b.py", False),
+        # Real names keep joiners, variation selectors and other format
+        # characters: an emoji, a Persian word with a ZWNJ.
+        ("notes \u2764\ufe0f.md", True),
+        ("\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.txt", True),
+        ("a\u200bb.py", True),
+        ("a\u200db.py", True),
+        ("a\u00adb.py", True),
+        ("a\ufeffb.py", True),
+        ("a\U000e0100b.py", True),
+        ("a\U0001d173b.py", True),
     ]:
         errs: list[str] = []
         py_ok = findings._validate_repo_relative_path(sample, "p", errs)
         re_ok = path_re.match(sample) is not None
         check(f"path parity ({sample!r})", py_ok == expected and re_ok == expected)
 
-    # The schema's path pattern refuses exactly the characters is_hidden_char
-    # flags, besides "/" and "\\", across every code point.
-    path_mismatch = [
-        cp
-        for cp in range(0x110000)
-        if (path_re.match("ab" + chr(cp)) is not None)
-        != (not findings.is_hidden_char(chr(cp)) and chr(cp) not in "/\\")
-    ]
+    # Across every code point, the schema's path pattern and the validator
+    # refuse the same characters: controls, surrogates, bidi controls and tag
+    # characters, besides "/" and "\\".
+    path_mismatch = []
+    for cp in range(0x110000):
+        ch = chr(cp)
+        refused = (
+            findings._has_control_char(ch)
+            or findings._has_surrogate(ch)
+            or findings.is_refused_path_char(ch)
+            or ch in "/\\"
+        )
+        re_ok = path_re.match("ab" + ch) is not None
+        if re_ok == refused or re_ok != findings._validate_repo_relative_path(
+            "ab" + ch, "p", []
+        ):
+            path_mismatch.append(cp)
+    check("path pattern and validator agree on every code point", not path_mismatch)
+    bidi_errs: list[str] = []
+    findings._validate_repo_relative_path("src/a\u202eb.py", "p", bidi_errs)
     check(
-        "path pattern refuses exactly the hidden characters",
-        not path_mismatch,
-    )
-    hidden_errs: list[str] = []
-    findings._validate_repo_relative_path("src/a\u200db.py", "p", hidden_errs)
-    check(
-        "path validator names the invisible or formatting character",
-        len(hidden_errs) == 1 and "invisible or formatting" in hidden_errs[0],
+        "path validator names bidi controls and tag characters",
+        len(bidi_errs) == 1 and "bidi controls and tag characters" in bidi_errs[0],
     )
 
     for sample, expected in [
@@ -441,6 +456,16 @@ def test_schema_and_parity() -> None:
             and re_short_ok == expected
             and re_long_ok == expected,
         )
+    quote_re = re.compile(defs["quoteText"]["pattern"])
+    verbatim = "x = '\x7f\x85\u2028'\n\x9b"
+    check(
+        "a quote keeps DEL, C1 controls and U+2028, as the cited line holds them",
+        findings.validate_finding(_minimal_finding(quote=verbatim)) == []
+        and quote_re.match(verbatim) is not None
+        and not long_text_re.match(verbatim)
+        and quote_re.match("  \n ") is None
+        and quote_re.match("a\x00b") is None,
+    )
     text_errs = findings.validate_finding(_minimal_finding(claim="fine\x9b31m"))
     check(
         "a C1 control in a claim names the rule",

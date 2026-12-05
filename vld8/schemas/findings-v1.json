@@ -85,8 +85,8 @@
       "type": "string",
       "minLength": 1,
       "maxLength": 1024,
-      "pattern": "^(?![A-Za-z]:)(?:(?![.]{1,2}(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u115f-\\u1160\\u17b4-\\u17b5\\u180b-\\u180f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ud800-\\udfff\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc3f\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc00-\udb43\udfff]+)(?:/(?:(?![.]{1,2}(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f-\\u009f\\u00ad\\u034f\\u0600-\\u0605\\u061c\\u06dd\\u070f\\u0890-\\u0891\\u08e2\\u115f-\\u1160\\u17b4-\\u17b5\\u180b-\\u180f\\u200b-\\u200f\\u2028-\\u202e\\u2060-\\u206f\\u3164\\ud800-\\udfff\\ufe00-\\ufe0f\\ufeff\\uffa0\\ufff0-\\ufffb\ud804\udcbd\ud804\udccd\ud80d\udc30-\ud80d\udc3f\ud82f\udca0-\ud82f\udca3\ud834\udd73-\ud834\udd7a\udb40\udc00-\udb43\udfff]+))*$(?!\\n)",
-      "description": "Repo-relative POSIX path with no leading '/', '..', '.', '//', backslashes, drive prefixes, or hidden characters: controls, format characters such as bidi controls and zero-width spaces, unpaired surrogates, line or paragraph separators, and default-ignorable code points."
+      "pattern": "^(?![A-Za-z]:)(?:(?![.]{1,2}(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e-\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ud800-\\udfff\udb40\udc00-\udb40\udc7f]+)(?:/(?:(?![.]{1,2}(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f-\\u009f\\u061c\\u200e-\\u200f\\u2028-\\u202e\\u2066-\\u2069\\ud800-\\udfff\udb40\udc00-\udb40\udc7f]+))*$(?!\\n)",
+      "description": "Repo-relative POSIX path with no leading '/', '..', '.', '//', backslashes, drive prefixes, controls (C0, DEL, C1, U+2028, U+2029), unpaired surrogates, bidi controls (U+061C, U+200E, U+200F, U+202A-U+202E, U+2066-U+2069) or tag characters (U+E0000-U+E007F). The class lists the tag characters as code points beyond U+FFFF, so ECMAScript must compile the pattern with the u flag."
     },
     "identifier": {
       "type": "string",
@@ -122,6 +122,13 @@
       "maxLength": 4096,
       "pattern": "^[^\\S\\u0000\\u007f-\\u009f\\u2028\\u2029\\ud800-\\udfff]*[^\\s\\u0000\\u007f-\\u009f\\u2028\\u2029\\ud800-\\udfff][^\\u0000\\u007f-\\u009f\\u2028\\u2029\\ud800-\\udfff]*$",
       "description": "Short non-blank text (max 4,096 chars, single or multi-line) with no NUL, DEL or C1 control characters, Unicode line or paragraph separators, or unpaired surrogates."
+    },
+    "quoteText": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 16384,
+      "pattern": "^\\s*[^\\s\\u0000\\ud800-\\udfff][^\\u0000\\ud800-\\udfff]*$",
+      "description": "Non-blank text copied verbatim from the reviewed tree (max 16,384 chars), such as a quoted line: any characters but NUL and unpaired surrogates."
     },
     "nonBlankLongText": {
       "type": "string",
@@ -203,7 +210,7 @@
         "quote": {
           "anyOf": [
             { "type": "null" },
-            { "$ref": "#/$defs/nonBlankLongText" }
+            { "$ref": "#/$defs/quoteText" }
           ]
         },
         "candidateId": {
@@ -271,7 +278,7 @@
         "file": { "$ref": "#/$defs/repoRelativePath" },
         "lineStart": { "type": "integer", "minimum": 1 },
         "lineEnd": { "type": "integer", "minimum": 1 },
-        "quote": { "$ref": "#/$defs/nonBlankLongText" },
+        "quote": { "$ref": "#/$defs/quoteText" },
         "lens": { "$ref": "#/$defs/lens" },
         "checkId": { "$ref": "#/$defs/identifier" },
         "category": {
