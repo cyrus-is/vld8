@@ -368,7 +368,10 @@ def list_links(
                 if here == root and entry.name == ".git":
                     continue
                 parts = Path(entry.path).relative_to(root).parts
-                if checks.safe_error_text(entry.name, max_len=1 << 16) != entry.name:
+                plain = checks.safe_error_text(
+                    entry.name, max_len=1 << 16, escape_backslash=False
+                )
+                if plain != entry.name:
                     raise ValueError(
                         f"{checks.safe_error_text('/'.join(parts))} in {shown} has a "
                         "name with a control or formatting character, or bytes that "
@@ -637,7 +640,7 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     argv = _crawl_argv(claude, run_build_tools)
     log(
         f"  running headless crawl: {shlex.join(argv)} with vld8's map skill "
-        f"({_crawl_args(run_build_tools)}), whose vld8 commands run as "
+        f"({_crawl_args(run_build_tools, target)}), whose vld8 commands run as "
         f"{_vld8_command()} (this can take a while, and stops after "
         f"{CRAWL_TIMEOUT_HOURS} hours)…"
     )

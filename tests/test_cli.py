@@ -1432,15 +1432,18 @@ def main() -> int:
         )
         calls: list[tuple[list[str], dict]] = []
 
+        crawl_log: list[str] = []
+
         def crawl_once(run_build_tools=False) -> tuple[Path, list[str], dict]:
             made_map.unlink(missing_ok=True)
+            crawl_log.clear()
             fake = FakeClaude(lambda: made_map.write_text("{}"))
             with (
                 mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
                 mock.patch.object(servicemap.subprocess, "Popen", fake),
             ):
                 made = servicemap._crawl(
-                    repo, run_build_tools=run_build_tools, log=lambda *_: None
+                    repo, run_build_tools=run_build_tools, log=crawl_log.append
                 )
             calls[:] = fake.calls
             return made, *calls[0]
@@ -1531,6 +1534,12 @@ def main() -> int:
             "--allowedTools" not in odd_argv
             and json.loads(odd_argv[odd_argv.index("--settings") + 1])
             == {"permissions": {"allow": [f"Bash({odd} map:*)"]}},
+        )
+        check(
+            "the crawl's log line shows the skill's arguments, the root included",
+            len(crawl_log) == 1
+            and f"with vld8's map skill (--path servicemap.json --repo {repo})"
+            in crawl_log[0],
         )
         check(
             "the crawl is stopped after a few hours",
@@ -2704,8 +2713,10 @@ def main() -> int:
         (repo / "sub" / ".git" / "nested").symlink_to(base / "outside")
         (repo / "café" / "l").symlink_to(Path("..", "src"))
         (repo / "deep" / "er" / "out").symlink_to(base / "outside")
+        (repo / "back\\slash").symlink_to("src")
         listed = [
             "alias",
+            "back\\slash",
             "café/l",
             "dangling",
             "deep/er/out",
@@ -2723,7 +2734,7 @@ def main() -> int:
             "vld8 map links lists every symlink but the root .git's, sorted one per "
             "line as they are, then a count, through a root that is itself a link too",
             (rc, err) == (0, "")
-            and out.splitlines() == [*listed, "complete: 8 paths"]
+            and out.splitlines() == [*listed, "complete: 9 paths"]
             and (via_rc, via_out) == (0, out),
         )
         ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii", newline="\n")
@@ -2759,7 +2770,7 @@ def main() -> int:
             pnpm_rc == 0
             and pnpm_out.splitlines()
             == sorted([*listed, "node_modules/", "web/node_modules/"])
-            + ["complete: 10 paths"],
+            + ["complete: 11 paths"],
         )
         shutil.rmtree(repo / "node_modules")
         shutil.rmtree(repo / "web")
