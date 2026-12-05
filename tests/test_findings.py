@@ -1342,6 +1342,14 @@ def test_invalid_documents_and_edge_cases() -> None:
         findings._safe_label("y" * 2000).endswith("...")
         and len(findings._safe_label(list(range(500)))) <= 64,
     )
+    # 59 characters, then an escape that crosses the 61-character cut.
+    cut = [findings._safe_label("y" * 59 + c * 10) for c in ("\x07", "\u202e")]
+    check(
+        "safe_label truncates before an escape, never through one",
+        cut == ["y" * 59 + "...", "y" * 59 + "..."]
+        and findings._safe_label("y" * 57 + "\x07" * 10) == "y" * 57 + "\\x07..."
+        and findings._safe_label("y" * 63) == "y" * 63,
+    )
     _expect_invalid(
         "treeId path traversal rejected",
         _minimal_doc([], treeId="a/../../outside"),

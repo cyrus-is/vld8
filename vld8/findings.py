@@ -175,6 +175,7 @@ def _safe_label(value: Any, *, max_len: int = 64) -> str:
         truncated = False
         text = _BOUNDED_REPR.repr(value)
     text = _ANSI_RE.sub(" ", text)
+    # One entry per input character, so truncation never cuts an escape.
     cleaned: list[str] = []
     for ch in text:
         code = ord(ch)
@@ -194,7 +195,14 @@ def _safe_label(value: Any, *, max_len: int = 64) -> str:
             cleaned.append(ch)
     out = "".join(cleaned)
     if truncated or len(out) > max_len:
-        return out[: max_len - 3] + "..."
+        kept = 0
+        budget = max_len - 3
+        for piece in cleaned:
+            if budget < len(piece):
+                break
+            budget -= len(piece)
+            kept += 1
+        return "".join(cleaned[:kept]) + "..."
     return out
 
 
