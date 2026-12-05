@@ -1981,6 +1981,77 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
             and _aerr.endswith(")\n" if _expected.endswith("(") else f"{_expected}\n")
             and _aerr.count("\n") == 1,
         )
+    # re's message can quote the pattern: it's escaped and clipped. A pattern
+    # too large or nested too deeply for re is one line too. re's own wording
+    # isn't pinned, only that the quoted part comes out escaped.
+    for _label, _pattern, _expected in (
+        ("an escape", "(?<\\e[31mRED", "\\x1b"),
+        ("a bidi override", "(?\\u202eevil", "\\u202e"),
+        ("a long group name", "(?P<" + "a" * 100_000 + "->x)", "..."),
+        ("a huge repeat", "a{4294967296}", "(too large or nested too deeply)\n"),
+        ("deep nesting", "(" * 1000 + ")" * 1000, "(too large or nested too deeply)\n"),
+    ):
+        _gfile.write_text(
+            f'sensitive_env_key_patterns: ["{_pattern}"]\n', encoding="utf-8"
+        )
+        _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+        check(
+            f"analyzer CLI: a guidance regex with {_label} is one short, inert line",
+            _acode == 1
+            and _aerr.startswith(
+                "Error: guidance file: sensitive_env_key_patterns[0] is not a valid "
+                "regex ("
+            )
+            and _expected in _aerr
+            and _aerr.count("\n") == 1
+            and len(_aerr) < 300
+            and "\x1b" not in _aerr
+            and "\u202e" not in _aerr,
+        )
+    # A null section, entry or field reads as absent, as a blank field did.
+    _gfile.write_text(
+        "config_smells:\n  shell_wrapper:\n"
+        "dangerous_capabilities:\n  x:\n    recommendation:\n    patterns: [zzz]\n"
+        "behavioral_findings:\n  manifest_drift:\n"
+        "behavioral_probe:\n  decoy_files:\n  benign_string:\n",
+        encoding="utf-8",
+    )
+    _gnull = A.Guidance(_gfile)
+    _gcfg = _sdir / "shell.json"
+    _gcfg.write_text(
+        json.dumps({"mcpServers": {"s": {"command": "bash", "args": ["-c", "x"]}}}),
+        encoding="utf-8",
+    )
+    _acode, _aout, _aerr = _amain("--config", str(_gcfg), "--guidance", str(_gfile))
+    _gsmells = [
+        f for s in json.loads(_aout or "{}").get("servers", []) for f in s["findings"]
+    ]
+    check(
+        "analyzer CLI: null guidance entries and fields read as absent",
+        _acode == 0
+        and any(
+            f["code"] == "shell_wrapper" and f["title"] == "shell_wrapper"
+            for f in _gsmells
+        )
+        and _gnull.observed("manifest_drift", "d")["severity"] == "MEDIUM"
+        and _gnull.capabilities["x"] == {"patterns": ["zzz"]}
+        and _gnull.probe == {},
+    )
+    # A behavioral finding with a null severity is counted as MEDIUM.
+    _bnull = _sdir / "null-severity.json"
+    _counts = []
+    for _findings in ([], [{"code": "x", "severity": None}]):
+        _bnull.write_text(
+            json.dumps({"captured": True, "findings": _findings}), encoding="utf-8"
+        )
+        _acode, _aout, _aerr = _amain(
+            "--tools-list", _tools, "--behavioral", str(_bnull)
+        )
+        _counts.append(json.loads(_aout)["summary"]["severity_counts"])
+    check(
+        "analyzer CLI: a behavioral finding with a null severity counts as MEDIUM",
+        _counts[1]["MEDIUM"] == _counts[0]["MEDIUM"] + 1 and "null" not in _counts[1],
+    )
     # PyYAML builds a base-60 integer in quadratic time, so it is refused.
     for _label, _yaml_text in (
         ("a long base-60 integer", "n: " + "1:" * 80_000 + "0\n"),

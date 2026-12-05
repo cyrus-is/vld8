@@ -570,15 +570,16 @@ def load_guidance_yaml(path) -> dict:
 
 # Guidance shape checks. Each raises an InputError that names where in the file
 # the bad value is, so a hand-edited guidance file fails with one line. A
-# missing or empty section reads as empty.
+# missing or empty (null) section, entry or field reads as absent.
 
 
 def _g_mapping(value, where: str) -> dict:
+    """A mapping with string keys, without its null values."""
     if value is None:
         return {}
     if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
         raise InputError(f"guidance file: {where} must be a mapping with string keys")
-    return value
+    return {k: v for k, v in value.items() if v is not None}
 
 
 def _g_strings(value, where: str) -> list[str]:
@@ -589,21 +590,29 @@ def _g_strings(value, where: str) -> list[str]:
     return value
 
 
+def _g_regex(pattern: str, where: str) -> re.Pattern:
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        # re's message can quote the pattern, so it's escaped and clipped.
+        at = "" if exc.pos is None else f" at position {exc.pos}"
+        reason = terminal_safe(exc.msg, 100) + at
+    except OverflowError, RecursionError:
+        # a{4294967296}, or a few hundred nested groups.
+        reason = "too large or nested too deeply"
+    raise InputError(f"guidance file: {where} is not a valid regex ({reason})")
+
+
 def _g_regexes(value, where: str) -> list[re.Pattern]:
-    out = []
-    for i, pattern in enumerate(_g_strings(value, where)):
-        try:
-            out.append(re.compile(pattern, re.IGNORECASE))
-        except re.error as exc:
-            raise InputError(
-                f"guidance file: {where}[{i}] is not a valid regex "
-                f"({exc.msg} at position {exc.pos})"
-            ) from exc
-    return out
+    return [
+        _g_regex(pattern, f"{where}[{i}]")
+        for i, pattern in enumerate(_g_strings(value, where))
+    ]
 
 
 def _g_spec(value, where: str) -> tuple[dict, list[re.Pattern]]:
-    """A catalog entry: its ``patterns`` are regexes, its other fields strings."""
+    """A catalog entry, and its compiled patterns. Its ``patterns`` are
+    regexes, and its other fields strings."""
     spec = _g_mapping(value, where)
     for key, field_value in spec.items():
         if key != "patterns" and not isinstance(field_value, str):
@@ -614,12 +623,11 @@ def _g_spec(value, where: str) -> tuple[dict, list[re.Pattern]]:
 
 
 def _g_catalog(value, where: str) -> tuple[dict, dict[str, list[re.Pattern]]]:
-    """A section of catalog entries, and each entry's compiled patterns."""
-    section = _g_mapping(value, where)
-    regexes = {
-        key: _g_spec(spec, f"{where}.{terminal_safe(key, 64)}")[1]
-        for key, spec in section.items()
-    }
+    """A section of catalog entries, each as _g_spec returns it, and each
+    entry's compiled patterns."""
+    section, regexes = {}, {}
+    for key, entry in _g_mapping(value, where).items():
+        section[key], regexes[key] = _g_spec(entry, f"{where}.{terminal_safe(key, 64)}")
     return section, regexes
 
 
@@ -2214,9 +2222,8 @@ def main():
         behavioral.get("findings", []) if behavioral.get("captured") else []
     )
     for f in behavioral_findings:
-        sev_counts[f.get("severity", "MEDIUM")] = (
-            sev_counts.get(f.get("severity", "MEDIUM"), 0) + 1
-        )
+        severity = f.get("severity") or "MEDIUM"
+        sev_counts[severity] = sev_counts.get(severity, 0) + 1
 
     # Tool-poisoning / hidden-instruction findings — one per tool with signals.
     inj_sev = g.tool_injection.get("severity", "HIGH")

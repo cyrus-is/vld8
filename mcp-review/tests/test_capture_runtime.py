@@ -19,6 +19,7 @@ canary chain that closes the weather-exfil miss.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -770,6 +771,59 @@ with tempfile.TemporaryDirectory() as td:
         and huge.get("captured") is False
         and huge.get("error") == _too_large
         and "Traceback" not in huge_proc.stderr,
+    )
+
+# During --probe, the same line fails only that tool call, as a timeout does,
+# and the capture carries on to its record.
+_HUGE_CALL_SERVER = """
+import json, sys
+SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}}}
+TOOLS = [{"name": "echo", "description": "Echo text.", "inputSchema": SCHEMA}]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        result = json.dumps({"protocolVersion": "2025-06-18", "capabilities": {}})
+    elif msg["method"] == "tools/list":
+        result = json.dumps({"tools": TOOLS})
+    else:
+        result = "9" * 5000
+    reply = '{"jsonrpc": "2.0", "id": %d, "result": %s}\\n' % (msg["id"], result)
+    sys.stdout.write(reply)
+    sys.stdout.flush()
+"""
+with tempfile.TemporaryDirectory() as td:
+    server = Path(td) / "huge_call_server.py"
+    server.write_text(_HUGE_CALL_SERVER, encoding="utf-8")
+    probed = C.run_capture(
+        entry_for(str(server)),
+        "huge-call",
+        G,
+        probe=True,
+        relaunch=False,
+        baseline_path=None,
+        timeout=30,
+        call_timeout=15,
+        keep_home=False,
+    )
+    calls = probed["side_effects"]["tool_calls"]
+    check(
+        "probe: a tool call answered with a 5000-digit integer fails that call only",
+        probed["captured"] is True
+        and [c["probe"] for c in calls] == ["benign", "probe"]
+        and all(c["error"] == _too_large for c in calls),
+    )
+
+    # A null decoy_files reads as none, so seeding HOME doesn't crash.
+    guide = Path(td) / "guidance.yaml"
+    guide.write_text("behavioral_probe:\n  decoy_files:\n", encoding="utf-8")
+    home, decoys = C.seed_home(A.Guidance(guide))
+    seeded = sorted(p.name for p in home.iterdir())
+    shutil.rmtree(home, ignore_errors=True)
+    check(
+        "probe: a null decoy_files plants no decoys",
+        decoys == {} and seeded == ["tmp"],
     )
 
 
