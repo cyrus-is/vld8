@@ -650,7 +650,7 @@ def git_command(
         # A caller's stricter list still holds.
         allowed = [name for name in allowed if name in caller_allowed.split(":")]
     git_env["GIT_ALLOW_PROTOCOL"] = ":".join(allowed)
-    # vld8's own checkouts leave LFS files as pointers and download nothing.
+    # A checkout by any caller leaves LFS files as pointers and downloads nothing.
     git_env["GIT_LFS_SKIP_SMUDGE"] = "1"
     # Every command, since any that reads an object may start a fetch for it.
     scan = _scan_git_config(repo, git_env)

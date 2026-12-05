@@ -1979,6 +1979,22 @@ def test_symlinked_repo_prefix_keeps_external_checks() -> None:
             needle="escapes repository root",
         )
 
+        # An outside link whose target is a symlink the repo holds.
+        (real_repo / "configs").symlink_to(outside, target_is_directory=True)
+        out_links = root / "out-links"
+        out_links.mkdir()
+        (out_links / "lnk").symlink_to(real_repo / "configs", target_is_directory=True)
+        _expect_error(
+            "an untrusted --service-map through a link to an in-repo link is refused",
+            prepare.prepare_review,
+            repo=via_link,
+            deep=True,
+            untrusted=True,
+            service_map_path=out_links / "lnk" / "map.json",
+            state_dir=state_dir,
+            needle="outside",
+        )
+
         # --state-dir and --config through the symlinked prefix and an in-repo link.
         (outside / "cfg.toml").write_text("[prepare]\n", encoding="utf-8")
         _expect_error(
@@ -2019,6 +2035,30 @@ def test_symlinked_repo_prefix_keeps_external_checks() -> None:
         check(
             "a trusted in-repo --service-map through a symlinked prefix reads as repo",
             in_repo_map.prepare_doc["coverage"]["serviceMap"]["source"] == "repo",
+        )
+
+
+def test_state_dir_in_a_worktree_nested_in_a_bare_repo() -> None:
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-bare-") as tmp:
+        root = Path(tmp)
+        src = root / "src"
+        _init_git_repo(src)
+        _commit_files(src, {"src/a.py": "A = 1\n"})
+        bare = root / "repo.git"
+        _git(root, "clone", "-q", "--bare", str(src), str(bare))
+        main = bare / "main"
+        _git(bare, "worktree", "add", "-q", str(main), "main")
+        _expect_error(
+            "--state-dir in a worktree nested in a bare repo's directory is refused",
+            prepare.prepare_review,
+            repo=main,
+            deep=True,
+            state_dir=main / "state",
+            needle="outside",
+        )
+        check(
+            "the refused run leaves the nested worktree clean",
+            _git(main, "status", "--porcelain") == "",
         )
 
 
@@ -3095,6 +3135,7 @@ def main() -> int:
     test_subdirectory_repo_and_run_dir_cleanup()
     test_shallow_clone_without_merge_base_fails()
     test_symlinked_repo_prefix_keeps_external_checks()
+    test_state_dir_in_a_worktree_nested_in_a_bare_repo()
     test_git_ignores_the_repos_own_config()
     test_partial_clone_fetches_missing_objects_safely()
     test_git_lfs_runs_nothing_the_repos_config_names()

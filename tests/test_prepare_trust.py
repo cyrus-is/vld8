@@ -1638,6 +1638,49 @@ def test_outside_repo_checks_follow_the_path_as_walked() -> None:
         else:
             print("SKIP the file system is case-sensitive")
 
+        # Symlink chains: an outside link whose target is, or passes through, a
+        # symlink the repo holds. The tree's link decides what's read.
+        elsewhere = root / "elsewhere" / "d"
+        (elsewhere / "sub").mkdir(parents=True)
+        for name in ("map.json", "sub/map.json"):
+            (elsewhere / name).write_text('{"components": []}', encoding="utf-8")
+        (elsewhere / "cfg.toml").write_text("[ok]\nx = 1\n", encoding="utf-8")
+        (repo / "configs").symlink_to(
+            os.path.relpath(elsewhere, repo), target_is_directory=True
+        )
+        out = root / "out"
+        out.mkdir()
+        (out / "lnk").symlink_to(repo / "configs", target_is_directory=True)
+        (out / "lnk2").symlink_to(repo / "configs" / "sub", target_is_directory=True)
+        (out / "plain").symlink_to(elsewhere, target_is_directory=True)
+        check(
+            "an outside link to an in-repo symlink reaches the repo",
+            trust._path_reaches_repo(out / "lnk" / "map.json", repo) is True
+            and trust._path_reaches_repo(out / "lnk2" / "map.json", repo) is True,
+        )
+        _expect_error(
+            "--config through an outside link to an in-repo symlink is refused",
+            trust.load_trusted_config,
+            repo,
+            external_config=out / "lnk" / "cfg.toml",
+            needle="outside",
+        )
+        plain_cfg, _ = trust.load_trusted_config(
+            repo, external_config=out / "plain" / "cfg.toml"
+        )
+        check("an outside link chain that never enters the repo is accepted", plain_cfg)
+        (out / "loop1").symlink_to(out / "loop2")
+        (out / "loop2").symlink_to(out / "loop1")
+        check(
+            "a symlink loop fails closed",
+            trust._path_reaches_repo(out / "loop1" / "x", repo) is True,
+        )
+        try:
+            trust._follows_repo_symlink(out / "loop1" / "x", trust._dir_identity(repo))
+            check("the symlink walk stops after its hop limit", False)
+        except OSError:
+            check("the symlink walk stops after its hop limit", True)
+
         # Fail closed: a path that can't be inspected counts as in the repo.
         with mock.patch("vld8.trust._dir_identity", side_effect=OSError("gone")):
             check(
@@ -1675,6 +1718,48 @@ def test_outside_repo_checks_follow_the_path_as_walked() -> None:
             )
 
 
+def test_state_in_a_worktree_nested_in_the_git_dir() -> None:
+    """A worktree inside a bare repository's directory is still the worktree."""
+    with tempfile.TemporaryDirectory(prefix="vld8-trust-bare-") as tmp:
+        root = Path(tmp)
+        src = root / "src"
+        _init_git_repo(src)
+        _commit_files(src, {"a.py": "x = 1\n"}, "init")
+        bare = root / "repo.git"
+        _git(root, "clone", "-q", "--bare", str(src), str(bare))
+        main = bare / "main"
+        _git(bare, "worktree", "add", "-q", str(main), "main")
+        check(
+            "a nested worktree's default state dir is in the bare repository",
+            trust.resolve_state_dir(main) == bare.resolve() / "vld8",
+        )
+        for label, state in (("in", main / "state"), ("at the top of", main)):
+            _expect_error(
+                f"--state-dir {label} a worktree nested in the git dir is refused",
+                trust.resolve_state_dir,
+                main,
+                state,
+                needle="outside",
+            )
+        check(
+            "--state-dir in the bare repository beside its nested worktree is accepted",
+            trust.resolve_state_dir(main, bare / "vld8-alt")
+            == (bare / "vld8-alt").resolve(),
+        )
+        runs_wt = bare / "vld8" / "runs" / "wt"
+        runs_wt.parent.mkdir(parents=True)
+        _git(bare, "worktree", "add", "-q", "--detach", str(runs_wt), "main")
+        _expect_error(
+            "a dest dir in a worktree nested in the runs dir is refused",
+            trust.extract_base_tool_config,
+            runs_wt,
+            "HEAD",
+            "a.py",
+            runs_wt / "out",
+            needle="vld8/runs",
+        )
+
+
 def test_unreadable_repo_config_fails_closed() -> None:
     """Git commands are built from the repo's config; if it can't be read, none run."""
     with tempfile.TemporaryDirectory(prefix="vld8-trust-badcfg-") as tmp:
@@ -1704,6 +1789,7 @@ def main() -> int:
     test_config_evidence_and_trusted_execution()
     test_extended_trust_and_edge_branches()
     test_outside_repo_checks_follow_the_path_as_walked()
+    test_state_in_a_worktree_nested_in_the_git_dir()
     test_unreadable_repo_config_fails_closed()
 
     passed = sum(1 for _, ok in _results if ok)

@@ -7,6 +7,7 @@ trusted command guard) using the Python 3.14 standard library plus
 :mod:`vld8.checks` and :mod:`vld8.findings`.
 """
 
+import errno
 import json
 import os
 import re
@@ -29,6 +30,8 @@ MAX_EVIDENCE_BYTES = findings.MAX_FINDINGS_BYTES
 MAX_EVIDENCE_ITEMS = 10_000
 MAX_SARIF_RUNS = 32
 MAX_REMOTE_URL_LENGTH = 2048
+# Linux's limit on symlinks followed while resolving one path.
+_MAX_SYMLINK_HOPS = 40
 
 _SSH_SCP_URL_RE = re.compile(
     r"^git@[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9._/@-]+\Z", re.ASCII
@@ -261,24 +264,43 @@ def _ancestor_with_identity(resolved: Path, identity: tuple[int, int]) -> Path |
 def _follows_repo_symlink(candidate: Path, repo_identity: tuple[int, int]) -> bool:
     """True when reaching ``candidate`` follows a symlink that sits in the repo.
 
-    Walks the path as written, ``..`` included (``os.path.abspath`` would drop a
-    symlink together with the ``..`` after it), and resolves each parent as
-    :meth:`Path.resolve` does. Raises OSError when an entry in the repo can't
-    be inspected.
+    Walks the path as realpath does: one component at a time, ``..`` included
+    (``os.path.abspath`` would drop a symlink together with the ``..`` after
+    it), splicing in each symlink's target, where an absolute target restarts
+    from the root. Every symlink followed counts, whether the path names it or
+    another link's target leads to it. A missing component is taken as a plain
+    name, as :meth:`Path.resolve` takes it. Raises OSError when an entry can't
+    be inspected, or past ``_MAX_SYMLINK_HOPS`` links.
     """
-    parts = candidate.absolute().parts
-    for idx in range(1, len(parts)):
-        if parts[idx] == os.pardir:
+    absolute = candidate.absolute()
+    current = Path(absolute.anchor)
+    pending = list(reversed(absolute.parts[1:]))
+    hops = 0
+    while pending:
+        name = pending.pop()
+        if name == os.pardir:
+            current = current.parent
             continue
-        parent = Path(*parts[:idx]).resolve()
-        if _ancestor_with_identity(parent, repo_identity) is None:
-            continue
+        entry = current / name
         try:
-            mode = os.lstat(parent / parts[idx]).st_mode
+            mode = os.lstat(entry).st_mode
         except FileNotFoundError, NotADirectoryError:
+            current = entry
             continue
-        if stat.S_ISLNK(mode):
+        if not stat.S_ISLNK(mode):
+            current = entry
+            continue
+        if _ancestor_with_identity(current, repo_identity) is not None:
             return True
+        hops += 1
+        if hops > _MAX_SYMLINK_HOPS:
+            raise OSError(errno.ELOOP, "too many levels of symbolic links")
+        target = Path(os.readlink(entry))
+        if target.is_absolute():
+            current = Path(target.anchor)
+            pending.extend(reversed(target.parts[1:]))
+        else:
+            pending.extend(reversed(target.parts))
     return False
 
 
@@ -287,7 +309,8 @@ def _path_reaches_repo(candidate: Path, resolved_repo: Path) -> bool:
 
     That is, when its target, or a directory it names on the way (with ``..``
     removed), resolves in the repo, or when reaching it follows a symlink the
-    repo holds, even one that a later ``..`` steps back out of. Directories are
+    repo holds: even one that a later ``..`` steps back out of, or one that
+    another link's target leads to (:func:`_follows_repo_symlink`). Directories are
     compared by identity, so on a case-insensitive file system a path that
     spells the repo in another case still counts. Fails closed: a path that
     can't be inspected counts as reaching the repo.
@@ -426,8 +449,9 @@ def resolve_state_dir(
 
     An explicit ``--state-dir`` must not be a symlink, and must be outside the
     reviewed repository or in its git common dir, where the default lives,
-    reached without following a symlink in the repository. Either way review
-    state never lands in the worktree.
+    reached without following a symlink in the repository. A worktree nested in
+    the common dir's directory doesn't count as the common dir. Either way
+    review state never lands in the worktree.
     """
     try:
         resolved_repo, _ = checks.resolve_repo_root(repo_root)
@@ -446,11 +470,17 @@ def resolve_state_dir(
     if not _path_reaches_repo(candidate, resolved_repo):
         return resolved
     try:
+        repo_identity = _dir_identity(resolved_repo)
         common_top = _ancestor_with_identity(
             resolved, _dir_identity(_git_common_dir(resolved_repo))
         )
-        if common_top is not None and not _follows_repo_symlink(
-            candidate, _dir_identity(resolved_repo)
+        repo_top = _ancestor_with_identity(resolved, repo_identity)
+        # The common dir must be the inner of the two: a worktree nested in a
+        # bare repository's directory is still the worktree.
+        if (
+            common_top is not None
+            and (repo_top is None or common_top.is_relative_to(repo_top))
+            and not _follows_repo_symlink(candidate, repo_identity)
         ):
             return resolved
     except OSError, RuntimeError, TrustError:
@@ -920,10 +950,18 @@ def _validate_dest_dir(dest_dir: str | Path, resolved_repo: Path) -> Path:
     _reject_symlink(runs_dir, label="runs-dir")
     runs_root = _safe_resolve(runs_dir, label="runs-dir")
     try:
-        follows_symlink = _follows_repo_symlink(dest_path, _dir_identity(resolved_repo))
+        repo_identity = _dir_identity(resolved_repo)
+        follows_symlink = _follows_repo_symlink(dest_path, repo_identity)
+        repo_top = _ancestor_with_identity(resolved_dest, repo_identity)
     except OSError, RuntimeError:
-        follows_symlink = True
-    if follows_symlink or not resolved_dest.is_relative_to(runs_root):
+        follows_symlink, repo_top = True, None
+    if (
+        follows_symlink
+        or not resolved_dest.is_relative_to(runs_root)
+        # As for the state dir, a worktree nested in the runs dir is still the
+        # worktree.
+        or (repo_top is not None and not runs_root.is_relative_to(repo_top))
+    ):
         raise TrustError(
             "dest-dir must reside outside repo_root or under <git-common-dir>/vld8/runs"
         )
