@@ -205,7 +205,7 @@ vld8 review size (--diff RANGE | --pr NUMBER) [--repo PATH] [--service-map PATH]
 vld8 review report --findings m.json [--prepare p.json] [--prior old.json] [--repo PATH] [--format md|json|sarif] [--out FILE]  # verify, merge, and render findings
 ```
 
-`vld8 review prepare` writes `prepare.json`, and `prompt.md` for `--tier deep`, to a new directory under `<git-common-dir>/vld8/runs/<tree-id>/<run-id>/` (or under `--state-dir`). It refuses a `--run-id` that already exists.
+`vld8 review prepare` writes `prepare.json`, and `prompt.md` for `--tier deep`, to a new directory under `<git-common-dir>/vld8/runs/<tree-id>/<run-id>/` (or under `--state-dir`, which must be outside the working tree or in its git common dir). It refuses a `--run-id` that already exists.
 
 - **Repository:** `--repo` (default: the current directory) can be any directory in the working tree; vld8 uses its top level.
 - **What's reviewed:** `prepare.json` lists the files in scope, grouped by partition, and `prompt.md` gives the `git diff` command for the change. The tree ID names the reviewed tree. For `--diff REF` with a single ref, that is the index plus uncommitted changes to tracked files, because that's what `git diff REF` compares; `prompt.md` diffs `REF` against that saved tree, so following it touches neither the index nor the working tree.

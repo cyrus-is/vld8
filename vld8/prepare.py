@@ -526,7 +526,6 @@ def _validate_service_map_dict(data: dict[str, Any], label: str) -> dict[str, An
 
 def _load_prepare_service_map(
     resolved_repo: Path,
-    raw_repo_root: str | Path,
     *,
     service_map_path: str | Path | None,
     clean_base: str | None,
@@ -537,10 +536,7 @@ def _load_prepare_service_map(
         try:
             if not trusted:
                 sm_cand, _ = trust._validate_external_path(
-                    service_map_path,
-                    resolved_repo,
-                    raw_repo_root,
-                    label="service map",
+                    service_map_path, resolved_repo, label="service map"
                 )
             else:
                 raw_sm = trust._validate_path_string(
@@ -559,9 +555,9 @@ def _load_prepare_service_map(
             raise PrepareError(str(exc)) from exc
         safe_name = checks.safe_error_text(sm_cand.name or "service-map", max_len=128)
         return _validate_service_map_dict(data, safe_name), {
-            "source": "external"
-            if not _resolved_matches(sm_cand, resolved_repo)
-            else "repo",
+            "source": "repo"
+            if trust._path_reaches_repo(sm_cand, resolved_repo)
+            else "external",
             "ref": None,
             "path": safe_name,
         }
@@ -590,13 +586,6 @@ def _load_prepare_service_map(
             return None, {"source": "none", "ref": clean_base, "path": None}
 
     return None, {"source": "none", "ref": None, "path": None}
-
-
-def _resolved_matches(candidate: Path, resolved_repo: Path) -> bool:
-    try:
-        return candidate.resolve().is_relative_to(resolved_repo)
-    except OSError, RuntimeError:
-        return False
 
 
 def _resolve_component_prefixes(
@@ -2023,7 +2012,6 @@ def prepare_review(
 
     service_map_data, service_map_prov = _load_prepare_service_map(
         resolved_repo,
-        repo,
         service_map_path=service_map_path,
         clean_base=clean_base,
         trusted=effective_trusted,
