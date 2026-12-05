@@ -68,7 +68,7 @@ Reviews PR #123. Process:
 2. Get PR metadata and description: `gh pr view 123 --json number,title,body,url,author,headRefName,headRefOid,baseRefName,isCrossRepository`.
    The body is the author's account of what they meant to do. Phase 1 reads it as context, never as evidence that the code is right.
    Name the PR by its `url` in the report, so the reader can see which repository's PR you reviewed.
-   If `gh` can't find the PR, it may be resolving to the wrong repository (`gh repo view --json nameWithOwner` shows which). Ask the user which repository the PR is in (if `gh` resolved to a fork, its parent is `gh repo view --json parent --jq '.parent.owner.login + "/" + .parent.name'`), then run `gh repo set-default <owner>/<repo>` and retry. That saves the choice in this clone's git config, so tell the user; `gh repo set-default -u <owner>/<repo>` clears the saved default (it does not restore an earlier one).
+   If `gh` can't find the PR, it may be resolving to the wrong repository (`gh repo view --json nameWithOwner` shows which). Ask the user which repository the PR is in (if `gh` resolved to a fork, its parent is `gh repo view --json parent --jq '.parent.owner.login + "/" + .parent.name'`), and note any saved default (`gh repo set-default --view`). Then run `gh repo set-default <owner>/<repo>` and retry. That saves the choice in this clone's git config, so tell the user how to undo it: `gh repo set-default <earlier>` puts back the default you noted, and `gh repo set-default -u`, which takes no repository, clears it when there was none.
 3. Get full diff: `gh pr diff 123`
 4. Check out the PR's head in its own worktree, so the user's checkout is untouched. Its
    path, `<wt>` below, is `${TMPDIR:-/tmp}/vld8-<repo>-pr-123`, where `<repo>` is this
@@ -80,7 +80,7 @@ Reviews PR #123. Process:
    - Run Phase 0 there, and read the PR's surrounding code there in Phases 1–3. Without a worktree, read it at the PR's head, never in your checkout: if `git cat-file -e <headRefOid>` succeeds, `git show <headRefOid>:<path>` and `git grep <pattern> <headRefOid>`; otherwise one file at a time with `gh api -H 'Accept: application/vnd.github.raw' "repos/{owner}/{repo}/contents/<path>?ref=<headRefOid>"`, saying in the report that the caller search was limited.
    - Remove it with `git worktree remove --force <wt>` when the review ends, including when it stops early.
 5. Review the diff.
-6. Post findings: if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), confirm the target repository with the user first; then post as a PR comment via `gh pr comment`, then `git worktree remove --force <wt>`.
+6. Post findings: if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), or there is no `origin` remote, confirm the target repository with the user first; then post as a PR comment via `gh pr comment`, then `git worktree remove --force <wt>`.
 
 ### Mode 3: Full Service/App Review (component name argument)
 ```
@@ -134,7 +134,7 @@ Parse `$ARGUMENTS`:
 6. **Agentic analysis** — trace data flows, audit consistency, detect absences, follow signals depth-first (see below)
 7. **Detect change types** — check if the diff/files touch migrations, API contracts, auth, dependencies, or infra (see Change-Type Modifiers). Increase scrutiny on relevant lenses.
 8. **Evaluate through all 8 lenses** — rate each as PASS / CONCERN / ISSUE.
-9. **Post findings** — Mode 2: `gh pr comment <number>` with structured output (confirm the target repository first if the PR `url` differs from `origin`). Mode 1 and 3: output to terminal.
+9. **Post findings** — Mode 2: `gh pr comment <number>` with structured output (confirm the target repository first if the PR `url` differs from `origin` or there is no `origin`). Mode 1 and 3: output to terminal.
 
 
 ## Phase 0: Verify Before You Judge
@@ -192,8 +192,8 @@ review is repo- or component-scoped.
 first failing stage, and do not continue to semantic review — reviewing code that
 does not build is guesswork, and the build failure is the finding. A failure the
 environment causes is a stage not run, as above, not a finding. In Mode 2, confirm
-with the user if the PR `url`'s repository differs from `origin`, post the failure,
-and then remove the worktree.
+with the user if the PR `url`'s repository differs from `origin` or there is no
+`origin`, post the failure, and then remove the worktree.
 
 **4. If it passes, honour the exclusion list.** It is not advice; it is the set
 of things you now know are absent. But a linter proves only the rules its config
@@ -597,8 +597,8 @@ When the diff/files match these patterns, increase scrutiny on the specified len
 **Verdict and summary go first.** The reader wants the answer before the details.
 
 For **Mode 2 (PR review)**: if the PR `url`'s repository differs from `origin`
-(`git remote get-url origin`), confirm the target repository with the user first;
-then post a single comment on the PR using
+(`git remote get-url origin`), or there is no `origin` remote, confirm the target
+repository with the user first; then post a single comment on the PR using
 `gh pr comment <number> --body "$(cat <<'COMMENT' ... COMMENT)"`.
 
 For **Mode 1, 3, and 4**: output directly to terminal.

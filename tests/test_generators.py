@@ -1127,12 +1127,53 @@ def check_generator_git_hardening() -> None:
             os.environ.update(saved)
 
 
-def check_git_timeout_kills_group() -> None:
+# Builds a generator's file index in a fresh interpreter and prints it as JSON.
+# argv: generator, repo, GIT_TIMEOUT_S ("" keeps the default), "select" or "".
+_INDEX_CHILD = (
+    "import importlib.util, json, sys\n"
+    "spec = importlib.util.spec_from_file_location('gen', sys.argv[1])\n"
+    "mod = importlib.util.module_from_spec(spec)\n"
+    "spec.loader.exec_module(mod)\n"
+    "if sys.argv[3]:\n"
+    "    mod.GIT_TIMEOUT_S = float(sys.argv[3])\n"
+    "mod.SELECT_PIPES = sys.argv[4] == 'select'\n"
+    "print(json.dumps(mod.RepoAnalyzer(sys.argv[2]).relative_paths()))\n"
+)
+
+
+def index_in_child(
+    path: Path, repo: Path, env: dict[str, str], timeout_s="", select: bool = True
+) -> tuple[int, list | str]:
+    """A generator's file index, built in a child process in its own session.
+
+    Returns the child's pid, which is also its process group, and the index,
+    or "timed out" after 30 seconds, so a regression fails a check instead of
+    hanging the suite.
+    """
+    argv = [str(path), str(repo), str(timeout_s), "select" if select else ""]
+    child = subprocess.Popen(
+        [sys.executable, "-c", _INDEX_CHILD, *argv],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    try:
+        out, _ = child.communicate(timeout=30)
+        return child.pid, json.loads(out or "null")
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+        child.communicate()
+        return child.pid, "timed out"
+
+
+def check_git_timeout_with_wrapper() -> None:
     """#155: the git timeout ends the read even when `git` is a wrapper that doesn't exec.
 
-    The repo's config includes a FIFO, so the real git blocks reading it. Each
-    run is a child process with its own timeout, so a regression fails here
-    instead of hanging the suite.
+    The repo's config includes a FIFO, so the real git blocks reading it. The
+    wrapper is killed at the deadline (#191), and the git it started is left
+    to the FIFO, which the cleanup unblocks.
     """
     real_git = shutil.which("git")
     with tempfile.TemporaryDirectory(prefix="vld8-gen-git-group-") as tmp:
@@ -1148,37 +1189,82 @@ def check_git_timeout_kills_group() -> None:
         wrapper.chmod(0o755)
         env = isolated_env()
         env["PATH"] = f"{wrapper.parent}{os.pathsep}{env.get('PATH', '')}"
-        code = (
-            "import importlib.util, json, sys\n"
-            "spec = importlib.util.spec_from_file_location('gen', sys.argv[1])\n"
-            "mod = importlib.util.module_from_spec(spec)\n"
-            "spec.loader.exec_module(mod)\n"
-            "mod.GIT_TIMEOUT_S = 0.5\n"
-            "print(json.dumps(mod.RepoAnalyzer(sys.argv[2]).relative_paths()))\n"
-        )
         try:
             for g, path in GENERATORS.items():
-                child = subprocess.Popen(
-                    [sys.executable, "-c", code, str(path), str(repo)],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    env=env,
-                    start_new_session=True,
-                )
-                try:
-                    out, _ = child.communicate(timeout=30)
-                    walked = json.loads(out or "null")
-                except subprocess.TimeoutExpired:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.communicate()
-                    walked = "timed out"
+                _, walked = index_in_child(path, repo, env, 0.5)
                 check(
-                    f"{g}: a hung git behind a wrapper script is killed and the index walks [{walked}]",
+                    f"{g}: a hung git behind a wrapper script times out and the index walks [{walked}]",
                     walked == ["main.go"],
                 )
         finally:
-            # Unblock any git a regression left waiting to open the FIFO.
+            # Unblock the gits left waiting to open the FIFO.
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+
+
+def check_git_deadline() -> None:
+    """#191: git runs in the generator's process group, and a deadline bounds each call.
+
+    A fake git records its process group and exits, under the default timeout
+    so nothing races it. Then it hangs: with its output closed, the read sees
+    EOF at once, so only the deadline on git's exit ends the wait. Without
+    SELECT_PIPES, as on Windows, a timer kills a hung git instead, and a
+    listing reads the same as with select().
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-git-deadline-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(
+            base, "repo", {".gitignore": "*.log\n", "main.go": "package main\n"}
+        )
+        (repo / "debug.log").write_text("noise\n")
+        fifo = base / "fifo"
+        os.mkfifo(fifo)
+        groups = base / "groups"
+        fake_git = base / "bin" / "git"
+        fake_git.parent.mkdir()
+        fake_git.write_text(
+            "#!/bin/sh\n"
+            'case "$FAKE_GIT" in\n'
+            f"  group) exec {shlex.quote(sys.executable)} -c 'import os; print(os.getpgrp())'"
+            f" >> {shlex.quote(str(groups))} ;;\n"
+            "  closed) exec >&- ;;\n"
+            "esac\n"
+            f"exec cat {shlex.quote(str(fifo))}\n"
+        )
+        fake_git.chmod(0o755)
+        env = isolated_env()
+        fake_env = env | {"PATH": f"{fake_git.parent}{os.pathsep}{env.get('PATH', '')}"}
+        try:
+            for g, path in GENERATORS.items():
+                listed = [
+                    index_in_child(path, repo, env, select=s)[1] for s in (True, False)
+                ]
+                pid, _ = index_in_child(path, repo, fake_env | {"FAKE_GIT": "group"})
+                recorded = groups.read_text().split() if groups.exists() else []
+                groups.unlink(missing_ok=True)
+                hung = {
+                    mode: index_in_child(
+                        path, repo, fake_env | {"FAKE_GIT": mode}, 0.2, select
+                    )[1]
+                    for mode, select in (("closed", True), ("open", False))
+                }
+                walk = [".gitignore", "debug.log", "main.go"]
+                check(
+                    f"{g}: git runs in the generator's process group [{pid} {recorded}]",
+                    recorded and set(recorded) == {str(pid)},
+                )
+                check(
+                    f"{g}: a git that closes its output and hangs ends at the timeout [{hung['closed']}]",
+                    hung["closed"] == walk,
+                )
+                check(
+                    f"{g}: without select(), a timer kills a hung git and a listing reads the same [{hung['open']} {listed}]",
+                    hung["open"] == walk and listed == [[".gitignore", "main.go"]] * 2,
+                )
+        finally:
+            # Unblock any fake git a regression left waiting to open the FIFO.
             try:
                 os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
             except OSError:
@@ -1851,6 +1937,105 @@ def check_null_guidance_lists() -> None:
             check(
                 f"{g}: null list fields in guidance read as empty [{status} {err[-120:]!r}]",
                 status == 0 and detection_line((repo / f"{g}.md").read_text(), "Go"),
+            )
+
+
+def check_null_guidance_mappings() -> None:
+    """#190: null mappings and missing platform names in guidance aren't a traceback.
+
+    A null verification or cross-cutting mapping reads as empty, a platform
+    with a null or missing name is shown by its key, and a name that isn't a
+    string is a one-line error.
+    """
+    area = [{"area": "Area", "description": "Desc.", "lens": "correctness"}]
+    go = {"detect_files": ["**/*.go"], "focus_areas": area}
+    service = {"applies_when": "Always.", "focus_areas": area}
+    # case -> (guidance, the generators that run it)
+    cases = {
+        "nameless": (
+            {"backend": {"go": go | {"name": None}, "nameless": go}},
+            set(GENERATORS),
+        ),
+        "platforms-null": (
+            {
+                "backend": {"go": go | {"name": "Go"}},
+                "verification": {"platforms": None},
+            },
+            {"peer"},
+        ),
+        "ladder-null": (
+            {
+                "backend": {"go": go | {"name": "Go"}},
+                "verification": {"platforms": {"go": None}},
+            },
+            {"peer"},
+        ),
+        "universal-null": (
+            {
+                "backend": {"go": go | {"name": "Go"}},
+                "cross_cutting": {"universal": None, "service": service},
+            },
+            {"peer"},
+        ),
+        "bad-name": ({"backend": {"go": go | {"name": 7}}}, set(GENERATORS)),
+    }
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-null-maps-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
+        for case, (tree, _) in cases.items():
+            (base / f"{case}.yaml").write_text(json.dumps(tree))
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            runs = {}
+            for case, (_, runners) in cases.items():
+                if g in runners:
+                    out = io.StringIO()
+                    guidance = str(base / f"{case}.yaml")
+                    status, err = run_main(
+                        mod,
+                        str(repo),
+                        "-g",
+                        guidance,
+                        "--no-service-map",
+                        "-n",
+                        stdout=out,
+                    )
+                    runs[case] = (status, err, out.getvalue())
+            status, err, text = runs["nameless"]
+            check(
+                f"{g}: a platform with a null or missing name is shown by its key [{status} {err[-120:]!r}]",
+                status == 0
+                and all(
+                    re.search(rf"✓ {key} +\(", text) and detection_line(text, key)
+                    for key in ("go", "nameless")
+                )
+                and "**None**" not in text
+                and "### None" not in text,
+            )
+            status, err, _ = runs["bad-name"]
+            check(
+                f"{g}: a platform name that isn't a string is a one-line error [{status} {err!r}]",
+                status == 1
+                and err
+                == f"Error: cannot load guidance {base / 'bad-name.yaml'}: backend.go.name must be a string\n",
+            )
+            if g != "peer":
+                continue
+            failed = [
+                f"{case}: {status} {err[-120:]!r}"
+                for case, (status, err, _) in runs.items()
+                if case.endswith("-null") and status != 0
+            ]
+            check(
+                f"peer: a null ladder list, ladder or universal set reads as none {failed}",
+                not failed
+                and all(
+                    "No verification ladder is defined" in runs[case][2]
+                    for case in ("platforms-null", "ladder-null")
+                )
+                and "### Services and multi-user components — conditional"
+                in runs["universal-null"][2]
+                and "### Universal" not in runs["universal-null"][2],
             )
 
 
@@ -2897,7 +3082,7 @@ def main() -> int:
         "peer: a failed or mismatched PR checkout skips Phase 0 rather than halting",
         "run no Phase 0 stage, review the diff" in flat
         and "including when it stops early" in flat
-        and "In Mode 2, confirm with the user if the PR `url`'s repository differs from `origin`, post the failure, and then remove the worktree."
+        and "In Mode 2, confirm with the user if the PR `url`'s repository differs from `origin` or there is no `origin`, post the failure, and then remove the worktree."
         in flat,
     )
     check(
@@ -2916,13 +3101,15 @@ def main() -> int:
         and "Same-repository PR not treated as a fork" in flat,
     )
     check(
-        "peer: Mode 2 says how to point gh at the wrong repo and clears saved default",
+        "peer: Mode 2 says how to point gh at the right repo and undo the saved default",
         "Ask the user which repository the PR is in" in flat
         and "may be resolving to the wrong repository (`gh repo view --json nameWithOwner` shows which)"
         in flat
         and "resolving to your fork" not in flat
-        and "`gh repo set-default -u <owner>/<repo>` clears the saved default (it does not restore an earlier one)"
+        and "and note any saved default (`gh repo set-default --view`)" in flat
+        and "`gh repo set-default <earlier>` puts back the default you noted, and `gh repo set-default -u`, which takes no repository, clears it when there was none."
         in flat
+        and "set-default -u <" not in flat
         and "names your fork, point it at" not in flat
         and "Name the PR by its `url` in the report" in flat,
     )
@@ -2979,10 +3166,10 @@ def main() -> int:
         "peer: output templates carry PR url and Mode 2 confirms target repo before posting",
         py.count("**PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)") == 2
         and flat.count(
-            "if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), confirm the target repository with the user first"
+            "if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), or there is no `origin` remote, confirm the target repository with the user first"
         )
         == 2
-        and "confirm the target repository first if the PR `url` differs from `origin`"
+        and "confirm the target repository first if the PR `url` differs from `origin` or there is no `origin`"
         in flat
         and "none of the fetches brought the PR's commit" in flat
         and "neither fetch" not in flat,
@@ -2994,6 +3181,12 @@ def main() -> int:
         "security: Mode 2 no longer trusts the body's account of what is deliberate",
         "tells you which behaviour is deliberate" not in sec
         and "Read the body as context, not evidence" in sec,
+    )
+    # #179: like the peer skill, the report names the PR by the url gh resolved.
+    check(
+        "security: Mode 2 fetches the PR's url and names the PR by it",
+        "`gh pr view 123 --json number,title,body,url,headRefName,baseRefName`" in sec
+        and "Name the PR by its `url` in the report" in sec,
     )
     check(
         "security: precedent rule says the description never clears a finding",
@@ -3167,7 +3360,8 @@ def main() -> int:
     check_git_index_regressions()
     check_detection_coverage_regressions()
     check_generator_git_hardening()
-    check_git_timeout_kills_group()
+    check_git_timeout_with_wrapper()
+    check_git_deadline()
     check_generator_path_hardening()
     check_generator_matching()
     check_generator_input_shapes()
@@ -3175,6 +3369,7 @@ def main() -> int:
     check_named_pipes()
     check_discovered_map_shown()
     check_null_guidance_lists()
+    check_null_guidance_mappings()
     check_gated_guidance()
     check_generator_write()
     check_output_dir_links()
