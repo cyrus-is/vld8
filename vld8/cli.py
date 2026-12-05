@@ -77,7 +77,8 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
             "`validate PATH` checks a service map; `schema` prints the schema's path; "
             "`hash --repo DIR --map PATH` prints the hashes a map's evidence needs; "
             "`skill` prints the path of vld8's own /vld8-map skill; `check-path PATH` "
-            "checks where a map path leads."
+            "checks where a map path leads; `links --repo DIR` lists the symlinks "
+            "in a repository."
         ),
     )
     actions = p.add_subparsers(dest="action", required=True)
@@ -136,6 +137,66 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         help="The repository being mapped (default: the current directory).",
     )
     c.set_defaults(func=_cmd_check_path)
+    links = actions.add_parser(
+        "links",
+        help="List every symlink in a repository, as /vld8-map does before it "
+        "reads anything, so the crawl can leave them all unread. A directory "
+        "ending in / stands for everything beneath it: every node_modules, any "
+        "directory that can't be read, and directories listed whole so the list "
+        "fits. A listed name with a hidden, control or formatting character, or "
+        "a list that won't fit, exits 1.",
+    )
+    links.add_argument("--repo", required=True, help="The repository being mapped.")
+    links.set_defaults(func=_cmd_links)
+
+
+def _cmd_links(args: argparse.Namespace) -> int:
+    try:
+        found = servicemap.list_links(
+            Path(args.repo),
+            budget=servicemap.MAX_LISTED_CHARS,
+            limit=servicemap.MAX_GATHERED_LINKS,
+        )
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    if found.reason == "limit":
+        print(
+            "INCOMPLETE: the repository holds more than "
+            f"{servicemap.MAX_GATHERED_LINKS} symlinks and directories to list, so "
+            "none are listed"
+        )
+        return 1
+    if not found.complete:
+        print(
+            "INCOMPLETE: the repository's symlinks don't fit in "
+            f"{servicemap.MAX_LISTED_CHARS} characters, even with directories listed "
+            "whole, so none are listed"
+        )
+        return 1
+    # The paths go out as they are, and must reach the reader that way:
+    # list_links refuses a name that would need escaping, and a name this
+    # stdout can't encode is refused here rather than escaped, which could make
+    # it read as another path.
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    for link in found.lines:
+        try:
+            link.encode(encoding)
+        except UnicodeEncodeError:
+            print(
+                f"ERROR: {checks.safe_error_text(link)} can't be written in this "
+                f"output's encoding, {encoding}, so the links can't be listed as "
+                "plain text; run with a UTF-8 locale",
+                file=sys.stderr,
+            )
+            return 1
+    sys.stdout.write("".join(f"{line}\n" for line in found.lines))
+    print(
+        f"listed whole: {found.collapsed} directories to fit, "
+        f"{found.unlisted} that couldn't be read"
+    )
+    print(f"complete: {len(found.lines)} paths")
+    return 0
 
 
 def _cmd_check_path(args: argparse.Namespace) -> int:

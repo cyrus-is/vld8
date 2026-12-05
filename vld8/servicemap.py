@@ -21,6 +21,7 @@ running, so it does the crawl itself and then hands the resulting path to the
 installer via ``service_map=``.
 """
 
+import heapq
 import json
 import os
 import shlex
@@ -30,8 +31,10 @@ import stat
 import subprocess
 import sys
 import sysconfig
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
 
 from . import checks, paths
 from .paths import SERVICEMAP_FILE
@@ -300,10 +303,215 @@ def _crawl_argv(claude: str, run_build_tools: bool) -> list[str]:
     ]
 
 
-def _crawl_args(run_build_tools: bool) -> str:
-    """The arguments the crawl hands vld8's map skill."""
+def _crawl_args(run_build_tools: bool, target: Path | None = None) -> str:
+    """The arguments the crawl hands vld8's map skill.
+
+    ``target`` goes in as ``--repo``: the root the skill keeps its reads, and
+    the map, inside, so it never takes one from git.
+    """
     args = f"--path {SERVICEMAP_FILE}"
+    if target is not None:
+        args += f" --repo {shlex.quote(str(target))}"
     return f"{args} {RUN_BUILD_TOOLS_ARG}" if run_build_tools else args
+
+
+# `vld8 map links` output beyond this many characters wouldn't all reach the
+# crawl: Claude Code shows about 30,000 characters of a command's output and
+# previews the rest.
+MAX_LISTED_CHARS = 20_000
+# How many paths `vld8 map links` gathers before it gives up and says the list
+# is incomplete, which bounds its memory and time on a tree full of links.
+MAX_GATHERED_LINKS = 100_000
+# Directories listed whole and not walked: a package manager fills them with
+# links (pnpm spreads them over thousands of directories, a few in each), and a
+# map of the repository needs nothing beneath them.
+COLLAPSED_DIRECTORIES = frozenset({"node_modules"})
+
+
+class Links(NamedTuple):
+    """What :func:`list_links` found.
+
+    ``lines`` are the paths to print, ``complete`` whether they are all of
+    them. ``collapsed`` counts the directories listed whole so the lines fit,
+    and ``unlisted`` the ones that couldn't be read. ``reason`` says why a
+    list isn't complete: "budget" or "limit".
+    """
+
+    lines: list[str]
+    complete: bool
+    collapsed: int = 0
+    unlisted: int = 0
+    reason: str = ""
+
+
+def _shown_name(text: str) -> str:
+    """``text`` for an error message, with every hidden character escaped."""
+    out = []
+    for ch in text:
+        code = ord(ch)
+        if not checks.is_hidden_char(ch):
+            out.append(ch)
+        elif code <= 0xFF:
+            out.append(f"\\x{code:02x}")
+        elif code <= 0xFFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(f"\\U{code:08x}")
+    return checks.safe_error_text("".join(out), escape_backslash=False)
+
+
+def _hidden_name(name: str) -> bool:
+    """True if ``name`` can't be printed as plain text: it would read as another."""
+    if any(checks.is_hidden_char(ch) for ch in name):
+        return True
+    plain = checks.safe_error_text(name, max_len=1 << 16, escape_backslash=False)
+    return plain != name
+
+
+def _collapse(found: dict[tuple[str, ...], bool], budget: int) -> tuple[set, bool]:
+    """Directories to list whole so the lines fit in ``budget``; whether they do.
+
+    ``found`` maps each path to whether it is a directory, listed whole. Only
+    a directory every line beneath which is a direct child can be collapsed,
+    so a directory goes before any that holds it, and of those, the one that
+    saves the most characters goes first. The root is never collapsed.
+    """
+
+    def width(parts, is_dir) -> int:
+        return len("/".join(parts)) + (2 if is_dir else 1)
+
+    total = sum(width(parts, is_dir) for parts, is_dir in found.items())
+    # A directory's direct lines' width, and its subdirectories not collapsed.
+    direct: defaultdict[tuple[str, ...], int] = defaultdict(int)
+    waiting: defaultdict[tuple[str, ...], int] = defaultdict(int)
+    for parts, is_dir in found.items():
+        direct[parts[:-1]] += width(parts, is_dir)
+        for depth in range(1, len(parts) - 1):
+            direct[parts[:depth]] += 0
+    for d in list(direct):
+        if d:
+            waiting[d[:-1]] += 1
+    heap = [
+        (-(direct[d] - width(d, True)), d) for d in direct if d and not waiting.get(d)
+    ]
+    heapq.heapify(heap)
+    collapsed: set[tuple[str, ...]] = set()
+    # Every collapse saves at least a character: a line's last name is longer
+    # than the "/" that replaces it.
+    while total > budget and heap:
+        negative_saving, d = heapq.heappop(heap)
+        collapsed.add(d)
+        total += negative_saving
+        parent = d[:-1]
+        direct[parent] += width(d, True)
+        waiting[parent] -= 1
+        if parent and not waiting[parent]:
+            heapq.heappush(heap, (-(direct[parent] - width(parent, True)), parent))
+    return collapsed, total <= budget
+
+
+def list_links(
+    repo: Path, *, budget: int = MAX_LISTED_CHARS, limit: int = MAX_GATHERED_LINKS
+) -> Links:
+    """The symlinks under ``repo``, as lines that fit in ``budget``.
+
+    The tree is walked in sorted order, so the result doesn't depend on the
+    file system's. Each line is a path relative to ``repo``: a symlink, which
+    isn't followed, or a directory ending in ``/``, which stands for everything
+    beneath it. Such a directory is one named in :data:`COLLAPSED_DIRECTORIES`,
+    one below the root that can't be listed, or one listed whole so the lines,
+    each with its newline, fit in ``budget`` characters (see :func:`_collapse`).
+    Nothing else is skipped but ``repo``'s own ``.git``. When the lines can't
+    be made to fit, or more than ``limit`` paths are gathered, the result
+    holds no lines and isn't complete.
+
+    ValueError when ``repo`` isn't a directory or can't be listed, or a path
+    to print has a name that :func:`_hidden_name` refuses: the lines are
+    printed as they are, and such a name could pass for another path or hide
+    text from the reader.
+    """
+    shown = checks.safe_error_text(str(repo))
+    try:
+        root = checks.resolve_links(Path(repo))
+    except OSError as exc:
+        raise ValueError(
+            f"cannot resolve the repository {shown}: "
+            f"{checks.safe_error_text(exc.strerror or exc)}"
+        ) from None
+    if not root.is_dir():
+        raise ValueError(f"the repository {shown} is not a directory")
+    found: dict[tuple[str, ...], bool] = {}  # path -> a directory listed whole
+    unlisted = 0
+    plain: set[str] = set()
+
+    def add(parts: tuple[str, ...], is_dir: bool) -> None:
+        for name in parts:
+            if name in plain:
+                continue
+            if _hidden_name(name):
+                raise ValueError(
+                    f"{_shown_name('/'.join(parts))} in {shown} has a "
+                    "name with a hidden, control or formatting character, or bytes "
+                    "that aren't text, so it can't be listed as plain text; rename "
+                    "it, or install without a map (`vld8 install` without --crawl)"
+                )
+            plain.add(name)
+        found[parts] = is_dir
+
+    pending = [root]
+    while pending:
+        here = pending.pop()
+        try:
+            with os.scandir(here) as scan:
+                entries = sorted(scan, key=lambda entry: entry.name)
+            kinds = [
+                (entry, entry.is_symlink(), entry.is_dir(follow_symlinks=False))
+                for entry in entries
+                if not (here == root and entry.name == ".git")
+            ]
+        except OSError as exc:
+            if here == root:
+                raise ValueError(
+                    f"cannot list the repository {shown}: "
+                    f"{checks.safe_error_text(exc.strerror or exc)}"
+                ) from None
+            add(here.relative_to(root).parts, True)
+            unlisted += 1
+            continue
+        subdirs = []
+        for entry, is_link, is_dir in kinds:
+            if is_link:
+                add(Path(entry.path).relative_to(root).parts, False)
+            elif is_dir and entry.name in COLLAPSED_DIRECTORIES:
+                add(Path(entry.path).relative_to(root).parts, True)
+            elif is_dir:
+                subdirs.append(Path(entry.path))
+            if len(found) > limit:
+                return Links([], False, reason="limit")
+        pending.extend(reversed(subdirs))
+    collapsed, fits = _collapse(found, budget)
+    if not fits:
+        return Links([], False, reason="budget")
+    lines = set()
+    for parts, is_dir in found.items():
+        top = next(
+            (
+                parts[:depth]
+                for depth in range(1, len(parts))
+                if parts[:depth] in collapsed
+            ),
+            None,
+        )
+        if top is not None:
+            lines.add("/".join(top) + "/")
+        else:
+            lines.add("/".join(parts) + ("/" if is_dir else ""))
+    shown_collapsed = sum(
+        1
+        for d in collapsed
+        if not any(d[:depth] in collapsed for depth in range(1, len(d)))
+    )
+    return Links(sorted(lines), True, shown_collapsed, unlisted)
 
 
 def _names_root(typed: Path, root: Path) -> bool:
@@ -428,21 +636,43 @@ def _vld8_command() -> str:
     return f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8"
 
 
-def _crawl_prompt(run_build_tools: bool = False) -> str:
+# The skill's paragraph on how to run vld8 when it isn't on PATH. The crawl
+# replaces it, so the crawl isn't offered a `python3` or `vld8` to look up.
+RUN_VLD8_START = "<!-- vld8-command: start -->\n"
+RUN_VLD8_END = "<!-- vld8-command: end -->\n"
+
+
+def _crawl_prompt(run_build_tools: bool = False, target: Path | None = None) -> str:
     """vld8's own ``/vld8-map`` skill as one prompt, with the crawl's arguments.
 
     The frontmatter goes, and the arguments are filled in as Claude Code fills
     them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
     no such placeholder. Each `vld8 map …` command names the vld8 running the
-    crawl (see :func:`_vld8_command`).
+    crawl (see :func:`_vld8_command`), and the skill's other ways to run vld8
+    give way to a line saying so. RuntimeError if the skill has lost the
+    markers around them.
     """
     text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
     if text.startswith("---\n"):
-        end = text.find("\n---\n", 4)
-        if end != -1:
-            text = text[end + len("\n---\n") :]
-    text = text.replace("`vld8 map ", f"`{_vld8_command()} map ")
-    args = _crawl_args(run_build_tools)
+        frontmatter_end = text.find("\n---\n", 4)
+        if frontmatter_end != -1:
+            text = text[frontmatter_end + len("\n---\n") :]
+    command = _vld8_command()
+    before, start, rest = text.partition(RUN_VLD8_START)
+    _block, close, after = rest.partition(RUN_VLD8_END)
+    if not (start and close):
+        raise RuntimeError(
+            f"vld8's map skill {paths.SERVICEMAP_SKILL} has lost its "
+            f"{RUN_VLD8_START.strip()} and {RUN_VLD8_END.strip()} markers"
+        )
+    text = (
+        f"{before}**Running vld8.** This crawl's vld8 commands are written as "
+        f"`{command} …`, which names the vld8 running it. Run each exactly as "
+        "written, never a `vld8` or `python3` found on PATH in its place.\n"
+        f"{after}"
+    )
+    text = text.replace("`vld8 map ", f"`{command} map ")
+    args = _crawl_args(run_build_tools, target)
     if "$ARGUMENTS" in text:
         return text.replace("$ARGUMENTS", args)
     return f"{text.rstrip()}\n\nARGUMENTS: {args}\n"
@@ -527,14 +757,14 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     argv = _crawl_argv(claude, run_build_tools)
     log(
         f"  running headless crawl: {shlex.join(argv)} with vld8's map skill "
-        f"({_crawl_args(run_build_tools)}), whose vld8 commands run as "
+        f"({_crawl_args(run_build_tools, target)}), whose vld8 commands run as "
         f"{_vld8_command()} (this can take a while, and stops after "
         f"{CRAWL_TIMEOUT_HOURS} hours)…"
     )
     try:
         status = _run_crawl(
             argv,
-            input=_crawl_prompt(run_build_tools).encode("utf-8"),
+            input=_crawl_prompt(run_build_tools, target).encode("utf-8"),
             cwd=str(target),
             env=_crawl_env(),
             timeout=CRAWL_TIMEOUT_HOURS * 3600,
