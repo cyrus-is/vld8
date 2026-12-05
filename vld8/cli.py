@@ -94,13 +94,15 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         "it (used by /vld8-map).",
         description=(
             "For each evidence[] entry of the map at --map that belongs to this "
-            "repository and has no sha256 yet (none, null or empty), print its "
-            "sha256, its position (such as components[2].evidence[0]) and its "
-            "FILE:START-END, separated by two spaces. Entries that have a sha256 "
-            "are left alone, and the map isn't written. Files are relative to "
-            "--repo, and a symlink is followed only within it, outside .git. It "
-            "refuses the first malformed entry, or else the first whose file or "
-            "range is refused, with one ERROR line naming it, and exits 1."
+            "repository and has no valid sha256 yet (64 lowercase hex digits), "
+            "print its sha256, its position (such as components[2].evidence[0]) "
+            "and its FILE:START-END, separated by two spaces. Entries with a valid "
+            "sha256, and all of a stale component's, are left alone, and the map "
+            "isn't written. Files are relative to --repo, and a symlink is "
+            "followed only within it, outside .git. It refuses the first malformed "
+            "entry still to hash, else the one that takes the hashed lines past "
+            "the budget, else the first whose file or range is refused, with one "
+            "ERROR line naming it, and exits 1."
         ),
     )
     h.add_argument(

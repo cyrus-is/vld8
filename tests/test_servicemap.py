@@ -2829,11 +2829,11 @@ def test_map_hash() -> None:
             and evidence.hash_map_evidence(repo, str(map_file)) == [],
         )
 
-        # An incremental crawl: entries that already have a sha256, such as a
-        # stale component's, are left alone, even when their file is gone or
-        # their lines changed, so --check-evidence still reports the drift.
-        # Only the new entries, with no sha256 or an empty or null one, are
-        # hashed.
+        # An incremental crawl: entries that already have a valid sha256, and
+        # all of a stale component's evidence, are left alone, even when their
+        # file is gone or their lines changed, so --check-evidence still
+        # reports the drift. Only this repo's entries with no valid sha256 are
+        # hashed: none, null, empty, a placeholder, a number, or uppercase.
         (repo / "src" / "gone.py").write_text("old\n", encoding="utf-8")
         old_digest = SM.hash_lines(["old"])
         (repo / "src" / "gone.py").unlink()
@@ -2845,14 +2845,27 @@ def test_map_hash() -> None:
                 {**_cite("src/a.py", 2, 2), "sha256": ""},
                 {**_cite("src/a.py", 4, 4), "sha256": None},
                 _cite("src/main.py", 1, 2, repo="other-repo"),
+                {**_cite("src/a.py", 1, 1), "sha256": "TODO"},
+                {**_cite("src/a.py", 1, 2), "sha256": " "},
+                {**_cite("src/a.py", 2, 2), "sha256": 0},
+                {**_cite("src/a.py", 1, 1), "sha256": old_digest.upper()},
             ]
+        )
+        drift_map["components"][1].update(
+            stale=True,
+            stale_since="2026-11-24T12:00:00Z",
+            evidence=[
+                {**_cite("src/gone.py", 1, 1), "sha256": old_digest},
+                _cite("src/a.py", 1, 1),
+            ],
         )
         drift_file = repo / "drift.json"
         drift_file.write_text(json.dumps(drift_map), encoding="utf-8")
         drift = _run_hash("--repo", str(repo), "--map", str(drift_file))
         check(
-            "`vld8 map hash` hashes only this repo's entries with no sha256 yet, "
-            "and leaves a stale entry citing a deleted file alone",
+            "`vld8 map hash` hashes only this repo's entries with no valid sha256 "
+            "yet, and leaves a stale component's evidence alone, even a deleted "
+            "file's or an unhashed entry",
             drift[0] == 0
             and drift[2] == ""
             and [line.split("  ")[1:] for line in drift[1].splitlines()]
@@ -2860,6 +2873,10 @@ def test_map_hash() -> None:
                 ["components[0].evidence[1]", "src/a.py:1-2"],
                 ["components[0].evidence[3]", "src/a.py:2-2"],
                 ["components[0].evidence[4]", "src/a.py:4-4"],
+                ["components[0].evidence[6]", "src/a.py:1-1"],
+                ["components[0].evidence[7]", "src/a.py:1-2"],
+                ["components[0].evidence[8]", "src/a.py:2-2"],
+                ["components[0].evidence[9]", "src/a.py:1-1"],
             ],
         )
         for line in drift[1].splitlines():
@@ -2877,7 +2894,7 @@ def test_map_hash() -> None:
         )
         check(
             "`--check-evidence` still reports the drift `map hash` left alone",
-            "verified=3 moved=0 changed=1 missing=1" in drift_check.stdout,
+            "verified=7 moved=0 changed=1 missing=2" in drift_check.stdout,
         )
 
         # Bad entries: one escaped ERROR line naming the entry, nothing on
@@ -3354,19 +3371,31 @@ def test_map_hash() -> None:
         and "If it refuses an entry, it prints one `ERROR:` line naming it and no "
         "hashes"
         in phase3
-        and "for each of this repository's evidence entries that has no `sha256` yet"
+        and "for each of this repository's evidence entries that has no valid "
+        "`sha256` yet"
         in phase3
-        and "It leaves an entry that already has a `sha256` alone, such as one in a "
-        "stale component, so `--check-evidence` can still report its drift."
+        and "It leaves alone an entry that already has a valid `sha256`, and all of "
+        "a stale component's evidence."
         in phase3
-        and "When you correct an entry this crawl wrote, such as one the validator "
-        "reports as changed or moved, fix its `file` or `lines`, delete its "
-        "`sha256`, and run `vld8 map hash` again."
+        and "When you correct an entry on a component or connection this crawl "
+        "found, such as one the validator reports as changed or moved, fix its "
+        "`file` or `lines`, delete its `sha256`, and run `vld8 map hash` again."
         in phase3
+        and "Leave the evidence of a stale component, and of another repository's "
+        "components and connections, exactly as it is, `sha256` included, even "
+        "when `--check-evidence` reports it missing, changed or moved"
+        in phase3
+        and "this crawl wrote" not in phase3
         and "add `--repo-name '<name>'` with this repository's name from "
         "`repositories[]`, and pass the same `--repo-name` when you validate the map."
         in phase3
-        and "Add `--repo-name '<name>'` if `vld8 map hash` needed it." in flat_skill
+        and "Use `--repo-name` only when the name is nothing but letters, digits, "
+        "`.`, `_` and `-`; otherwise stop and tell the user."
+        in phase3
+        and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it "
+        "reports, except drift in a stale component's evidence (see Phase 3), "
+        "rather than shipping a map that only mostly conforms."
+        in flat_skill
         and "Never compute a hash yourself, and never put a file name into a shell "
         "command to hash it"
         in phase3
