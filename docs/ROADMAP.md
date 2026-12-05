@@ -66,7 +66,7 @@ Every item below traces to one of these:
 | **2.4** | Terrain: the crawl accounts for code's edge and listener candidates; business rules as implemented | Scan: system context | Rule-change and cross-module seeds are caught; no regression elsewhere |
 | **2.5–2.7** | Coverage for the 90% set: extractors, framework models, checks, ladders | Scan: breadth | Detection snapshots, plus one live review per new block |
 | **2.8+** | MCP as its own tool; measure and prune | All | Per item |
-| **Later** | Suggested fixes; onfire; the improvement pipeline; other agents; vld8.ai; new tools (repo health #116, pentest #117, cvm #119, smartci #121); the test lens; the review in CI (#146); the CBOM export (#240) | Suggested fix, and more | After 2.3's validation is measured (#146: set by its design discussion; #240: when CISA publishes the CBOM minimum elements) |
+| **Later** | Suggested fixes; onfire; the improvement pipeline; other agents; vld8.ai; new tools (repo health #116, pentest #117, cvm #119, smartci #121); the test lens; the review in CI (#146); the CBOM export (#240) | Suggested fix, and more | After 2.3's validation is measured (#146: set by its design discussion; #240: held until CISA publishes the CBOM minimum elements, then Cyrus's call) |
 
 **The order:**
 1. **Prove first.** The replay (2.0.x) decides how much of 2.2's candidate machinery gets built.
@@ -292,7 +292,7 @@ Since the code-first conversion, each Tier 1 entry also gets an extractor and fr
 
 ## Later
 
-Most of these are in the plan's future-features list. They wait until validation (2.3) is measured, because each one builds on findings someone can trust. Two are exceptions: a design discussion sets the timing of the review in CI (#146), and CISA's CBOM minimum elements set the CBOM export's (#240).
+Most of these are in the plan's future-features list. They wait until validation (2.3) is measured, because each one builds on findings someone can trust. The review in CI (#146) is the exception: a design discussion sets its timing. The CBOM export (#240) is held until CISA publishes the CBOM minimum elements; it builds on 2.2's inventory rather than on 2.3, and whether it also waits for 2.3 is Cyrus's call.
 
 - **Suggested fixes,** if at all: the original pipeline's last stage. First-party tools already apply fixes (plan §3). A patch per validated finding, verified by re-running the lens. It comes last on purpose: a fix generator on top of unvalidated findings multiplies the noise.
 - **`vld8 onfire day|week`:** checks new CISA KEV entries (48-hour and 8-day windows) for exposure. It has triage states, and false-positive submissions are encrypted.
@@ -307,7 +307,7 @@ Most of these are in the plan's future-features list. They wait until validation
   - `vld8 smartci`, which measures and restructures CI (#121).
 - **The test lens:** a third lens for test quality (design D13).
 - **The review in CI** (#146): a review a pipeline can call. It builds on the 2.1 verbs and 2.2's fast tier rather than on 2.3, so its timing is set by a design discussion first: the runner, credentials, fork-PR trust, output, and carrying `--prior` across pushes.
-- **The CBOM export** (#240; D18, step 3): held until CISA publishes the minimum elements, about 2027-03-19. It builds on D18's 2.2 inventory rather than on 2.3, so it doesn't wait for validation. Plan: `docs/plans/2026-12-04-crypto-inventory.md`.
+- **The CBOM export** (#240; D18, step 3): held until CISA publishes the minimum elements, about 2027-03-19. It builds on D18's 2.2 inventory rather than on 2.3; whether it also waits for 2.3 once CISA publishes is Cyrus's call. Plan: `docs/plans/2026-12-04-crypto-inventory.md`.
 
 ## Release train
 
