@@ -5,7 +5,9 @@
 # Output -> analysis_validated/<slug>.json (carries validation.validated_out).
 set -u
 cd "$(dirname "$0")"
-VALIDATOR=../../validate_findings.py
+# Absolute, from this script's own directory (mcp-review/tests/corpus/top100/),
+# so it doesn't depend on where the script is run from.
+VALIDATOR="$(pwd)/../../../validate_findings.py"
 SRC=analysis
 DST=analysis_validated
 MODEL="${MODEL:-haiku}"

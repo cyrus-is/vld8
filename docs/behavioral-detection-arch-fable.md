@@ -68,7 +68,8 @@ Every assertion the auditor makes is anchored to one of two evidence bases, both
   analyzer). `fetch_source.py` safely acquires the artifact (`fetch_and_extract()`,
   `safe_extract()`) and stamps `source_artifact_match` ∈ `{verified, unverifiable, unfetchable}`.
   `SKILL.md` Pass 3 tells the model to read handlers for injection / secret flow / exfil paths /
-  obfuscation. In the skill's own words (`SKILL.md:142`), `implemented` **overrides** `declared`.
+  obfuscation. In the skill's own words (`SKILL.md`, "Pass 2 — Tool-surface review"), `implemented`
+  **overrides** `declared`.
 
 The verdict layer (`SKILL.md` rubric) then does hard-blockers-first, then a two-axis
 (capability severity × inspection confidence) judgment. **`digest()` / `canonical()`**
@@ -77,12 +78,13 @@ suppression auto-expires when *the reviewed text* changes.
 
 ### 1.2 The design invariant that creates the gap
 
-The auditor is static **by charter**, not by omission. SECURITY.md:15: *"Scrutineer is a static
-analyzer: by design it never starts an MCP server, calls a tool, executes fetched code, or runs a
-package manager."* `SKILL.md:75`: *"Requiring the server to run means the user already executed the
-thing they're trying to evaluate — that defeats the purpose."* This is correct for a *pre-install*
-gate. But it means the entire audit is blind to the interval between "the manifest I reviewed" and
-"the bytes that execute on call N."
+The auditor is static **by charter**, not by omission. `SECURITY.md` ("What's in scope"): *"The MCP
+reviewer is a **static** analyzer by default: `analyze_mcp.py` never starts an MCP server, calls a
+tool, executes fetched code, or runs a package manager, and that must stay true."* `SKILL.md`
+("Before you start", **Static-first**): *"Requiring the server to run means the user already
+executed the thing they're trying to evaluate — that defeats the purpose."* This is correct for a
+*pre-install* gate. But it means the entire audit is blind to the interval between "the manifest I
+reviewed" and "the bytes that execute on call N."
 
 ### 1.3 The exact gap — classes of behavior it cannot detect
 
@@ -98,9 +100,10 @@ misses fall into five classes:
 
 2. **Rug-pull / manifest drift.** A server advertises a benign `tools/list` for review, then serves
    a different tool surface — or redefines a tool's schema/description — at runtime or on a later
-   launch. `SKILL.md:148` names this explicitly and concedes the audit only makes it *"at least
-   detectable on re-review"* — i.e. it relies on a human re-running the static pass and eyeballing a
-   digest. There is no automated capture-and-diff of the *running* server's manifest.
+   launch. `SKILL.md` ("Pass 2 — Tool-surface review") names this explicitly and concedes the audit
+   only makes it *"at least detectable on re-review"* — i.e. it relies on a human re-running the
+   static pass and eyeballing a digest. There is no automated capture-and-diff of the *running*
+   server's manifest.
 
 3. **Trigger-gated / dormant behavior.** Logic bombs: malice fired only on a specific input, date, or
    invocation count. Even a `verified` static source read can miss a well-hidden trigger; the
@@ -175,8 +178,8 @@ Behavioral findings reuse the existing `finding()` shape in `analyze_mcp.py` ver
 same summary counts, verdict rubric, and report template with no schema churn. The additions:
 
 1. **A third `basis` value: `"observed"`.** It sits alongside `declared`/`implemented` and **outranks
-   both** — the same way `implemented` already overrides `declared` in `SKILL.md:142`. An observed
-   file-read + observed egress is no longer a heuristic pairing; it is a recording.
+   both** — the same way `implemented` already overrides `declared` in `SKILL.md`'s Pass 2. An
+   observed file-read + observed egress is no longer a heuristic pairing; it is a recording.
 
 2. **New finding codes** (defined as data in `mcp_risk_guidance.yaml` under a new
    `behavioral_findings:` section, keeping detection tunable per the repo's YAML-driven convention):
@@ -232,7 +235,8 @@ same summary counts, verdict rubric, and report template with no schema churn. T
 - **Coverage is the honest limit.** A probe only observes code paths it triggers. A logic bomb gated
   on an input you didn't send stays dormant — a false negative. The report must *say* what was probed
   (which tools, which inputs) and never present "no behavioral finding" as "clean," the same way SAFE
-  is already scoped to "within the inspected scope" (`SKILL.md:396`). Silent-cap honesty applies.
+  is already scoped to "within the inspected scope" (`SKILL.md`, verdict rubric Step 3). Silent-cap
+  honesty applies.
 
 - **False positives cluster on legitimate egress/FS.** A search server *should* make network calls;
   a filesystem server *should* read files. So `undeclared_*` findings must be computed **relative to a
@@ -272,7 +276,7 @@ Sizes: **S** ≈ a day, **M** ≈ a few days, **L** ≈ a week+.
 - Tests in `tests/test_analyze_mcp.py`: schema@4 shape, observed-basis combo gating.
 
 ### Phase 1 — Manifest-drift detector (behavioral MVP) · **S/M**
-*The cheapest dynamic signal; closes the rug-pull gap `SKILL.md:148` only half-handles.*
+*The cheapest dynamic signal; closes the rug-pull gap `SKILL.md`'s Pass 2 only half-handles.*
 - New **`capture_runtime.py`** (first-class, gated) — promote the `capture_tools.py` handshake into
   `mcp-review/`, behind an explicit `--run`. Interface:
   `capture_runtime(config, server) -> {tools, tools_digest, per_tool_digests}` using the analyzer's
