@@ -19,7 +19,13 @@ from . import __version__, checks, installer, paths, prepare, report, servicemap
 
 
 def _run_script(script: Path, args: list[str]) -> int:
-    """Run a bundled script with this interpreter, passing its arguments through."""
+    """Run a bundled script with this interpreter, passing its arguments through.
+
+    ``-E`` keeps the user's PYTHONPATH out: an empty or relative entry would
+    put the current directory, often the repo being reviewed, ahead of the
+    standard library. The scripts need nothing from the environment's Python
+    settings.
+    """
     if not script.exists():
         print(f"ERROR: bundled script is missing: {script}", file=sys.stderr)
         return 1
@@ -27,10 +33,11 @@ def _run_script(script: Path, args: list[str]) -> int:
         print("ERROR: script arguments must not contain NUL bytes", file=sys.stderr)
         return 1
     try:
-        return subprocess.run([sys.executable, str(script), *args]).returncode
+        return subprocess.run([sys.executable, "-E", str(script), *args]).returncode
     except OSError as exc:
         print(
-            f"ERROR: cannot run {script.name}: {checks.safe_error_text(str(exc))}",
+            f"ERROR: cannot run {script.name}: "
+            f"{checks.safe_error_text(str(exc), escape_backslash=False)}",
             file=sys.stderr,
         )
         return 1
@@ -144,7 +151,9 @@ def _cmd_check_path(args: argparse.Namespace) -> int:
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
-    print(checks.safe_error_text(str(where), max_len=4096))
+    # A path to read and write, not an error: a doubled backslash would name
+    # a different file.
+    print(checks.safe_error_text(str(where), max_len=4096, escape_backslash=False))
     if redirected:
         print(
             "note: this path is outside the repository, and a symlink sends it here "
@@ -184,7 +193,9 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         help=(
             "If no servicemap.json exists, create one with a headless `claude -p` "
             "crawl that runs vld8's own map skill, with the repo's project "
-            "settings, skills and commands turned off."
+            "settings, skills and commands turned off. A crawl still running "
+            f"after {servicemap.CRAWL_TIMEOUT_HOURS} hours is stopped, and no map "
+            "is used."
         ),
     )
     sm.add_argument(
@@ -418,7 +429,9 @@ def _cmd_checks(args: argparse.Namespace) -> int:
             repo=args.repo,
         )
     except checks.ChecksError as exc:
-        print(f"ERROR: {checks.safe_error_text(str(exc))}", file=sys.stderr)
+        # The message's parts are already escaped; don't double their escapes.
+        msg = checks.safe_error_text(str(exc), escape_backslash=False)
+        print(f"ERROR: {msg}", file=sys.stderr)
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
     return 0
@@ -669,7 +682,9 @@ def _cmd_review_size(args: argparse.Namespace) -> int:
             service_map=args.service_map,
         )
     except checks.ChecksError as exc:
-        print(f"ERROR: {checks.safe_error_text(str(exc))}", file=sys.stderr)
+        # The message's parts are already escaped; don't double their escapes.
+        msg = checks.safe_error_text(str(exc), escape_backslash=False)
+        print(f"ERROR: {msg}", file=sys.stderr)
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
     return 0

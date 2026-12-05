@@ -72,8 +72,8 @@ The suites are plain scripts, listed in `.github/workflows/test.yml`. Run the on
 On a pull request, CI also requires at least 80% of the changed lines in `vld8/`, `generate-*/`, `mcp-review/` and `legacy/` to be covered (see [ENGINEERING.md](ENGINEERING.md)). The suites run under `coverage run`, which also measures the scripts they start as subprocesses. To reproduce the gate on Python 3.14:
 
 ```bash
-export PIP_CONSTRAINT=requirements/ci-constraints.txt
-pip install --require-hashes --only-binary=:all: pyyaml coverage diff-cover
+PIP_CONSTRAINT=requirements/ci-constraints.txt \
+  pip install --require-hashes --only-binary=:all: pyyaml coverage diff-cover
 for t in tests/test_*.py; do coverage run "$t" || break; done
 # The coverage config and data file live at the repo root.
 (cd mcp-review && for t in tests/test_*.py; do

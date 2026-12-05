@@ -28,6 +28,12 @@ from pathlib import Path
 from . import checks, paths, servicemap
 
 
+def _exc_text(exc: BaseException) -> str:
+    """An exception's message for a log line. Its str is already escaped text
+    (an OSError repr()s its file name), so backslashes aren't doubled again."""
+    return checks.safe_error_text(str(exc), escape_backslash=False)
+
+
 def _default_log(msg: str = "") -> None:
     # Flush so our logs stay interleaved in order with subprocess (generator) output.
     print(msg, flush=True)
@@ -113,7 +119,7 @@ def _claude_dir_problem(root: Path, *, follow_link: bool) -> str | None:
             return f"{shown} is a symlink that can't be resolved"
         if not checks.in_repo_tree(dest, root):
             link = f"{shown} is a symlink to {checks.safe_error_text(str(dest))}"
-            if dest.is_relative_to(root):
+            if checks.repo_relative(dest, root) is not None:
                 return f"{link}, inside .git/"
             if not follow_link:
                 return (
@@ -129,6 +135,18 @@ def _refuse_claude_dirs(target: Path, follow_link: bool) -> None:
     problem = _claude_dir_problem(target, follow_link=follow_link)
     if problem is not None:
         raise ValueError(f"not installing into {target}: {problem}")
+
+
+def _claude_dir_dests(target: Path) -> tuple[Path, Path] | None:
+    """Where ``.claude`` and ``.claude/commands`` lead.
+
+    None when either can't be resolved.
+    """
+    claude = target / ".claude"
+    try:
+        return checks.resolve_links(claude), checks.resolve_links(claude / "commands")
+    except OSError:
+        return None
 
 
 def _command_file_mode(dest: Path) -> int | None:
@@ -181,7 +199,7 @@ def _copy_skill(src: Path, dest: Path, *, force: bool, log) -> str:
         dest.parent.mkdir(parents=True, exist_ok=True)
         _replace_file(dest, data, mode)
     except (OSError, ValueError) as exc:
-        log(f"  ✗ cannot write {dest.name}: {checks.safe_error_text(str(exc))}")
+        log(f"  ✗ cannot write {dest.name}: {_exc_text(exc)}")
         return "failed"
     log(f"  ✓ copied {dest.name}")
     return "installed"
@@ -248,7 +266,7 @@ def _retire_legacy(target: Path, cmd_dir: Path, log) -> list[str]:
                 old_path, max_bytes=MAX_SKILL_FILE_BYTES
             )
         except (OSError, ValueError) as exc:
-            log(f"  kept {old} (could not read it: {checks.safe_error_text(str(exc))})")
+            log(f"  kept {old} (could not read it: {_exc_text(exc)})")
             continue
         if marker not in raw.decode("utf-8", errors="replace"):
             log(
@@ -259,7 +277,7 @@ def _retire_legacy(target: Path, cmd_dir: Path, log) -> list[str]:
         try:
             dest = _move_to_backup(old_path, backup_dir)
         except (OSError, ValueError) as exc:
-            log(f"  kept {old} (could not move it: {checks.safe_error_text(str(exc))})")
+            log(f"  kept {old} (could not move it: {_exc_text(exc)})")
             continue
         log(f"  ✓ moved {old} → {dest.relative_to(target)} (replaced by {new})")
         retired.append(old)
@@ -295,7 +313,7 @@ def _migrate_suppressions(target: Path, log) -> bool:
     except OSError as exc:
         log(
             f"  kept {paths.LEGACY_SUPPRESSIONS_FILE} (could not rename it: "
-            f"{checks.safe_error_text(str(exc))})"
+            f"{_exc_text(exc)})"
         )
         return False
     log(f"  ✓ moved {paths.LEGACY_SUPPRESSIONS_FILE} → {paths.SUPPRESSIONS_FILE}")
@@ -330,7 +348,9 @@ def _run_generator(
     # accepted a link out of the repo, so the generator gets the absolute
     # path, which it takes as the user's choice.
     output = str(target / output_rel) if follow_link else output_rel
-    cmd = [sys.executable, str(generator), str(target), "--output", output]
+    # -E keeps the user's PYTHONPATH out: an empty or relative entry would put
+    # the current directory, often the target, ahead of the standard library.
+    cmd = [sys.executable, "-E", str(generator), str(target), "--output", output]
     for milestone in previews:
         cmd += ["--preview", milestone]
     if sm.path is not None:
@@ -438,7 +458,8 @@ def install(
         Follow a ``.claude`` or ``.claude/commands`` symlink that leads outside
         the repo, such as into the user's dotfiles. Without it such a link is
         refused, since a cloned repo can bring one. A link into ``.git/`` is
-        refused either way.
+        refused either way, and so is a ``crawl`` that changes where either
+        leads.
     run_build_tools
         Let the ``crawl`` run the repo's build tools, which run code from the
         repo, to read its module graph. Only with ``crawl``; without it the
@@ -465,6 +486,7 @@ def install(
     # Every write below goes under .claude/, so its directories are checked
     # before anything is written.
     _refuse_claude_dirs(target, follow_claude_link)
+    claude_dests = _claude_dir_dests(target)
 
     result = InstallResult(target=target, previews=sorted(set(previews)))
     cmd_dir = _commands_dir(target)
@@ -484,10 +506,14 @@ def install(
     result.service_map_note = sm.note
     result.skipped_crawl = sm.method == "skip"
     log(f"  {sm.note}")
-    if sm.method == "crawl":
+    if sm.method == "crawl" and _claude_dir_dests(target) != claude_dests:
         # The crawl ran in the repo and could have changed .claude/ since the
-        # check above, so check again before writing.
-        _refuse_claude_dirs(target, follow_claude_link)
+        # check above. Any change is refused, --follow-claude-link or not: the
+        # user approved the link they made, not one the crawl made.
+        raise ValueError(
+            f"not installing into {target}: .claude or .claude/commands changed "
+            "during the crawl; check what changed there, then re-run"
+        )
 
     # 2. Copy the static skills.
     log("Copying static skills…")

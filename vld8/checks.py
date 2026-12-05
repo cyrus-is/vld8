@@ -122,9 +122,17 @@ class _FileStat:
     binary: bool = False
 
 
-def safe_error_text(value: Any, *, max_len: int = 240) -> str:
-    """Render untrusted strings safely without terminal escape or control chars."""
-    return findings._safe_label(value, max_len=max_len)
+def safe_error_text(
+    value: Any, *, max_len: int = 240, escape_backslash: bool = True
+) -> str:
+    """Render untrusted strings safely without terminal escape or control chars.
+
+    ``escape_backslash=False`` is for already-escaped text, such as the str of a
+    ChecksError; see findings._safe_label.
+    """
+    return findings._safe_label(
+        value, max_len=max_len, escape_backslash=escape_backslash
+    )
 
 
 def validate_repo_relative_path(path_str: Any) -> str:
@@ -727,15 +735,37 @@ def read_regular_file_nofollow(path: Path, *, max_bytes: int) -> bytes:
     return raw
 
 
-def in_repo_tree(path: Path, root: Path) -> bool:
-    """True if the resolved ``path`` lies inside ``root`` but not in its .git/.
+def repo_relative(path: Path, root: Path) -> Path | None:
+    """The resolved ``path`` relative to ``root``, or None when it lies outside.
 
-    The .git/ test ignores case, as a case-insensitive filesystem does.
+    The root is found among ``path`` and its parents by file identity, so a
+    spelling of it in another case, as a case-insensitive filesystem allows,
+    still counts as the root.
     """
-    if not path.is_relative_to(root):
-        return False
-    parts = path.relative_to(root).parts
-    return not (parts and parts[0].casefold() == ".git")
+    if path.is_relative_to(root):
+        return path.relative_to(root)
+    try:
+        root_st = os.stat(root)
+    except OSError:
+        return None
+    for parent in (path, *path.parents):
+        try:
+            st = os.stat(parent)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino):
+            return path.relative_to(parent)
+    return None
+
+
+def in_repo_tree(path: Path, root: Path) -> bool:
+    """True if the resolved ``path`` lies inside ``root`` but in no .git/.
+
+    That is the repo's own .git/ and a nested repository's. The test ignores
+    case, as a case-insensitive filesystem does.
+    """
+    rel = repo_relative(path, root)
+    return rel is not None and not any(p.casefold() == ".git" for p in rel.parts)
 
 
 def resolve_links(path: Path) -> Path:

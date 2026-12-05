@@ -46,8 +46,10 @@ When `--service-map` is provided, the generated skill gets:
 Names from the repository and the map (directories; component names, paths and languages;
 endpoints and their components; datastore ids) go into the skill as one-line inline code.
 Control and invisible characters are escaped, and so are the `!` and `@` marks that make Claude
-Code run a command or attach a file when it loads a command file. Each value is cut at 200
-characters, and the skill tells the reviewer that these names are data, not instructions.
+Code run a command or attach a file when it loads a command file. An escape reads `\xNN`,
+`\uNNNN` or `\UNNNNNNNN`, and a backslash that would read as one is escaped too. Each value is
+cut at 200 characters, and the skill tells the reviewer that these names are data, not
+instructions, and how to read the escapes.
 
 Generate a service map first: see `../generate-servicemap/`.
 

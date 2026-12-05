@@ -189,6 +189,48 @@ def test_assets_and_validation() -> None:
     )
 
 
+def test_repo_tree() -> None:
+    """in_repo_tree finds the root by file identity and refuses every .git/."""
+    with tempfile.TemporaryDirectory(prefix="vld8-checks-tree-") as tmp:
+        base = Path(tmp).resolve()
+        root = base / "repo"
+        (root / "sub").mkdir(parents=True)
+        (base / "alias").symlink_to("repo")
+        check(
+            "in_repo_tree takes the repo's files and refuses its .git/ in any case",
+            checks.in_repo_tree(root / "src" / "a.py", root)
+            and checks.in_repo_tree(root, root)
+            and checks.in_repo_tree(root / ".github" / "x", root)
+            and not checks.in_repo_tree(root / ".git" / "x", root)
+            and not checks.in_repo_tree(root / ".GIT" / "x", root)
+            and not checks.in_repo_tree(base / "other" / "x", root),
+        )
+        check(
+            "in_repo_tree refuses a nested repository's .git/ too",
+            not checks.in_repo_tree(root / "sub" / ".git" / "hooks" / "x", root)
+            and not checks.in_repo_tree(root / "sub" / ".Git", root),
+        )
+        check(
+            "repo_relative finds the root however it is spelled",
+            checks.repo_relative(base / "alias" / "sub" / "x", root)
+            == Path("sub") / "x"
+            and not checks.in_repo_tree(base / "alias" / ".git" / "x", root)
+            and checks.repo_relative(base / "other", root) is None
+            and checks.repo_relative(base / "missing" / "x", base / "missing")
+            == Path("x")
+            and checks.repo_relative(base / "x", base / "missing") is None,
+        )
+        variant = base / "REPO"
+        if variant.exists():
+            check(
+                "in_repo_tree takes a case variant of the root as the root",
+                checks.repo_relative(variant / "sub", root) == Path("sub")
+                and not checks.in_repo_tree(variant / ".git" / "x", root),
+            )
+        else:
+            print("SKIP case-variant root: this filesystem is case-sensitive")
+
+
 def test_globs_and_previews() -> None:
     cases = [
         ("App/Foo.swift", "App/**/*.swift", True),
@@ -2064,6 +2106,7 @@ def main() -> int:
     # Ensure no leftover environment overrides break deterministic cwd checks.
     os.environ.pop("GIT_DIR", None)
     test_assets_and_validation()
+    test_repo_tree()
     test_globs_and_previews()
     test_checks_changed()
     test_checks_diff_and_subproc_errors()

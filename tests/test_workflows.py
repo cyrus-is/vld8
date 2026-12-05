@@ -6,13 +6,17 @@ Dependency-free aside from PyYAML; run from the repo root with:
     python tests/test_workflows.py
 
 Tests YAML structure, pinned action SHAs, shell syntax via ``bash -n``,
-strict ``vld8`` floor extraction on real and synthetic manifests, the
-diff-coverage gate and its coverage config, and Dependabot coverage without
-running workflows or creating tags/releases.
+strict ``vld8`` floor extraction on real and synthetic manifests, the publish
+steps' failure paths (run with stub ``git``, ``python`` and ``curl``, so nothing
+is built, fetched or published), the diff-coverage gate and its coverage config,
+and Dependabot coverage without running workflows or creating tags/releases.
 """
 
 from __future__ import annotations
 
+import ast
+import fnmatch
+import os
 import re
 import subprocess
 import sys
@@ -57,15 +61,233 @@ def _run_floor_script(script: str, repo_dir: Path) -> subprocess.CompletedProces
     )
 
 
+# Stand-ins for the tools the publish steps call; none touches the network or
+# the real repo. curl logs its arguments for the floor-lookup checks.
+_STUB_GIT = """#!/bin/sh
+case "$1" in
+  fetch) exit 0 ;;
+  merge-base) exit "$GIT_MERGE_BASE_EXIT" ;;
+  rev-parse) echo abc1234 ;;
+  *) exit 99 ;;
+esac
+"""
+_STUB_PYTHON = """#!/bin/sh
+# pip and build are faked and only the floor heredoc (`python -`) runs for real.
+# Any other call fails closed, so a changed step can't reach the network.
+case "$1 $2" in
+  "-m pip") exit 0 ;;
+  "-m build")
+    mkdir -p dist && touch "dist/$FAKE_BUILT-py3-none-any.whl" "dist/$FAKE_BUILT.tar.gz"
+    exit 0 ;;
+esac
+if [ "$#" -eq 1 ] && [ "$1" = - ]; then exec "$REAL_PYTHON" -; fi
+exit 99
+"""
+_STUB_CURL = """#!/bin/sh
+printf '%s\\n' "$@" > "$STUB_LOG/curl.args"
+exit "$CURL_EXIT"
+"""
+_FLOOR_MANIFEST = '[project]\nname = "scrutineer"\ndependencies = ["vld8>=2.0.0,<3"]\n'
+
+
+def _action_refs(workflow: dict) -> tuple[list[str], list[str]]:
+    """Every action or reusable-workflow reference, and the ones not SHA-pinned."""
+    jobs = (workflow.get("jobs") or {}).values()
+    refs = [job["uses"] for job in jobs if "uses" in job]
+    refs += [
+        step["uses"] for job in jobs for step in job.get("steps", []) if "uses" in step
+    ]
+    return refs, [ref for ref in refs if not _SHA_RE.match(str(ref))]
+
+
 def _check_action_pins(workflow_path: Path, workflow: dict) -> None:
-    jobs = workflow.get("jobs", {})
-    bad: list[str] = []
-    for job in jobs.values():
-        for step in job.get("steps", []):
-            uses = step.get("uses")
-            if uses is not None and not _SHA_RE.match(uses):
-                bad.append(uses)
-    check(f"{workflow_path.name}: all action references are SHA-pinned {bad}", not bad)
+    refs, bad = _action_refs(workflow)
+    # A workflow with no references (no jobs, say) would pass vacuously.
+    check(
+        f"{workflow_path.name}: has action references, all SHA-pinned {bad}",
+        refs and not bad,
+    )
+
+
+def _check_action_pin_detection() -> None:
+    sha = "0" * 40
+    cases = [
+        ("no jobs", {}, False),
+        ("a job with no steps", {"jobs": {"a": {"runs-on": "x"}}}, False),
+        ("a tag-pinned step", {"jobs": {"a": {"steps": [{"uses": "o/a@v1"}]}}}, False),
+        (
+            "a tag-pinned reusable workflow",
+            {"jobs": {"a": {"uses": "o/r/.github/workflows/w.yml@v1"}}},
+            False,
+        ),
+        (
+            "a SHA-pinned step",
+            {"jobs": {"a": {"steps": [{"uses": f"o/a@{sha}"}]}}},
+            True,
+        ),
+    ]
+    for label, workflow, ok in cases:
+        refs, bad = _action_refs(workflow)
+        check(
+            f"action pin check {'passes' if ok else 'fails'} {label}",
+            bool(refs and not bad) is ok,
+        )
+
+
+def _run_publish_step(
+    step: dict,
+    tag: str,
+    *,
+    manifest: str = _FLOOR_MANIFEST,
+    built: str = "",
+    curl_exit: int = 0,
+    on_main: bool = True,
+) -> tuple[subprocess.CompletedProcess[str], list[str] | None]:
+    """Run one publish.yml step as the runner does (`bash -e`), with stub tools.
+
+    Returns the process and curl's arguments, or None if curl never ran.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-wf-step-") as tmp:
+        work = Path(tmp)
+        stubs = work / "stubs"
+        stubs.mkdir()
+        for name, body in (
+            ("git", _STUB_GIT),
+            ("python", _STUB_PYTHON),
+            ("curl", _STUB_CURL),
+        ):
+            (stubs / name).write_text(body, encoding="utf-8")
+            (stubs / name).chmod(0o755)
+        repo = work / "repo"
+        legacy = repo / "legacy" / "scrutineer" / "pyproject.toml"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(manifest, encoding="utf-8")
+        script = work / "step.sh"
+        script.write_text(step.get("run", ""), encoding="utf-8")
+        env = {
+            **os.environ,
+            "PATH": f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+            "TAG": tag,
+            "STUB_LOG": str(work),
+            "REAL_PYTHON": sys.executable,
+            "FAKE_BUILT": built,
+            "CURL_EXIT": str(curl_exit),
+            "GIT_MERGE_BASE_EXIT": "0" if on_main else "1",
+        }
+        proc = subprocess.run(
+            ["bash", "-e", str(script)],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        curl_log = work / "curl.args"
+        curl_args = curl_log.read_text().splitlines() if curl_log.exists() else None
+    return proc, curl_args
+
+
+def _check_publish_steps(steps: list[dict]) -> None:
+    by_name = {step.get("name"): step for step in steps}
+    main_step = by_name.get("Only publish what's on main", {})
+    build_step = by_name.get("Build sdist + wheel", {})
+
+    raw_tag = [
+        line.strip()
+        for step in steps
+        for line in step.get("run", "").splitlines()
+        if "::error::" in line and re.search(r"\$\{?TAG\b", line)
+    ]
+    check(
+        f"publish.yml: no ::error:: message puts the unescaped $TAG in {raw_tag}",
+        not raw_tag,
+    )
+    escapes = [
+        line.strip()
+        for step in (main_step, build_step)
+        for line in step.get("run", "").splitlines()
+        if line.strip().startswith("tag_msg=")
+    ]
+    check(
+        "publish.yml: both steps escape the tag with the same line",
+        len(escapes) == 2 and escapes[0] == escapes[1],
+    )
+
+    # The runner decodes %25, %0D and %0A in a command's message, so each must
+    # come out escaped, on one line.
+    hostile = "v1%0A::warning::x\r\ny"
+    escaped = "v1%250A::warning::x%0D%0Ay"
+    proc, _ = _run_publish_step(main_step, hostile, on_main=False)
+    check(
+        "publish.yml: a tag off main fails with the tag escaped in ::error::",
+        proc.returncode == 1
+        and proc.stdout
+        == f"::error::{escaped} points at abc1234, which is not on main. "
+        "Release from main only.\n",
+    )
+    proc, _ = _run_publish_step(main_step, "v2.0.1", on_main=True)
+    check(
+        "publish.yml: a tag on main passes the main-ancestry step",
+        proc.returncode == 0 and "::error::" not in proc.stdout,
+    )
+
+    proc, curl_args = _run_publish_step(build_step, "x%0A::warning::x\r\ny")
+    check(
+        "publish.yml: a tag that is neither form fails, escaped in ::error::",
+        proc.returncode == 1
+        and proc.stdout
+        == "::error::tag 'x%250A::warning::x%0D%0Ay' is neither vX.Y.Z nor "
+        "scrutineer-vX.Y.Z\n"
+        and curl_args is None,
+    )
+    # The hostile tag starts with v, so it is built as vld8 and can't match.
+    proc, _ = _run_publish_step(build_step, hostile, built="vld8-2.0.1")
+    check(
+        "publish.yml: a tag that doesn't match the build fails, escaped in ::error::",
+        proc.returncode == 1
+        and proc.stdout.startswith(
+            f"::error::tag {escaped} does not match the built version:\n"
+        ),
+    )
+    proc, curl_args = _run_publish_step(build_step, "v2.0.1", built="vld8-2.0.1")
+    check(
+        "publish.yml: a matching vld8 build passes without a PyPI floor lookup",
+        proc.returncode == 0 and curl_args is None,
+    )
+
+    floor_url = "https://pypi.org/pypi/vld8/2.0.0/json"
+    scrutineer = {"tag": "scrutineer-v2.0.0", "built": "scrutineer-2.0.0"}
+    proc, curl_args = _run_publish_step(build_step, **scrutineer, curl_exit=22)
+    check(
+        "publish.yml: a scrutineer build fails when the vld8 floor isn't on PyPI",
+        proc.returncode == 1
+        and "::error::vld8 2.0.0 is not on PyPI yet; publish v2.0.0 first"
+        in proc.stdout,
+    )
+    check(
+        "publish.yml: the floor lookup fails on HTTP errors and is time-bounded",
+        curl_args
+        == [
+            "-fsS",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "30",
+            "-o",
+            "/dev/null",
+            floor_url,
+        ],
+    )
+    proc, curl_args = _run_publish_step(build_step, **scrutineer, curl_exit=0)
+    check(
+        "publish.yml: a scrutineer build passes when the vld8 floor is on PyPI",
+        proc.returncode == 0 and curl_args is not None and curl_args[-1] == floor_url,
+    )
+    no_floor = '[project]\nname = "scrutineer"\ndependencies = ["other>=1"]\n'
+    proc, curl_args = _run_publish_step(build_step, **scrutineer, manifest=no_floor)
+    check(
+        "publish.yml: a scrutineer build with no vld8 floor fails before the lookup",
+        proc.returncode != 0 and curl_args is None,
+    )
 
 
 def _check_bash_syntax(workflow_path: Path, steps: list[dict]) -> None:
@@ -119,12 +341,13 @@ def _check_publish_workflow(publish: dict) -> None:
         "dist/${pkg}-${want}-py3-none-any.whl" in run_text
         and "dist/${pkg}-${want}.tar.gz" in run_text,
     )
+    guard = run_text.find('if [ -z "$floor" ]; then')
+    lookup = run_text.find("https://pypi.org/pypi/vld8/")
     check(
         "publish.yml: fails closed if extracted vld8 floor is empty",
-        'if [ -z "$floor" ]; then' in run_text
-        and run_text.index('if [ -z "$floor" ]; then')
-        < run_text.index("https://pypi.org/pypi/vld8/"),
+        0 <= guard < lookup,
     )
+    _check_publish_steps(steps)
 
     match = _PY_HEREDOC_RE.search(run_text)
     check("publish.yml: contains python tomllib floor extraction heredoc", bool(match))
@@ -153,6 +376,7 @@ def _check_publish_workflow(publish: dict) -> None:
         ("multiple >= floors", '["vld8>=2.0.0,>=2.1.0"]'),
         ("path-like malformed version", '["vld8>=2.0.0/../../other"]'),
         ("non-list dependencies", '"vld8>=2.0.0"'),
+        ("a non-string dependency", '["vld8>=2.0.0", 1]'),
     ]
     with tempfile.TemporaryDirectory(prefix="vld8-wf-test-") as tmp:
         manifest = Path(tmp) / "legacy" / "scrutineer" / "pyproject.toml"
@@ -183,6 +407,7 @@ def _check_coverage_gate(test_wf: dict) -> None:
     job = test_wf["jobs"]["test"]
     steps = job["steps"]
     by_name = {step.get("name"): step for step in steps}
+    _check_action_pins(TEST_YML, test_wf)
     _check_bash_syntax(TEST_YML, steps)
 
     matrix = job.get("strategy", {}).get("matrix", {})
@@ -268,9 +493,8 @@ def _check_coverage_gate(test_wf: dict) -> None:
 
     report = by_name.get("Coverage report", {})
     check(
-        "test.yml: coverage leg combines the parallel data and writes coverage.xml",
-        report.get("if") == _COVERAGE_LEG
-        and report.get("run", "").split() == ["coverage", "combine", "coverage", "xml"],
+        "test.yml: the report combines the parallel data and writes coverage.xml",
+        report.get("run", "").split() == ["coverage", "combine", "coverage", "xml"],
     )
     gate = by_name.get("Diff coverage gate", {})
     gate_if = gate.get("if", "")
@@ -294,6 +518,13 @@ def _check_coverage_gate(test_wf: dict) -> None:
             "github.event_name == 'pull_request'",
             "!contains(github.event.pull_request.labels.*.name, 'coverage-override')",
         ],
+    )
+    # The report only feeds the gate. Run unconditionally, an error in it (a
+    # never-run .py file that doesn't parse) would fail pushes too, and the
+    # coverage-override label couldn't skip it.
+    check(
+        "test.yml: the report runs exactly when the gate does",
+        report and report.get("if") == gate_if,
     )
 
 
@@ -326,7 +557,8 @@ def _check_coverage_config() -> None:
     )
     measured = [d.removeprefix(_SOURCE_ANCHOR) + "/" for d in source_dirs]
     tracked = subprocess.run(
-        ["git", "ls-files", "-z", "--", "*.py"],
+        # Coverage finds .pyw files under the source dirs too.
+        ["git", "ls-files", "-z", "--", "*.py", "*.pyw"],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -343,10 +575,41 @@ def _check_coverage_config() -> None:
         f"pyproject.toml: coverage measures every non-test Python file {unmeasured}",
         not unmeasured,
     )
+    # include_namespace_packages makes `coverage xml` parse every measured
+    # file, run or not, and it fails on one that isn't valid Python.
+    omit = run_cfg.get("omit", [])
+    unparsable = []
+    for path in tracked:
+        if (
+            not path
+            or not path.startswith(tuple(measured))
+            or any(fnmatch.fnmatch(str(ROOT / path), pat) for pat in omit)
+        ):
+            continue
+        try:
+            ast.parse((ROOT / path).read_bytes(), filename=path)
+        except SyntaxError, ValueError:
+            unparsable.append(path)
+    check(
+        "pyproject.toml: every measured Python file parses; a fixture that "
+        f"doesn't belongs under tests/ {unparsable}",
+        not unparsable,
+    )
 
 
-def _check_dependabot(dependabot: dict, test_wf: dict) -> None:
-    _check_action_pins(TEST_YML, test_wf)
+def _update_rule_ok(entry: dict) -> bool:
+    """Targets staging, weekly, waits >=7 days for new versions, grouped."""
+    cooldown = entry.get("cooldown") or {}
+    return (
+        entry.get("target-branch") == "staging"
+        and entry.get("schedule", {}).get("interval") == "weekly"
+        and isinstance(cooldown.get("default-days"), int)
+        and cooldown["default-days"] >= 7
+        and bool(entry.get("groups"))
+    )
+
+
+def _check_dependabot(dependabot: dict) -> None:
     check("dependabot.yml: version is 2", dependabot.get("version") == 2)
 
     updates = dependabot.get("updates", [])
@@ -383,16 +646,19 @@ def _check_dependabot(dependabot: dict, test_wf: dict) -> None:
         "/legacy/scrutineer" not in by_dir,
     )
     for d in sorted(expected_dirs):
-        entry = by_dir.get(d, {})
-        cooldown = entry.get("cooldown", {})
         check(
             f"dependabot.yml {d}: targets staging, weekly, >=7d cooldown, grouped",
-            entry.get("target-branch") == "staging"
-            and entry.get("schedule", {}).get("interval") == "weekly"
-            and isinstance(cooldown.get("default-days"), int)
-            and cooldown["default-days"] >= 7
-            and bool(entry.get("groups")),
+            _update_rule_ok(by_dir.get(d, {})),
         )
+
+    actions = [u for u in updates if u.get("package-ecosystem") == "github-actions"]
+    check(
+        "dependabot.yml github-actions: one rule for /, targets staging, weekly, "
+        ">=7d cooldown, grouped",
+        len(actions) == 1
+        and actions[0].get("directory") == "/"
+        and _update_rule_ok(actions[0]),
+    )
 
 
 def main() -> int:
@@ -403,7 +669,8 @@ def main() -> int:
     _check_publish_workflow(publish)
     _check_coverage_gate(test_wf)
     _check_coverage_config()
-    _check_dependabot(dependabot, test_wf)
+    _check_action_pin_detection()
+    _check_dependabot(dependabot)
 
     for name, ok in _results:
         print(("PASS " if ok else "FAIL ") + name)

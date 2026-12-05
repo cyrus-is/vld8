@@ -1342,6 +1342,14 @@ def test_invalid_documents_and_edge_cases() -> None:
         findings._safe_label("y" * 2000).endswith("...")
         and len(findings._safe_label(list(range(500)))) <= 64,
     )
+    # 59 characters, then an escape that crosses the 61-character cut.
+    cut = [findings._safe_label("y" * 59 + c * 10) for c in ("\x07", "\u202e")]
+    check(
+        "safe_label truncates before an escape, never through one",
+        cut == ["y" * 59 + "...", "y" * 59 + "..."]
+        and findings._safe_label("y" * 57 + "\x07" * 10) == "y" * 57 + "\\x07..."
+        and findings._safe_label("y" * 63) == "y" * 63,
+    )
     _expect_invalid(
         "treeId path traversal rejected",
         _minimal_doc([], treeId="a/../../outside"),
@@ -1465,6 +1473,22 @@ def test_file_loading() -> None:
             "_safe_label escapes bidi embeddings, overrides, isolates and marks",
             bidi_out == "x" + "".join(f"\\u{ord(ch):04x}" for ch in bidi) + "y"
             and not any(ch in bidi_out for ch in bidi),
+        )
+
+        # A literal "\u2028" in the input must not look like an escaped separator.
+        check(
+            "_safe_label escapes a backslash in a string",
+            findings._safe_label("a\\u2028b") == "a\\\\u2028b"
+            and findings._safe_label("a\\u2028b") != findings._safe_label("a\u2028b"),
+        )
+        check(
+            "_safe_label(escape_backslash=False) keeps backslashes, escapes controls",
+            findings._safe_label("a\\\\b\x07\u202e", escape_backslash=False)
+            == "a\\\\b\\x07\\u202e",
+        )
+        check(
+            "_safe_label leaves a repr's escaped backslash as the repr wrote it",
+            findings._safe_label(["a\\b"]) == repr(["a\\b"]),
         )
 
         safe_out = findings._safe_label("a\ud800b\udfffc\u2028d\u2029e")

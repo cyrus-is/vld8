@@ -564,16 +564,16 @@ Links any component or connection to exact source lines so `vld8 map validate --
   "unmonitored_services": ["svc-legacy-worker"],
   "repo_staleness": [
     {
-      "repo": "my-platform",
-      "last_crawled": "2026-03-14T12:00:00Z",
-      "components": 18,
-      "age_days": 0
-    },
-    {
       "repo": "notification-service",
       "last_crawled": "2026-03-01T10:00:00Z",
       "components": 5,
       "age_days": 13
+    },
+    {
+      "repo": "my-platform",
+      "last_crawled": "2026-03-14T12:00:00Z",
+      "components": 18,
+      "age_days": 0
     }
   ],
   "crawl_duration_phases": {
