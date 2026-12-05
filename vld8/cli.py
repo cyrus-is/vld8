@@ -178,18 +178,12 @@ def _cmd_check_path(args: argparse.Namespace) -> int:
     # refused.
     text = str(where)
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
-    try:
-        text.encode(encoding)
-    except UnicodeEncodeError:
-        unwritable = True
-    else:
-        unwritable = False
-    if servicemap._hidden_name(text) or unwritable:
+    shown = servicemap.unprintable_path(text, encoding)
+    if shown is not None:
         print(
-            f"ERROR: the map's location, {servicemap._shown_name(text)}, has a "
-            "hidden, control or formatting character, or one this output's "
-            "encoding can't carry, so it can't be printed exactly; pass a --path "
-            "whose location has none",
+            f"ERROR: the map's location, {shown}, has a control, bidi or tag "
+            "character, or one this output's encoding can't carry, so it can't be "
+            "printed exactly; pass a --path whose location has none",
             file=sys.stderr,
         )
         return 1

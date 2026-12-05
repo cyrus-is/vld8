@@ -3165,20 +3165,51 @@ def main() -> int:
         esc_rc, esc_out, esc_err = run_cli_inproc(
             "map", "check-path", "--repo", str(repo), str(base / "e\x07x" / "m.json")
         )
-        bidi_rc, bidi_out, _ = run_cli_inproc(
+        bidi_rc, bidi_out, bidi_err = run_cli_inproc(
             "map", "check-path", "--repo", str(repo), str(base / "a\u202eb" / "m.json")
         )
+        tag_rc, tag_out, _ = run_cli_inproc(
+            "map",
+            "check-path",
+            "--repo",
+            str(repo),
+            str(base / "t\U000e0041" / "m.json"),
+        )
         check(
-            "check-path refuses a location it can't print exactly, naming it escaped "
-            "on one line",
-            (esc_rc, esc_out, bidi_rc, bidi_out) == (1, "", 1, "")
+            "check-path refuses a location with a control, bidi or tag character, "
+            "naming it escaped on one line",
+            (esc_rc, esc_out, bidi_rc, bidi_out, tag_rc, tag_out)
+            == (1, "", 1, "", 1, "")
             and esc_err.splitlines()
             == [
-                f"ERROR: the map's location, {base}/e\\x07x/m.json, has a hidden, "
-                "control or formatting character, or one this output's encoding "
-                "can't carry, so it can't be printed exactly; pass a --path whose "
-                "location has none"
-            ],
+                f"ERROR: the map's location, {base}/e\\x07x/m.json, has a control, "
+                "bidi or tag character, or one this output's encoding can't carry, so "
+                "it can't be printed exactly; pass a --path whose location has none"
+            ]
+            and f"{base}/a\\u202eb/m.json" in bidi_err,
+        )
+        # Joiners and the rest that real names hold are printed as they are: a
+        # Persian ZWNJ, an emoji's ZWJ and VS16, a soft hyphen, a zero-width
+        # space and a byte-order mark.
+        legal = [
+            base / name / "m.json"
+            for name in (
+                "a\u200cb",
+                "x\u200dy\ufe0f",
+                "con\u00adfig",
+                "zw\u200bsp",
+                "\ufeffbom",
+            )
+        ]
+        printed = [
+            run_cli_inproc("map", "check-path", "--repo", str(repo), str(path))
+            for path in legal
+        ]
+        check(
+            "check-path prints exactly a location with a joiner, variation selector, "
+            "soft hyphen, zero-width space or byte-order mark",
+            [(p_rc, p_out.splitlines()[:1]) for p_rc, p_out, _ in printed]
+            == [(0, [str(path)]) for path in legal],
         )
         ascii_out = io.TextIOWrapper(io.BytesIO(), encoding="ascii", newline="\n")
         ascii_err = io.StringIO()

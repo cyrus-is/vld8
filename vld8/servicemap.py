@@ -34,6 +34,7 @@ import subprocess
 import sys
 import sysconfig
 import threading
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -625,6 +626,39 @@ def list_links(
         if not any(d[:depth] in collapsed for depth in range(1, len(d)))
     )
     return Links(sorted(lines), True, shown_collapsed, unlisted)
+
+
+# The characters a path printed for use may not hold, beyond controls and
+# surrogates (bytes that aren't text): bidi controls, which reorder how it
+# reads, and tag characters, which hide text. Joiners, variation selectors,
+# soft hyphens, zero-width spaces and byte-order marks are allowed, since real
+# names use them, such as a Persian ZWNJ or an emoji's VS16.
+BIDI_CONTROLS = frozenset(
+    {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
+)
+TAG_CHARACTERS = range(0xE0000, 0xE0080)
+
+
+def unprintable_path(text: str, encoding: str) -> str | None:
+    """``text``, escaped for an error, when it can't be printed as a path; else None.
+
+    A path printed for a reader to use is printed exactly, so one is refused
+    when it holds a control, a surrogate, a bidi control or a tag character
+    (see :data:`BIDI_CONTROLS`), or when ``encoding`` can't carry it.
+    """
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        return _shown_name(text)
+    for ch in text:
+        code = ord(ch)
+        if (
+            unicodedata.category(ch) in ("Cc", "Cs")
+            or code in BIDI_CONTROLS
+            or code in TAG_CHARACTERS
+        ):
+            return _shown_name(text)
+    return None
 
 
 def _names_root(typed: Path, root: Path) -> bool:

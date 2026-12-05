@@ -36,7 +36,7 @@ for an installed vld8, or `PYTHONPATH=<clone> <python> -P -m vld8 map check-path
 with Python 3.14 or later. A relative
 `--path`, or an absolute one inside the repo, must stay inside the repo, outside `.git/`. A `--path`
 that is a symlink is refused; replace the link with a regular file or pass another `--path`. So is one
-whose location holds a hidden, control or formatting character, which can't be printed exactly.
+whose location holds a control, bidi or tag character, which can't be printed exactly.
 
 The skill tells the crawl to read only inside the repo, apart from vld8's schema and the map at
 `--path`: to skip a path from the repo's text that is absolute, starts with `~` or climbs out with
