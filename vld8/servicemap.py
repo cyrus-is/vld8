@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import checks, findings, paths
-from .checks import _inside, _search_path
+from .checks import _search_path
 from .paths import SERVICEMAP_FILE
 
 
@@ -55,9 +55,20 @@ class ServiceMapResult:
     discovered: bool = False
 
 
+def _crawl_search_path(target: Path | None = None) -> str:
+    """Where the crawl looks for ``claude`` and the tools it runs.
+
+    PATH as :func:`checks.find_program` searches it for a program run in
+    ``target``: without the entries in the checkout that holds it (see
+    :func:`checks.program_search_path`). With no ``target``, PATH's absolute
+    entries.
+    """
+    return _search_path() if target is None else checks.program_search_path(target)
+
+
 def _claude_path(target: Path | None = None) -> str | None:
-    """The ``claude`` CLI's absolute path, from :func:`_search_path`."""
-    return shutil.which("claude", path=_search_path(target))
+    """The ``claude`` CLI's absolute path, from :func:`_crawl_search_path`."""
+    return shutil.which("claude", path=_crawl_search_path(target))
 
 
 def claude_available(target: Path | None = None) -> bool:
@@ -1186,7 +1197,7 @@ def _add_git_config(env: dict) -> None:
 
 
 def _crawl_env(target: Path | None = None, go_dir: str | None = None) -> dict:
-    """The crawl's environment: :func:`_search_path`, and no PYTHONPATH.
+    """The crawl's environment: :func:`_crawl_search_path`, and no PYTHONPATH.
 
     ``go_dir``, the real ``go``'s directory (see :func:`_crawl_go`), goes
     first in PATH, ahead of any version manager's shim, :data:`GO_ENV` is
@@ -1198,7 +1209,7 @@ def _crawl_env(target: Path | None = None, go_dir: str | None = None) -> dict:
     installed vld8 runs with ``-E``, and a clone sets its own.
     """
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    search = _search_path(target)
+    search = _crawl_search_path(target)
     env["PATH"] = os.pathsep.join(filter(None, (go_dir, search)))
     if go_dir is not None:
         env.update(GO_ENV)
@@ -1376,11 +1387,12 @@ def _crawl_go(target: Path) -> tuple[str | None, bool]:
     The ``go`` on the crawl's PATH may be a version manager's shim, which
     picks its Go from files in the current directory, the target. So it is
     asked from ``/`` where its Go lives, and that Go's ``bin`` directory goes
-    first in the crawl's PATH. A ``go`` that won't say, or names one inside
-    the target or one that isn't there, is denied, and the skill reads the
-    Go modules as text. No ``go`` at all needs neither.
+    first in the crawl's PATH. A ``go`` that won't say, or names one that
+    isn't there or that the crawl's PATH would leave out, as it's inside the
+    checkout that holds the target, is denied, and the skill reads the Go
+    modules as text. No ``go`` at all needs neither.
     """
-    search = _search_path(target)
+    search = _crawl_search_path(target)
     go = shutil.which("go", path=search)
     if go is None:
         return None, False
@@ -1406,7 +1418,7 @@ def _crawl_go(target: Path) -> tuple[str | None, bool]:
     if (
         not real.is_file()
         or not os.access(real, os.X_OK)
-        or _inside(str(real), target.resolve())
+        or not checks.program_search_path(target, env={"PATH": str(real.parent)})
     ):
         return None, True
     return str(real.parent), False
@@ -1550,7 +1562,7 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     unless ``run_build_tools`` is set, and writes under ``.claude`` (see
     :func:`_claude_write_denies`). The skill is given the repository's name
     (see :func:`_crawl_repo_name`), which it would otherwise take from git. ``claude``
-    and the tools the crawl runs are looked up in :func:`_search_path`, with
+    and the tools the crawl runs are looked up in :func:`_crawl_search_path`, with
     the real ``go`` first (see :func:`_crawl_go`), and PYTHONPATH is dropped.
     With a git older than 2.38, the crawl doesn't start in a target that holds
     a bare repository (see :func:`_check_crawl_git`). A crawl still running

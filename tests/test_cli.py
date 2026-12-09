@@ -2071,6 +2071,43 @@ def main() -> int:
             and claude_any == str(inner_bin / "claude")
             and inner_kwargs["env"]["PATH"] == searched,
         )
+        # As vld8 looks for the git it runs in a repository (find_program), an
+        # entry in the checkout that holds the target, outside the target
+        # itself, is left out too, and so is a Go from there.
+        outer_checkout = Path(tmp) / "outer-checkout"
+        nested_target = outer_checkout / "services" / "api"
+        nested_target.mkdir(parents=True)
+        _git(outer_checkout, "init", "-q")
+        outer_bin = outer_checkout / ".venv" / "bin"
+        outer_bin.mkdir(parents=True)
+        (outer_bin / "claude").write_text("#!/bin/sh\n")
+        (outer_bin / "claude").chmod(0o755)
+        outer_goroot = outer_checkout / "goroot"
+        (outer_goroot / "bin").mkdir(parents=True)
+        (outer_goroot / "bin" / "go").write_text("#!/bin/sh\n")
+        (outer_goroot / "bin" / "go").chmod(0o755)
+        outer_shims = Path(tmp) / "outer-shims"
+        outer_shims.mkdir()
+        (outer_shims / "go").write_text(
+            f"#!/bin/sh\necho {shlex.quote(str(outer_goroot))}\n"
+        )
+        (outer_shims / "go").chmod(0o755)
+        outer_path = os.pathsep.join([str(outer_bin), str(bin_dir)])
+        with mock.patch.dict(os.environ, {"PATH": outer_path}):
+            nested_env = servicemap._crawl_env(nested_target)
+            nested_claude = servicemap._claude_path(nested_target)
+            target_only = servicemap._search_path(nested_target)
+            git_search = checks.program_search_path(nested_target)
+        with mock.patch.dict(os.environ, {"PATH": str(outer_shims)}):
+            nested_go = real_crawl_go(nested_target)
+        check(
+            "the crawl's PATH, and the claude and go it finds, leave out entries in "
+            "the checkout that holds the target, as vld8's own git lookup does",
+            nested_env["PATH"] == str(bin_dir) == git_search
+            and nested_claude == str(bin_dir / "claude")
+            and target_only == outer_path
+            and nested_go == (None, True),
+        )
 
         # The go on that PATH may be a version manager's shim, which picks its Go
         # from files in the current directory, so it is asked from /. A stand-in
@@ -3127,7 +3164,9 @@ def main() -> int:
         )
         # The lookup runs git in the crawl's environment: found on its PATH,
         # which leaves out the repository and relative entries, and with
-        # safe.bareRepository=explicit.
+        # safe.bareRepository=explicit. A git the repository ships, where
+        # such an entry would find it, never runs, nor does the crawl ask it
+        # its version.
         set_origin("https://example.invalid/acme/widget-svc.git")
         lookups: list[dict] = []
         real_run = checks._run_command
@@ -3136,18 +3175,36 @@ def main() -> int:
             lookups.append(kwargs.get("env") or {})
             return real_run(argv, **kwargs)
 
+        planted_marker = Path(tmp) / "planted-git-ran"
+        planted_gits = (named / "bin" / "git", named / "git")
+        for planted_git in planted_gits:
+            planted_git.parent.mkdir(exist_ok=True)
+            planted_git.write_text(
+                f"#!/bin/sh\ntouch {shlex.quote(str(planted_marker))}\nexit 1\n"
+            )
+            planted_git.chmod(0o755)
         planted_path = os.pathsep.join(
             [str(named / "bin"), ".", "", os.environ.get("PATH", "")]
         )
         with (
             mock.patch.dict(os.environ, {"PATH": planted_path}),
             mock.patch.object(checks, "_run_command", spy_run),
+            contextlib.chdir(named),
         ):
             spied_name = servicemap._crawl_repo_name(named)
+            planted_crawl_git, _version = servicemap._crawl_git(
+                servicemap._crawl_env(named)
+            )
+        for planted_git in planted_gits:
+            planted_git.unlink()
+        (named / "bin").rmdir()
         check(
             "the crawl's name lookup runs git on the crawl's PATH, with "
-            "safe.bareRepository=explicit",
+            "safe.bareRepository=explicit, and no git the repository ships runs",
             spied_name == "widget-svc"
+            and not planted_marker.exists()
+            and planted_crawl_git is not None
+            and not planted_crawl_git.startswith(str(named))
             and len(lookups) >= 1
             and all(
                 not any(
