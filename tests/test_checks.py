@@ -2722,10 +2722,13 @@ def test_round1_review_regressions() -> None:
         # stops at the content-read cap; the files past it are listed.
         _commit_files(repo, {"c1.py": "12345678\n", "c2.py": "abcdefgh\n"}, "c")
         seen_git: list[list[str]] = []
+        timeouts: list[float] = []
         real_run = checks._run_command
 
         def spy_run(argv, **kwargs):
             seen_git.append(argv)
+            if "cat-file" in argv:
+                timeouts.append(kwargs["timeout"])
             return real_run(argv, **kwargs)
 
         with mock.patch("vld8.checks._run_command", spy_run):
@@ -2737,6 +2740,9 @@ def test_round1_review_regressions() -> None:
             sum("cat-file" in argv for argv in seen_git) == 1
             and sum("ls-tree" in argv for argv in seen_git) == 1
             and any("--batch" in argv for argv in seen_git)
+            and not any("-l" in argv for argv in seen_git if "ls-tree" in argv)
+            # As long as two commands, one per file, had.
+            and timeouts == [2 * checks.MAX_COMMAND_TIMEOUT_S]
             and both["contentCapPaths"] == [],
         )
         capped = {}
@@ -4063,20 +4069,23 @@ def test_streamed_listings_and_batched_reads() -> None:
     )
 
     blobs: list[tuple[str, bytes]] = []
-    one, two = "1" * 40, "2" * 40
-    batch = checks._BatchBlobs([one, two], 8, lambda oid, b: blobs.append((oid, b)))
-    stream = f"{one} blob 3\nabc\n{two} blob 0\n\n".encode()
+    large: list[str] = []
+    one, two, big = "1" * 40, "2" * 40, "3" * 40
+    batch = checks._BatchBlobs(
+        [one, big, two], 8, lambda oid, b: blobs.append((oid, b)), large.append
+    )
+    stream = f"{one} blob 3\nabc\n{big} blob 9\n123456789\n{two} blob 0\n\n"
     for at in range(len(stream)):
-        batch.feed(stream[at : at + 1])
+        batch.feed(stream[at : at + 1].encode())
     batch.finish()
     check(
-        "git cat-file --batch output is parsed as it arrives",
-        blobs == [(one, b"abc"), (two, b"")],
+        "git cat-file --batch output is parsed as it arrives, past a large blob",
+        blobs == [(one, b"abc"), (two, b"")] and large == [big],
     )
     bad_batches = (
         ("an object git reports missing", f"{one} missing\n", "cannot read"),
         ("another object than asked for", f"{two} blob 1\nx\n", "unexpected"),
-        ("an object larger than asked for", f"{one} blob 9\n", "unexpected"),
+        ("a large object cut short", f"{one} blob 9\n1234", "truncated"),
         ("a tree in place of a blob", f"{one} tree 1\n", "unexpected"),
         ("a header with no end", "x" * 300, "unexpected"),
         ("output cut short", f"{one} blob 3\nab", "truncated"),
@@ -4084,7 +4093,7 @@ def test_streamed_listings_and_batched_reads() -> None:
     )
     for name, text, needle in bad_batches:
         try:
-            batch = checks._BatchBlobs([one], 8, lambda oid, b: None)
+            batch = checks._BatchBlobs([one], 8, lambda oid, b: None, large.append)
             batch.feed(text.encode())
             batch.finish()
             raised = ""
@@ -4122,6 +4131,7 @@ def test_streamed_listings_and_batched_reads() -> None:
             "tree entries are listed in groups, regular files only",
             sorted(found) == ["a.py", "b.py", "x.sh"]
             and found["a.py"] == found["b.py"]
+            and all(len(oid) in (40, 64) for oid in found.values())
             and len(listings) >= 3,
         )
         plan = checks._plan_block(
@@ -4136,7 +4146,7 @@ def test_streamed_listings_and_batched_reads() -> None:
             "files with the same contents are each matched, from one read",
             plan.content_matches == {("a.py", "^same$"), ("b.py", "^same$")},
         )
-        checks._read_tree_blobs(repo, [], lambda oid, b: None)
+        checks._read_tree_blobs(repo, [], lambda oid, b: None, large.append)
 
 
 _SIGNAL_CHILD = r"""

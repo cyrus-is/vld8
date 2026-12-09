@@ -657,7 +657,12 @@ def _list_tracked_scope(
             *pathspecs,
             env=env,
         )
-        checks._run_command(argv, cwd=repo_root, env=git_env, stdout_sink=scope.feed)
+        checks._run_command(
+            checks.names_as_given(argv),
+            cwd=repo_root,
+            env=git_env,
+            stdout_sink=scope.feed,
+        )
     except checks.ChecksError as exc:
         raise PrepareError(str(exc)) from exc
     scope.finish()

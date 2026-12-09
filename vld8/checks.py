@@ -2629,43 +2629,36 @@ def _tree_blobs(
     rels: list[str],
     *,
     env: dict[str, str] | None = None,
-) -> dict[str, tuple[str, int]]:
+) -> dict[str, str]:
     """The regular, non-symlink files among ``rels`` at ``tree_ref``.
 
-    Maps each to its blob's (oid, size). As in _read_git_tree_regular_file,
-    ls-tree runs without -r, so a path that is a directory at ``tree_ref``
-    lists as one tree entry; it runs once for each group of names that fits
-    in MAX_PATHSPEC_CHARS.
+    Maps each to its blob's id. As in _read_git_tree_regular_file, ls-tree
+    runs without -r, so a path that is a directory at ``tree_ref`` lists as
+    one tree entry; it runs once for each group of names that fits in
+    MAX_PATHSPEC_CHARS. It reads trees only, without -l: in a partial clone,
+    a blob's size would be fetched, one blob at a time.
     """
     wanted = set(rels)
-    blobs: dict[str, tuple[str, int]] = {}
+    blobs: dict[str, str] = {}
 
     def list_group(specs: list[str]) -> None:
         argv, git_env = git_command(
-            repo_root,
-            "ls-tree",
-            "--full-tree",
-            "-z",
-            "-l",
-            tree_ref,
-            "--",
-            *specs,
-            env=env,
+            repo_root, "ls-tree", "--full-tree", "-z", tree_ref, "--", *specs, env=env
         )
-        for rec in _run_command(argv, cwd=repo_root, env=git_env).split(b"\x00"):
+        out = _run_command(names_as_given(argv), cwd=repo_root, env=git_env)
+        for rec in out.split(b"\x00"):
             meta, sep, path_bytes = rec.partition(b"\t")
             entry_path = path_bytes.decode("utf-8", "surrogateescape")
             if not sep or entry_path not in wanted:
                 continue
             parts = meta.decode("ascii", "replace").split()
             if (
-                len(parts) == 4
+                len(parts) == 3
                 and parts[0] in ("100644", "100755")
                 and parts[1] == "blob"
                 and _GIT_OID_RE.match(parts[2])
-                and parts[3].isdigit()
             ):
-                blobs[entry_path] = (parts[2], int(parts[3]))
+                blobs[entry_path] = parts[2]
 
     group: list[str] = []
     group_chars = 0
@@ -2686,8 +2679,9 @@ class _BatchBlobs:
     """``git cat-file --batch`` output, parsed as it arrives.
 
     Hands each object to ``on_blob`` once it's whole, holding no more than
-    one at a time; each must be one of ``oids``, in order, and no larger than
-    ``max_size``. An object git reports missing is an error, as a failed
+    one at a time; each must be one of ``oids``, in order. One larger than
+    ``max_size`` goes to ``on_oversized`` instead, and its bytes are passed
+    over unheld. An object git reports missing is an error, as a failed
     ``git cat-file blob`` is.
     """
 
@@ -2696,16 +2690,25 @@ class _BatchBlobs:
         oids: list[str],
         max_size: int,
         on_blob: Callable[[str, bytes], None],
+        on_oversized: Callable[[str], None],
     ) -> None:
         self._oids = iter(oids)
         self._max_size = max_size
         self._on_blob = on_blob
+        self._on_oversized = on_oversized
         self._buf = bytearray()
         self._object: tuple[str, int] | None = None
+        self._skip = 0  # Bytes of an oversized object, and its newline, left.
 
     def feed(self, chunk: bytes) -> None:
         self._buf += chunk
         while True:
+            if self._skip:
+                passed = min(self._skip, len(self._buf))
+                del self._buf[:passed]
+                self._skip -= passed
+                if self._skip:
+                    return
             if self._object is None:
                 end = self._buf.find(b"\n")
                 if end < 0:
@@ -2719,13 +2722,12 @@ class _BatchBlobs:
                     raise ChecksError("unexpected git cat-file --batch output")
                 if len(header) == 2 and header[1] == b"missing":
                     raise ChecksError("cannot read a changed file's contents from git")
-                if (
-                    len(header) != 3
-                    or header[1] != b"blob"
-                    or not header[2].isdigit()
-                    or int(header[2]) > self._max_size
-                ):
+                if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
                     raise ChecksError("unexpected git cat-file --batch output")
+                if int(header[2]) > self._max_size:
+                    self._on_oversized(oid)
+                    self._skip = int(header[2]) + 1
+                    continue
                 self._object = (oid, int(header[2]))
             oid, size = self._object
             if len(self._buf) < size + 1:
@@ -2736,29 +2738,42 @@ class _BatchBlobs:
             self._on_blob(oid, data)
 
     def finish(self) -> None:
-        if self._object is not None or self._buf or next(self._oids, None):
+        if (
+            self._object is not None
+            or self._skip
+            or self._buf
+            or next(self._oids, None)
+        ):
             raise ChecksError("truncated git cat-file --batch output")
+
+
+class _ContentCapReached(Exception):
+    """Raised by a reader of file contents once the content-read cap is met."""
 
 
 def _read_tree_blobs(
     repo_root: Path,
     oids: list[str],
     on_blob: Callable[[str, bytes], None],
+    on_oversized: Callable[[str], None],
     *,
     env: dict[str, str] | None = None,
 ) -> None:
     """Hand each blob in ``oids`` to ``on_blob``, read by one git process.
 
-    Each is at most MAX_CONTENT_FILE_BYTES (see _tree_blobs' sizes), and
-    the output is parsed as it arrives (see _BatchBlobs).
+    A blob over MAX_CONTENT_FILE_BYTES goes to ``on_oversized`` instead, and
+    the output is parsed as it arrives (see _BatchBlobs). In a partial clone
+    git fetches each missing blob in turn, so the command gets
+    MAX_COMMAND_TIMEOUT_S for each blob, as one command per file would.
     """
     if not oids:
         return
-    batch = _BatchBlobs(oids, MAX_CONTENT_FILE_BYTES, on_blob)
+    batch = _BatchBlobs(oids, MAX_CONTENT_FILE_BYTES, on_blob, on_oversized)
     argv, git_env = git_command(repo_root, "cat-file", "--batch", env=env)
     _run_command(
         argv,
         cwd=repo_root,
+        timeout=MAX_COMMAND_TIMEOUT_S * len(oids),
         env=git_env,
         stdin="".join(f"{oid}\n" for oid in oids).encode("ascii"),
         stdout_sink=batch.feed,
@@ -2851,27 +2866,36 @@ def _scan_contents(
     blobs = _tree_blobs(repo_root, tree_ref, order, env=env)
     by_oid: dict[str, list[str]] = {}
     for rel in order:
-        if rel not in blobs:
-            continue
-        oid, size = blobs[rel]
-        if size > MAX_CONTENT_FILE_BYTES:
-            oversized.add(rel)
-        elif not under_cap():
-            capped.append(rel)
-        else:
-            files_read += 1
-            bytes_read += size
-            by_oid.setdefault(oid, []).append(rel)
-
+        if rel in blobs:
+            by_oid.setdefault(blobs[rel], []).append(rel)
     # Read in full before any is scanned, so the time scanning takes doesn't
-    # count against git's timeout; the cap bounds what is held.
+    # count against git's timeout; the cap bounds what is held. Once it's
+    # met, git is stopped: the rest isn't read.
     contents: dict[str, bytes] = {}
-    _read_tree_blobs(repo_root, list(by_oid), contents.__setitem__, env=env)
+    too_large: set[str] = set()
+
+    def take(oid: str, raw: bytes) -> None:
+        nonlocal files_read, bytes_read
+        if not under_cap():
+            raise _ContentCapReached
+        files_read += len(by_oid[oid])
+        bytes_read += len(raw) * len(by_oid[oid])
+        contents[oid] = raw
+
+    try:
+        _read_tree_blobs(repo_root, list(by_oid), take, too_large.add, env=env)
+    except _ContentCapReached:
+        pass
     for oid, rels in by_oid.items():
-        raw = contents.pop(oid)
-        for rel in rels:
-            scan(rel, raw)
-    return oversized, capped
+        if oid in too_large:
+            oversized.update(rels)
+        elif oid not in contents:
+            capped.extend(rels)
+        else:
+            raw = contents.pop(oid)
+            for rel in rels:
+                scan(rel, raw)
+    return oversized, sorted(capped)
 
 
 def _normalize_code_checks(items: Any) -> list[dict[str, Any]]:

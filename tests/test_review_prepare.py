@@ -2564,6 +2564,13 @@ def test_git_takes_names_as_given() -> None:
                 ),
                 "ls-tree",
             ),
+            "content routing's blob ids": run(
+                lambda: checks._tree_blobs(repo, fetched, ["a b.py"]), "ls-tree"
+            ),
+            "a component's tracked files": run(
+                lambda: prepare._list_tracked_scope(repo, fetched, ["a b.py"], env=env),
+                "ls-tree",
+            ),
             "the PR base fetch": (fetched, fetches),
             "resolving a ref": run(
                 lambda: checks.resolve_commit(up, nfd), "for-each-ref"
@@ -2573,7 +2580,9 @@ def test_git_takes_names_as_given() -> None:
             "an NFD base branch fetches and resolves as itself, not its NFC twin",
             fetched == real
             and checks.resolve_commit(up, nfd).oid == real
-            and readers["checks' file reads"][0] == b"REAL\n",
+            and readers["checks' file reads"][0] == b"REAL\n"
+            and list(readers["content routing's blob ids"][0]) == ["a b.py"]
+            and readers["a component's tracked files"][0].paths == ["a b.py"],
             json.dumps([fetched, real, decoy]),
         )
         for label, (_, argvs) in readers.items():
