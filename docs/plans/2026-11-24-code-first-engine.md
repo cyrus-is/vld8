@@ -1,6 +1,6 @@
 # Design: a code-first review engine
 
-**Status:** v2 (2026-11-24), approved by Cyrus when #122 merged on 2026-11-25. Approving it was the design review, per `ENGINEERING.md`. Its §17 recommendations still need decisions and records (#174).
+**Status:** v2 (2026-11-24), approved by Cyrus when #122 merged on 2026-11-25. Approving it was the design review, per `ENGINEERING.md`. D12 and D16 were decided on 2026-12-09, and D12, D15 and D16 are recorded in `decisions/`; its other §17 recommendations still need decisions and records (#174).
 - v1 went through an independent design review, with the verdict "adopt with changes". This version takes those changes and Cyrus's answers to the review's questions.
 - It builds on the restructure plan (`docs/plans/2026-11-23-restructure.md`) and replaces the shape of roadmap releases 2.1–2.4. §15 has the new order.
 - **Revised 2026-12-04:** Cyrus approved a `listener` fact kind (§6) and candidate listeners in the crawl (§7, §15). After a design review he chose its model: a fact observes only the source text of its arguments, every literal is a derived reading labelled by its source, local servers are listeners too, and the crawl rules on what binds. The map field that records them, `listeners[]` (§7), is recommended as D17 (§17).
@@ -248,7 +248,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 - process-manager files (`Procfile`s, systemd units, launchd plists, supervisord programs) and Apple extension points;
 - files in a language with no extractor (§12).
 
-These are the crawl's to find from text, and #209 adds most of that to the map skill. A listener inside a dependency, or a port a framework reads from its config, stays off code's list until a framework model covers it.
+These are the crawl's to find from text, and #209 added most of that to the map skill (#212). A listener inside a dependency, or a port a framework reads from its config, stays off code's list until a framework model covers it.
 
 ## 8. Checks
 
@@ -456,17 +456,19 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 
 ## 17. Decisions
 
+D12, D15 and D16 have decision records in `decisions/` (#174).
+
 | # | Decision | Status |
 |---|---|---|
 | — | The conversion is the main line; the fast tier is wanted | **Decided** (Cyrus, 2026-11-24) |
 | D9 | Facts: a private SQLite cache in the git common dir; the map holds edges, with evidence | Recommended; assumed |
 | D10 | Code checks: stdlib `ast` for Python, tree-sitter as an extra for other languages, orchestrated analyzers via SARIF; Semgrep optional | Recommended; assumed |
 | D11 | Config only from the trusted base ref or outside the repo | Recommended; assumed |
-| D12 | `servicemap.json` stays complete and readable on its own | Recommended; assumed |
+| D12 | `servicemap.json` stays complete and readable on its own | **Decided** (Cyrus, 2026-12-09) |
 | D13 | A test lens on the shared engine, after 2.3 | Recommended |
 | D14 | Model stages: vld8's prompt run by any runner; vld8 renders JSON plus an exit code, and the consumer formats its own protocol | Recommended |
 | D15 | **Python floor: 3.14** (released 2025-10-07). CI tests 3.14 and 3.15 (released 2026-10-09, the newest stable). Config can be TOML through `tomllib`.<br>**Rule (Cyrus, 2026-11-24):** "We should never be partial to old tech for the sake of continuity. We can always adopt newer tech provided it meets our supply chain requirements." Any release over a week old is acceptable.<br>**Dependencies:** PyYAML and tree-sitter publish wheels for both versions, and the grammars ship abi3 wheels.<br>**CI:** the required checks change with this, which is Cyrus's setting | **Decided** |
-| D16 | **Dependency policy.** Adopt a newer dependency or runtime whenever it meets the supply-chain bar: at least a week old; pinned with hashes in the constraints file; published with provenance (Trusted Publishing or attestations) where the ecosystem supports it; actively maintained; licence-compatible; covered by Dependabot. tree-sitter and its grammars are checked against this bar before they move from an extra into the default install | Recommended |
+| D16 | **Dependency policy.** Adopt a newer dependency or runtime whenever it meets the supply-chain bar: at least a week old; pinned with hashes in the constraints file; published with provenance (Trusted Publishing or attestations) where the ecosystem supports it; actively maintained; licence-compatible; covered by Dependabot. tree-sitter and its grammars are checked against this bar before they move from an extra into the default install | **Decided** (Cyrus, 2026-12-09) |
 | D17 | **Listeners in the map:** `listeners[]` on `service` and `app` components, in 2.4's map schema revision (§7), so a listener's address, port and bind scope are in the map, each with what it rests on. The alternative records a listener only as an `evidence[]` entry on its component: code can still check the crawl's accounting, but the address, port and bind scope stay out of the map | Recommended; assumed |
 | D1 | (existing) One engine, two lenses | Decided 2026-11-25 (#90), with this design's approval: this is that engine |
 | D18 | **A library and crypto inventory by component,** in two steps on 2.2's machinery: libraries joined to the map's components by path, and a `crypto_use` fact (§6) for Python, then Swift, then TypeScript, with review flags behind the 2.2 preview, as candidates subject to the replay (#125). Exposure is joined from the map at map or report time, not stored in facts. The CBOM export is held until CISA publishes its minimum elements (EO 14412 §5(d), due about 2027-03-19). Plan: `docs/plans/2026-12-04-crypto-inventory.md` (#232) | **Decided** (Cyrus, 2026-12-04) |
