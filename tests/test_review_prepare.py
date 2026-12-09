@@ -41,7 +41,8 @@ _results: list[tuple[str, bool]] = []
 
 # The git diff command prompt.md tells the runner to use.
 RENDERED_DIFF = (
-    "GIT_ALLOW_PROTOCOL= git --no-pager --no-replace-objects -c core.fsmonitor=false "
+    "GIT_ALLOW_PROTOCOL= git --no-pager --no-replace-objects "
+    "-c core.precomposeunicode=false -c core.fsmonitor=false "
     "-c core.hooksPath=/dev/null "
     "diff --no-ext-diff --no-textconv --submodule=short"
 )
@@ -1258,7 +1259,8 @@ def test_scope_section_partitions_and_output_contract() -> None:
             "deep mode has no diff command and reads files at HEAD",
             "commit(s)" not in deep_prompt
             and deep.prepare_doc["coverage"]["diffRange"] is None
-            and "git --no-pager --no-replace-objects show "
+            and "git --no-pager --no-replace-objects -c core.precomposeunicode=false "
+            "show "
             f"{deep.prepare_doc['coverage']['targetRef']}:'<path>'"
             in deep_prompt
             and "HEAD"
@@ -2302,25 +2304,27 @@ def test_prompt_quotes_file_names_in_commands() -> None:
         env = trust._scrubbed_git_env()
         head = _git(repo, "rev-parse", "HEAD").strip()
         wanted = ["src", *SHELL_NAMES, "no/such file.py"]
-        whole = prepare._blob_ids(repo, head, wanted, env=env)
+        whole = prepare._tree_entries(repo, head, wanted, env=env)
         with mock.patch.object(prepare, "_LS_TREE_BATCH_BYTES", 150):
-            batched = prepare._blob_ids(repo, head, wanted, env=env)
+            batched = prepare._tree_entries(repo, head, wanted, env=env)
         check(
-            "blob ids come for files only, the same in batches",
-            sorted(whole) == sorted(SHELL_NAMES) and batched == whole,
+            "tree entries come for files only, the same in batches",
+            sorted(whole) == sorted(SHELL_NAMES)
+            and {mode for mode, _ in whole.values()} == {"100644"}
+            and batched == whole,
             json.dumps([whole, batched]),
         )
         with mock.patch(
             "vld8.checks._run_command", side_effect=checks.ChecksError("boom")
         ):
             _expect_error(
-                "a failed git ls-tree fails",
-                prepare._blob_ids,
+                "a failed git ls-tree fails, saying what it listed",
+                prepare._tree_entries,
                 repo,
                 head,
                 ["src/a b.py"],
                 env=env,
-                needle="boom",
+                needle=f"listing blob ids at {head}: boom",
             )
         calls: list[str] = []
         real_start = prepare._diff_start
@@ -2360,6 +2364,127 @@ def test_prompt_quotes_file_names_in_commands() -> None:
                 env=env,
                 needle="git merge-base printed no commit id",
             )
+
+
+def _commit_exact(
+    repo: Path, entries: dict[str, tuple[str, str]], parent: str | None = None
+) -> str:
+    """A commit of ``entries``, path to (mode, content), from a new index.
+
+    Names go to git as given, so a file system that composes Unicode can't
+    merge two of them into one. A gitlink's content is the commit it names.
+    """
+
+    def git(*args: str, data: str = "", **env: str) -> str:
+        return (
+            subprocess.run(
+                ["git", "-c", "core.precomposeunicode=false", *args],
+                cwd=repo,
+                env={**trust._scrubbed_git_env(), **env},
+                input=data.encode("utf-8"),
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode("utf-8", "surrogateescape")
+            .strip()
+        )
+
+    def oid(mode: str, content: str) -> str:
+        if mode == "160000":
+            return content
+        return git("hash-object", "-w", "--stdin", data=content)
+
+    index = str(repo / ".git" / "exact-index")
+    Path(index).unlink(missing_ok=True)
+    info = "".join(
+        f"{mode} {oid(mode, content)}\t{path}\n"
+        for path, (mode, content) in entries.items()
+    )
+    git("update-index", "--add", "--index-info", data=info, GIT_INDEX_FILE=index)
+    tree = git("write-tree", GIT_INDEX_FILE=index)
+    return git("commit-tree", tree, "-m", "exact", *(["-p", parent] if parent else []))
+
+
+def test_prompt_reads_names_as_given() -> None:
+    """Blob ids and templates read a name's exact bytes; special files are marked."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-exact-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        # As git init on macOS sets it: names in arguments are composed to NFC.
+        _git(repo, "config", "core.precomposeunicode", "true")
+        nfd, nfc = "src/re\u0301sume\u0301.py", "src/r\u00e9sum\u00e9.py"
+        file = "100644"
+        base = _commit_exact(repo, {"README": (file, "x\n"), nfc: (file, "DECOY\n")})
+        feat = _commit_exact(
+            repo,
+            {
+                "README": (file, "x\n"),
+                nfc: (file, "DECOY\n"),
+                nfd: (file, "REAL\n"),
+                "link it.py": ("120000", "README"),
+                "mod $(touch canary)": ("160000", base),
+            },
+            base,
+        )
+        res = prepare.prepare_review(
+            repo=repo, diff_range=f"{base}...{feat}", state_dir=root / "state"
+        )
+        prompt = (res.prompt_path or Path()).read_text(encoding="utf-8")
+        listed = _listed_files(prompt)
+        flat = " ".join(prompt.split())
+        read = next(s for s in _code_spans(flat) if s.endswith(" <blob>"))
+        blob = re.fullmatch(r": blob `(\w+)`", listed.get(nfd, ""))
+        got = _run_sh(read.replace("<blob>", blob[1] if blob else "-"), repo)
+        check(
+            "an NFD name's blob id reads it, not its NFC twin",
+            got.stdout == "REAL\n",
+            json.dumps([listed, got.stderr[-200:]]),
+        )
+        link = re.fullmatch(r" \*\(symlink\)\*: blob `(\w+)`", listed["link it.py"])
+        target = _run_sh(read.replace("<blob>", link[1] if link else "-"), repo)
+        check(
+            "a symlink is marked, with the blob of the path it points to",
+            target.stdout == "README",
+            json.dumps(listed),
+        )
+        check(
+            "a submodule is marked, with no blob id",
+            listed["mod $(touch canary)"] == " *(submodule)*"
+            and "a *(submodule)*, or a file marked *(not found)*, has no blob to read"
+            in flat,
+            json.dumps(listed),
+        )
+        exact = "-c core.precomposeunicode=false"
+        templates = [
+            s
+            for s in _code_spans(flat)
+            if s.endswith(("<target>:'<path>'", "<commit> --", " <blob>"))
+            or " diff " in s
+        ]
+        show = next(s for s in templates if s.endswith("<target>:'<path>'"))
+        grep = next(s for s in templates if s.endswith("<commit> --"))
+        filled = show.replace("<target>", feat).replace("<path>", nfd)
+        found = grep.replace("<pattern>", "E").replace("<commit>", feat)
+        searched = _run_sh(f"{found} ':(literal){nfd}'", repo).stdout
+        check(
+            "the read and search templates take names as given",
+            len(templates) == 4
+            and all(exact in s for s in templates)
+            and _run_sh(filled, repo).stdout == "REAL\n"
+            and len(searched.splitlines()) == 1
+            and searched.endswith(":REAL\n"),
+            json.dumps([templates, searched]),
+        )
+
+        # A name that needs quoting but that git didn't list is marked too.
+        lines = prepare._render_scope_section(res.prepare_doc, False, None, {})
+        check(
+            "a listed name with no tree entry is marked, not left bare",
+            f"- `{nfd}` *(not found)*" in lines
+            and "- `link it.py` *(not found)*" in lines,
+            json.dumps(lines),
+        )
 
 
 def test_ambiguous_base_ref_is_refused() -> None:
@@ -4218,6 +4343,7 @@ def main() -> int:
     test_working_tree_id_branches_and_contract_constants()
     test_rendered_commands_use_commit_ids_only()
     test_prompt_quotes_file_names_in_commands()
+    test_prompt_reads_names_as_given()
     test_ambiguous_base_ref_is_refused()
     test_subdirectory_repo_and_run_dir_cleanup()
     test_shallow_clone_without_merge_base_fails()
