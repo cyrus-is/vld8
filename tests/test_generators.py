@@ -1376,6 +1376,13 @@ def check_generator_git_lookup() -> None:
         no_git = base / "no-git"
         no_git.mkdir()
         sub = repo / "src"  # made after the whole-repo listings below
+        # A checkout whose .git sits beside a .GIT: one entry where case folds.
+        cased = base / "cased"
+        (cased / ".git").mkdir(parents=True)
+        (cased / ".GIT").mkdir(exist_ok=True)
+        # A link, outside any checkout, to a directory outside any checkout.
+        (base / "plain").mkdir()
+        (base / "plain-link").symlink_to(base / "plain")
         in_repo = [
             "",
             ".",
@@ -1394,9 +1401,14 @@ def check_generator_git_lookup() -> None:
             targets = (
                 repo,
                 sub,
+                sub / ".." / "bin",
                 base / "alias",
                 base / "alias" / "src",
                 repo / ".git",
+                repo / ".GIT" / "config",
+                cased / ".GIT" / "hooks",
+                base / "plain-link",
+                base / "loop-bin",
                 base / "absent",
             )
             with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(entries)}):
