@@ -3951,12 +3951,13 @@ def _key_sets() -> tuple[dict, dict, dict, dict]:
         "pretty",
     )
     fragments = ("", "", "#step=details", "#tab=billing", "#/orders/12", "#!/home")
-    fragments += ("#L42", "#L10-L20", "#step-2")
+    fragments += ("#L42", "#L10-L20", "#step-2", "#/orders/{uuid}", "#{uuid}")
+    fragments += ("#!/orders/{uuid}/edit", "#/items/{object_id}", "#diff-{sha256}R42")
 
     def with_id(r: _KeyStream) -> str:
         # A query string after `token=`: a placeholder, then an id among
         # other parameters, in any order, some with `[…]`, escaped or not, or
-        # no value, and perhaps a fragment.
+        # no value, and perhaps a fragment, which may hold an id of its own.
         name = ("id", "order_id", "request_id", "trace_id", "commit", "etag")[
             r.below(6)
         ]
@@ -3970,7 +3971,12 @@ def _key_sets() -> tuple[dict, dict, dict, dict]:
         rest += [others[r.below(len(others))] for _ in range(r.below(4))]
         rest = [rest.pop(r.below(len(rest))) for _ in range(len(rest))]
         placeholder = placeholders[r.below(len(placeholders))]
-        return "&".join([placeholder, *rest]) + fragments[r.below(len(fragments))]
+        fragment = fragments[r.below(len(fragments))].format(
+            uuid=uuid.UUID(bytes=r.bytes(16), version=4),
+            object_id=r.bytes(12).hex(),
+            sha256=r.bytes(32).hex(),
+        )
+        return "&".join([placeholder, *rest]) + fragment
 
     negatives = {
         "Kubernetes pod names, 9-character hash": pod(9),
@@ -4291,6 +4297,8 @@ def test_key_benchmark() -> None:
         "&callback[url]=https://app.example.com/cb&debug",
         "https://app.example.com/orders?api_key=$API_KEY#step=details",
         "https://app.example.com/orders?api_key=$API_KEY&page=2#/orders/42",
+        "https://app.example.com/orders?api_key=$API_KEY&page=2"
+        "#id=123e4567-e89b-42d3-a456-426614174000",
         "https://github.com/acme/orders/blob/main/app.py?token=REDACTED&plain=1"
         "#L10-L20",
         "curl 'https://api.example.com/x?token=$TOKEN&q=a+b&sort=desc'",
@@ -4326,21 +4334,22 @@ def test_key_benchmark() -> None:
         and not SM._looks_like_key(cut + "&page=2&debug"),
     )
     # After a query string, a fragment that isn't parameters (`#/orders/42`,
-    # `#L10-L20`) is judged on its own.
+    # `#L10-L20`) is left out, and one that is parameters is read with it.
     key = _KeyStream("a key and a fragment").text(
         string.ascii_letters + string.digits, 32
     )
     check(
-        "a fragment that isn't parameters, after a query string, is judged on its "
-        "own, and the query string's first parameter still is",
-        SM._looks_like_key(f"$API_KEY&page=2#{key}")
-        and SM._looks_like_key(f"{key}&page=2#/orders/42")
-        and not SM._looks_like_key("$API_KEY&page=2#/orders/42"),
+        "after a query string, a fragment that isn't parameters is left out, and "
+        "the parameters of one that is are judged",
+        SM._looks_like_key(f"{key}&page=2#/orders/42")
+        and not SM._looks_like_key("$API_KEY&page=2#/orders/42")
+        and SM._looks_like_key(f"state=xyz&code=abc#access_token={key}&expires_in=60"),
     )
     # What it flags that is no key, as the README says: a name with digits
     # between letters or many short pieces, a call with short names, shell
-    # arithmetic, command substitution in an assignment, an address with `+`,
-    # `@` and `=`, a commit hash, base64 of text.
+    # arithmetic, command substitution in an assignment, a hash route with a
+    # query string of its own after a one-parameter query, an address with
+    # `+`, `@` and `=`, a commit hash, base64 of text.
     check(
         "the key test flags the lookalikes the README names",
         all(
@@ -4353,6 +4362,7 @@ def test_key_benchmark() -> None:
                 "base64url(sha256(x))",
                 "RETRIES=$((RETRIES+1))",
                 "export GITHUB_TOKEN=$(cat /run/secrets/x)",
+                "REDACTED#/orders?page=2&sort=desc",
                 "ops+alerts@example.com?x=1",
                 "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3",
                 "dGhpcyBpcyBub3QgYSBzZWNyZXQ=",
