@@ -741,7 +741,8 @@ def find_program(
 
 # What `git rev-parse --local-env-vars` lists: variables from the calling
 # process that point git at a repository, index, object store or config other
-# than the one under -C.
+# than the one under -C. Older git, 2.31 among them, also lists
+# GIT_INTERNAL_SUPER_PREFIX, which makes most commands fail when set.
 _GIT_LOCAL_ENV_VARS = frozenset(
     {
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -753,6 +754,7 @@ _GIT_LOCAL_ENV_VARS = frozenset(
         "GIT_GRAFT_FILE",
         "GIT_IMPLICIT_WORK_TREE",
         "GIT_INDEX_FILE",
+        "GIT_INTERNAL_SUPER_PREFIX",
         "GIT_NO_REPLACE_OBJECTS",
         "GIT_OBJECT_DIRECTORY",
         "GIT_PREFIX",
