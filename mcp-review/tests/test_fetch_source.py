@@ -811,6 +811,193 @@ try:
 finally:
     F.http_get_json = _saved
 
+
+# --- registry metadata of the wrong shape is a one-line ValueError ----------
+def _npm_dist(dist):
+    return {"dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": {"dist": dist}}}
+
+
+def _pypi_sdist(**fields):
+    sdist = {"packagetype": "sdist", "url": "https://f/x-1.tar.gz", **fields}
+    return {"info": {"version": "1"}, "releases": {"1": [sdist]}}
+
+
+def _resolve_error(fn, meta):
+    F.http_get_json = lambda url: meta
+    try:
+        fn("pkg")
+    except ValueError as exc:
+        return str(exc)
+    except Exception as exc:  # a traceback in real use
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
+_saved = F.http_get_json
+try:
+    _url = "https://r/x-1.0.0.tgz"
+    for _label, _fn, _meta, _expected in (
+        (
+            "npm versions",
+            F.resolve_npm,
+            {"versions": ["1"]},
+            "versions must be an object",
+        ),
+        (
+            "npm dist-tags",
+            F.resolve_npm,
+            {"dist-tags": ["latest"]},
+            "dist-tags must be an object",
+        ),
+        (
+            "an npm dist-tag",
+            F.resolve_npm,
+            {"dist-tags": {"latest": ["1.0.0"]}},
+            "a dist-tag's version must be a string",
+        ),
+        (
+            "an npm version entry",
+            F.resolve_npm,
+            {"dist-tags": {"latest": "1.0.0"}, "versions": {"1.0.0": "x"}},
+            "the resolved version's entry must be an object",
+        ),
+        ("npm dist", F.resolve_npm, _npm_dist("x"), "dist must be an object"),
+        (
+            "an npm tarball",
+            F.resolve_npm,
+            _npm_dist({"tarball": 5}),
+            "dist.tarball must be a string",
+        ),
+        (
+            "an npm integrity",
+            F.resolve_npm,
+            _npm_dist({"tarball": _url, "integrity": 5}),
+            "dist.integrity must be a string",
+        ),
+        (
+            "an npm shasum",
+            F.resolve_npm,
+            _npm_dist({"tarball": _url, "shasum": ["x"]}),
+            "dist.shasum must be a string",
+        ),
+        ("PyPI info", F.resolve_pypi, {"info": []}, "info must be an object"),
+        (
+            "a PyPI info.version",
+            F.resolve_pypi,
+            {"info": {"version": ["1"]}},
+            "info.version must be a string",
+        ),
+        (
+            "PyPI releases",
+            F.resolve_pypi,
+            {"releases": []},
+            "releases must be an object",
+        ),
+        (
+            "PyPI release files",
+            F.resolve_pypi,
+            {"info": {}, "urls": "x"},
+            "a release's files must be a list",
+        ),
+        (
+            "a PyPI release file",
+            F.resolve_pypi,
+            {"info": {"version": "1"}, "releases": {"1": ["x"]}},
+            "each release file must be an object",
+        ),
+        (
+            "a PyPI sdist url",
+            F.resolve_pypi,
+            _pypi_sdist(url=5),
+            "the sdist's url must be a string",
+        ),
+        (
+            "PyPI digests",
+            F.resolve_pypi,
+            _pypi_sdist(digests="z"),
+            "the sdist's digests must be an object",
+        ),
+        (
+            "a PyPI sha256 digest",
+            F.resolve_pypi,
+            _pypi_sdist(digests={"sha256": 5}),
+            "the sdist's sha256 digest must be a string",
+        ),
+    ):
+        check(
+            f"registry: {_label} of the wrong shape is a one-line ValueError",
+            _resolve_error(_fn, _meta) == f"registry response: {_expected}",
+        )
+
+    # Null optional fields still resolve, as before.
+    F.http_get_json = lambda url: _npm_dist(
+        {"tarball": _url, "integrity": None, "shasum": None}
+    )
+    _npm_nulls = F.resolve_npm("pkg")
+    F.http_get_json = lambda url: {
+        "info": {"version": None},
+        "releases": {},
+        "urls": [{"packagetype": "sdist", "url": "https://f/x.zip", "digests": None}],
+    }
+    _pypi_nulls = F.resolve_pypi("pkg")
+    check(
+        "registry: null optional fields resolve as before",
+        (_npm_nulls["artifact_url"], _npm_nulls["integrity"], _npm_nulls["shasum"])
+        == (_url, "", "")
+        and (_pypi_nulls["artifact_url"], _pypi_nulls["archive_kind"])
+        == ("https://f/x.zip", "zip")
+        and _pypi_nulls["integrity"] == "",
+    )
+
+    # main reports it as one line.
+    F.http_get_json = lambda url: {"versions": []}
+    _mdir = Path(tempfile.mkdtemp(prefix="fetch-main-"))
+    _saved_argv = sys.argv
+    sys.argv = [
+        "fetch_source.py",
+        "--npm",
+        "pkg@1.0.0",
+        "--fetch",
+        "--dest",
+        str(_mdir),
+    ]
+    _merr = io.StringIO()
+    try:
+        with (
+            contextlib.redirect_stderr(_merr),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            F.main()
+        _mcode = 0
+    except SystemExit as exc:
+        _mcode = exc.code
+    finally:
+        sys.argv = _saved_argv
+        shutil.rmtree(_mdir, ignore_errors=True)
+    check(
+        "main: registry metadata of the wrong shape exits 1 with one line",
+        _mcode == 1
+        and _merr.getvalue()
+        == "Error: registry response: versions must be an object\n",
+    )
+finally:
+    F.http_get_json = _saved
+
+# A URL that isn't a string is named through str(), not a TypeError.
+check(
+    "http_get: a URL that isn't a string is an escaped ValueError",
+    _error_of(F.http_get, 5).startswith("cannot download 5: "),
+)
+check(
+    "fetch_and_extract: an artifact URL that isn't a string is refused",
+    _error_of(
+        F.fetch_and_extract,
+        {"artifact_url": 5, "ecosystem": "npm"},
+        Path(tempfile.gettempdir()) / "unused",
+    )
+    == "no artifact URL resolved",
+)
+
 # ----------------------------------------------------------------------------
 fails = [n for n, ok in _results if not ok]
 for n, ok in _results:

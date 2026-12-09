@@ -1450,6 +1450,48 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
             {"api-explicit", "worker-explicit", "other"}
             == {p["name"] for p in exp_res["partitions"]},
         )
+        # A leading "./", which 2.0.1's crawls wrote, names the same path, as
+        # `vld8 map validate` reads it; "./.." and ".//x" are still refused.
+        dot_sm = Path(tmp) / "dot.json"
+        dot_sm.write_text(
+            json.dumps(
+                {
+                    "components": [
+                        {
+                            "id": "svc-api",
+                            "name": "api-explicit",
+                            "paths": ["./services/api"],
+                        },
+                        {
+                            "id": "app-w",
+                            "name": "worker-explicit",
+                            "root_path": " ././apps/worker/",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        dot_res = checks.size_review(
+            diff_range="main...feat", repo=repo, service_map=dot_sm
+        )
+        check(
+            "a component path with a leading './' partitions as the plain path",
+            [(p["name"], p["files"]) for p in dot_res["partitions"]]
+            == [(p["name"], p["files"]) for p in exp_res["partitions"]],
+        )
+        for bad_dot in ("./../escape", ".//services/api"):
+            dot_sm.write_text(
+                json.dumps({"components": [{"id": "x", "name": "x", "path": bad_dot}]}),
+                encoding="utf-8",
+            )
+            _expect_error(
+                f"service map with component path {bad_dot!r} fails",
+                checks.size_review,
+                diff_range="main...feat",
+                repo=repo,
+                service_map=dot_sm,
+            )
 
         _expect_error(
             "missing explicit --service-map fails",
@@ -1903,7 +1945,7 @@ def test_size_pr_mocked_gh() -> None:
             ),
             (b'{"changedFiles": 1} {"x": 1}', "trailing data"),
             (
-                b'{"changedFiles": 1}\u2028'.decode("unicode_escape").encode(),
+                rb'{"changedFiles": 1}\u2028'.decode("unicode_escape").encode(),
                 "U+2028 after it",
             ),
         ]:

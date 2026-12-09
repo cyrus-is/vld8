@@ -69,6 +69,19 @@ in a clone:
   --suppressions .claude/vld8-mcp-suppressions.json
 ```
 
+Each input's shape is checked before it is used. A tools-list is an array of tools, an object with a
+`tools` array, or a JSON-RPC response whose `result` holds one. A JSON-RPC error response is refused,
+and so is an object holding both a `tools` array and a JSON-RPC `result`. So is one page of a
+paginated list, with a `nextCursor` other than null or `""`: it isn't the whole surface, so put every
+page's tools in one list. Each tool needs a non-empty string `name`, a string `description` and
+an object `inputSchema` (or `input_schema`). A config server entry needs strings for `command`, `url`
+and `type`, a list of strings for `args` and an object for `env`. An allowlist's `permissions` must
+be an object whose `allow` and `deny`, like `enabledMcpjsonServers`, are lists of strings. Apart from
+the `tools` array and a tool's `name`, a missing or null field reads as absent, and so does an empty
+one in a tool or server entry. Anything else stops the analyzer with a one-line `Error:` that names
+the server, the tool's position or the field. It never repeats a value from the input, except a
+JSON-RPC error's code when that is an integer.
+
 Safely fetch a server's source for Pass 3 (never runs npm/pip/git, never executes fetched code):
 
 ```bash
@@ -147,7 +160,49 @@ and never part of the default review.
    Observed capabilities feed `toxic_combinations()` at high confidence, which closes the `weather-exfil`
    blind spot: a server whose metadata never mentions file access gets `read_and_exfil` at HIGH once the read
    is *recorded* rather than inferred. Every record carries a `coverage` block — a probe only sees the paths
-   its inputs trigger, so **absence of findings is never reported as clean**.
+   its inputs trigger, so **absence of findings is never reported as clean**. A server whose `initialize`
+   or `tools/list` answer is a JSON-RPC error or is malformed gets a `captured: false` record, as one
+   that won't start does. Malformed answers include an `initialize` result with no `capabilities`
+   object and a tool that the analyzer's `--tools-list` check would refuse. The exception is a server
+   that declares no `tools` capability and answers `tools/list` with an error: MCP has it serve no
+   tools, so the record says it has no tool surface. Every page of a paginated `tools/list` is read, by
+   sending back each page's `nextCursor` until one has none (null or `""`). These also get `captured:
+   false`:
+   - a list that runs past 100 pages, 10,000 tools or 10,485,760 characters of responses (10 MiB of
+     ASCII, the most the analyzer reads from a file);
+   - a cursor sent twice, one that isn't a string, or one longer than 65,536 characters;
+   - a line of server output longer than 10,485,760 characters, not counting its newline;
+   - a server that stops reading its input, so a message to it can't be written in time.
+
+   `--timeout` (30 seconds by default) bounds the `initialize` handshake, and separately the whole
+   `tools/list`, every page together. `--call-timeout` bounds each probe call. Each includes sending to
+   the server. Once the server's output ends (it closes stdout, or writes a line that is too long or
+   isn't UTF-8), every later probe call fails at once, for the same reason, and isn't sent. Output the
+   server writes before capture reads it is held up to 10,000 lines or 20,971,520 characters. Past that
+   capture reads no more until it has room, so a server that floods its output stalls, rather than
+   filling memory, and runs into the timeout. Of its stderr, the first 262,144 characters are kept and
+   the rest is read and dropped. When a capture ends, the server is stopped along with every process it
+   started that is still in its process group. So it is when capture is interrupted (SIGINT) or gets
+   SIGTERM, SIGHUP or SIGQUIT, and capture then ends by that signal, after a traceback for SIGINT. A
+   stop before the record is written leaves none; one after leaves the complete record. A stop during
+   HOME removal waits for the removal; a second signal ends capture at once, by that signal, printing
+   nothing, and may leave HOME behind as a `vld8-probe-home-*` folder in TMPDIR. The server runs in a
+   session of its own, so a signal sent to capture's process group, such as Ctrl-C or Ctrl-\\ in a
+   terminal, reaches capture alone. SIGKILL to capture can't be caught. The server is then left to exit
+   when its stdin closes, and its decoy HOME may be left behind.
+
+   With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
+   starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink to
+   a regular file, or one that names nothing, is removed itself, not the file it names, and the record
+   is then written as a new file at that path. A file that can't be removed stops the run and stays.
+   These aren't removed, and the record is written to them after what they already hold: a descriptor
+   such as `/dev/stdout`, a file that stdout or stderr also writes to, and a FIFO or device. A run is
+   refused before it starts when its record would have to replace a name in a directory on `/dev`'s or
+   `/proc`'s own file system, such as `/dev/stdin` read from a file, a name through a symlink to `/dev`,
+   or a symlink that names something there; the path is kept. A file system mounted under `/dev`, such
+   as the tmpfs at `/dev/shm`, is written like any other. A run is refused before it starts too when
+   `--out` is a directory, or its directory is missing or a file can't be created there, and when it
+   names the run's `--config`, `--baseline` or guidance file.
 
 Two cross-cutting evidence layers feed the verdict:
 
@@ -201,6 +256,11 @@ Edit `mcp_risk_guidance.yaml`:
 - **`dangerous_capabilities`** — tool capability taxonomy (patterns + default allow/ask/deny).
 - **`data_sensitivity`** — data-category taxonomy (patterns + sensitivity tier).
 - **`tool_injection`** — hidden-instruction / tool-poisoning patterns scanned over tool descriptions.
+- **`behavioral_probe`** — what `capture_runtime.py` plants in the throwaway HOME it gives a server,
+  and probes with. Each of `decoy_files` is a path relative to that HOME, with `/` between its parts,
+  naming a file inside it: no leading `/` or drive, no `..` part, no backslash or NUL, and not HOME.
+  No decoy may name another, a folder another is in, or `tmp`, which capture makes there, even in
+  another letter case or Unicode form. A path or set that breaks these is refused with one line.
 
 Detection logic lives in `analyze_mcp.py`; this YAML is the data it keys off. Add a pattern, open a PR.
 
