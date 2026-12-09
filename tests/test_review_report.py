@@ -1201,6 +1201,67 @@ def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
             and len(r_both_2["findings"]) == 1,
         )
 
+        # A run that left out a file with an unsafe name can't approve.
+        unsafe_entry = {
+            "kind": "unsafe-path",
+            "reason": "left out 2 path(s) with a name vld8 won't print",
+            "omittedCount": 2,
+        }
+        prep_unsafe = _write_json(
+            root / "prep_unsafe.json",
+            {"schemaVersion": "1.0", "partial": True, "unruled": [unsafe_entry]},
+        )
+        r_unsafe = report.build_report(
+            findings_path=empty_model, prepare_path=prep_unsafe, repo_path=repo
+        )
+        check(
+            "a run that left out a file with an unsafe name can't approve",
+            r_unsafe["verdict"] == "INCOMPLETE"
+            and r_unsafe["exitCode"] == 2
+            and r_unsafe["verdictReason"]
+            == "2 file(s) with a name vld8 won't print were left out of the "
+            "review, so it can't approve"
+            and not any(r_unsafe["errors"].values())
+            and "**Verdict:** INCOMPLETE (exit code 2): 2 file(s) with a name"
+            in report.render_markdown(r_unsafe)
+            and json.loads(report.render_json(r_unsafe))["verdictReason"]
+            == r_unsafe["verdictReason"],
+        )
+        prep_unsafe_blk = _write_json(
+            root / "prep_unsafe_blk.json",
+            {"schemaVersion": "1.0", "unruled": [unsafe_entry], "codeFindings": [cf1]},
+        )
+        r_unsafe_blk = report.build_report(
+            findings_path=empty_model, prepare_path=prep_unsafe_blk, repo_path=repo
+        )
+        check(
+            "a blocking finding still gives REQUEST CHANGES, exit 1, with no reason",
+            r_unsafe_blk["verdict"] == "REQUEST CHANGES"
+            and r_unsafe_blk["exitCode"] == 1
+            and r_unsafe_blk["verdictReason"] is None,
+        )
+        prep_capped = _write_json(
+            root / "prep_capped.json",
+            {
+                "schemaVersion": "1.0",
+                "partial": True,
+                "unruled": [
+                    {"kind": "file-cap", "reason": "capped", "omittedCount": 3}
+                ],
+            },
+        )
+        r_capped = report.build_report(
+            findings_path=empty_model, prepare_path=prep_capped, repo_path=repo
+        )
+        check(
+            "another partial run still approves, with no reason",
+            r_capped["verdict"] == "APPROVE"
+            and r_capped["exitCode"] == 0
+            and r_capped["verdictReason"] is None
+            and "**Verdict:** APPROVE (exit code 0)\n"
+            in report.render_markdown(r_capped),
+        )
+
         # --prior dispositions & recurrence
         cfp_a = _cfp("chk-class", "fix.py", "def central_fix():")
         prior_items = [
