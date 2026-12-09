@@ -221,6 +221,7 @@ vld8 review report --findings m.json [--prepare p.json] [--prior old.json] [--re
 - **Linked issues:** `--fetch-issues` (or `[prepare].fetch_linked_issues`) applies to `--pr` only, and `--tier fast` never fetches them.
 - **Checking findings:** `vld8 review report` checks citations against the files under `--repo`, so point it at a checkout of the reviewed tree. `prompt.md` gives the commands for each mode.
 - **Exit codes:** `0` prepared; `1` blocking code findings (`--tier fast` only, which writes `prepare.json` alone); `2` preparation failed.
+- **Report files:** `vld8 review report` reads `--findings`, `--prepare` and `--prior` only as regular files, never through a symlink. It writes `--out` atomically and refuses a symlink, a directory or a name with control characters there; an existing file keeps its mode.
 
 ### From a clone
 

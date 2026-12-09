@@ -5,6 +5,7 @@ using only the Python standard library.
 """
 
 import copy
+import errno
 import functools
 import hashlib
 import json
@@ -956,10 +957,14 @@ def load_findings_file(
 
     target = Path(path)
     safe_name = _safe_label(target.name)
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(target), flags)
     except (OSError, ValueError) as exc:
+        if getattr(exc, "errno", None) == errno.ELOOP:
+            raise FindingsError(
+                f"findings file {safe_name} must not be a symlink"
+            ) from exc
         detail = _safe_label(getattr(exc, "strerror", None) or str(exc))
         raise FindingsError(f"cannot open findings file {safe_name}: {detail}") from exc
 

@@ -692,19 +692,22 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "--findings",
         metavar="PATH",
         default=None,
-        help="Model findings JSON file (Findings Contract v1).",
+        help="Model findings JSON file (Findings Contract v1); not a symlink.",
     )
     rep.add_argument(
         "--prepare",
         metavar="PATH",
         default=None,
-        help="Optional prepare.json file from `vld8 review prepare`.",
+        help="Optional prepare.json file from `vld8 review prepare`; not a symlink.",
     )
     rep.add_argument(
         "--prior",
         metavar="PATH",
         default=None,
-        help="Optional prior findings JSON file for re-review dispositions.",
+        help=(
+            "Optional prior findings JSON file for re-review dispositions; "
+            "not a symlink."
+        ),
     )
     rep.add_argument(
         "--repo",
@@ -722,7 +725,11 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "--out",
         metavar="FILE",
         default=None,
-        help="Write rendered report atomically to FILE instead of stdout.",
+        help=(
+            "Write rendered report atomically to FILE instead of stdout. FILE "
+            "must not be a symlink or a directory, or contain control "
+            "characters; an existing FILE keeps its mode."
+        ),
     )
     rep.set_defaults(func=_cmd_review_report)
 

@@ -8,18 +8,19 @@ Markdown / JSON / SARIF 2.1.0 rendering using only the Python standard library.
 
 import copy
 import errno
+import functools
 import json
 import math
 import os
 import re
 import stat
 import sys
-import tempfile
+import urllib.parse
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from . import __version__, findings
+from . import __version__, checks, findings
 
 SCHEMA_VERSION = findings.SCHEMA_VERSION
 SARIF_SCHEMA = (
@@ -91,42 +92,111 @@ _CLASS_PROPOSAL_EXTRA_KEYS = frozenset({"classFingerprint"})
 _ANSI_FULL_RE = findings._ANSI_RE
 
 
-def _sanitize_text(value: Any, *, allow_newlines: bool = False) -> str:
-    """Strip ANSI escapes and escape control/surrogate chars safely."""
+# checks.is_hidden_char, remembered per character: each call reads the
+# character's category and scans the ignorable ranges.
+_is_hidden_char = functools.lru_cache(maxsize=1 << 16)(checks.is_hidden_char)
+
+
+def _sanitize_text(
+    value: Any,
+    *,
+    allow_newlines: bool = False,
+    escape_backslash: bool = False,
+    max_len: int | None = None,
+) -> str:
+    """Strip ANSI escapes and escape every hidden character.
+
+    A character checks.is_hidden_char flags (a control, a bidi or other format
+    character, a separator, a surrogate, a Default_Ignorable code point)
+    becomes ``\\xNN``, ``\\uNNNN`` or ``\\UNNNNNNNN``, as in
+    findings._safe_label. Tabs and newlines are kept with ``allow_newlines``,
+    else each becomes a space. ``escape_backslash`` turns a backslash into
+    ``\\\\``, so untrusted prose can't pass for one of those escapes. It is
+    off by default: quoted code and other content stays verbatim, and text
+    built from _safe_label pieces is already escaped. With ``max_len``, longer
+    output ends in "..." and is cut between escapes, never inside one.
+    """
     text = value if isinstance(value, str) else str(value)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = _ANSI_FULL_RE.sub(" ", text)
     out: list[str] = []
     for ch in text:
         code = ord(ch)
-        if allow_newlines and ch in ("\n", "\t"):
+        if ch == "\\":
+            out.append("\\\\" if escape_backslash else ch)
+        elif 0x20 <= code < 0x7F:
             out.append(ch)
         elif ch in ("\n", "\t"):
-            out.append(" ")
-        elif code < 0x20 or code == 0x7F or 0x80 <= code <= 0x9F:
+            out.append(ch if allow_newlines else " ")
+        elif not _is_hidden_char(ch):
+            out.append(ch)
+        elif code <= 0xFF:
             out.append(f"\\x{code:02x}")
-        elif 0xD800 <= code <= 0xDFFF or code in (0x2028, 0x2029):
+        elif code <= 0xFFFF:
             out.append(f"\\u{code:04x}")
         else:
-            out.append(ch)
+            out.append(f"\\U{code:08x}")
+    if max_len is not None and sum(map(len, out)) > max_len:
+        budget = max_len - 3
+        kept = 0
+        for piece in out:
+            if budget < len(piece):
+                break
+            budget -= len(piece)
+            kept += 1
+        return "".join(out[:kept]) + "..."
     return "".join(out)
 
 
-def _md_escape_inline(value: Any) -> str:
-    """Sanitize untrusted text for single-line Markdown prose."""
-    cleaned = _sanitize_text(value, allow_newlines=False)
+def _md_escape_inline(value: Any, *, escape_backslash: bool = True) -> str:
+    """Sanitize untrusted text for single-line Markdown prose.
+
+    Pass ``escape_backslash=False`` for text that is already escaped, such as
+    an error message built from _safe_label pieces. ``&`` is escaped too, so a
+    character reference such as ``&#x202e;`` can't bring back a character
+    _sanitize_text escaped.
+    """
+    cleaned = _sanitize_text(
+        value, allow_newlines=False, escape_backslash=escape_backslash
+    )
     return (
         cleaned.replace("\\", "\\\\")
+        .replace("&", "&amp;")
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("[", "\\[")
         .replace("]", "\\]")
+        .replace("*", "\\*")
+        .replace("_", "\\_")
+        .replace("`", "\\`")
+        .replace("~", "\\~")
     )
 
 
-def _md_escape_cell(value: Any) -> str:
-    """Sanitize untrusted text for a Markdown table cell."""
-    return _md_escape_inline(value).replace("|", "&#124;")
+def _md_escape_cell(value: Any, *, escape_backslash: bool = True) -> str:
+    """Sanitize untrusted text for a Markdown table cell (see _md_escape_inline)."""
+    return _md_escape_inline(value, escape_backslash=escape_backslash).replace(
+        "|", "&#124;"
+    )
+
+
+_MD_BLOCK_START_RE = re.compile(r"(?:[#+-]|\d{1,9}(?=[.)]))")
+
+
+def _md_list_text(text: str) -> str:
+    """Escaped inline text that starts a list item, kept from starting a block.
+
+    A leading ``#``, ``-``, ``+`` or ``1.`` would make a heading or a nested
+    list; ``>``, ``*``, backticks and ``~`` are already escaped.
+    """
+    text = text.lstrip(" ")
+    match = _MD_BLOCK_START_RE.match(text)
+    if match is None:
+        return text
+    if text[0].isdigit():
+        end = match.end()
+        return f"{text[:end]}\\{text[end:]}"
+    return f"\\{text}"
 
 
 def _md_code_span(value: Any, *, in_table: bool = False) -> str:
@@ -159,10 +229,14 @@ def _read_bounded_json_dict(
     """Safely open, size-check, UTF-8 decode, and parse a JSON object file."""
     target = Path(path)
     safe_name = findings._safe_label(target.name or str(target))
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(str(target), flags)
     except (OSError, ValueError) as exc:
+        if getattr(exc, "errno", None) == errno.ELOOP:
+            raise findings.FindingsError(
+                f"{label} file {safe_name} must not be a symlink"
+            ) from exc
         detail = findings._safe_label(getattr(exc, "strerror", None) or str(exc))
         raise findings.FindingsError(
             f"cannot open {label} file {safe_name}: {detail}"
@@ -568,10 +642,7 @@ class _RepoFileCache:
         dir_fd = -1
         fd = -1
         try:
-            dir_fd = os.open(
-                str(self.repo_root),
-                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
-            )
+            dir_fd = os.open(str(self.repo_root), dir_flags)
             cur = self.repo_root
             for part in parts[:-1]:
                 cur = cur / part
@@ -1898,7 +1969,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     if _has_errors(errors):
         lines.extend(["### Errors", ""])
         for msg in _error_messages(errors):
-            lines.append(f"- {_md_escape_inline(msg)}")
+            lines.append(f"- {_md_escape_inline(msg, escape_backslash=False)}")
         lines.append("")
 
     lines.extend(
@@ -2032,12 +2103,15 @@ def render_markdown(report: dict[str, Any]) -> str:
         if report["unruled"]:
             lines.append(f"- **Unruled items ({len(report['unruled'])}):**")
             for u in report["unruled"]:
-                rendered = (
-                    u
-                    if isinstance(u, str)
-                    else json.dumps(u, sort_keys=True, ensure_ascii=False)
-                )
-                lines.append(f"  - {_md_escape_inline(rendered)}")
+                if isinstance(u, str):
+                    rendered = _md_list_text(_md_escape_inline(u))
+                else:
+                    # JSON's own escapes are already unambiguous.
+                    rendered = _md_escape_inline(
+                        json.dumps(u, sort_keys=True, ensure_ascii=False),
+                        escape_backslash=False,
+                    )
+                lines.append(f"  - {rendered}")
         if report["coverage"] is not None:
             cov_json = json.dumps(
                 report["coverage"], indent=2, sort_keys=True, ensure_ascii=False
@@ -2121,7 +2195,7 @@ def render_sarif(report: dict[str, Any]) -> str:
                 {
                     "physicalLocation": {
                         "artifactLocation": {
-                            "uri": _sanitize_text(item["file"]),
+                            "uri": urllib.parse.quote(item["file"], safe="/"),
                             "uriBaseId": "%SRCROOT%",
                         },
                         "region": {
@@ -2194,37 +2268,6 @@ def render_report(report: dict[str, Any], fmt: str) -> str:
     raise ValueError(f"unsupported format: {fmt!r}")
 
 
-def _atomic_write(out_path: Path, text: str) -> None:
-    """Write ``text`` atomically to ``out_path`` via a sibling tempfile."""
-    raw_str = os.fspath(out_path)
-    if "\x00" in raw_str or not raw_str.strip():
-        raise OSError("invalid output path")
-    if out_path.exists() and out_path.is_dir():
-        raise IsADirectoryError(f"output path is a directory: {out_path}")
-    tmp_name: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=out_path.parent,
-            prefix=".vld8-report-",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_name = handle.name
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, out_path)
-        tmp_name = None
-    finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-
-
 def run_report(
     *,
     findings_path: str | Path | None,
@@ -2258,9 +2301,9 @@ def run_report(
 
     if out_path is not None:
         try:
-            _atomic_write(Path(out_path), rendered)
-        except OSError as exc:
-            detail = findings._safe_label(exc.strerror or str(exc))
+            checks.atomic_write_bytes(Path(out_path), rendered.encode("utf-8"))
+        except (OSError, ValueError) as exc:
+            detail = findings._safe_label(getattr(exc, "strerror", None) or str(exc))
             print(
                 f"ERROR: cannot write report to "
                 f"{findings._safe_label(str(out_path))}: {detail}",
