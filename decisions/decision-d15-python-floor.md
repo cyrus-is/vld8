@@ -26,7 +26,7 @@ Cyrus set the rule on 2026-11-24: "We should never be partial to old tech for th
 Alternatives considered:
 - **Keep 3.10,** 2.0.1's floor. Rejected by the rule above. It would also need a TOML dependency, or config in another format, for what `tomllib` does.
 - **3.11,** the oldest Python with `tomllib`. Rejected by the same rule: support for older interpreters isn't a reason in itself. It would also keep the pre-3.14 idioms #142 removed.
-- **3.15,** the newest stable release. Not chosen: when the floor was set, PyYAML, vld8's only runtime dependency, had no release with Python 3.15 wheels that was a week old (6.0.4 cleared that bar on 2026-11-27), so 3.15 couldn't be the only supported version under D16's bar. CI tests it beside 3.14.
+- **3.15,** the newest stable release. Not chosen as the floor; CI tests it beside 3.14. When the floor was set, PyYAML, vld8's only runtime dependency, had no release with Python 3.15 wheels past the one-week bar (6.0.4 cleared it on 2026-11-27).
 
 ## Consequences
 
