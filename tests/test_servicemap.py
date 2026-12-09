@@ -2396,6 +2396,213 @@ def test_api_and_cli_edge_cases() -> None:
             SM.MAX_TOTAL_EXACT_HASH_LINES = orig_exact
 
 
+def test_hidden_characters_and_header_bounds() -> None:
+    from vld8 import checks
+
+    check(
+        "sanitize_terminal escapes vld8's hidden characters (copy held equal)",
+        SM._ESCAPED_CATEGORIES == checks.HIDDEN_CATEGORIES
+        and SM._IGNORABLE_RANGES == checks.IGNORABLE_RANGES,
+    )
+    sample = [chr(c) for c in range(0x10000) if not 0xD800 <= c <= 0xDFFF]
+    sample += [chr(c) for lo, hi in checks.IGNORABLE_RANGES for c in range(lo, hi + 1)]
+    check(
+        "sanitize_terminal escapes exactly the hidden characters and backslash",
+        all(
+            (SM.sanitize_terminal(ch) != ch)
+            == (ch == "\\" or checks.is_hidden_char(ch))
+            for ch in sample
+        ),
+    )
+    check(
+        "sanitize_terminal escapes zero-width, joiner, BOM, tag and filler characters",
+        SM.sanitize_terminal("a\u200bb\u200dc\u2060d\u2064e\ufefff\U000e0041g\u3164")
+        == "a\\u200bb\\u200dc\\u2060d\\u2064e\\ufefff\\U000e0041g\\u3164"
+        and SM.sanitize_terminal("soft\u00adhyphen") == "soft\\xadhyphen",
+    )
+
+    # The header and the timestamp error repeat at most a clipped value.
+    long_ts = "2026-" + "9" * 5000
+    m = _base_v12_map(multi_repo=True)
+    m["generated_at"] = long_ts
+    m["repositories"][0]["name"] = "r" * 5000
+    m["repositories"] += [
+        {
+            "name": f"repo-{i:03d}-" + "x" * 50,
+            "monorepo": False,
+            "last_crawled": "2026-11-24T12:00:00Z",
+        }
+        for i in range(40)
+    ]
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-hdr-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    lines = out.splitlines()
+    gen = next((ln for ln in lines if ln.startswith("  Generated at:")), "")
+    repo_line = next((ln for ln in lines if ln.startswith("  Repository:")), "")
+    ts_err = next((ln for ln in lines if "generated_at is not a valid" in ln), "")
+    check(
+        "the report header and timestamp error clip a long value",
+        rc == 1
+        and gen == f"  Generated at:   {long_ts[: SM.MAX_CLIP_CHARS - 3]}..."
+        and repo_line.endswith("...")
+        and len(repo_line) == len("  Repository:     ") + SM.MAX_REPO_LABEL_CHARS
+        and ts_err.endswith(f"{long_ts[: SM.MAX_CLIP_CHARS - 3]}...")
+        and "9" * SM.MAX_CLIP_CHARS not in out
+        and "r" * SM.MAX_CLIP_CHARS not in out,
+    )
+    v10 = {
+        "schema_version": "1.0.0",
+        "generated_at": {"when": "x" * 5000},
+        "repository": {"name": ["n" * 5000], "monorepo": False},
+        "components": [],
+        "connections": [],
+    }
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-hdr-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(v10), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    check(
+        "a 1.0 header clips a non-string generated_at and repository name",
+        rc == 1
+        and "x" * SM.MAX_CLIP_CHARS not in out
+        and "n" * SM.MAX_CLIP_CHARS not in out,
+    )
+
+
+def _path_errors(res) -> list[str]:
+    return [e for e in res.errors if "vld8 checks needs a path relative" in e]
+
+
+def test_component_paths_match_vld8_checks() -> None:
+    from vld8 import checks, findings
+
+    check(
+        "map validate's path length limit is vld8's",
+        SM.MAX_REPO_PATH_CHARS == findings.MAX_PATH_LENGTH,
+    )
+
+    # The copied rules agree with vld8's on every code point inside a path:
+    # the BMP, the ignorable ranges, and other format characters past it. A
+    # rule either side adds or drops for one character fails here. The extra
+    # strings check the length limit and the drive prefix.
+    codes = [*range(0x10000), *range(0x13430, 0x13440), 0x110BD, 0x110CD]
+    codes += [c for lo, hi in checks.IGNORABLE_RANGES for c in range(lo, hi + 1)]
+    strings = [f"a{chr(c)}b" for c in codes]
+    strings += ["a" * 1024, "a" * 1025, "a/" * 512, "c:/x", "C:/x", "1:/x"]
+    disagree = [
+        p
+        for p in strings
+        if (SM._repo_path_error(p) is None)
+        != findings._validate_repo_relative_path(p, "p", [])
+    ]
+    check(
+        "map validate's path rules match vld8's for every code point",
+        not disagree,
+    )
+
+    def checks_refuses(comp: dict) -> bool:
+        try:
+            checks._extract_component_prefixes({"components": [comp]})
+        except checks.ChecksError:
+            return True
+        return False
+
+    bad = {
+        "absolute": ("/opt/lambda", "starts or ends with '/'"),
+        "a '..' path": ("../../services/worker", "has an empty, '.' or '..' segment"),
+        "a leading './'": ("./lambda", "has an empty, '.' or '..' segment"),
+        "a '..' segment": ("infra/../lambda", "has an empty, '.' or '..' segment"),
+        "a backslash": ("lambda\\worker", "has a backslash"),
+        "an empty segment": ("lambda//worker", "has an empty, '.' or '..' segment"),
+        "a drive prefix": ("C:/lambda", "starts with a drive prefix"),
+        "a control character": ("lambda\x07worker", "has a control character"),
+        "a line separator": ("lambda\u2028worker", "has a control character"),
+        "a surrogate": (
+            json.loads('"lambda\\udc80"'),
+            "has an unpaired UTF-16 surrogate",
+        ),
+        "too many characters": ("a/" * 600 + "b", "is longer than 1024 characters"),
+    }
+    for label, (path, reason) in bad.items():
+        m = _base_v12_map()
+        m["components"][0]["path"] = path
+        errs = _path_errors(SM.validate_map(m))
+        check(
+            f"map validate refuses a component path with {label}",
+            len(errs) == 1
+            and errs[0].startswith("ERROR: component 'svc-api'.path '")
+            and f" {reason}; " in errs[0],
+        )
+    good = [
+        "services/api",
+        "services/api/",
+        "  services/api  ",
+        "a" * 1024,
+        ".",
+        "./",
+        "",
+    ]
+    for path in good:
+        m = _base_v12_map()
+        m["components"][0]["path"] = path
+        check(
+            f"map validate accepts the component path {path[:20]!r}",
+            not _path_errors(SM.validate_map(m)),
+        )
+
+    # The same paths, under each key vld8 checks reads, give the same verdict.
+    samples = [p for p, _ in bad.values()] + good + [" ../x ", "x/./y", "x/ "]
+    samples += ["a" * 1025, "c:/x"]
+    # A hidden character inside a path: each end of every ignorable range, a
+    # bidi override, NEL and a line separator. If vld8 starts refusing these,
+    # the copy has to follow.
+    hidden = [c for lo, hi in checks.IGNORABLE_RANGES for c in (lo, hi)]
+    samples += [f"a{chr(c)}b" for c in (*hidden, 0x202E, 0x85, 0x2028)]
+    agree = True
+    for key in ("path", "root_path", "paths"):
+        for path in samples:
+            comp = dict(_base_v12_map()["components"][0])
+            comp.pop("path")
+            comp[key] = [7, path] if key == "paths" else path
+            m = _base_v12_map()
+            m["components"][0] = comp
+            if bool(_path_errors(SM.validate_map(m))) != checks_refuses(comp):
+                agree = False
+    check("map validate refuses exactly the component paths vld8 checks refuses", agree)
+    m = _base_v12_map()
+    m["components"][0]["paths"] = ["ok", "../bad"]
+    errs = _path_errors(SM.validate_map(m))
+    check(
+        "a bad paths[] entry is named by its index",
+        len(errs) == 1
+        and errs[0].startswith("ERROR: component 'svc-api'.paths[1] '../bad' has"),
+    )
+    # vld8 checks skips stubs and external components, and so does the check.
+    m = _base_v12_map()
+    m["components"][0].update(
+        stub=True, stub_reason="todo", path="/abs", confidence=0.2
+    )
+    m["components"][1].update(type="external", id="ext-worker", path="../x")
+    check(
+        "stub and external component paths aren't checked, as vld8 checks skips them",
+        not _path_errors(SM.validate_map(m)),
+    )
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-path-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        m = _base_v12_map()
+        m["components"][0]["path"] = "../../services/worker"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        proc = run_validate_cli(str(map_path))
+    check(
+        "vld8 map validate exits 1 on a component path vld8 checks refuses",
+        proc.returncode == 1
+        and "component 'svc-api'.path '../../services/worker' has an empty"
+        in proc.stdout,
+    )
+
+
 def _run_main(*argv: str) -> tuple[int | None, str]:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -2660,6 +2867,832 @@ def test_bounded_walks_and_reads() -> None:
         )
 
 
+def _run_hash(*argv: str) -> tuple[int, str, str]:
+    """`vld8 map hash ARGV` in this process: its exit code, stdout and stderr."""
+    from vld8 import cli
+
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        rc = cli.main(["map", "hash", *argv])
+    return rc, out.getvalue(), err.getvalue()
+
+
+def _cite(file: str, start: int, end: int, repo: str = "sample-repo") -> dict:
+    return {"repo": repo, "file": file, "lines": [start, end]}
+
+
+def _evidence_map(component_evidence: list, connection_evidence=None) -> dict:
+    """The base map, its first component and one connection citing these."""
+    m = _base_v12_map("sample-repo", multi_repo=True)
+    m["components"][0]["evidence"] = component_evidence
+    if connection_evidence is not None:
+        m["connections"] = [_make_process_conn(evidence=connection_evidence)]
+        m["metadata"]["total_connections"] = 1
+    return m
+
+
+def test_map_hash() -> None:
+    """`vld8 map hash` prints the hashes `--check-evidence` verifies, and only those."""
+    from vld8 import evidence, servicemap
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-hash-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        repo = tmp_path / "sample-repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / ".git").mkdir()
+        (repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        # Line breaks a hand-rolled split gets wrong: CRLF, a lone CR, a form
+        # feed, NEL and U+2028, which str.splitlines() all splits on; bytes
+        # that aren't UTF-8; and no newline at the end.
+        tricky = (
+            b"alpha\r\nbeta\rgamma\x0cdelta\xc2\x85eps\xe2\x80\xa8zeta\n"
+            b"bad \xff\xfe bytes\nlast"
+        )
+        (repo / "src" / "tricky.txt").write_bytes(tricky)
+        (repo / "src" / "a.py").write_text(
+            "def main():\n    return 1\n\n# HASH-SECRET-CONTENT\n", encoding="utf-8"
+        )
+        (repo / "src" / "a:b.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
+        (repo / "-dash.py").write_text("one\ntwo\n", encoding="utf-8")
+        (repo / "naïve.py").write_text("ü = 1\n", encoding="utf-8")
+        (repo / "a‮b.py").write_text("bidi\n", encoding="utf-8")
+        (repo / "inner.py").symlink_to("src/a.py")
+        check(
+            "the tricky fixture's line breaks are ones a plain split on LF misses",
+            len(tricky.decode("utf-8", "replace").splitlines()) == 8
+            and len(tricky.decode("utf-8", "replace").split("\n")) == 4,
+        )
+
+        good = _evidence_map(
+            [
+                _cite("src/tricky.txt", 1, 8),
+                _cite("src/tricky.txt", 2, 3),
+                _cite("src/a.py", 1, 2),
+                _cite("src/a:b.py", 2, 2),
+                {**_cite("src/main.py", 1, 2, repo="other-repo"), "sha256": "a" * 64},
+                _cite("-dash.py", 1, 2),
+            ],
+            [
+                _cite("naïve.py", 1, 1),
+                _cite("inner.py", 1, 2),
+                _cite("src/a.py", 1, 2),
+                _cite("a‮b.py", 1, 1),
+            ],
+        )
+        map_file = repo / "servicemap.json"
+        map_file.write_text(json.dumps(good), encoding="utf-8")
+        before = map_file.read_bytes()
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "vld8",
+                "map",
+                "hash",
+                "--repo",
+                str(repo),
+                "--map",
+                str(map_file),
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+        )
+        printed = [line.split("  ") for line in proc.stdout.splitlines()]
+        labels = [
+            "components[0].evidence[0]",
+            "components[0].evidence[1]",
+            "components[0].evidence[2]",
+            "components[0].evidence[3]",
+            "components[0].evidence[5]",
+            "connections[0].evidence[0]",
+            "connections[0].evidence[1]",
+            "connections[0].evidence[2]",
+            "connections[0].evidence[3]",
+        ]
+        check(
+            "`vld8 map hash` prints `<sha256>  <entry>  <file>:<start>-<end>` for "
+            "each of this repo's entries, in map order, and skips other repos'",
+            proc.returncode == 0
+            and proc.stderr == ""
+            and [p[1] for p in printed] == labels
+            and [p[2] for p in printed]
+            == [
+                "src/tricky.txt:1-8",
+                "src/tricky.txt:2-3",
+                "src/a.py:1-2",
+                "src/a:b.py:2-2",
+                "-dash.py:1-2",
+                "naïve.py:1-1",
+                "inner.py:1-2",
+                "src/a.py:1-2",
+                "a\\u202eb.py:1-1",
+            ]
+            and all(len(p) == 3 and SM.SHA256_RE.match(p[0]) for p in printed),
+        )
+        digests = {p[1]: p[0] for p in printed}
+        check(
+            "`vld8 map hash` hashes as the validator's hash_lines does, and never "
+            "writes the map",
+            digests.get("components[0].evidence[2]")
+            == SM.hash_lines(["def main():", "    return 1"])
+            == digests.get("connections[0].evidence[1]")
+            and digests.get("components[0].evidence[1]")
+            == SM.hash_lines(tricky.decode("utf-8", "replace").splitlines()[1:3])
+            and map_file.read_bytes() == before,
+        )
+
+        # Keep the map as written, then copy the hashes in, as the crawl does,
+        # and validate.
+        unhashed = repo / "unhashed.json"
+        unhashed.write_bytes(before)
+        for key, entries in (
+            ("components[0]", good["components"][0]["evidence"]),
+            ("connections[0]", good["connections"][0]["evidence"]),
+        ):
+            for j, entry in enumerate(entries):
+                entry.setdefault("sha256", digests.get(f"{key}.evidence[{j}]"))
+        map_file.write_text(json.dumps(good), encoding="utf-8")
+        verified = run_validate_cli(
+            str(map_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+            "--strict",
+        )
+        check(
+            "`vld8 map validate --check-evidence` verifies every hash `map hash` "
+            "printed",
+            verified.returncode == 0
+            and "verified=9 moved=0 changed=0 missing=0 unverifiable=1 error=0"
+            in verified.stdout,
+        )
+        check(
+            "hash_map_evidence returns what the command prints, and nothing once "
+            "every entry has its hash",
+            evidence.hash_map_evidence(repo, str(unhashed)) == proc.stdout.splitlines()
+            and evidence.hash_map_evidence(repo, str(map_file)) == [],
+        )
+
+        # An incremental crawl: entries that already have a valid sha256, and
+        # all of a stale component's evidence, are left alone, even when their
+        # file is gone or their lines changed, so --check-evidence still
+        # reports the drift. Only this repo's entries with no valid sha256 are
+        # hashed: none, null, empty, a placeholder, a number, or uppercase.
+        (repo / "src" / "gone.py").write_text("old\n", encoding="utf-8")
+        old_digest = SM.hash_lines(["old"])
+        (repo / "src" / "gone.py").unlink()
+        drift_map = _evidence_map(
+            [
+                {**_cite("src/gone.py", 1, 1), "sha256": old_digest},
+                _cite("src/a.py", 1, 2),
+                {**_cite("src/a.py", 1, 1), "sha256": old_digest},
+                {**_cite("src/a.py", 2, 2), "sha256": ""},
+                {**_cite("src/a.py", 4, 4), "sha256": None},
+                _cite("src/main.py", 1, 2, repo="other-repo"),
+                {**_cite("src/a.py", 1, 1), "sha256": "TODO"},
+                {**_cite("src/a.py", 1, 2), "sha256": " "},
+                {**_cite("src/a.py", 2, 2), "sha256": 0},
+                {**_cite("src/a.py", 1, 1), "sha256": old_digest.upper()},
+            ]
+        )
+        drift_map["components"][1].update(
+            stale=True,
+            stale_since="2026-11-24T12:00:00Z",
+            evidence=[
+                {**_cite("src/gone.py", 1, 1), "sha256": old_digest},
+                _cite("src/a.py", 1, 1),
+            ],
+        )
+        drift_file = repo / "drift.json"
+        drift_file.write_text(json.dumps(drift_map), encoding="utf-8")
+        drift = _run_hash("--repo", str(repo), "--map", str(drift_file))
+        check(
+            "`vld8 map hash` hashes only this repo's entries with no valid sha256 "
+            "yet, and leaves a stale component's evidence alone, even a deleted "
+            "file's or an unhashed entry",
+            drift[0] == 0
+            and drift[2] == ""
+            and [line.split("  ")[1:] for line in drift[1].splitlines()]
+            == [
+                ["components[0].evidence[1]", "src/a.py:1-2"],
+                ["components[0].evidence[3]", "src/a.py:2-2"],
+                ["components[0].evidence[4]", "src/a.py:4-4"],
+                ["components[0].evidence[6]", "src/a.py:1-1"],
+                ["components[0].evidence[7]", "src/a.py:1-2"],
+                ["components[0].evidence[8]", "src/a.py:2-2"],
+                ["components[0].evidence[9]", "src/a.py:1-1"],
+            ],
+        )
+        for line in drift[1].splitlines():
+            digest, label, _ = line.split("  ")
+            j = int(label.rsplit("[", 1)[1].rstrip("]"))
+            drift_map["components"][0]["evidence"][j]["sha256"] = digest
+        drift_file.write_text(json.dumps(drift_map), encoding="utf-8")
+        drift_check = run_validate_cli(
+            str(drift_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+        )
+        drift_errors = [
+            ln.strip() for ln in drift_check.stdout.splitlines() if "ERROR:" in ln
+        ]
+        check(
+            "`--check-evidence` still reports the drift `map hash` left alone, and "
+            "refuses the entries left alone with no valid sha256",
+            drift_check.returncode == 1
+            and "verified=7 moved=0 changed=1 missing=2" in drift_check.stdout
+            and drift_errors
+            == [
+                "ERROR: component 'svc-api'.evidence[5].sha256 must be a "
+                "64-character lowercase hex digest",
+                "ERROR: component 'app-worker'.evidence[1].sha256 must be a "
+                "64-character lowercase hex digest",
+            ],
+        )
+        # The skill deletes those two, another repository's and a stale
+        # component's, which have no baseline to keep; the drift stays.
+        del drift_map["components"][0]["evidence"][5]
+        del drift_map["components"][1]["evidence"][1]
+        drift_file.write_text(json.dumps(drift_map), encoding="utf-8")
+        cleaned = run_validate_cli(
+            str(drift_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+        )
+        check(
+            "with the unhashable entries deleted, the map validates and the drift "
+            "is still reported",
+            cleaned.returncode == 0
+            and "ERROR:" not in cleaned.stdout
+            and "verified=7 moved=0 changed=1 missing=2" in cleaned.stdout
+            and cleaned.stdout.count("WARN: ") == 3,
+        )
+
+        # Bad entries: one escaped ERROR line naming the entry, nothing on
+        # stdout, exit 1, and never a file's contents.
+        (tmp_path / "outside.txt").write_text("outside\n", encoding="utf-8")
+        (tmp_path / "outside-dir").mkdir()
+        (tmp_path / "outside-dir" / "f.txt").write_text("f\n", encoding="utf-8")
+        (repo / "out.txt").symlink_to(tmp_path / "outside.txt")
+        (repo / "outdir").symlink_to(tmp_path / "outside-dir")
+        (repo / "gone.txt").symlink_to(tmp_path / "missing.txt")
+        (repo / "gitlink").symlink_to(".git")
+        (repo / "loop").symlink_to("loop")
+        (repo / "sub" / ".git").mkdir(parents=True)
+        (repo / "sub" / ".git" / "HEAD").write_text("ref\n", encoding="utf-8")
+        cap = SM.MAX_EVIDENCE_FILE_BYTES
+        (repo / "big.txt").write_bytes(b"HASH-SECRET-CONTENT\n" * (cap // 20 + 1))
+        (repo / "at-cap.txt").write_bytes(b"a" * (cap - 1) + b"\n")
+        bad_entries = {
+            "absolute path": (_cite("/etc/hosts", 1, 1), "relative"),
+            "dot-dot": (_cite("../outside.txt", 1, 1), "'..' segments"),
+            "inner dot-dot": (_cite("src/../src/a.py", 1, 1), "'..' segments"),
+            "backslash": (_cite("src\\a.py", 1, 1), "backslashes"),
+            "empty file": (_cite("", 1, 1), "must not be empty"),
+            "file not a string": (_cite(7, 1, 1), "expected string"),
+            "control character": (_cite("src/a\x07.py", 1, 1), "control characters"),
+            ".git": (_cite(".git/config", 1, 1), "leads into a .git directory"),
+            ".GIT": (_cite(".GIT/config", 1, 1), "into a .git directory"),
+            "nested .git": (_cite("sub/.git/HEAD", 1, 1), "into a .git directory"),
+            "link into .git": (_cite("gitlink/config", 1, 1), "into a .git directory"),
+            "link out": (_cite("out.txt", 1, 1), "leads outside the repository"),
+            "dir link out": (_cite("outdir/f.txt", 1, 1), "outside the repository"),
+            "dangling out": (_cite("gone.txt", 1, 1), "outside the repository"),
+            "loop": (_cite("loop", 1, 1), "can't be resolved"),
+            "missing": (_cite("missing.py", 1, 1), "no such file in the repository"),
+            "directory": (_cite("src", 1, 1), "not a regular file"),
+            "over the cap": (_cite("big.txt", 1, 1), f"larger than {cap} bytes"),
+            "past the end": (
+                _cite("src/a.py", 1, 99),
+                "runs past the end of the file, which has 4 lines",
+            ),
+            "past any file": (
+                _cite("src/a.py", 1, cap + 1),
+                "past the end of any file",
+            ),
+            "line 0": (_cite("src/a.py", 0, 1), "1 <= start <= end"),
+            "reversed": (_cite("src/a.py", 2, 1), "1 <= start <= end"),
+            "bool line": (_cite("src/a.py", True, 1), "1 <= start <= end"),
+            "string line": (_cite("src/a.py", "1", 2), "1 <= start <= end"),
+            "three lines": (
+                {**_cite("src/a.py", 1, 2), "lines": [1, 2, 3]},
+                "1 <= start <= end",
+            ),
+            "no repo": ({"file": "src/a.py", "lines": [1, 1]}, ".repo must be"),
+            "not an object": ("src/a.py:1-1", "is not an object"),
+        }
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            (repo / "locked.txt").write_text("x\n", encoding="utf-8")
+            (repo / "locked.txt").chmod(0)
+            bad_entries["unreadable"] = (_cite("locked.txt", 1, 1), "cannot be read")
+        bad_map = tmp_path / "bad.json"
+        wrong: list[str] = []
+        try:
+            for name, (entry, reason) in bad_entries.items():
+                # A good entry comes first, so nothing is printed for it either.
+                bad_map.write_text(
+                    json.dumps(_evidence_map([_cite("src/a.py", 1, 2), entry])),
+                    encoding="utf-8",
+                )
+                rc, out, err = _run_hash("--repo", str(repo), "--map", str(bad_map))
+                if not (
+                    rc == 1
+                    and out == ""
+                    and err.startswith("ERROR: components[0].evidence[1]")
+                    and err.endswith("\n")
+                    and err.count("\n") == 1
+                    and reason in err
+                    and "HASH-SECRET-CONTENT" not in err
+                    and "\x07" not in err
+                ):
+                    wrong.append(f"{name}: {err!r}")
+        finally:
+            if (repo / "locked.txt").exists():
+                (repo / "locked.txt").chmod(0o600)
+        check(f"`vld8 map hash` refuses each bad entry, by name {wrong}", not wrong)
+
+        def hash_map(m: object, *extra: str) -> tuple[int, str, str]:
+            bad_map.write_text(json.dumps(m), encoding="utf-8")
+            return _run_hash("--repo", str(repo), "--map", str(bad_map), *extra)
+
+        # The earliest bad entry in map order is the one named, though its file
+        # is read after a later entry's.
+        order = hash_map(
+            _evidence_map(
+                [
+                    _cite("src/a.py", 1, 2),
+                    _cite("missing.py", 1, 1),
+                    _cite("src/a.py", 1, 99),
+                ]
+            )
+        )
+        first_bad = hash_map(
+            _evidence_map([_cite("missing.py", 1, 1), _cite("src/a.py", 1, 99)])
+        )
+        interleaved = hash_map(
+            _evidence_map(
+                [
+                    _cite("src/a.py", 1, 2),
+                    _cite("src/a:b.py", 1, 1),
+                    _cite("src/a.py", 1, 99),
+                    _cite("missing.py", 1, 1),
+                    _cite("src/a:b.py", 2, 2),
+                ]
+            )
+        )
+        check(
+            "`vld8 map hash` names the first bad entry in map order",
+            order[0] == 1
+            and order[2].startswith("ERROR: components[0].evidence[1] (missing.py)")
+            and first_bad[2].startswith("ERROR: components[0].evidence[0] (missing.py)")
+            and interleaved[2].startswith(
+                "ERROR: components[0].evidence[2] (src/a.py)"
+            ),
+        )
+        rc_cap, out_cap, _ = hash_map(_evidence_map([_cite("at-cap.txt", 1, 1)]))
+        check(
+            "`vld8 map hash` reads a file right at the validator's size cap",
+            rc_cap == 0
+            and out_cap.endswith("  components[0].evidence[0]  at-cap.txt:1-1\n"),
+        )
+        validator = evidence._map_validator()
+        real_budget = validator.MAX_TOTAL_EXACT_HASH_LINES
+        validator.MAX_TOTAL_EXACT_HASH_LINES = 3
+        try:
+            in_budget = hash_map(
+                _evidence_map([_cite("src/a.py", 1, 2), _cite("src/a.py", 1, 2)])
+            )
+            over_budget = hash_map(
+                _evidence_map([_cite("src/a.py", 1, 2), _cite("src/a.py", 2, 3)])
+            )
+        finally:
+            validator.MAX_TOTAL_EXACT_HASH_LINES = real_budget
+        check(
+            "`vld8 map hash` keeps to --check-evidence's hashed-line budget, counting "
+            "each distinct range once",
+            in_budget[0] == 0
+            and over_budget[0] == 1
+            and over_budget[2].startswith("ERROR: components[0].evidence[1] (src/a.py)")
+            and "passes the 3 lines" in over_budget[2],
+        )
+
+        # The map's own shape, and which repository is this one.
+        not_list = _evidence_map([])
+        not_list["components"][0]["evidence"] = {"file": "src/a.py"}
+        shapes = {
+            "a JSON array": ([], "the map is not a JSON object"),
+            "components not a list": (
+                {**_evidence_map([]), "components": {}},
+                "components is not an array",
+            ),
+            "evidence not a list": (
+                not_list,
+                "components[0].evidence is not an array",
+            ),
+        }
+        bad_shapes = [
+            name
+            for name, (m, reason) in shapes.items()
+            if (r := hash_map(m))[0] != 1 or reason not in r[2] or r[1]
+        ]
+        check(
+            f"`vld8 map hash` refuses a map of the wrong shape {bad_shapes}",
+            not bad_shapes,
+        )
+        renamed = repo.parent / "checkout-copy"
+        repo.rename(renamed)
+        try:
+            unsure = _run_hash(
+                "--repo", str(renamed), "--map", str(renamed / "unhashed.json")
+            )
+            named = _run_hash(
+                "--repo",
+                str(renamed),
+                "--map",
+                str(renamed / "unhashed.json"),
+                "--repo-name",
+                "sample-repo",
+            )
+            undeclared = _run_hash(
+                "--repo",
+                str(renamed),
+                "--map",
+                str(renamed / "unhashed.json"),
+                "--repo-name",
+                "nope‮",
+            )
+            blank_name = _run_hash(
+                "--repo",
+                str(renamed),
+                "--map",
+                str(renamed / "unhashed.json"),
+                "--repo-name",
+                " ",
+            )
+        finally:
+            renamed.rename(repo)
+        check(
+            "`vld8 map hash` names this repo as --check-evidence does, and asks "
+            "for --repo-name when it can't",
+            unsure[0] == 1
+            and "pass --repo-name" in unsure[2]
+            and named[0] == 0
+            and named[1] == proc.stdout
+            and undeclared[0] == 1
+            and "nope\\u202e is not one of the map's repositories" in undeclared[2]
+            and blank_name[0] == 1
+            and "--repo-name is empty" in blank_name[2],
+        )
+        # A checkout whose directory name isn't in the map is named by its
+        # origin remote, as --check-evidence names it, but with git run through
+        # vld8's hardened runner rather than the validator's plain call.
+        origin_repo = tmp_path / "checkout"
+        (origin_repo / "src").mkdir(parents=True)
+        (origin_repo / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q"], cwd=origin_repo, check=True)
+        subprocess.run(
+            [
+                "git",
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/acme/sample-repo.git",
+            ],
+            cwd=origin_repo,
+            check=True,
+        )
+        (origin_repo / "servicemap.json").write_text(
+            json.dumps(_evidence_map([_cite("src/a.py", 1, 1)])), encoding="utf-8"
+        )
+        git_calls: list[tuple[str, ...]] = []
+        plain_calls: list[object] = []
+        real_git_command = evidence.checks.git_command
+
+        def recording_git_command(repo_dir, *args, **kwargs):
+            git_calls.append(args)
+            return real_git_command(repo_dir, *args, **kwargs)
+
+        class PlainSubprocess:
+            SubprocessError = subprocess.SubprocessError
+
+            @staticmethod
+            def run(*args, **kwargs):
+                plain_calls.append(args)
+                return subprocess.CompletedProcess(args, 1, "", "")
+
+        validator_mod = evidence._map_validator()
+        real_subprocess = validator_mod.subprocess
+        evidence.checks.git_command = recording_git_command
+        validator_mod.subprocess = PlainSubprocess
+        try:
+            by_origin = _run_hash(
+                "--repo",
+                str(origin_repo),
+                "--map",
+                str(origin_repo / "servicemap.json"),
+            )
+        finally:
+            evidence.checks.git_command = real_git_command
+            validator_mod.subprocess = real_subprocess
+        check(
+            "`vld8 map hash` names the checkout by its origin with vld8's own git "
+            "runner, never the validator's plain git call",
+            by_origin[0] == 0
+            and by_origin[1].endswith("  components[0].evidence[0]  src/a.py:1-1\n")
+            and ("remote", "get-url", "origin") in git_calls
+            and plain_calls == [],
+        )
+        check(
+            "the validator's own lookup reads the same name from the origin URL",
+            SM._git_origin_repo_name(origin_repo) == "sample-repo"
+            and evidence._origin_repo_name(validator_mod, origin_repo / "src") is None
+            and SM._repo_name_from_url("git@example.invalid:acme/x.git\n") == "x"
+            and SM._repo_name_from_url("  ") is None,
+        )
+        check(
+            "`vld8 map hash` prints nothing for a map with no evidence of this repo",
+            hash_map(_evidence_map([]))[:2] == (0, ""),
+        )
+
+        # The map file itself: check-path's rule, then the validator's limits.
+        (repo / "map-link.json").symlink_to("servicemap.json")
+        (repo / "not-utf8.json").write_bytes(b"\xff{}")
+        (repo / "not-json.json").write_text(
+            "{\n  nope HASH-SECRET-CONTENT", encoding="utf-8"
+        )
+        (repo / "deep.json").write_text("[" * 300 + "]" * 300, encoding="utf-8")
+        # Deep enough that json.loads itself gives up with RecursionError.
+        (repo / "deeper.json").write_text(
+            "[" * 1_000_000 + "]" * 1_000_000, encoding="utf-8"
+        )
+        (repo / "locked.json").write_text("{}", encoding="utf-8")
+        (repo / "huge.json").write_text(" " * 64 + "{}", encoding="utf-8")
+        real_map_cap = validator.MAX_MAP_BYTES
+        validator.MAX_MAP_BYTES = 32
+        try:
+            huge = _run_hash("--repo", str(repo), "--map", str(repo / "huge.json"))
+        finally:
+            validator.MAX_MAP_BYTES = real_map_cap
+        map_refusals = {
+            "map-link.json": "is a symlink",
+            "no-map.json": "there is no map at",
+            "src": "not a regular file",
+            "not-utf8.json": "is not UTF-8",
+            "not-json.json": "is not valid JSON (line 2, column 3)",
+            "deep.json": "nests more than 256 levels deep",
+            "deeper.json": "nests more than 256 levels deep",
+        }
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            (repo / "locked.json").chmod(0)
+            map_refusals["locked.json"] = "cannot read the map"
+        bad_maps = []
+        try:
+            for name, reason in map_refusals.items():
+                rc, out, err = _run_hash("--repo", str(repo), "--map", str(repo / name))
+                if rc != 1 or out or reason not in err or "HASH-SECRET" in err:
+                    bad_maps.append(f"{name}: {err!r}")
+        finally:
+            (repo / "locked.json").chmod(0o600)
+        check(f"`vld8 map hash` refuses a map it can't read {bad_maps}", not bad_maps)
+        check(
+            "`vld8 map hash` reads a map only within the validator's size limit",
+            huge[0] == 1 and "larger than 32 bytes" in huge[2],
+        )
+
+        # A path that the root's identity, not its spelling, puts inside: the
+        # case variant a case-insensitive filesystem gives, or a firmlink.
+        (tmp_path / "alias").symlink_to("sample-repo")
+        real_resolve = checks_resolve = evidence.checks.resolve_links
+
+        def spelled_via_alias(path):
+            resolved = checks_resolve(path)
+            if resolved.is_relative_to(repo) and resolved.name == "a.py":
+                return tmp_path / "alias" / resolved.relative_to(repo)
+            return resolved
+
+        evidence.checks.resolve_links = spelled_via_alias
+        try:
+            alias = hash_map(_evidence_map([_cite("src/a.py", 1, 2)]))
+        finally:
+            evidence.checks.resolve_links = real_resolve
+        check(
+            "`vld8 map hash` takes a file spelled outside the root but inside it by "
+            "identity",
+            alias[0] == 0 and alias[1].endswith("  src/a.py:1-2\n"),
+        )
+
+        for args, label in (
+            (("map", "hash", "--repo", "", "--map", "servicemap.json"), "hash"),
+            (("map", "hash", "--repo", "  ", "--map", "servicemap.json"), "hash"),
+            (("map", "check-path", "--repo", "", "servicemap.json"), "check-path"),
+        ):
+            from vld8 import cli
+
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli.main(list(args))
+            check(
+                f"`vld8 map {label}` refuses an empty or blank --repo",
+                rc == 1 and err.getvalue() == "ERROR: the repository path is empty\n",
+            )
+        rc_repo, _, err_repo = _run_hash(
+            "--repo", str(tmp_path / "nowhere"), "--map", "servicemap.json"
+        )
+        (tmp_path / "repo-loop").symlink_to("repo-loop")
+        rc_loop, _, err_loop = _run_hash(
+            "--repo", str(tmp_path / "repo-loop"), "--map", "servicemap.json"
+        )
+        check(
+            "`vld8 map hash` refuses a repository that isn't a directory or can't "
+            "be resolved",
+            rc_repo == 1
+            and err_repo.endswith("is not a directory\n")
+            and rc_loop == 1
+            and err_loop.startswith("ERROR: cannot resolve the repository "),
+        )
+
+        # --check-evidence now refuses .git paths too, as `map hash` does.
+        git_map = _evidence_map(
+            [
+                {**_cite(".git/config", 1, 1), "sha256": "a" * 64},
+                {**_cite("gitlink/config", 1, 1), "sha256": "a" * 64},
+                {**_cite("sub/.git/HEAD", 1, 1), "sha256": "a" * 64},
+            ]
+        )
+        git_file = tmp_path / "git-map.json"
+        git_file.write_text(json.dumps(git_map), encoding="utf-8")
+        git_check = run_validate_cli(
+            str(git_file), "--check-evidence", "--repo", str(repo)
+        )
+        check(
+            "`--check-evidence` refuses evidence in a .git directory, typed or "
+            "through a link",
+            git_check.returncode == 1
+            and "error=3" in git_check.stdout
+            and git_check.stdout.count("is in a .git directory") == 3
+            and SM._safe_read_evidence_lines(repo, ".GIT/config", {})
+            == ("gitdir", None)
+            and SM._safe_read_evidence_lines(repo, "gitlink/config", {})
+            == ("gitdir", None),
+        )
+        (repo / "dangle.py").symlink_to("nowhere.py")
+        check(
+            "the evidence reader reports an in-repo link to nothing as missing, and "
+            "a link loop as unreadable",
+            SM._safe_read_evidence_lines(repo, "dangle.py", {}) == ("missing", None)
+            and SM._safe_read_evidence_lines(repo, "loop", {}) == ("unreadable", None),
+        )
+
+        real_validator = evidence.paths.SERVICEMAP_VALIDATOR
+        evidence._map_validator.cache_clear()
+        evidence.paths.SERVICEMAP_VALIDATOR = tmp_path / "no-validator.py"
+        try:
+            rc_gone, _, err_gone = _run_hash(
+                "--repo", str(repo), "--map", str(map_file)
+            )
+        finally:
+            evidence.paths.SERVICEMAP_VALIDATOR = real_validator
+        check(
+            "`vld8 map hash` says so when the bundled validator is missing",
+            rc_gone == 1 and "the bundled map validator is missing" in err_gone,
+        )
+        broken = tmp_path / "broken_validator.py"
+        broken.write_text("raise RuntimeError('broken')\n", encoding="utf-8")
+        evidence.paths.SERVICEMAP_VALIDATOR = broken
+        try:
+            evidence._map_validator()
+            raised = False
+        except RuntimeError:
+            raised = True
+        finally:
+            evidence.paths.SERVICEMAP_VALIDATOR = real_validator
+        check(
+            "a validator that fails to load leaves nothing behind in sys.modules",
+            raised and evidence._VALIDATOR_MODULE not in sys.modules,
+        )
+        check(
+            "the validator loads again once it is back",
+            evidence._map_validator().hash_lines(["x"]) == SM.hash_lines(["x"]),
+        )
+
+    skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
+    flat_skill = " ".join(skill_md.split())
+    phase3 = " ".join(
+        skill_md.split("\n## Phase 3: Trace Connections\n", 1)[1]
+        .split("\n## ", 1)[0]
+        .split()
+    )
+    check(
+        "SKILL.md has the crawl write evidence without hashes and get them from "
+        "`vld8 map hash --map`, never from a command built from file names",
+        "Write each entry with your file tools and leave `sha256` out: vld8 computes "
+        "it, exactly as `vld8 map validate --check-evidence` checks it."
+        in phase3
+        and "Once Phase 4 has written the map, and before you validate it, run "
+        "`vld8 map hash --repo '<repository root>' --map '<location>'` from the "
+        "directory this skill started in, where `<location>` is what "
+        "`vld8 map check-path` printed."
+        in phase3
+        and "copy each hash into that entry's `sha256` with your file tools, at that "
+        "location."
+        in phase3
+        and "The command reads the cited files itself, so no file name the map cites "
+        "ever goes into a shell command."
+        in phase3
+        and "If it refuses an entry, it prints one `ERROR:` line naming it and no "
+        "hashes"
+        in phase3
+        and "for each of this repository's evidence entries that has no valid "
+        "`sha256` yet"
+        in phase3
+        and "It leaves alone an entry that already has a valid `sha256`, and all of "
+        "a stale component's evidence."
+        in phase3
+        and "When you correct an entry on a component or connection this crawl "
+        "found, such as one the validator reports as changed or moved, fix its "
+        "`file` or `lines`, delete its `sha256`, and run `vld8 map hash` again."
+        in phase3
+        and "A component this crawl found isn't stale: drop its `stale` and "
+        "`stale_since` before you run `vld8 map hash`."
+        in phase3
+        and "An entry's `repo` field decides whose evidence it is. Leave the evidence "
+        "of a stale component, and every entry whose `repo` is another repository, "
+        "exactly as it is, `sha256` included, even when `--check-evidence` reports "
+        "it missing, changed or moved"
+        in phase3
+        and "The one exception is such an entry with no valid `sha256`, which "
+        "`vld8 map hash` can't supply: it has no baseline to keep, so delete it and "
+        "say so in your report, adding, for another repository's entry, that the "
+        "repository needs a re-crawl."
+        in phase3
+        and "this crawl wrote" not in phase3
+        and "add `--repo-name '<name>'` with this repository's name from "
+        "`repositories[]`, and pass the same `--repo-name` when you validate the map."
+        in phase3
+        and "Use `--repo-name` only when the name is nothing but letters, digits, "
+        "`.`, `_` and `-`; otherwise stop and tell the user."
+        in phase3
+        and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it "
+        "reports, except drift in a stale component's evidence (see Phase 3), "
+        "rather than shipping a map that only mostly conforms. No valid `sha256` "
+        "on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, "
+        "as Phase 3 says."
+        in flat_skill
+        and "Not updated, not marked stale, not removed, except that an `evidence[]` "
+        "entry with no valid `sha256` is deleted and reported, as Phase 3 says."
+        in flat_skill
+        and "Running the crawler against repo B does not touch repo A's components, "
+        "except to delete an `evidence[]` entry with no valid `sha256`, as Phase 3 "
+        "says."
+        in flat_skill
+        and "Connections where the `source` belongs to another repo are preserved, "
+        "apart from that same deletion of an `evidence[]` entry with no valid "
+        "`sha256`."
+        in flat_skill
+        and "- **Evidence entries deleted for having no valid `sha256`**: each one's "
+        "position, file and range, and for another repository's entry, that the "
+        "repository needs a re-crawl (see Phase 3)."
+        in flat_skill
+        and "Never compute a hash yourself, and never put a file name into a shell "
+        "command to hash it"
+        in phase3
+        and "with each `sha256` from `vld8 map hash` (see Phase 3)." in flat_skill
+        and "<file>:<start>-<end>' …" not in skill_md
+        and ".splitlines()" not in skill_md
+        and ".encode(" not in skill_md
+        and "python3" not in phase3,
+    )
+    prompt = servicemap._crawl_prompt()
+    command = servicemap._vld8_command()
+    check(
+        "the headless crawl's prompt runs `map hash` by the vld8 running it",
+        f"`{command} map hash --repo '<repository root>' --map '<location>'`" in prompt
+        and "`vld8 map hash" not in prompt,
+    )
+    readme_md = (ROOT / "README.md").read_text(encoding="utf-8")
+    sm_readme = (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8")
+    schema_md = (ROOT / "references" / "schema.md").read_text(encoding="utf-8")
+    check(
+        "the READMEs list `vld8 map hash --map`, and the schema gives the decode step",
+        "vld8 map hash --repo DIR --map PATH [--repo-name NAME]" in readme_md
+        and "vld8 map hash --repo <repo root> --map <map location>" in sm_readme
+        and "An entry left alone with no valid hash has no baseline to keep, so the "
+        "skill deletes it and says so."
+        in " ".join(sm_readme.split())
+        and '`.decode("utf-8", errors="replace")` and then split with `.splitlines()`'
+        in schema_md,
+    )
+
+
 def main() -> int:
     # Copy-on-read test of legacy validate(data) global state API
     SM.validate({"bad": True})
@@ -2670,6 +3703,8 @@ def main() -> int:
     test_backward_compat()
     test_schema_v12_valid_and_malformed()
     test_findings_warning_and_terminal_escaping()
+    test_hidden_characters_and_header_bounds()
+    test_component_paths_match_vld8_checks()
     test_offline_drift_and_security()
     test_docs_and_skill_alignment()
     test_phase_1_service_signals()
@@ -2677,6 +3712,7 @@ def main() -> int:
     test_api_and_cli_edge_cases()
     test_main_bounded_open()
     test_bounded_walks_and_reads()
+    test_map_hash()
 
     for name, ok in _results:
         print(("PASS " if ok else "FAIL ") + name)

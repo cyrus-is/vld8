@@ -621,7 +621,7 @@ For **Mode 1, 3, and 4**: output directly to terminal.
 ```
 ## Principal Engineer Code Review
 
-**PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)
+**PR:** <url> — #<number> <title>  (Mode 2 only)
 **Verdict: APPROVE** — no issues found.
 ```
 
@@ -633,7 +633,7 @@ sections, no filler. A clean review is valuable.
 ```
 ## Principal Engineer Code Review
 
-**PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)
+**PR:** <url> — #<number> <title>  (Mode 2 only)
 **Verdict:** APPROVE / APPROVE with concerns / DISCUSS / REQUEST CHANGES
 **Findings:** N total (X ISSUE, Y CONCERN; Z reported with no check behind them)
 **Components touched:** <list>

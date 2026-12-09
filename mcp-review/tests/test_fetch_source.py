@@ -505,6 +505,25 @@ check(
     _from_analysis_error("[]") == "--analysis file must contain a JSON object",
 )
 
+
+def _from_analysis_with(server: dict, name: str = "gh"):
+    p, d = _analysis([server])
+    try:
+        return F.from_analysis(p, name)
+    except ValueError as exc:
+        return str(exc)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+_err = _from_analysis_with({"name": "gh"}, name="g\x1b[2Jh\u202e")
+check(
+    "from_analysis: a server that isn't found is named escaped",
+    isinstance(_err, str)
+    and _err.startswith("server 'g\\x1b[2Jh\\u202e' not found in ")
+    and "\x1b" not in _err,
+)
+
 # --- resolver layer with a stubbed registry (no network) --------------------
 _saved = F.http_get_json
 try:
