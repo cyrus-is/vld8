@@ -312,8 +312,8 @@ def own_worktree_top(repo: Path, top: Path) -> Path:
         same = False
     if not same:
         raise ChecksError(
-            "the repository's config moves its working tree to another directory "
-            "(core.worktree); vld8 reviews only the checkout that holds --repo"
+            "git's working tree isn't the checkout that holds --repo; vld8 "
+            "reviews only that checkout"
         )
     return top
 
@@ -588,7 +588,11 @@ def find_program(
     give the program that search path as its PATH too, for the programs it
     runs in turn, such as ssh. ``env`` is the environment whose PATH is read
     (default: vld8's own). Raises ChecksError when the program isn't there.
+    Found once per directory and PATH while git_config_cache() is active.
     """
+    key = ("program", name, str(where), os.pathsep.join(os.get_exec_path(env)))
+    if _run_cache is not None and key in _run_cache:
+        return _run_cache[key]
     search = _search_path(checkout_root(where) or where, env=env)
     found = shutil.which(name, path=search)
     if found is None:
@@ -596,6 +600,8 @@ def find_program(
             f"required command not found: {safe_error_text(name)} (vld8 looks for "
             "it only in PATH's absolute directories outside the repository)"
         )
+    if _run_cache is not None:
+        _run_cache[key] = (found, search)
     return found, search
 
 
@@ -722,11 +728,11 @@ _GIT_CREDENTIAL_DEFAULTS = {"protectprotocol": "true", "sanitizeprompt": "true"}
 # http.<url>.extraheader, in the repository's own config); the User-Agent and
 # HTTP version; when credentials go to the remote (emptyAuth, proactiveAuth),
 # which is only ever the host the request goes to; and retries, timeouts,
-# connection reuse and buffer sizes. From the repository, any other http
-# setting, a url.<base>.insteadOf, a remote's proxy or a bundle URI stops a
-# fetch: there's no value that means "unset", or (for http.<url>.<var>) the
-# URL's own value outranks any vld8 could set. pushInsteadOf rewrites only
-# pushes, which vld8 never makes.
+# connection reuse, parallel requests (maxRequests) and buffer sizes. From the
+# repository, any other http setting, a url.<base>.insteadOf, a remote's proxy
+# or a bundle URI stops a fetch: there's no value that means "unset", or (for
+# http.<url>.<var>) the URL's own value outranks any vld8 could set.
+# pushInsteadOf rewrites only pushes, which vld8 never makes.
 _GIT_HTTP_KEPT = frozenset(
     {
         "extraheader",
@@ -740,7 +746,6 @@ _GIT_HTTP_KEPT = frozenset(
         "maxretries",
         "maxretrytime",
         "minsessions",
-        "noepsv",
         "postbuffer",
         "proactiveauth",
         "useragent",
@@ -797,6 +802,8 @@ class _GitConfigScan:
 
 # One config scan per repository path while git_config_cache() is active.
 _git_scan_cache: dict[str, _GitConfigScan] | None = None
+# Programs found and bare-repository checks, likewise (find_program, _pins_bare).
+_run_cache: dict[tuple[str, ...], Any] | None = None
 
 
 @contextmanager
@@ -806,12 +813,14 @@ def git_config_cache() -> Iterator[None]:
     For one CLI command, during which neither the repositories' config nor the
     environment changes.
     """
-    global _git_scan_cache
+    global _git_scan_cache, _run_cache
     _git_scan_cache = {}
+    _run_cache = {}
     try:
         yield
     finally:
         _git_scan_cache = None
+        _run_cache = None
 
 
 def _parse_git_version(text: str) -> tuple[int, int, int] | None:
@@ -889,18 +898,52 @@ def _git_argv(git: str, repo: Path, *args: str) -> list[str]:
 def _pins_bare(repo: Path) -> bool:
     """Whether git run in ``repo`` gets safe.bareRepository=explicit.
 
-    Not in a repository in no working tree, which is one the user named, and
-    where the user's own setting stays in force; nor in a checkout's .git
-    directory, which only git 2.44 and later exempt from the setting.
+    Not in a repository in no working tree, nor in a bare repository a
+    checkout holds but doesn't track, which are repositories the user named,
+    and where the user's own setting stays in force; nor in a checkout's .git
+    directory, which only git 2.44 and later exempt from the setting. Worked
+    out once per directory while git_config_cache() is active.
     """
+    key = ("pins-bare", str(repo))
+    if _run_cache is not None and key in _run_cache:
+        return _run_cache[key]
+    pins = _pins_bare_uncached(repo)
+    if _run_cache is not None:
+        _run_cache[key] = pins
+    return pins
+
+
+def _pins_bare_uncached(repo: Path) -> bool:
     checkout = checkout_root(repo)
     if checkout is None:
         return False
     try:
-        inside = repo_relative(resolve_links(repo), checkout / ".git") is not None
+        resolved = resolve_links(repo)
+        if repo_relative(resolved, checkout / ".git") is not None:
+            return False
     except OSError:
-        inside = False
-    return not inside
+        return True
+    if resolved == checkout or not _is_git_dir(resolved):
+        return True
+    # Tracked files can only lay a bare repository out; one that git doesn't
+    # track came from the user's own tools. git in the checkout itself finds
+    # its .git first, so this never asks about a bare repository again.
+    rel = resolved.relative_to(checkout).as_posix()
+    try:
+        argv, env = git_command(checkout, "ls-files", "-z", "--", f":(literal){rel}")
+        tracked = _run_command(argv, cwd=checkout, env=env, max_stdout_bytes=1)
+    except ChecksError:
+        return True  # More than one byte, or an error: treated as tracked.
+    return bool(tracked)
+
+
+def _is_git_dir(path: Path) -> bool:
+    """Whether ``path`` is laid out as a git directory, as git checks it."""
+    return (
+        os.path.isfile(path / "HEAD")
+        and os.path.isdir(path / "objects")
+        and os.path.isdir(path / "refs")
+    )
 
 
 def _is_lfs_command_key(section: str, sub: str, var: str) -> bool:
@@ -932,10 +975,13 @@ def _scan_git_config(
     # Single-valued keys that name a command, and the value that acts like
     # leaving them unset: askPass falls back to SSH_ASKPASS, sshCommand to
     # GIT_SSH, and without alternate refs a fetch just negotiates less.
+    # gpg.program is read by git's netrc credential helper, which runs it to
+    # decrypt a .gpg netrc file, and by nothing else vld8 runs.
     unset = {
         "core.askpass": env.get("SSH_ASKPASS", ""),
         "core.sshcommand": shlex.quote(env["GIT_SSH"]) if env.get("GIT_SSH") else "ssh",
         "core.alternaterefscommand": "true",
+        "gpg.program": "gpg",
         **_GIT_TRANSPORT_DEFAULTS,
         **{f"credential.{var}": v for var, v in _GIT_CREDENTIAL_DEFAULTS.items()},
     }
@@ -1160,7 +1206,9 @@ def _git_env_true(value: str | None) -> bool:
 # .git can hold an index of any size, which a copy would write out in full.
 MAX_INDEX_BYTES = 1 << 30
 # An index this much larger than the disk it takes is sparse, and its copy
-# wouldn't be. The margin allows for a filesystem that compresses files.
+# wouldn't be. The margin allows for a filesystem that compresses files. A
+# file that reports no blocks at all says nothing, as a file whose data lives
+# elsewhere (a cloud-storage placeholder, some FUSE mounts) reports none.
 _SPARSE_INDEX_RATIO = 16
 _SPARSE_INDEX_FLOOR = 1 << 20
 
@@ -1182,19 +1230,19 @@ def index_copy(
     argv, git_env = git_command(repo, "rev-parse", "--git-path", "index", env=env)
     raw = _run_command(argv, cwd=repo, env=git_env).removesuffix(b"\n")
     index = repo / os.fsdecode(raw)
-    with (
-        _cleanup_on_sigterm(),
-        tempfile.TemporaryDirectory(
-            prefix="vld8-index-", ignore_cleanup_errors=True
-        ) as tmp,
-    ):
-        copy = Path(tmp) / "index"
+    with _cleanup_on_sigterm():
+        tmp = tempfile.mkdtemp(prefix="vld8-index-")
         try:
-            copied = _copy_index(index, copy)
-        except OSError as exc:
-            reason = safe_error_text(exc.strerror or str(exc))
-            raise ChecksError(f"cannot copy the git index: {reason}") from exc
-        yield copy, copied
+            copy = Path(tmp) / "index"
+            try:
+                copied = _copy_index(index, copy)
+            except OSError as exc:
+                reason = safe_error_text(exc.strerror or str(exc))
+                raise ChecksError(f"cannot copy the git index: {reason}") from exc
+            yield copy, copied
+        finally:
+            with _sigterm_held():
+                shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _copy_index(index: Path, copy: Path) -> bool:
@@ -1217,9 +1265,9 @@ def _copy_index(index: Path, copy: Path) -> bool:
             raise OSError("the index is not a regular file")
         if st.st_size > MAX_INDEX_BYTES:
             raise OSError(f"the index is larger than {MAX_INDEX_BYTES >> 20} MiB")
-        blocks = getattr(st, "st_blocks", None)
+        blocks = getattr(st, "st_blocks", 0)
         if (
-            blocks is not None
+            blocks
             and st.st_size > _SPARSE_INDEX_FLOOR
             and blocks * 512 * _SPARSE_INDEX_RATIO < st.st_size
         ):
@@ -1245,10 +1293,13 @@ def _cleanup_on_sigterm() -> Iterator[None]:
     """While active, SIGTERM unwinds the stack before it ends vld8.
 
     Python's default handling of SIGTERM ends vld8 at once, skipping every
-    ``finally`` and leaving temporary files behind. Here it raises instead,
-    and once the stack has unwound, vld8 ends by SIGTERM as before. Only where
-    SIGTERM has its default handling, in the main thread, where Python takes
-    signals: a handler someone else set, or an ignored SIGTERM, is kept.
+    ``finally`` and leaving temporary files behind. Here the first SIGTERM
+    raises instead, and any later one is ignored, so it can't cut the cleanup
+    short; once the stack has unwound, vld8 ends by SIGTERM as before. Only
+    where SIGTERM has its default handling, in the main thread, where Python
+    takes signals: a handler someone else set, or an ignored SIGTERM, is kept.
+    Cleanup that must not be cut short by a first SIGTERM runs under
+    :func:`_sigterm_held`.
     """
     if (
         threading.current_thread() is not threading.main_thread()
@@ -1260,16 +1311,30 @@ def _cleanup_on_sigterm() -> Iterator[None]:
 
     def terminate(signum: int, frame: object) -> None:
         nonlocal received
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         received = True
         raise _Terminated
 
-    signal.signal(signal.SIGTERM, terminate)
     try:
+        signal.signal(signal.SIGTERM, terminate)
         yield
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         if received:
             os.kill(os.getpid(), signal.SIGTERM)
+
+
+@contextmanager
+def _sigterm_held() -> Iterator[None]:
+    """SIGTERM waits until the block ends, where the system allows it."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 @contextmanager

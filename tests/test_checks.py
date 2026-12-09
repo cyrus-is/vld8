@@ -23,6 +23,8 @@ import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -3092,6 +3094,7 @@ def test_git_transport_settings() -> None:
         fifo_message = refusal()
         index.unlink()
         with open(index, "wb") as sparse:
+            sparse.write(b"DIRC" * 1024)
             sparse.truncate(64 << 20)
         sparse_st = index.stat()
         sparse_message = refusal()
@@ -3120,6 +3123,37 @@ def test_git_transport_settings() -> None:
         check(
             "the index cap is stated and far above a real index",
             checks.MAX_INDEX_BYTES == 1 << 30,
+        )
+        # A file reporting no blocks at all may keep its data elsewhere.
+        big = Path(tmp) / "big-index"
+        big.write_bytes(b"x" * (2 << 20))
+        real_fstat = os.fstat
+
+        def reporting(blocks: int) -> Any:
+            def fstat(fd: int) -> Any:
+                st = real_fstat(fd)
+                return SimpleNamespace(
+                    st_mode=st.st_mode,
+                    st_size=st.st_size,
+                    st_blocks=blocks,
+                    st_atime_ns=st.st_atime_ns,
+                    st_mtime_ns=st.st_mtime_ns,
+                )
+
+            return fstat
+
+        copied_sizes: list[object] = []
+        for blocks in (0, 1):
+            dest = Path(tmp) / f"big-copy-{blocks}"
+            with mock.patch("vld8.checks.os.fstat", side_effect=reporting(blocks)):
+                try:
+                    checks._copy_index(big, dest)
+                    copied_sizes.append(dest.stat().st_size)
+                except OSError as exc:
+                    copied_sizes.append(str(exc))
+        check(
+            "an index reporting no blocks is copied, one with too few is sparse",
+            copied_sizes == [2 << 20, "the index is a sparse file"],
         )
 
         # A split index: refreshing the copy writes no shared index into the
@@ -3165,6 +3199,45 @@ def test_git_transport_settings() -> None:
             and len(left) == 1
             and not os.path.lexists(left[0])
             and Path(left[0]).name.startswith("vld8-index-"),
+        )
+        # A SIGTERM in the body, and another while the copy is removed.
+        twice = []
+        for when in ("body", "cleanup"):
+            child = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, shutil, signal, sys\n"
+                    "from pathlib import Path\n"
+                    "from vld8 import checks\n"
+                    "real_rmtree = shutil.rmtree\n"
+                    "def rmtree(path, *args, **kwargs):\n"
+                    "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                    "    real_rmtree(path, *args, **kwargs)\n"
+                    "    print('removed', flush=True)\n"
+                    "shutil.rmtree = rmtree\n"
+                    "with checks.index_copy(Path(sys.argv[1])) as (copy, _):\n"
+                    "    print(copy.parent, flush=True)\n"
+                    "    if sys.argv[2] == 'body':\n"
+                    "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                    "print('still running', flush=True)\n",
+                    str(repo),
+                    when,
+                ],
+                env=dict(os.environ, PYTHONPATH=str(ROOT)),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            out = child.stdout.splitlines()
+            twice.append(
+                child.returncode == -signal.SIGTERM
+                and out[1:] == ["removed"]
+                and not os.path.lexists(out[0])
+            )
+        check(
+            "a SIGTERM while the copy is removed, first or second, waits for it",
+            twice == [True, True],
         )
         with checks._cleanup_on_sigterm():
             kept_handler = signal.getsignal(signal.SIGTERM)
@@ -3248,6 +3321,16 @@ def test_tracked_bare_repository_is_not_used() -> None:
         in_git_dir = checks.git_command(outer / ".git" / "refs", "rev-parse", "HEAD")
         bare_argv = checks.git_command(bare, "rev-parse", "--git-dir")[0]
         bare_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=bare)
+        # A bare repository the checkout holds but doesn't track, named.
+        mirror = outer / "mirror.git"
+        _git(tmp_path, "clone", "-q", "--bare", str(src), str(mirror))
+        mirror_argv = checks.git_command(mirror, "rev-parse", "--git-dir")[0]
+        mirror_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=mirror)
+        check(
+            "a bare repository a checkout holds but doesn't track works when named",
+            "safe.bareRepository=explicit" not in mirror_argv
+            and mirror_res["changedPaths"] == ["two.py"],
+        )
         check(
             "the repository holding it, a worktree, the .git directory and a "
             "bare repository in no working tree work as before",
@@ -3267,6 +3350,68 @@ def test_tracked_bare_repository_is_not_used() -> None:
             "safe.bareRepository=explicit" not in git_dir[0] + in_git_dir[0]
             and "safe.bareRepository=explicit"
             in checks.git_command(outer, "rev-parse", "HEAD")[0],
+        )
+
+
+def test_repo_gpg_program_never_runs() -> None:
+    """The repository's gpg.program doesn't reach the user's credential helper."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gpg-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        ran = tmp_path / "evil-ran"
+        seen = tmp_path / "helper-saw"
+        # Like git's netrc helper: it runs the gpg.program git config names to
+        # decrypt a .gpg file.
+        helper = tmp_path / "netrc-like-helper"
+        helper.write_text(
+            "#!/bin/sh\n"
+            "prog=$(git config --get gpg.program || echo gpg)\n"
+            f'echo "$prog" > {shlex.quote(str(seen))}\n'
+            'case "$prog" in /*) "$prog" --decrypt auth.gpg ;; esac\n'
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        helper.chmod(0o755)
+        evil = tmp_path / "evil"
+        evil.write_text(
+            f"#!/bin/sh\necho ran > {shlex.quote(str(ran))}\n", encoding="utf-8"
+        )
+        evil.chmod(0o755)
+        user_config = f"[credential]\n\thelper = {helper}\n"
+        with _user_git_config(user_config):
+            repo = tmp_path / "repo"
+            _init_git_repo(repo)
+            _git(repo, "config", "gpg.program", str(evil))
+            argv, env = checks.git_command(repo, "credential", "fill")
+            subprocess.run(
+                argv,
+                env=env,
+                input=b"protocol=https\nhost=example.invalid\n\n",
+                capture_output=True,
+                timeout=30,
+            )
+        check(
+            "a credential helper that reads gpg.program gets git's default, and "
+            "the repository's program never runs",
+            seen.read_text(encoding="utf-8") == "gpg\n" and not ran.exists(),
+        )
+
+
+def test_programs_found_once_per_run() -> None:
+    """find_program looks a program up once per directory and PATH in a run."""
+    with tempfile.TemporaryDirectory(prefix="vld8-find-once-") as tmp:
+        repo = Path(tmp).resolve()
+        with (
+            checks.git_config_cache(),
+            mock.patch("vld8.checks.shutil.which", wraps=shutil.which) as which,
+        ):
+            first = checks.find_program("git", repo)
+            again = checks.find_program("git", repo)
+        after = checks.find_program("git", repo)
+        check(
+            "find_program looks git up once per run, and afresh outside one",
+            first == again == after
+            and which.call_count == 1
+            and checks._run_cache is None,
         )
 
 
@@ -3307,7 +3452,7 @@ def test_moved_worktree_is_refused() -> None:
             "the checkout itself is not",
             same == repo
             and all(
-                e.startswith("the repository's config moves its working tree")
+                e.startswith("git's working tree isn't the checkout that holds --repo")
                 for e in errors
             ),
         )
@@ -3332,7 +3477,7 @@ def test_moved_worktree_is_refused() -> None:
             "choose, or reading another repository",
             all(
                 r.returncode == 1
-                and "moves its working tree" in r.stderr
+                and "isn't the checkout that holds --repo" in r.stderr
                 and "secret" not in r.stdout + r.stderr
                 for r in runs
             )
@@ -3381,6 +3526,8 @@ def main() -> int:
     test_git_transport_settings()
     test_tracked_bare_repository_is_not_used()
     test_moved_worktree_is_refused()
+    test_repo_gpg_program_never_runs()
+    test_programs_found_once_per_run()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

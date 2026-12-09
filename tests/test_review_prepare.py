@@ -866,7 +866,7 @@ def test_moved_worktree_is_refused() -> None:
             "a core.worktree naming another directory is refused",
             prepare._toplevel,
             repo / "sub",
-            needle="moves its working tree",
+            needle="isn't the checkout that holds --repo",
         )
         _expect_error(
             "...before a review is prepared",
@@ -875,7 +875,7 @@ def test_moved_worktree_is_refused() -> None:
             diff_range=base,
             state_dir=root / "state",
             run_id="moved",
-            needle="moves its working tree",
+            needle="isn't the checkout that holds --repo",
         )
         check("...and nothing is written", not (root / "state").exists())
 
