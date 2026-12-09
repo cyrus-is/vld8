@@ -1,33 +1,31 @@
 # vld8 roadmap: from 2.0 to the original pipeline
 
-**Status:** approved 2026-11-23; revised 2026-11-24 for the code-first conversion (`docs/plans/2026-11-24-code-first-engine.md`), approved when #122 merged on 2026-11-25; that approval was the design review, per `ENGINEERING.md`. Progress updated 2026-12-03.
+**Status:** approved 2026-11-23; revised 2026-11-24 for the code-first conversion (`docs/plans/2026-11-24-code-first-engine.md`), approved when #122 merged on 2026-11-25; that approval was the design review, per `ENGINEERING.md`. Progress updated 2026-12-09.
 
 **Design:**
 - The restructure plan, `docs/plans/2026-11-23-restructure.md` (landed in PR #45), holds the reasoning, the alternatives and the risks.
 - The code-first engine design, `docs/plans/2026-11-24-code-first-engine.md`, reshapes releases 2.1–2.4.
 - This roadmap puts both in order and says what each release has to prove.
 
-**Where we are (2026-12-03):**
+**Where we are (2026-12-09):**
 - **Released:**
   - vld8 2.0.0 shipped the rename, the generator fixes and the install fixes.
   - 2.0.1 fixed three review-guidance defects found by validation (#92–#94) and added `vld8 install --preview` (#81).
-- **Ready to release:** 2.0.2's changes are on `staging`; the version bump comes with the release.
-  - map schema 1.2;
+- **Ready to release:** 2.0.2 is on `staging`, with its version bump (#268):
+  - map schema 1.2, with the maps 2.0.1 accepted still validating (#271);
   - the Python 3.14 floor;
-  - the 2.0.x fixes to detection, the generated skills, install and the publish workflow, and hardening of the generators, the installer and vld8's git calls (see 2.0.x below);
+  - the 2.0.x fixes to detection, the generated skills, install and the publish workflow, and hardening of the generators, the installer, the map crawl, mcp-review and vld8's git calls (see 2.0.x below);
+  - four new `vld8 map` verbs, which the map and setup skills call: `hash`, `skill`, `check-path` and `links`;
   - 2.1's CLI helpers (`vld8 checks`, `vld8 review size|prepare|report`), which no skill calls yet.
 
-  It waits on three things:
-  - Cyrus's go-ahead;
-  - deciding and recording D12 (a self-contained map) and D16 (the dependency policy), #174;
-  - Cyrus's call on whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #170, #172) block it. #170 is the one a 2.0.2 user can reach: `report` checks quotes against the files on disk, so `prompt.md` tells the runner to check out the reviewed tree; for a fork's PR, that writes untrusted files to disk.
+  It waits only on Cyrus's go-ahead. D12 (a self-contained map) and D16 (the dependency policy) are decided (Cyrus, 2026-12-09), and D12, D15 and D16 are recorded in `decisions/` (#174). The helpers' trust and file-safety follow-ups don't block it (Cyrus, 2026-12-09); #248, #249 and #250 have since addressed all five (#161, #164, #167, #170, #172). The 2.1 follow-ups still open are listed under 2.1.
 - **Built, not yet in use:** 2.1's verbs are on `staging`:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
   - trust and state;
   - `vld8 checks --changed`.
 
-  No skill calls them yet. Next come the skills switch behind `--preview 2.1` (#129), the remaining precision items, and the gate work (the eval set and held-out test).
+  No skill calls them yet. They were hardened for 2.0.2 (#247–#277). Next come the skills switch behind `--preview 2.1` (#129), the remaining precision items, and the gate work (the eval set and held-out test).
 - **Not started:** 2.2 and later. 2.2 waits on the replay (#125), which decides how much of its candidate machinery gets built. Two pieces landed early with the verbs:
   - a first `--tier fast` (#166), whose code findings so far come only from `--evidence`;
   - recurrence marking and dispositions in `report --prior` (#152).
@@ -59,7 +57,7 @@ Every item below traces to one of these:
 
 | Release | Theme | Pipeline stage | Ships when |
 |---|---|---|---|
-| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 ships schema 1.2, the Python floor, the 2.0.x fixes and hardening, and 2.1's CLI helpers |
+| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 ships schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers |
 | **2.1** | The verbs (`prepare`, the lens prompt, `report`) and precision without a spec | Scan: structured, accounted findings | The held-out test passes its pre-registered rule |
 | **2.2** | Code analysis and the fast tier: facts, code findings, repo rule packs | Scan: code and model together | No regression on the 2.1 eval; fast-tier precision and wall time |
 | **2.3** | Validation and re-review | Triage and validation | A paired run on fresh seeds: precision rises, and recall stays within 2 of the unvalidated arm |
@@ -110,7 +108,7 @@ Every item below traces to one of these:
   - detection: the git index, C/Vue/Svelte content, PyJWT and Apple paths (#176, #177, for #95–#98, #100 and #104);
   - Swift Phase 0, triage without a Phase 0, and Mode 2 hints (#178, for #101, #110 and #111);
   - install exit codes, `--no-service-map` and the preview gates (#180, for #102, #103 and #112);
-  - the publish workflow's pins, a floor check that fails closed, and Dependabot over every pip manifest (#181, for #99 and #150);
+  - the publish workflow's pins, a floor check that fails closed, and Dependabot over every active pip manifest (#181, for #99 and #150);
   - bounded JSON reads in the validators, and the servicemap docs (#185, for #145 and #147).
 - **CI:**
   - every Python file is formatted and the format-check excludes are gone (#183, for #149);
@@ -121,6 +119,39 @@ Every item below traces to one of these:
   - every git command in the `vld8` package is isolated from the reviewed repo's own config and environment (#193, with a test follow-up in #197).
 - **Follow-ups** from these reviews are filed under 2.0.x (see Open).
 
+**Done (2026-12-03 to 2026-12-09):**
+- **The generated review skills:**
+  - names from the repo and its map shown as escaped inline code, under a header that says they're data, not instructions; hidden, ignorable and lookalike characters escaped (#201, #213, #252, for #204, #223 and #225);
+  - the generators' `--output` and the repo's own map held to install's link rule (#203, #213, for #205);
+  - null guidance, git timeouts and the Mode 2 hints (#219, for #179, #190 and #191); the PR's url first in both skills (#252);
+  - git found outside the repo, never fetching, bare-repository protection, and the file index bounded by path size (#273);
+  - file names and search patterns single-quoted in the commands the skills give (#275).
+- **The map crawl and `vld8 install`:**
+  - the map and setup skills take their instructions, scripts and schema only from vld8: `vld8 map skill` and `vld8 map check-path` (#202, for #206);
+  - build manifests read as text unless the crawl may run build tools (#207, for #206 and #208);
+  - a scan for undeclared services in every crawl (#212, for #209);
+  - the headless crawl's timeout, PATH, allow rules and link re-checks, reads kept in the repo, and `vld8 map links` (#218, #222, for #194, #195, #206 and #208);
+  - evidence hashes computed by `vld8 map hash`, not in the crawl's shell (#234);
+  - `.git` found by identity, more denied commands, SIGTERM handling, and no writes under `.claude` (#255, #265, #266, for #224, #226, #227, #233, #235 and #242);
+  - credential values kept out of the map, and infrastructure CLIs denied (#258, for #216, #217 and #241);
+  - the crawl in Claude Code's `dontAsk` mode, its tools found outside the checkout, and the repo's printed text escaped (#274).
+- **`vld8 map validate`:** component paths and bounded header values (#251, for #215); the maps 2.0.1 accepted still validate, with schema 1.2's stricter rules as warnings below 1.2; evidence lines numbered as git numbers them; credential warnings that never print the value (#271).
+- **One service-map policy** for every command that reads a map: size and depth limits, strict JSON from schema 1.2, unusable components ignored with a warning, and the repo's own `servicemap.json` never read through a symlink (#277).
+- **mcp-review:** bounded inputs and an isolated `claude -p` sweep (#214, for #187); its corpus scripts and design-note citations (#199, #221, #245, for #151, #184, #220 and #229); escaped errors and safe `--out` writes (#253, #254, for #224); input shapes, capture bounds and cleanup on a stop signal (#270).
+- **2.1's helpers,** hardened before 2.0.2 ships them:
+  - hidden characters refused in findings and paths, command output read as it arrives, unsafe path names skipped and counted, `--repo` read at its top level, and refs pinned (#247, #260, #262, #263, for #154, #162 and #168);
+  - `review report` refuses symlinks in its I/O and shares prepare's atomic writer (#248, for #161 and #164), and checks citations against the reviewed tree's git objects (#248, #249, for #170);
+  - per-run PR fetch refs, and outside-the-repo checks that follow a path as the system does (#250, for #167 and #172);
+  - unassessed files make a review INCOMPLETE, and `report`'s output and exit codes are hardened (#269);
+  - git, gh and claude found only outside the reviewed repo, and the repo's config kept from steering git (#272);
+  - ambiguous base refs refused (#275);
+  - large repos and interrupted runs: streamed listings with a 5,000-file cap, one `cat-file --batch` for content routing, and a `prepare.json` size cap (#276, for #171 and #169's large-repo item).
+- **Design:** a `listener` fact, with D17 recommended for the map (#210); D18, a library and crypto inventory by component, decided (#236).
+- **CI and release:**
+  - publish error tags escaped, an Actions cooldown, and the coverage report gated (#211, for #182 and #189);
+  - the 2.0.2 version bump, and a publish workflow whose build job can't reach the PyPI token (#268).
+- **Decisions:** D12 and D16 decided (Cyrus, 2026-12-09); D12, D15 and D16 recorded in `decisions/` (#174).
+
 **Open:**
 
 | Item | Owner | Source |
@@ -130,12 +161,10 @@ Every item below traces to one of these:
 | Archive `scrutineer` on PyPI | Cyrus | Rename |
 | Update the GitHub repo description, which still describes Scrutineer | Cyrus | Rename |
 | Point vld8.ai at cyrus.is/building/vld8 | Cyrus | Plan D8 |
-| **Release 2.0.2:** schema 1.2, the Python floor, the 2.0.x fixes and hardening, and 2.1's CLI helpers (no skill calls them yet) are on `staging`. Before it ships: decide and record D12 and D16 (#174), and decide whether the helpers' open trust and file-safety follow-ups (#161, #164, #167, #170, #172) block it. The notes must name 2.0.1 as the last release for Python 3.10–3.13 | Cyrus | Release train |
+| **Release 2.0.2:** schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers (no skill calls them yet) are on `staging`, with the version bump (#268). D12 and D16 are decided and recorded, and the helpers' follow-ups don't block it (Cyrus, 2026-12-09). It waits on Cyrus's go-ahead. The notes must name 2.0.1 as the last release for Python 3.10–3.13 first; correct 2.0.0's claim that content scans reach C sources (#98, fixed in #177); and call out what changes for an existing setup: a `.claude/` linked out of the repo needs `--follow-claude-link`, `--crawl` ignores the repo's project settings (#192), and a symlinked root `servicemap.json` is refused (#277) | Cyrus | Release train |
 | **The replay** (#125), on consumer loops' recorded history (private):<br>• the candidate lister is frozen before the test changes are chosen, and no change that informed the design is eligible;<br>• three arms: the old prompt, today's thorough prompt, and that prompt plus vld8's code findings and candidates;<br>• win, partial, tie and loss outcomes are fixed before any run.<br>The result decides how much of 2.2's candidate machinery gets built | vld8 | Design §15 |
-| Write `decisions/` records (#49) for: the MCP auditor built instead of the triage layer (April, written up after the fact); the rename (D7); dev-tooling positioning (D3). Also the design's decisions D9–D17, design §17 (#174) | vld8 | STD, CR-8 |
-| **Follow-ups from the 2.0.x fixes and hardening:** <br>• Mode 2 PR review (#179); <br>• the CI and publish workflows (#182, #189); <br>• stale line numbers in a design note (#184); <br>• MCP review and map validator input handling (#187); <br>• generator crashes on null guidance and the git timeout (#190, #191); <br>• the install crawl's timeout and symlink follow-ups (#194, #195); <br>• follow-ups from #201, #202, #203 and #207 (#204, #206, #205, #208) | vld8 | Reviews |
-| MCP review file handling (#151) | vld8 | Reviews |
-| **The map crawl finds undeclared services in every crawl,** not only in its fallback: process-manager files, infrastructure in code, convention-defined functions, servers started inside a program, and Apple extension points (#209). Skill text only | vld8 | Cyrus, 2026-12-04 |
+| Write `decisions/` records (#49) for: the MCP auditor built instead of the triage layer (April, written up after the fact); the rename (D7); dev-tooling positioning (D3). Also the design's decisions D9–D11, D13, D14 and D17, design §17 (#174); D12, D15 and D16 are recorded | vld8 | STD, CR-8 |
+| **Follow-ups from the 2.0.x fixes and hardening:** <br>• addressed by merged PRs, and closing as each is triaged: #216, #217, #224, #226, #227, #233, #235, #241 and #242 (see Done), a root component by name (#228, by #262), and the map validator's origin lookup (#243, by #272); <br>• open: crawling a symlink-free copy of the tree (#230); checking that declared services exist and run (#231); what an endpoint's `public` flag means (#244); and the follow-ups from the reviews of #245, #251–#255, #258 and #252 (#246, #257, #259, #261) | vld8 | Reviews |
 
 ## 2.1: the verbs, and precision without a spec
 
@@ -169,11 +198,11 @@ Every item below traces to one of these:
 | Item | State | Source |
 |---|---|---|
 | **The eval set and the held-out harness** (#83, #57). They come first, because every later gate is measured with them | Open. The real-PR set is private, so it's kept outside this repo (see the gate's *Where the data lives*) | Gate support |
-| **Findings contract v1** (#58): file, lines, lens, `checkId`, claim, evidence, severity, basis; plus `class` (rule, `sites[]`, `fixSite`, "closes N of N"), `source` (code, model, both), `proof`, `blocking`, `disposition`, and fingerprints per site and per class. Written alongside today's Markdown at first | **Built** (#144). Follow-ups: control characters (#154); fingerprints a model can compute (#169) | CR-1, design §9 |
+| **Findings contract v1** (#58): file, lines, lens, `checkId`, claim, evidence, severity, basis; plus `class` (rule, `sites[]`, `fixSite`, "closes N of N"), `source` (code, model, both), `proof`, `blocking`, `disposition`, and fingerprints per site and per class. Written alongside today's Markdown at first | **Built** (#144); control and hidden characters refused (#247, for #154). Open: fingerprints a model can compute (#169); C0 controls in prose fields and the schema's regex portability (#267) | CR-1, design §9 |
 | **Choose JSON key casing on purpose.** `ENGINEERING.md` says camelCase, but the MCP output and the service map use snake_case. Convert, or record the deviation | **Decided** (#144): new contracts use camelCase; the service map and MCP output stay snake_case, recorded as deviations | CR-1 |
-| **`vld8 review report`** (#126): <br>• checks the accounting (every candidate ruled on), the citations (file, line and quote exist) and the rubric form; <br>• sets the verdict from ISSUEs only (#51); the lens table cites findings only (#55); <br>• renders md, json and SARIF; exits 0 clean, 1 blocking, 2 incomplete or invalid | **Built** (#152). Follow-ups: checking citations against the reviewed tree's objects (#170); symlink and size hardening (#161, #164, #165) | SP-2, SP-6, design §9 |
-| **`vld8 review prepare`** (#127): <br>• the PR head and base read as git objects, fork and bot detection, diff sizing (the #93 behaviour, moved into code); <br>• check selection at review time (#61); rules files (#52); optional intent sources (#56); <br>• modes 1–4; the context packet with a size budget | **Built** (#153, #163, #166). #52 and #56 stay open until the skills switch (#129) uses them. Follow-ups: <br>• git environment and blob limits in `checks` (#162); <br>• bounded output and unsafe paths (#168); <br>• fingerprints a model can compute (#169); <br>• the `prepare.json` byte cap (#171) | SP-3, SP-4, CR-4, SP-8, design §9 |
-| **Trust and state** (#128): <br>• config, check packs and commands come only from the trusted base ref or from outside the repo; <br>• state lives in the git common dir; <br>• `--evidence` counts only when it names the reviewed tree; <br>• `--prior` records a disposition for each earlier finding | **Built** (#152 for `--prior`, #157, #166). Follow-ups: <br>• per-run PR fetch refs (#167); <br>• the remaining outside-the-repo gaps (#172) | Design §6, §10 |
+| **`vld8 review report`** (#126): <br>• checks the accounting (every candidate ruled on), the citations (file, line and quote exist) and the rubric form; <br>• sets the verdict from ISSUEs only (#51); the lens table cites findings only (#55); <br>• renders md, json and SARIF; exits 0 clean, 1 blocking, 2 incomplete or invalid | **Built** (#152). Citations checked against the reviewed tree's git objects (#249, for #170); symlinks refused in its I/O (#248, for #161 and #164); unassessed files make it INCOMPLETE (#269). Open: aligning the evidence and packet limits (#165); the follow-ups in #256 and #267 | SP-2, SP-6, design §9 |
+| **`vld8 review prepare`** (#127): <br>• the PR head and base read as git objects, fork and bot detection, diff sizing (the #93 behaviour, moved into code); <br>• check selection at review time (#61); rules files (#52); optional intent sources (#56); <br>• modes 1–4; the context packet with a size budget | **Built** (#153, #163, #166). #52 and #56 stay open until the skills switch (#129) uses them. Done since: blob limits, bounded output and unsafe paths in `checks` (#260, #262, #263, for #162 and #168); large repos and the `prepare.json` byte cap (#276, for #171). Open: <br>• fingerprints a model can compute, and #169's other items; <br>• the size tier's line counts and the other follow-ups in #264 | SP-3, SP-4, CR-4, SP-8, design §9 |
+| **Trust and state** (#128): <br>• config, check packs and commands come only from the trusted base ref or from outside the repo; <br>• state lives in the git common dir; <br>• `--evidence` counts only when it names the reviewed tree; <br>• `--prior` records a disposition for each earlier finding | **Built** (#152 for `--prior`, #157, #166). Per-run PR fetch refs and the outside-the-repo gaps (#250, for #167 and #172); git, gh and claude found only outside the repo (#272). Open: the pre-existing items in #267 | Design §6, §10 |
 | **Evidence rule** (#50): ISSUE only with evidence of need. That means it breaks a written rule, a confirmed map rule or a stated requirement; departs from a contract two named sites follow; has a traced, reachable trigger; or breaks a security invariant. Otherwise it's at most a CONCERN, which must name a concrete scenario. One vocabulary for the code review; the security lens keeps CRITICAL–LOW, mapped by the contract | **Partly built:** `report` downgrades an ISSUE without a `basis`. `prompt.md` lists the six bases, says every ISSUE needs one, and says a broken written rule must be quoted. Still open: explaining each basis, and the rule that a CONCERN names a concrete scenario | SP-2, Cyrus |
 | **Ambient-nondeterminism check** (#54) in the lens prompt | Open | SP-5 |
 | **The skills switch** to prepare → lens prompt → report behind `--preview 2.1` (#129), with the snapshot harness (#84) | Open; unblocked now the verbs exist. Snapshots of the generated skills are built (#156); snapshots of `prepare` and `report` are #158 | Release train, gate support |
@@ -353,6 +382,6 @@ Most of these are in the plan's future-features list. They wait until validation
 | D9, D10 | Facts cache; code-check backends (design §17) | 2.2 |
 | D18 | A library and crypto inventory by component (design §17; `docs/plans/2026-12-04-crypto-inventory.md`) | **Decided** 2026-12-04 (Cyrus, #232): two 2.2 items (#238, #239); the CBOM export (#240) is held until CISA publishes its minimum elements, due about 2027-03-19 |
 | D11, D14 | Trusted config; runner-neutral prompts (design §17) | 2.1 |
-| D12, D15, D16 | A self-contained map; the Python floor (decided: 3.14); the dependency policy (design §17) | 2.0.2 |
+| D12, D15, D16 | A self-contained map; the Python floor; the dependency policy (design §17) | **Decided:** D15 2026-11-24 (3.14); D12 and D16 2026-12-09 (Cyrus). Records in `decisions/` (#174) |
 | D13 | The test lens (design §17) | After 2.3 |
 | D17 | Listeners in the map (design §17) | 2.4 (the map schema revision) |
