@@ -3827,6 +3827,9 @@ def main() -> int:
                 for rel in ("mine.md", "team/a.md"):
                     (commands / rel).write_text("mine\n")
                     os.utime(commands / rel, ns=(_OLD_NS, _OLD_NS))
+                # Old too, so a file added there always changes its mtime: a
+                # coarse clock can give a write just after a.md's the same one.
+                os.utime(commands / "team", ns=(_OLD_NS, _OLD_NS))
             raised = install_crawling(repo, lambda _t: change(commands), follow)
             return repo, commands, raised
 
