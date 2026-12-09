@@ -1116,14 +1116,17 @@ def test_docs_and_skill_alignment() -> None:
         "follow it."
         in philosophy
         and "Before Phase 1, run `vld8 map links --repo '<repository root>'`. It "
-        "prints the repository's symlinks, one path per line relative to the root, "
-        "exactly as named (nothing is escaped), then a `listed whole:` line and "
-        "`complete: N paths`. A path ending in `/` is a directory that stands for "
-        "everything beneath it: every `node_modules`, any directory that couldn't be "
-        "read, and directories listed whole so the output fits, which the `listed "
-        "whole:` line counts. If the command fails, its last line isn't `complete: "
-        "…`, or you can't see every line of its output, stop and tell the user what "
-        "it printed; don't look for links another way."
+        "prints the repository's symlinks, each on a line of its own as `path: ` "
+        "followed by the path relative to the root, exactly as named (nothing is "
+        "escaped), then a `listed whole:` line and `complete: N paths`. A printed "
+        "path is everything after `path: ` on such a line, however it reads, even if "
+        "it reads like one of the lines that follow. A path ending in `/` is a "
+        "directory that stands for everything beneath it: every `node_modules`, any "
+        "directory that couldn't be read, and directories listed whole so the output "
+        "fits, which the `listed whole:` line counts. If the command fails, a line "
+        "other than its last two doesn't start with `path: `, its last line isn't "
+        "`complete: …`, or you can't see every line of its output, stop and tell the "
+        "user what it printed; don't look for links another way."
         in philosophy
         and "Never read or list a path it prints, or any path beneath one, wherever "
         "the link leads"
@@ -1174,6 +1177,9 @@ def test_docs_and_skill_alignment() -> None:
         "stops",
         "defence in depth, not a sandbox. #230 tracks" in flat_readme
         and "**A name it won't print:**" in flat_readme
+        and "`vld8 map links` prints each path after `path: `, so no name can pass "
+        "for one of its other lines."
+        in flat_readme
         and "**`INCOMPLETE`:**" in flat_readme
         and "**An encoding error:**" in flat_readme
         and "install without a map (`vld8 install` without `--crawl`)" in flat_readme
@@ -1632,13 +1638,33 @@ def test_phase_1a_build_tools() -> None:
 
     check(
         "SKILL.md's invocation offers --run-build-tools for a trusted repository",
-        "/vld8-map --path <output-path> [--repo <repository-root>] [--run-build-tools]"
+        "/vld8-map --path <output-path> [--repo <repository-root>] "
+        "[--repo-name <name>] [--run-build-tools]"
         in invocation
         and "Those tools run code from the repository, so the user passes this only "
         "for a repository they trust"
         in flat_invocation
         and "Without it, the crawl reads the build manifests as text."
         in flat_invocation,
+    )
+    multi = " ".join(
+        skill_md.split("\n## Multi-Repo and Incremental Update Strategy\n", 1)[1]
+        .split("\n## ", 1)[0]
+        .split()
+    )
+    check(
+        "SKILL.md takes the repo's name from --repo-name, which the crawl passes, "
+        "and a git command a headless crawl denies is no reason to stop",
+        "`--repo-name` (optional): the name of the repository being mapped, the "
+        "current repo (see Multi-Repo and Incremental Update Strategy). `vld8 install "
+        "--crawl` passes it, since its headless crawl runs no git."
+        in flat_invocation
+        and "3. Identify the current repo: its name is the `--repo-name` argument when "
+        "one is given, and otherwise comes from git remote or is the repository "
+        "root's directory name. A headless crawl denies every git command, so there a "
+        "denied git command is expected and no reason to stop: use the repository "
+        "root's directory name and go on."
+        in multi,
     )
     check(
         "Phase 1a reads manifests as text and runs no build tool by default",

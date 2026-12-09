@@ -1139,6 +1139,99 @@ def test_round1_regressions_and_bounds() -> None:
         )
 
 
+def _commit_exact(repo: Path, files: dict[str, str]) -> str:
+    """A commit of ``files``, path to content, built from a new index.
+
+    Names go to git as given, so a file system that composes Unicode can't
+    merge two of them into one.
+    """
+
+    def git(*args: str, data: str = "", **env: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "core.precomposeunicode=false", *args],
+            cwd=repo,
+            env={**trust._scrubbed_git_env(), **env},
+            input=data,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+    index = str(repo / ".git" / "exact-index")
+    info = "".join(
+        f"100644 {git('hash-object', '-w', '--stdin', data=content)}\t{path}\n"
+        for path, content in files.items()
+    )
+    git("update-index", "--add", "--index-info", data=info, GIT_INDEX_FILE=index)
+    tree = git("write-tree", GIT_INDEX_FILE=index)
+    return git("commit-tree", tree, "-m", "exact")
+
+
+def test_files_read_by_names_as_given() -> None:
+    """A name in NFD reads its own file at a commit, not its NFC twin's."""
+    nfd = "re\u0301sume\u0301"
+    nfc = "r\u00e9sum\u00e9"
+    with tempfile.TemporaryDirectory(prefix="vld8-pkt-exact-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        # As git init sets it on macOS, where git composes names on argv.
+        _git(repo, "config", "core.precomposeunicode", "true")
+        commit = _commit_exact(
+            repo,
+            {
+                f"{nfd}/AGENTS.md": "NFD rules\n",
+                f"{nfd}/app.py": "x = 1\n",
+                f"{nfc}/AGENTS.md": "NFC rules\n",
+                f"{nfc}/app.py": "x = 2\n",
+                f"docs/plans/{nfd}.md": "NFD plan\n",
+                f"docs/plans/{nfc}.md": "NFC plan\n",
+            },
+        )
+
+        def rules(*changed: str) -> dict[str, str]:
+            entries, _ = packet.collect_rules_files(
+                repo, changed_paths=changed, base_ref=commit, trusted=False
+            )
+            return {item["path"]: item["content"] for item in entries}
+
+        def plans(*changed: str) -> dict[str, str]:
+            intent, _, _ = packet.collect_intent_sources(
+                repo, changed_paths=changed, target_ref=commit, trusted=False
+            )
+            return {item["path"]: item["content"] for item in intent}
+
+        both = rules(f"{nfd}/app.py", f"{nfc}/app.py")
+        check(
+            "a directory named in NFD reads its own rules file, not its twin's",
+            rules(f"{nfd}/app.py") == {f"{nfd}/AGENTS.md": "NFD rules\n"}
+            and both
+            == {f"{nfd}/AGENTS.md": "NFD rules\n", f"{nfc}/AGENTS.md": "NFC rules\n"},
+            str(both),
+        )
+        check(
+            "a design doc named in NFD reads its own file, not its twin's",
+            plans(f"docs/plans/{nfd}.md") == {f"docs/plans/{nfd}.md": "NFD plan\n"},
+            str(plans(f"docs/plans/{nfd}.md")),
+        )
+
+        def failing_ls_tree(argv: list[str], **kwargs: Any) -> bytes:
+            if "ls-tree" in argv:
+                raise checks.CommandFailedError("ls-tree: boom")
+            return real_run(argv, **kwargs)
+
+        real_run = checks._run_command
+        with mock.patch("vld8.checks._run_command", side_effect=failing_ls_tree):
+            _expect_error(
+                "a failed rules lookup is a packet error",
+                packet.collect_rules_files,
+                repo,
+                changed_paths=[f"{nfd}/app.py"],
+                base_ref=commit,
+                trusted=False,
+                needle="ls-tree: boom",
+            )
+
+
 def test_warning_clip_keeps_escapes_whole() -> None:
     """A long warning is cut between escapes, never inside one."""
     warnings: list[str] = []
@@ -1157,6 +1250,7 @@ def main() -> int:
     test_intent_sources_spec_pr_body_and_design_docs()
     test_evidence_budget_quoting_and_prepare_contract()
     test_round1_regressions_and_bounds()
+    test_files_read_by_names_as_given()
     test_warning_clip_keeps_escapes_whole()
 
     passed = sum(1 for _, ok in _results if ok)

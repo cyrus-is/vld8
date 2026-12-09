@@ -128,6 +128,14 @@ class OversizedFileError(ChecksError):
     """Raised when a file is larger than the caller's byte cap."""
 
 
+class CommandFailedError(ChecksError):
+    """Raised when a command exits non-zero; ``stderr`` is what it printed there."""
+
+    def __init__(self, message: str, *, stderr: bytes = b"") -> None:
+        super().__init__(message)
+        self.stderr = stderr
+
+
 @dataclass(frozen=True)
 class _FileStat:
     path: str
@@ -598,7 +606,7 @@ def _run_command(
         msg = f"{cmd_name} exited with status {proc.returncode}"
         if detail:
             msg = f"{msg}: {detail}"
-        raise ChecksError(msg)
+        raise CommandFailedError(msg, stderr=stderr[:max_stderr_bytes])
     return stdout
 
 
@@ -693,23 +701,14 @@ def _is_dot_git(holder: Path, name: str) -> bool:
     return (named.st_dev, named.st_ino) == (dot_git.st_dev, dot_git.st_ino)
 
 
-def find_program(
-    name: str, where: Path, env: Mapping[str, str] | None = None
-) -> tuple[str, str]:
-    """``name``'s absolute path, and the search path it was found in.
+def program_search_path(where: Path, env: Mapping[str, str] | None = None) -> str:
+    """The search path :func:`find_program` looks in for a program run in ``where``.
 
-    vld8 runs git and gh in a repository it doesn't trust, so they are looked
-    up in :func:`_search_path` for the checkout that holds ``where`` (see
+    :func:`_search_path` for the checkout that holds ``where`` (see
     :func:`checkout_root`), or for ``where`` itself when none does, and the
-    same for where ``where``'s links lead, when that's elsewhere. Callers
-    give the program that search path as its PATH too, for the programs it
-    runs in turn, such as ssh. ``env`` is the environment whose PATH is read
-    (default: vld8's own). Raises ChecksError when the program isn't there.
-    Found once per directory and PATH while git_config_cache() is active.
+    same for where ``where``'s links lead, when that's elsewhere. ``env`` is
+    the environment whose PATH is read (default: vld8's own).
     """
-    key = ("program", name, str(where), os.pathsep.join(os.get_exec_path(env)))
-    if _run_cache is not None and key in _run_cache:
-        return _run_cache[key]
     root = checkout_root(where) or where
     search = _search_path(root, env=env)
     try:
@@ -721,6 +720,25 @@ def find_program(
         search = os.pathsep.join(
             d for d in search.split(os.pathsep) if not _inside(d, led_to)
         )
+    return search
+
+
+def find_program(
+    name: str, where: Path, env: Mapping[str, str] | None = None
+) -> tuple[str, str]:
+    """``name``'s absolute path, and the search path it was found in.
+
+    vld8 runs git and gh in a repository it doesn't trust, so they are looked
+    up in :func:`program_search_path` for ``where``. Callers
+    give the program that search path as its PATH too, for the programs it
+    runs in turn, such as ssh. ``env`` is the environment whose PATH is read
+    (default: vld8's own). Raises ChecksError when the program isn't there.
+    Found once per directory and PATH while git_config_cache() is active.
+    """
+    key = ("program", name, str(where), os.pathsep.join(os.get_exec_path(env)))
+    if _run_cache is not None and key in _run_cache:
+        return _run_cache[key]
+    search = program_search_path(where, env)
     found = shutil.which(name, path=search)
     if found is None:
         raise ChecksError(
@@ -1026,6 +1044,15 @@ def _git_argv(
     return [git, *_GIT_CONFIG_ARGS, *bare, "-C", str(repo), *args]
 
 
+def names_as_given(argv: list[str]) -> list[str]:
+    """``argv``, a git command, made to take the names on it as given.
+
+    git on macOS composes the names on its command line to NFC, so a name in
+    another Unicode form would name another file, or none.
+    """
+    return [argv[0], "-c", "core.precomposeunicode=false", *argv[1:]]
+
+
 def _pins_bare(repo: Path, env: Mapping[str, str] | None = None) -> bool:
     """Whether git run in ``repo`` gets safe.bareRepository=explicit.
 
@@ -1076,9 +1103,9 @@ def _pins_bare_uncached(repo: Path, env: Mapping[str, str] | None) -> bool:
             *(f":(literal,icase){name}" for name in sorted(spellings)),
             env=env,
         )
-        # Pathspecs as given, not composed to NFC as git on macOS would.
-        argv = [argv[0], "-c", "core.precomposeunicode=false", *argv[1:]]
-        tracked = _run_command(argv, cwd=checkout, env=git_env, max_stdout_bytes=1)
+        tracked = _run_command(
+            names_as_given(argv), cwd=checkout, env=git_env, max_stdout_bytes=1
+        )
     except ChecksError:
         return True  # More than one byte, or an error: treated as tracked.
     return bool(tracked)
@@ -2018,22 +2045,285 @@ def _load_guidance(path: Path) -> dict[str, Any]:
     return filtered
 
 
+@dataclass(frozen=True)
+class ResolvedCommit:
+    """A commit id, and the ref it was reached from, named in full."""
+
+    oid: str
+    # Such as refs/heads/main, refs/heads/main~1 or HEAD; None for an object
+    # id, or a form that names no single ref (main@{upstream}).
+    ref_name: str | None
+
+
+# Where git looks for a ref name after the name itself, in order (refs.c,
+# ref_rev_parse_rules): a tag named like a branch wins over the branch.
+_REF_LOOKUP_RULES = (
+    "refs/{}",
+    "refs/tags/{}",
+    "refs/heads/{}",
+    "refs/remotes/{}",
+    "refs/remotes/{}/HEAD",
+)
+# Where a revision's ref name ends: ~N, ^N, ^{type} or @{...}.
+_REV_SUFFIX_RE = re.compile(r"[~^]|@\{")
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+# git describe output, <tag>-<n>-g<abbreviated id>: with no ref of that name,
+# git reads the hex digits after the last "-g" as the start of a commit's id
+# (object-name.c, get_describe_name).
+_DESCRIBE_RE = re.compile(r".+-g([0-9a-fA-F]+)", re.DOTALL)
+_OBJECT_ID_LENGTHS = {"sha1": 40, "sha256": 64}
+
+
+def resolve_commit(
+    repo_root: Path,
+    ref: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    label: str | None = None,
+) -> ResolvedCommit:
+    """The commit ``ref`` names now, so later reads can't see it move.
+
+    A name more than one ref answers to is refused, such as ``main`` when
+    there is both a branch and a tag of that name, where git would take the
+    tag with no more than a warning. So is a name that is also an abbreviated
+    object id, or one in ``git describe`` form, and a name no ref has exactly
+    for which git still finds one, as a case-insensitive file system lets it.
+    A full ref name (``refs/heads/main``), ``HEAD`` and a full object id are
+    never ambiguous, and a full ref name must exist as written. The ref found
+    is then given to git in full, so a ref made meanwhile can't take its
+    place. ``label`` says what ``ref`` is for in errors, such as ``baseRef``.
+    """
+    _validate_diff_range(ref)
+    shown = safe_error_text(ref)
+    what = f"{label} {shown}" if label else shown
+    if ".." in ref:
+        raise ChecksError(f"{what}: expected a single ref, not a range")
+    if "@{-" in ref:
+        raise ChecksError(
+            f"{what}: @{{-N}} looks an earlier branch up by its short name; "
+            "name the branch instead"
+        )
+    match = _REV_SUFFIX_RE.search(ref)
+    name, suffix = (ref[: match.start()], ref[match.start() :]) if match else (ref, "")
+    # @{upstream} and @{push} need the branch's short name, so a form with
+    # @{...} is given to git as written, once its name is known to be unique.
+    as_written = "@{" in suffix
+    qualified, ref_name = ref, None
+    # The object id git can read the name as, when no ref has it.
+    abbrev = name if _HEX_RE.fullmatch(name) else None
+    if abbrev is None and (described := _DESCRIBE_RE.fullmatch(name)):
+        abbrev = described.group(1)
+    # A full object id is as long as the repository's hash makes it.
+    id_length = (
+        _object_id_length(repo_root, env, what)
+        if abbrev is not None and len(abbrev) >= 40
+        else 40
+    )
+    if abbrev is not None and not 4 <= len(abbrev) <= id_length:
+        abbrev = None
+    check_unnamed = False
+    if name in ("", "@", "HEAD"):
+        # git reads HEAD from the git directory before any ref named HEAD.
+        if name and not as_written:
+            ref_name = f"HEAD{suffix}"
+    elif abbrev == name and len(name) == id_length:
+        # git reads a full object id as one, whatever refs share its name.
+        pass
+    elif name.startswith("refs/"):
+        if not _existing_refs(repo_root, [name], env=env, what=what):
+            # git would go on to look it up under refs/refs/, refs/tags/ and so on.
+            raise ChecksError(
+                f"cannot resolve {what} to a commit: no ref has that name"
+            )
+        ref_name = None if as_written else ref
+    else:
+        candidates = [rule.format(name) for rule in _REF_LOOKUP_RULES]
+        found = _existing_refs(
+            repo_root, candidates, env=env, what=what, ignore_case=True
+        )
+        exact = [(full, target) for full, target in found if full in candidates]
+        if not exact and found:
+            listed = _or_list([safe_error_text(full) for full, _ in found])
+            raise ChecksError(
+                f"{what} is ambiguous: no ref has exactly that name, but on a "
+                f"case-insensitive file system git can take {listed} for it; "
+                "name the ref you mean in full, as it is spelled, such as "
+                "refs/heads/<branch>, refs/tags/<tag> or a full commit id"
+            )
+        names = [safe_error_text(full) for full, _ in exact]
+        if len(exact) == 1:
+            full, target = exact[0]
+            if abbrev == name and _object_ids(repo_root, abbrev, env, what):
+                names.append("an abbreviated object id")
+            elif abbrev not in (None, name) and _commit_starts(
+                repo_root, abbrev, env, what
+            ):
+                names.append("a commit id in git describe form")
+            elif _symbolic_full_name(repo_root, name, env, what) != (target or full):
+                # git's own lookup ends elsewhere: at a file of that name in
+                # the git directory, or at a ref whose name differs only in
+                # case, on a case-insensitive file system.
+                names.append("another ref git finds for that name")
+        if len(names) > 1:
+            raise ChecksError(
+                f"{what} is ambiguous: it can mean {_or_list(names)}; name the "
+                "one you mean in full, such as refs/heads/<branch>, "
+                "refs/tags/<tag> or a full commit id"
+            )
+        if exact and not as_written:
+            qualified = ref_name = exact[0][0] + suffix
+        # No ref has the name: git reads it as an object id, or finds a ref
+        # by another spelling, which is checked once git has resolved it.
+        check_unnamed = not exact
+    out = _resolve_git(
+        repo_root, ("rev-parse", "--verify", f"{qualified}^{{commit}}"), env, what
+    )
+    oid = out.strip()
+    if not _GIT_OID_RE.match(oid):
+        raise ChecksError(f"unexpected commit id for {what}")
+    if check_unnamed:
+        printed = _symbolic_full_name(repo_root, name, env, what)
+        # git names a ref in the git directory, such as FETCH_HEAD, as given;
+        # with no ref at all, it read an object id.
+        if printed != name and (printed or abbrev is None):
+            raise ChecksError(
+                f"{what} is ambiguous: no ref has exactly that name, but git "
+                "finds another ref for it; name the one you mean in full, such "
+                "as refs/heads/<branch>, refs/tags/<tag> or a full commit id"
+            )
+    return ResolvedCommit(oid=oid, ref_name=ref_name)
+
+
+def _or_list(names: list[str]) -> str:
+    """``names`` joined as "a, b or c"."""
+    return ", ".join(names[:-1]) + f" or {names[-1]}" if len(names) > 1 else names[0]
+
+
+def _object_id_length(repo_root: Path, env: Mapping[str, str] | None, what: str) -> int:
+    """How many hex digits a full object id has in this repository."""
+    fmt = _resolve_git(repo_root, ("rev-parse", "--show-object-format"), env, what)
+    length = _OBJECT_ID_LENGTHS.get(fmt.strip())
+    if length is None:
+        raise ChecksError(f"cannot resolve {what} to a commit: unknown object format")
+    return length
+
+
+def _object_ids(
+    repo_root: Path, abbrev: str, env: Mapping[str, str] | None, what: str
+) -> list[str]:
+    """The ids of the objects whose ids start with ``abbrev``."""
+    args = ("rev-parse", f"--disambiguate={abbrev.lower()}")
+    return _resolve_git(repo_root, args, env, what).split()
+
+
+def _commit_starts(
+    repo_root: Path, abbrev: str, env: Mapping[str, str] | None, what: str
+) -> bool:
+    """Whether a commit's id starts with ``abbrev``.
+
+    git reads describe output only as a commit's id, so other objects whose
+    ids start the same don't count.
+    """
+    ids = _object_ids(repo_root, abbrev, env, what)
+    if not ids:
+        return False
+    types = _resolve_git(
+        repo_root,
+        ("cat-file", "--batch-check=%(objecttype)"),
+        env,
+        what,
+        stdin="".join(f"{oid}\n" for oid in ids).encode("ascii"),
+    )
+    return "commit" in types.split()
+
+
+def _symbolic_full_name(
+    repo_root: Path, name: str, env: Mapping[str, str] | None, what: str
+) -> str:
+    """The one ref git's own lookup finds for ``name``, in full.
+
+    Empty when it finds none, as for an object id, or more than one.
+    """
+    args = ("rev-parse", "--verify", "--symbolic-full-name", name)
+    return _resolve_git(repo_root, args, env, what).strip()
+
+
+def _existing_refs(
+    repo_root: Path,
+    candidates: list[str],
+    *,
+    env: Mapping[str, str] | None,
+    what: str,
+    ignore_case: bool = False,
+) -> list[tuple[str, str]]:
+    """The refs ``candidates``, full ref names, name, in the candidates' order.
+
+    Each comes with the ref it points to when it is a symbolic ref, else "".
+    With ``ignore_case``, a ref whose name differs from a candidate only in
+    ASCII case is listed too, after any of that exact name.
+    """
+    out = _resolve_git(
+        repo_root,
+        (
+            "for-each-ref",
+            *(["--ignore-case"] if ignore_case else []),
+            "--format=%(refname)%00%(symref)",
+            *candidates,
+        ),
+        env,
+        what,
+    )
+    listed = dict(line.partition("\0")[::2] for line in out.split("\n") if line)
+    by_case: dict[bytes, list[str]] = {}
+    for full in listed if ignore_case else ():
+        by_case.setdefault(_ascii_fold(full), []).append(full)
+    found: dict[str, str] = {}
+    for cand in candidates:
+        if cand in listed:
+            found.setdefault(cand, listed[cand])
+        for full in by_case.get(_ascii_fold(cand), ()):
+            found.setdefault(full, listed[full])
+    return list(found.items())
+
+
+def _ascii_fold(text: str) -> bytes:
+    """``text`` with ASCII letters in lower case, as git's --ignore-case matches."""
+    return text.encode("utf-8", "surrogateescape").lower()
+
+
+def _resolve_git(
+    repo_root: Path,
+    args: tuple[str, ...],
+    env: Mapping[str, str] | None,
+    what: str,
+    *,
+    stdin: bytes | None = None,
+) -> str:
+    """One git command's output for resolve_commit; a failure names ``what``.
+
+    The error carries the first line git printed, escaped, such as "not a
+    git repository".
+    """
+    try:
+        argv, git_env = git_command(repo_root, *args, env=env)
+        out = _run_command(
+            names_as_given(argv), cwd=repo_root, env=git_env, stdin=stdin
+        )
+    except CommandFailedError as exc:
+        text = exc.stderr.decode("utf-8", "replace")
+        line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+        detail = f": {safe_error_text(line)}" if line else ""
+        raise ChecksError(f"cannot resolve {what} to a commit{detail}") from exc
+    except ChecksError as exc:
+        raise ChecksError(f"cannot resolve {what} to a commit: {exc}") from exc
+    return out.decode("utf-8", "surrogateescape")
+
+
 def _resolve_commit(
     repo_root: Path, ref: str, *, env: dict[str, str] | None = None
 ) -> str:
-    """The commit id ``ref`` names now, so later reads can't see it move."""
-    _validate_diff_range(ref)
-    argv, git_env = git_command(
-        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", env=env
-    )
-    try:
-        out = _run_command(argv, cwd=repo_root, env=git_env)
-    except ChecksError as exc:
-        raise ChecksError(f"cannot resolve {safe_error_text(ref)} to a commit") from exc
-    oid = out.decode("ascii", "replace").strip()
-    if not _GIT_OID_RE.match(oid):
-        raise ChecksError(f"unexpected commit id for {safe_error_text(ref)}")
-    return oid
+    """The commit id :func:`resolve_commit` finds for ``ref``."""
+    return resolve_commit(repo_root, ref, env=env).oid
 
 
 def _pin_diff_range(
@@ -2059,19 +2349,18 @@ def _pin_diff_range(
     return _resolve_commit(repo_root, diff_range, env=env), None
 
 
-def _read_git_tree_regular_file(
+def _git_tree_entry(
     repo_root: Path,
     tree_ref: str,
     rel_path: str,
     *,
-    max_bytes: int,
-    raise_on_oversized: bool = False,
     env: dict[str, str] | None = None,
-) -> bytes | None:
-    """Read a regular non-symlink blob from ``tree_ref`` bounded by ``max_bytes``.
+) -> list[str] | None:
+    """``rel_path``'s entry at ``tree_ref``: its mode, type, object id and size.
 
-    ls-tree runs without -r, so a path that is a directory at ``tree_ref``
-    lists as one tree entry, not as its whole subtree.
+    None when there is none, or it can't be parsed. ls-tree runs without -r,
+    so a path that is a directory at ``tree_ref`` lists as one tree entry,
+    not as its whole subtree.
     """
     validate_repo_relative_path(rel_path)
     argv, git_env = git_command(
@@ -2085,9 +2374,7 @@ def _read_git_tree_regular_file(
         f":(literal){rel_path}",
         env=env,
     )
-    ls_raw = _run_command(argv, cwd=repo_root, env=git_env)
-    if not ls_raw:
-        return None
+    ls_raw = _run_command(names_as_given(argv), cwd=repo_root, env=git_env)
     for rec in ls_raw.split(b"\x00"):
         if not rec:
             continue
@@ -2098,28 +2385,43 @@ def _read_git_tree_regular_file(
         if entry_path != rel_path:
             continue
         parts = meta.decode("ascii", "replace").split()
-        if len(parts) != 4:
-            return None
-        mode, obj_type, oid, size_str = parts
-        if (
-            mode not in ("100644", "100755")
-            or obj_type != "blob"
-            or not _GIT_OID_RE.match(oid)
-            or not size_str.isdigit()
-        ):
-            return None
-        if int(size_str) > max_bytes:
-            if raise_on_oversized:
-                raise OversizedFileError(
-                    f"git tree file {safe_error_text(rel_path)} "
-                    f"({size_str} bytes) exceeds max {max_bytes} bytes"
-                )
-            return None
-        argv, git_env = git_command(repo_root, "cat-file", "blob", oid, env=env)
-        return _run_command(
-            argv, cwd=repo_root, max_stdout_bytes=max_bytes, env=git_env
-        )
+        return parts if len(parts) == 4 else None
     return None
+
+
+def _read_git_tree_regular_file(
+    repo_root: Path,
+    tree_ref: str,
+    rel_path: str,
+    *,
+    max_bytes: int,
+    raise_on_oversized: bool = False,
+    env: dict[str, str] | None = None,
+) -> bytes | None:
+    """Read a regular non-symlink blob from ``tree_ref`` bounded by ``max_bytes``.
+
+    Its entry comes from :func:`_git_tree_entry`.
+    """
+    entry = _git_tree_entry(repo_root, tree_ref, rel_path, env=env)
+    if entry is None:
+        return None
+    mode, obj_type, oid, size_str = entry
+    if (
+        mode not in ("100644", "100755")
+        or obj_type != "blob"
+        or not _GIT_OID_RE.match(oid)
+        or not size_str.isdigit()
+    ):
+        return None
+    if int(size_str) > max_bytes:
+        if raise_on_oversized:
+            raise OversizedFileError(
+                f"git tree file {safe_error_text(rel_path)} "
+                f"({size_str} bytes) exceeds max {max_bytes} bytes"
+            )
+        return None
+    argv, git_env = git_command(repo_root, "cat-file", "blob", oid, env=env)
+    return _run_command(argv, cwd=repo_root, max_stdout_bytes=max_bytes, env=git_env)
 
 
 class _BoundedTextCache:
@@ -3062,21 +3364,10 @@ def read_service_map_at(
     )
     if raw is not None:
         return raw, None
-    argv, git_env = git_command(
-        repo_root,
-        "ls-tree",
-        "--full-tree",
-        "-z",
-        ref,
-        "--",
-        f":(literal){rel}",
-        env=env,
-    )
-    listed = _run_command(argv, cwd=repo_root, env=git_env)
-    mode = listed.partition(b" ")[0]
-    if not listed:
+    entry = _git_tree_entry(repo_root, ref, rel, env=env)
+    if entry is None:
         return None, None
-    if mode == b"120000":
+    if entry[0] == "120000":
         return None, "is a symlink, and vld8 reads no service map through one"
     return None, "is not a regular file"
 
