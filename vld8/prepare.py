@@ -323,6 +323,101 @@ def _diff_start(repo_root: Path, diff_range: str, *, env: dict[str, str]) -> str
     return oid
 
 
+def _needs_quoting(rel: str) -> bool:
+    """Whether a file name needs shell quoting, so the prompt gives its blob id.
+
+    shlex leaves only printable ASCII unquoted, which the prompt shows as it
+    is, so every name the prompt shows with characters escaped is one of these.
+    """
+    return shlex.quote(rel) != rel
+
+
+def _read_commit(prepare_doc: dict[str, Any]) -> str | None:
+    """The commit, or saved tree, whose files the prompt says to read."""
+    cov = prepare_doc["coverage"]
+    if cov["mode"] == "diff" and cov.get("targetRef") is None:
+        return str(prepare_doc["treeId"])
+    return cov.get("targetRef")
+
+
+def _listed_blob_ids(
+    repo_root: Path,
+    prepare_doc: dict[str, Any],
+    deleted_from: str | None,
+    *,
+    env: dict[str, str],
+) -> dict[str, str]:
+    """Blob ids of the files the prompt lists whose names need quoting.
+
+    The prompt lists ``coverage.scopedPaths`` in order, up to
+    MAX_PROMPT_PATHS. A deleted file's blob is the one at ``deleted_from``.
+    """
+    cov = prepare_doc["coverage"]
+    deleted = set(cov.get("deletedPaths", []))
+    by_commit: dict[str, list[str]] = {}
+    for rel in cov.get("scopedPaths", [])[:MAX_PROMPT_PATHS]:
+        commit = deleted_from if rel in deleted else _read_commit(prepare_doc)
+        if commit and _needs_quoting(rel):
+            by_commit.setdefault(commit, []).append(rel)
+    blobs: dict[str, str] = {}
+    for commit, names in by_commit.items():
+        blobs.update(_blob_ids(repo_root, commit, names, env=env))
+    return blobs
+
+
+# The most bytes of file names one git ls-tree is given, keeping its command
+# line well under any system's limit.
+_LS_TREE_BATCH_BYTES = 64 * 1024
+
+
+def _blob_ids(
+    repo_root: Path, commit: str, paths: list[str], *, env: dict[str, str]
+) -> dict[str, str]:
+    """The blob id of each of ``paths`` that is a file at ``commit``.
+
+    git ls-tree reads only trees, so a partial clone fetches no file for it.
+    Each path is a literal pathspec, in batches whose output is bounded by
+    the names they hold. A path that isn't a file there, such as a submodule,
+    is left out.
+    """
+    # Each name costs its own bytes, and fewer than 100 more in the output:
+    # <mode> blob <id>, a tab and a NUL.
+    batches: list[list[str]] = []
+    sizes: list[int] = []
+    for rel in paths:
+        cost = len(rel.encode("utf-8", "surrogateescape")) + 100
+        if not batches or sizes[-1] + cost > _LS_TREE_BATCH_BYTES:
+            batches.append([])
+            sizes.append(0)
+        batches[-1].append(rel)
+        sizes[-1] += cost
+    wanted = set(paths)
+    blobs: dict[str, str] = {}
+    for batch, size in zip(batches, sizes, strict=True):
+        specs = [f":(literal){rel}" for rel in batch]
+        try:
+            argv, git_env = checks.git_command(
+                repo_root, "ls-tree", "--full-tree", "-z", commit, "--", *specs, env=env
+            )
+            raw = checks._run_command(
+                argv, cwd=repo_root, env=git_env, max_stdout_bytes=size
+            )
+        except checks.ChecksError as exc:
+            raise PrepareError(str(exc)) from exc
+        for entry in raw.split(b"\x00"):
+            meta, _, name = entry.partition(b"\t")
+            fields = meta.decode("ascii", "replace").split(" ")
+            rel = name.decode("utf-8", "surrogateescape")
+            if (
+                len(fields) == 3
+                and fields[1] == "blob"
+                and checks._GIT_OID_RE.match(fields[2])
+                and rel in wanted
+            ):
+                blobs.setdefault(rel, fields[2])
+    return blobs
+
+
 def _toplevel(repo_dir: Path) -> Path:
     """The working tree's top level, whatever directory ``--repo`` named.
 
@@ -911,14 +1006,15 @@ def _render_scope_section(
     prepare_doc: dict[str, Any],
     partial_clone: bool = False,
     deleted_from: str | None = None,
+    blob_ids: dict[str, str] | None = None,
 ) -> list[str]:
     """Tell the runner how to get the change and which files are in scope.
 
-    File names come from the change, so they reach a command only quoted:
-    a listed file whose name needs quoting gets its own command, built here
-    with shlex.quote, and the runner is told how to quote the names it adds.
-    ``deleted_from`` is the commit the diff starts from, where its deleted
-    files are read.
+    File names come from the change, so no command here holds one: a listed
+    file whose name needs quoting comes with its blob id from ``blob_ids``,
+    as the name shown can have characters escaped, and the runner is told
+    how to quote the names it puts in commands. ``deleted_from`` is the
+    commit the diff starts from, where its deleted files are read.
     """
     cov = prepare_doc["coverage"]
     # A partial clone would fetch a missing object with the repo's own
@@ -927,11 +1023,11 @@ def _render_scope_section(
     no_fetch = "GIT_ALLOW_PROTOCOL= "
     git_show = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} show"
     git_grep = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} grep"
+    git_cat_file = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} cat-file blob"
     mode = cov["mode"]
     lines: list[str] = ["", "## What to Review", ""]
     diff_range = cov.get("diffRange")
     working_tree = mode == "diff" and cov.get("targetRef") is None
-    read_at = prepare_doc["treeId"] if working_tree else cov.get("targetRef")
     if diff_range:
         # Against the reviewed tree, not the working tree: a tree-to-tree diff
         # never refreshes the index, so no filter, index hook or submodule
@@ -1000,11 +1096,14 @@ def _render_scope_section(
             "",
             "File names come from the repository and can hold shell syntax, so "
             "never put one in a command unquoted or inside double quotes. A "
-            "listed file whose name needs quoting comes with its own command: "
-            "run it as written. In a command you write yourself, put each path "
-            "and search pattern in single quotes, writing a `'` inside it as "
-            "`'\\''`, and give `git grep` its pattern after `-e`, with `--` after "
-            f"the commit: `{git_grep} -e '<pattern>' <commit> --`.",
+            "listed file whose name needs quoting comes with its blob id: read "
+            f"it with `{git_cat_file} <blob>`, not by its name, which may be "
+            "shown with characters escaped. In a command you write yourself, put "
+            "each path and search pattern in single quotes, writing a `'` inside "
+            "it as `'\\''`, and give `git grep` its pattern after `-e`, with `--` "
+            f"after the commit: `{git_grep} -e '<pattern>' <commit> --`, adding "
+            "any path after `--` as `':(literal)<path>'`, so git doesn't read it "
+            "as a pattern.",
         ]
     )
 
@@ -1038,13 +1137,12 @@ def _render_scope_section(
         for rel in scoped[start : start + count]:
             if listed >= MAX_PROMPT_PATHS:
                 break
-            gone = rel in deleted
-            item = f"- {report._md_code_span(rel)}{' *(deleted)*' if gone else ''}"
-            commit = deleted_from if gone else read_at
-            quoted = shlex.quote(rel)
-            if commit and quoted != rel:
-                read = report._md_code_span(f"{git_show} {commit}:{quoted}")
-                item = f"{item}: {read}"
+            item = f"- {report._md_code_span(rel)}"
+            if rel in deleted:
+                item += " *(deleted)*"
+            blob = (blob_ids or {}).get(rel)
+            if blob:
+                item += f": blob {report._md_code_span(blob)}"
             lines.append(item)
             listed += 1
         lines.append("")
@@ -1218,7 +1316,10 @@ def render_prompt_markdown(
 
     lines.extend(
         _render_scope_section(
-            prepare_doc, meta.get("partialClone", False), meta.get("deletedFrom")
+            prepare_doc,
+            meta.get("partialClone", False),
+            meta.get("deletedFrom"),
+            meta.get("blobIds"),
         )
     )
 
@@ -1677,11 +1778,6 @@ def _compute_run_outputs(
         else set()
     )
     deleted_list = [rel for rel in ordered_paths if rel in deleted_set]
-    deleted_from = (
-        _diff_start(resolved_repo, diff_range_used, env=env)
-        if deleted_list and diff_range_used is not None
-        else None
-    )
 
     sizing = {
         "filesTotal": total_files,
@@ -1787,6 +1883,12 @@ def _compute_run_outputs(
             partial_clone = checks.is_partial_clone(resolved_repo)
         except checks.ChecksError as exc:
             raise PrepareError(str(exc)) from exc
+        # Only the prompt reads deleted files, at the commit the diff starts from.
+        deleted_from = (
+            _diff_start(resolved_repo, diff_range_used, env=env)
+            if deleted_list and diff_range_used is not None
+            else None
+        )
         prompt_md = render_prompt_markdown(
             prepare_doc,
             routing=routing,
@@ -1796,6 +1898,9 @@ def _compute_run_outputs(
                 "targetRef": target_ref,
                 "partialClone": partial_clone,
                 "deletedFrom": deleted_from,
+                "blobIds": _listed_blob_ids(
+                    resolved_repo, prepare_doc, deleted_from, env=env
+                ),
             },
         )
 

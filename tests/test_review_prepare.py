@@ -2130,7 +2130,13 @@ SHELL_NAMES = (
     "src/it's.py",
     'src/say "$(touch canary)".py',
     "-O touch canary.py",
+    # As a pathspec, git would read these as a glob and as magic.
+    "src/*.py",
+    ":!top it.py",
 )
+# Names the prompt shows with characters escaped: a zero-width space, and an
+# emoji's variation selector. A file named as shown must not be read instead.
+HIDDEN_NAMES = ("src/run\u200b.py", "src/heart\u2764\ufe0f.py")
 
 
 def _code_spans(line: str) -> list[str]:
@@ -2144,13 +2150,13 @@ def _code_spans(line: str) -> list[str]:
     return spans
 
 
-def _listed_commands(prompt: str) -> dict[str, str | None]:
-    """Each file the prompt lists, with the command it gives for it, if any."""
-    listed: dict[str, str | None] = {}
+def _listed_files(prompt: str) -> dict[str, str]:
+    """Each file the prompt lists, as shown, with the rest of its line."""
+    listed: dict[str, str] = {}
     for line in prompt.splitlines():
         if line.startswith("- `"):
-            spans = _code_spans(line)
-            listed[spans[0]] = spans[1] if len(spans) > 1 else None
+            name = _code_spans(line)[0]
+            listed[name] = line.split(name, 1)[1].lstrip("`")
     return listed
 
 
@@ -2166,31 +2172,42 @@ def _run_sh(line: str, cwd: Path) -> subprocess.CompletedProcess[str]:
 
 
 def test_prompt_quotes_file_names_in_commands() -> None:
-    """Each listed name that needs quoting gets its own command, run as written."""
+    """A listed name that needs quoting comes with its blob id; templates quote."""
     with tempfile.TemporaryDirectory(prefix="vld8-prep-quote-") as tmp:
         root = Path(tmp)
         repo = root / "repo"
         state_dir = root / "state"
         _init_git_repo(repo)
         gone = "old/gone $(touch canary).py"
+        named = (*SHELL_NAMES, *HIDDEN_NAMES)
         base_oid = _commit_files(
             repo,
-            {name: f"base {i}\n" for i, name in enumerate(SHELL_NAMES)}
+            {name: f"base {i}\n" for i, name in enumerate(named)}
             | {gone: "gone\n", "src/plain.py": "P = 0\n"},
         )
         _git(repo, "rm", "-q", "--", gone)
-        target = {name: f"-O target {i}\n" for i, name in enumerate(SHELL_NAMES)}
-        _commit_files(repo, target | {"src/plain.py": "P = 1\n"}, "target")
+        target = {name: f"-O target {i}\n" for i, name in enumerate(named)}
+        # Decoys named as the hidden names are shown: git has them, though
+        # vld8 never lists a name with a backslash.
+        decoys = {
+            report._sanitize_text(name, allow_newlines=False): "decoy\n"
+            for name in HIDDEN_NAMES
+        }
+        _commit_files(repo, target | decoys | {"src/plain.py": "P = 1\n"}, "target")
         canary = repo / "canary"
 
-        def run_listed(res: prepare.PrepareResult, want: dict[str, str]) -> list[Any]:
-            listed = _listed_commands((res.prompt_path or Path()).read_text("utf-8"))
+        def read_listed(res: prepare.PrepareResult, want: dict[str, str]) -> list[Any]:
+            prompt = (res.prompt_path or Path()).read_text("utf-8")
+            listed = _listed_files(prompt)
+            flat = " ".join(prompt.split())
+            read = next(s for s in _code_spans(flat) if s.endswith(" <blob>"))
             bad: list[Any] = []
             for name, content in want.items():
-                command = listed.get(name)
-                proc = _run_sh(command or "false", repo)
+                rest = listed.get(report._sanitize_text(name, allow_newlines=False))
+                blob = re.fullmatch(r"(?: \*\(deleted\)\*)?: blob `(\w+)`", rest or "")
+                proc = _run_sh(read.replace("<blob>", blob[1] if blob else "-"), repo)
                 if proc.returncode != 0 or proc.stdout != content or canary.exists():
-                    bad.append((name, command, proc.stderr[-200:]))
+                    bad.append((name, rest, proc.stderr[-200:]))
                 canary.unlink(missing_ok=True)
             return bad
 
@@ -2198,26 +2215,35 @@ def test_prompt_quotes_file_names_in_commands() -> None:
             repo=repo, diff_range=f"{base_oid}...HEAD", state_dir=state_dir
         )
         prompt = (ranged.prompt_path or Path()).read_text(encoding="utf-8")
-        listed = _listed_commands(prompt)
-        bad = run_listed(ranged, target | {gone: "gone\n"})
+        listed = _listed_files(prompt)
+        bad = read_listed(ranged, target | {gone: "gone\n"})
         check(
-            "each listed name that needs quoting gets a command reading that file",
-            not bad and listed.get("src/plain.py", "") is None,
+            "each listed name that needs quoting comes with the blob id of that file",
+            not bad and listed.get("src/plain.py") == "",
             json.dumps([bad, listed]),
+        )
+        check(
+            "the read command is given once, and no file's line holds a command",
+            prompt.count("cat-file blob") == 1
+            and not any("git" in rest for rest in listed.values()),
+            json.dumps(listed),
         )
         check(
             "the prompt tells the runner to single-quote names and patterns",
             "never put one in a command unquoted or inside double quotes" in prompt
+            and "not by its name, which may be shown with characters escaped"
+            in " ".join(prompt.split())
             and "writing a `'` inside it as `'\\''`" in prompt
             and "show <target>:'<path>'`" in prompt
             and "grep -e '<pattern>' <commit> --`" in prompt
+            and "any path after `--` as `':(literal)<path>'`" in prompt
             and f"read them at the diff's base, `{base_oid}`," in prompt,
             prompt,
         )
         show = next(s for s in _code_spans(prompt) if s.endswith("<target>:'<path>'"))
         grep = next(s for s in _code_spans(prompt) if " grep -e '<pattern>'" in s)
         target_oid = ranged.prepare_doc["coverage"]["targetRef"]
-        filled = []
+        filled, one = [], []
         for name in SHELL_NAMES:
             escaped = name.replace("'", "'\\''")
             filled.append(
@@ -2226,39 +2252,45 @@ def test_prompt_quotes_file_names_in_commands() -> None:
                     repo,
                 ).stdout
             )
+            search = grep.replace("<pattern>", "-O target").replace(
+                "<commit>", target_oid
+            )
+            one.append(_run_sh(f"{search} ':(literal){escaped}'", repo).stdout)
         found = _run_sh(
             grep.replace("<pattern>", "-O target").replace("<commit>", target_oid),
             repo,
         )
         check(
             "the read and search templates, filled in as told, run nothing else",
-            filled == list(target.values())
-            and len(found.stdout.splitlines()) == len(SHELL_NAMES)
+            filled == [target[name] for name in SHELL_NAMES]
+            and len(found.stdout.splitlines()) == len(named)
+            and all(
+                len(out.splitlines()) == 1 and out.endswith(f":{target[name]}")
+                for out, name in zip(one, SHELL_NAMES, strict=True)
+            )
             and not canary.exists(),
-            json.dumps([filled, found.stderr[-200:]]),
+            json.dumps([filled, one, found.stderr[-200:]]),
         )
 
-        for name in SHELL_NAMES:
+        for name in named:
             (repo / name).write_text("uncommitted\n", encoding="utf-8")
         working = prepare.prepare_review(
             repo=repo, diff_range="HEAD", state_dir=state_dir
         )
-        bad = run_listed(working, dict.fromkeys(SHELL_NAMES, "uncommitted\n"))
+        bad = read_listed(working, dict.fromkeys(named, "uncommitted\n"))
         check(
-            "a working-tree diff's commands read each file from the saved tree",
+            "a working-tree diff's blob ids are the saved tree's files",
             not bad,
             json.dumps(bad),
         )
         _git(repo, "checkout", "-q", "--", ".")
         deep = prepare.prepare_review(repo=repo, deep=True, state_dir=state_dir)
-        bad = run_listed(deep, target)
-        check(
-            "a --deep run's commands read each file at HEAD", not bad, json.dumps(bad)
-        )
+        bad = read_listed(deep, target)
+        check("a --deep run's blob ids are HEAD's files", not bad, json.dumps(bad))
         two_dot = prepare.prepare_review(
             repo=repo, diff_range=f"{base_oid}..HEAD", state_dir=state_dir
         )
-        bad = run_listed(two_dot, {gone: "gone\n"})
+        bad = read_listed(two_dot, {gone: "gone\n"})
         check(
             "a two-dot diff's deleted files are read at its left side",
             not bad
@@ -2266,7 +2298,51 @@ def test_prompt_quotes_file_names_in_commands() -> None:
             in (two_dot.prompt_path or Path()).read_text(encoding="utf-8"),
             json.dumps(bad),
         )
+
         env = trust._scrubbed_git_env()
+        head = _git(repo, "rev-parse", "HEAD").strip()
+        wanted = ["src", *SHELL_NAMES, "no/such file.py"]
+        whole = prepare._blob_ids(repo, head, wanted, env=env)
+        with mock.patch.object(prepare, "_LS_TREE_BATCH_BYTES", 150):
+            batched = prepare._blob_ids(repo, head, wanted, env=env)
+        check(
+            "blob ids come for files only, the same in batches",
+            sorted(whole) == sorted(SHELL_NAMES) and batched == whole,
+            json.dumps([whole, batched]),
+        )
+        with mock.patch(
+            "vld8.checks._run_command", side_effect=checks.ChecksError("boom")
+        ):
+            _expect_error(
+                "a failed git ls-tree fails",
+                prepare._blob_ids,
+                repo,
+                head,
+                ["src/a b.py"],
+                env=env,
+                needle="boom",
+            )
+        calls: list[str] = []
+        real_start = prepare._diff_start
+
+        def spy(repo_root: Path, diff_range: str, *, env: dict[str, str]) -> str:
+            calls.append(diff_range)
+            return real_start(repo_root, diff_range, env=env)
+
+        with mock.patch.object(prepare, "_diff_start", spy):
+            fast = prepare.prepare_review(
+                repo=repo,
+                diff_range=f"{base_oid}...HEAD",
+                state_dir=state_dir,
+                tier="fast",
+            )
+        check(
+            "the fast tier, with no prompt, doesn't look the diff's base up",
+            not calls
+            and fast.prompt_path is None
+            and fast.prepare_doc["coverage"]["deletedPaths"] == [gone],
+            json.dumps(calls),
+        )
         _expect_error(
             "a diff base git can't find fails",
             prepare._diff_start,
