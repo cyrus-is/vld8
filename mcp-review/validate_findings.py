@@ -38,11 +38,8 @@ Usage:
 """
 
 import argparse
-import errno
 import json
-import os
 import re
-import stat
 import subprocess
 import sys
 import tempfile
@@ -57,6 +54,8 @@ from analyze_mcp import (  # noqa: E402
     InputError,
     load_json_file,
     parse_json,
+    terminal_safe,
+    write_atomic,
 )
 
 # A triage reply is one short JSON line per claim. 4 MiB is far past any real
@@ -66,10 +65,6 @@ MODEL_TIMEOUT_SECONDS = 300
 # Model names and aliases: haiku, claude-haiku-4-5, opus[1m], Bedrock and
 # Vertex IDs. The first character can't be "-", so it is never read as a flag.
 MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]*\Z")
-# Paths that name an already-open descriptor, matched on the absolute path.
-_FD_ALIAS_RE = re.compile(
-    r"/dev/(?:std(?:in|out|err)|fd/\d+)|/proc/(?:self|thread-self|\d+)/fd/\d+"
-)
 
 
 class ModelError(RuntimeError):
@@ -200,24 +195,6 @@ def build_prompt(claims: list[dict]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _terminal_safe(text: str, limit: int) -> str:
-    """At most ``limit`` characters of untrusted text, as one inert line.
-
-    Backslashes and every non-printable character (controls, bidi and other
-    format characters, line separators, surrogates) are escaped, so the text
-    can't move the cursor, reorder the line or pass for an escape it isn't.
-    """
-    out = []
-    for ch in text[:limit]:
-        if ch == "\\":
-            out.append("\\\\")
-        elif ch.isprintable():
-            out.append(ch)
-        else:
-            out.append(ascii(ch)[1:-1])
-    return "".join(out) + ("..." if len(text) > limit else "")
-
-
 def _read_capped(stream, limit: int, sink: list[bytes]) -> None:
     """Keep the first ``limit`` + 1 bytes of ``stream`` and discard the rest.
 
@@ -273,7 +250,7 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
             proc.stderr.close()
 
     if proc.returncode != 0:
-        detail = _terminal_safe(err[0].decode("utf-8", "replace").strip(), 300)
+        detail = terminal_safe(err[0].decode("utf-8", "replace").strip(), 300)
         raise ModelError(f"claude -p failed (exit {proc.returncode}): {detail}")
     if len(out[0]) > limit:
         raise ModelError(f"model output is over the {limit}-byte limit")
@@ -281,7 +258,7 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
     start = text.find("{")
     end = text.rfind("}")
     if start < 0 or end < start:
-        preview = _terminal_safe(text.strip(), 200)
+        preview = terminal_safe(text.strip(), 200)
         raise ModelError(f"no JSON object in model output: {preview}")
     return parse_json(text[start : end + 1], "model output")
 
@@ -350,56 +327,6 @@ def _model_arg(value: str) -> str:
     if not MODEL_NAME_RE.match(value):
         raise argparse.ArgumentTypeError("expected a model name or alias, e.g. haiku")
     return value
-
-
-def is_fd_alias(path: str) -> bool:
-    """True if ``path`` names an open descriptor, such as /dev/stdout,
-    /dev/fd/1 or /proc/self/fd/1. ``//dev/stdout`` counts too."""
-    normal = "/" + os.path.abspath(path).lstrip("/")
-    return _FD_ALIAS_RE.fullmatch(normal) is not None
-
-
-def write_atomic(path: str, text: str) -> None:
-    """Write ``text`` to ``path`` as UTF-8. Raises OSError or ValueError.
-
-    A regular file, or a new one, is written to a temp file beside it and
-    renamed into place, so a reader never sees a half-written file. A symlink
-    is followed to the file it names, and an existing file keeps its mode.
-    A descriptor alias (/dev/stdout and the like), and anything else that
-    exists but isn't a regular file, such as a FIFO, is written to directly.
-    A path that names a directory, or a new file whose directory is missing,
-    is refused, as open() would refuse it.
-    """
-    if os.path.basename(path) in ("", ".", ".."):
-        raise IsADirectoryError(errno.EISDIR, "path names a directory")
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        st = None
-    # /dev/stdout redirected to a file stats as that regular file, but renaming
-    # over it would detach the redirect, so a descriptor alias is written to.
-    if is_fd_alias(path) or (st is not None and not stat.S_ISREG(st.st_mode)):
-        # Append rather than truncate: on Linux, /dev/stdout reopens the file
-        # a `>>` redirect points at. For a device or FIFO it's the same write.
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(text)
-        return
-    # open() would fail for gone/../x.json; realpath() would not.
-    if st is None and not os.path.isdir(os.path.dirname(path) or "."):
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
-    target = Path(os.path.realpath(path))
-    # A short temp name, so a long target name can't push it past NAME_MAX.
-    tmp = target.with_name(f".vld8-{os.urandom(8).hex()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            if st is not None:
-                os.fchmod(fh.fileno(), stat.S_IMODE(st.st_mode))
-            fh.write(text)
-        os.replace(tmp, target)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
 
 
 def main(argv: list[str] | None = None):
