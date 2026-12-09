@@ -3513,6 +3513,152 @@ def test_git_transport_settings() -> None:
         )
 
 
+_SIGNAL_CHILD = r"""
+import os, signal, subprocess, sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from vld8 import checks
+
+repo, case = Path(sys.argv[2]), sys.argv[3]
+PAUSE = "import signal\nwhile True: signal.pause()\n"
+
+
+class Collected:
+    def __del__(self):
+        os.kill(os.getpid(), signal.SIGTERM)
+        sum(range(1000))  # The handler runs here, in __del__.
+
+
+def make_ref():
+    name = checks.register_temporary_ref(repo, "refs/vld8/tmp/" + case)
+    argv, env = checks.git_command(repo, "update-ref", name, "HEAD")
+    checks._run_command(argv, cwd=repo, env=env)
+
+
+with checks._cleanup_on_sigterm():
+    if case == "popen":
+        real_exec = subprocess.Popen._execute_child
+
+        def execute_child(self, *args, **kwargs):
+            real_exec(self, *args, **kwargs)
+            print(self.pid, flush=True)
+            # As Popen waits to learn whether the command started.
+            os.kill(os.getpid(), signal.SIGTERM)
+            sum(range(1000))
+
+        subprocess.Popen._execute_child = execute_child
+        checks._run_command([sys.executable, "-c", PAUSE], cwd=repo)
+    elif case in ("term-ref", "int-ref"):
+        make_ref()
+        sig = signal.SIGTERM if case == "term-ref" else signal.SIGINT
+        os.kill(os.getpid(), sig)
+        sum(range(1000))
+    elif case == "int-held":
+        with checks._sigterm_held():
+            os.kill(os.getpid(), signal.SIGINT)
+            sum(range(1000))
+            print("held", flush=True)
+    elif case == "lost":
+        Collected()
+        print("lost", flush=True)
+        checks._run_command([sys.executable, "-V"], cwd=repo)
+    elif case == "lost-held":
+        with checks._sigterm_held():
+            Collected()
+            print("lost", flush=True)
+print("still running", flush=True)
+"""
+
+
+def test_signals_are_held_and_temporary_refs_deleted() -> None:
+    """SIGTERM and Ctrl-C wait for a started command and leave no temporary ref."""
+    with tempfile.TemporaryDirectory(prefix="vld8-signals-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "a = 1\n"}, "init")
+        ends: dict[str, tuple[int, list[str], bool]] = {}
+        for case in ("popen", "term-ref", "int-ref", "int-held", "lost", "lost-held"):
+            child = subprocess.run(
+                [sys.executable, "-c", _SIGNAL_CHILD, str(ROOT), str(repo), case],
+                env=dict(os.environ, PYTHONPATH=str(ROOT)),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            refs = subprocess.run(
+                ["git", "for-each-ref", "--format=%(refname)", "refs/vld8/"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.split()
+            ends[case] = (
+                child.returncode,
+                child.stdout.splitlines(),
+                not refs and "Exception ignored" not in child.stderr,
+            )
+        pid = int(ends["popen"][1][0])
+        try:
+            os.kill(pid, 0)
+            started_left = True
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            started_left = False
+        check(
+            "a SIGTERM as a command starts kills it, and the run ends by SIGTERM",
+            ends["popen"][0] == -signal.SIGTERM
+            and len(ends["popen"][1]) == 1
+            and not started_left,
+        )
+        check(
+            "a temporary ref left by a SIGTERM or Ctrl-C run is deleted",
+            ends["term-ref"] == (-signal.SIGTERM, [], True)
+            and ends["int-ref"] == (-signal.SIGINT, [], True),
+        )
+        check(
+            "a Ctrl-C waits for the end of a held block",
+            ends["int-held"] == (-signal.SIGINT, ["held"], True),
+        )
+        check(
+            "a SIGTERM raised where Python only reports it ends the run at the "
+            "next command, or at the end of a held block",
+            ends["lost"] == (-signal.SIGTERM, ["lost"], True)
+            and ends["lost-held"] == (-signal.SIGTERM, ["lost"], True),
+        )
+
+        # In the test's own process: handlers put back, the registry emptied.
+        hook = sys.unraisablehook
+        name = "refs/vld8/tmp/inline"
+        try:
+            with checks._cleanup_on_sigterm():
+                inner = signal.getsignal(signal.SIGINT)
+                checks.register_temporary_ref(repo, name)
+                _git(repo, "update-ref", name, "HEAD")
+                raise KeyboardInterrupt
+        except KeyboardInterrupt:
+            pass
+        check(
+            "Ctrl-C's handler is set and put back, and a recorded ref is deleted",
+            inner is not signal.default_int_handler
+            and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            and sys.unraisablehook is hook
+            and name not in checks._temporary_refs
+            and not (repo / ".git" / name).exists(),
+        )
+        seen: list[Any] = []
+        with mock.patch.object(sys, "unraisablehook", seen.append):
+            with checks._cleanup_on_sigterm():
+                sys.unraisablehook(SimpleNamespace(exc_value=ValueError("x")))
+        check(
+            "other unraisable exceptions still go to the hook that was set",
+            len(seen) == 1 and isinstance(seen[0].exc_value, ValueError),
+        )
+        with mock.patch.object(subprocess, "run", side_effect=OSError("gone")):
+            checks._delete_ref_quietly(repo, name, None)
+        check("a ref deletion that fails raises nothing", True)
+
+
 def test_tracked_bare_repository_is_not_used() -> None:
     """A directory in a working tree laid out as a bare repository isn't one."""
     with tempfile.TemporaryDirectory(prefix="vld8-tracked-bare-") as tmp:
@@ -4045,6 +4191,7 @@ def main() -> int:
     test_git_command_isolation()
     test_programs_found_outside_the_repo()
     test_git_transport_settings()
+    test_signals_are_held_and_temporary_refs_deleted()
     test_tracked_bare_repository_is_not_used()
     test_moved_worktree_is_refused()
     test_repo_gpg_program_never_runs()

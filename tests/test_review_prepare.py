@@ -4033,6 +4033,31 @@ def test_interrupted_or_oversized_output_leaves_no_run_dir() -> None:
             and retry.prompt_path.is_file(),
         )
 
+        # Ctrl-C while the run dir is made waits until it's named, and then
+        # removes it.
+        orig_make = trust.prepare_run_dir
+
+        def make_then_interrupt(*args: Any, **kwargs: Any) -> Path:
+            made = orig_make(*args, **kwargs)
+            os.kill(os.getpid(), signal.SIGINT)
+            sum(range(1000))
+            return made
+
+        with mock.patch.object(trust, "prepare_run_dir", make_then_interrupt):
+            try:
+                prepare.prepare_review(
+                    repo=repo, deep=True, state_dir=state_dir, run_id="mkdir-int"
+                )
+                raised = False
+            except KeyboardInterrupt:
+                raised = True
+        check(
+            "a Ctrl-C as the run dir is made leaves none",
+            raised
+            and list(runs.glob("*/mkdir-int")) == []
+            and signal.getsignal(signal.SIGINT) is signal.default_int_handler,
+        )
+
         check(
             "report reads every prepare.json prepare may write",
             inspect.signature(report.load_prepare_file).parameters["max_bytes"].default

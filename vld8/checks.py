@@ -21,6 +21,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -454,18 +455,11 @@ def _run_bounded(
     TimeoutExpired when the command or its output outlasts ``timeout``.
     Whatever is raised, the command is killed and reaped first. A pipe a
     lingering child still holds open is left to its thread, which closes it
-    when that child is done.
+    when that child is done. A SIGTERM whose raise was lost ends the run
+    before the command starts (see :func:`_raise_if_terminated`).
     """
+    _raise_if_terminated()
     deadline = time.monotonic() + timeout
-    proc = subprocess.Popen(
-        argv,
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
     out, err = bytearray(), bytearray()
     # (pipe, thread) pairs; a thread that never started holds its pipe open.
     jobs: list[tuple[IO[bytes], threading.Thread]] = []
@@ -474,8 +468,21 @@ def _run_bounded(
         return max(deadline - time.monotonic(), 0.0)
 
     sink_failed: list[Exception] = []
+    proc: subprocess.Popen[bytes] | None = None
 
     try:
+        # A SIGTERM or Ctrl-C waits until Popen has returned, so a command it
+        # started is always here to be killed.
+        with _sigterm_held():
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        assert proc.stdout is not None and proc.stderr is not None
         jobs.append(
             (
                 proc.stdout,
@@ -536,8 +543,9 @@ def _run_bounded(
                 raise subprocess.TimeoutExpired(argv, timeout)
             returncode = proc.wait(left())
     except BaseException:
-        proc.kill()
-        proc.wait()
+        if proc is not None:
+            started = proc
+            _run_held(lambda: (started.kill(), started.wait()))
         raise
     finally:
         for pipe, thread in jobs:
@@ -1452,15 +1460,8 @@ def index_copy(
             yield copy, copied
         finally:
             if tmp is not None:
-                try:
-                    with _sigterm_held():
-                        shutil.rmtree(tmp, ignore_errors=True)
-                except _Terminated:
-                    # Taken as the hold began, or kept for its end. No later
-                    # SIGTERM raises, so what is left is removed in full.
-                    if os.path.lexists(tmp):
-                        shutil.rmtree(tmp, ignore_errors=True)
-                    raise
+                removed = tmp
+                _run_held(lambda: shutil.rmtree(removed, ignore_errors=True))
 
 
 def _copy_index(index: Path, copy: Path) -> bool:
@@ -1533,8 +1534,14 @@ def _cleanup_on_sigterm() -> Iterator[None]:
     short; once the stack has unwound, vld8 ends by SIGTERM as before. Only
     where SIGTERM has its default handling, in the main thread, where Python
     takes signals: a handler someone else set, or an ignored SIGTERM, is kept.
-    Cleanup that must not be cut short by a first SIGTERM runs under
-    :func:`_sigterm_held`.
+    Cleanup that must not be cut short by a first SIGTERM, or by Ctrl-C, runs
+    under :func:`_sigterm_held`; where Ctrl-C has Python's default handling,
+    it is held there too. Temporary refs (see :func:`register_temporary_ref`)
+    that the run didn't delete itself are deleted as this ends.
+
+    A raise Python can't pass on, as from a ``__del__`` method, which it only
+    prints, isn't lost: the next command vld8 would start raises it instead
+    (see :func:`_raise_if_terminated`).
 
     Python drops a SIGTERM that the system hands to a thread other than the
     main one, if it takes it only as the default handling is put back.
@@ -1543,6 +1550,7 @@ def _cleanup_on_sigterm() -> Iterator[None]:
     default handling is put back and takes effect after. A thread something
     else started can still take one then, and it is lost.
     """
+    global _sigterm_lost
     if (
         threading.current_thread() is not threading.main_thread()
         or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
@@ -1550,6 +1558,8 @@ def _cleanup_on_sigterm() -> Iterator[None]:
         yield
         return
     received = False
+    hold_sigint = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    prior_hook = sys.unraisablehook
 
     def terminate(signum: int, frame: object) -> None:
         global _sigterm_waiting
@@ -1561,39 +1571,73 @@ def _cleanup_on_sigterm() -> Iterator[None]:
             return
         raise _Terminated
 
+    def unraisable(info: Any) -> None:
+        global _sigterm_lost
+        if isinstance(info.exc_value, _Terminated):
+            _sigterm_lost = True
+        else:
+            prior_hook(info)
+
+    def interrupt(signum: int, frame: object) -> None:
+        global _sigint_waiting
+        if _sigterm_holds:
+            _sigint_waiting = True
+            return
+        raise KeyboardInterrupt
+
+    interrupted: KeyboardInterrupt | None = None
     try:
+        sys.unraisablehook = unraisable
         signal.signal(signal.SIGTERM, terminate)
+        if hold_sigint:
+            signal.signal(signal.SIGINT, interrupt)
         yield
     finally:
-        # Setting a handler first runs a pending one, which may raise.
+        # Run again until it runs to its end: a SIGTERM is passed on below,
+        # by ending vld8, and a Ctrl-C once this is done.
         while True:
             try:
+                _run_held(lambda: _delete_temporary_refs(threading.get_ident()))
+                # Setting a handler first runs a pending one, which may raise.
                 with _sigterm_blocked():
+                    if hold_sigint:
+                        signal.signal(signal.SIGINT, signal.default_int_handler)
                     signal.signal(signal.SIGTERM, signal.SIG_DFL)
                 break
             except _Terminated:
                 pass
+            except KeyboardInterrupt as exc:
+                interrupted = exc
+        sys.unraisablehook = prior_hook
+        _sigterm_lost = False
         if received:
             os.kill(os.getpid(), signal.SIGTERM)
+        if interrupted is not None:
+            raise interrupted
 
 
 # While a _sigterm_held() block runs in the main thread, a SIGTERM that
-# _cleanup_on_sigterm() takes is kept for the block's end. SIGTERM isn't
-# blocked there meanwhile: the system would hand it to another thread that
-# doesn't block it, which Python can take too late (see _cleanup_on_sigterm).
+# _cleanup_on_sigterm() takes is kept for the block's end, as is a Ctrl-C.
+# SIGTERM isn't blocked there meanwhile: the system would hand it to another
+# thread that doesn't block it, which Python can take too late (see
+# _cleanup_on_sigterm).
 _sigterm_holds = 0
 _sigterm_waiting = False
+_sigint_waiting = False
+# Set when the raise a SIGTERM made was lost, as Python only prints one from
+# a __del__ method; the next _raise_if_terminated() raises it again.
+_sigterm_lost = False
 
 
 @contextmanager
 def _sigterm_held() -> Iterator[None]:
-    """A SIGTERM that arrives while the block runs takes effect when it ends.
+    """A SIGTERM or Ctrl-C that arrives while the block runs takes effect at its end.
 
-    That holds only in the main thread, where Python runs signal handlers. In
-    another thread the block does nothing, and a SIGTERM takes effect in the
-    main thread at once.
+    That holds only in the main thread, where Python runs signal handlers,
+    and only under :func:`_cleanup_on_sigterm`. In another thread the block
+    does nothing, and a SIGTERM takes effect in the main thread at once.
     """
-    global _sigterm_holds, _sigterm_waiting
+    global _sigterm_holds, _sigterm_waiting, _sigint_waiting, _sigterm_lost
     main = threading.current_thread() is threading.main_thread()
     if main:
         _sigterm_holds += 1
@@ -1602,9 +1646,120 @@ def _sigterm_held() -> Iterator[None]:
     finally:
         if main:
             _sigterm_holds -= 1
-            if not _sigterm_holds and _sigterm_waiting:
+            if not _sigterm_holds and (_sigterm_waiting or _sigterm_lost):
                 _sigterm_waiting = False
+                _sigint_waiting = False
+                _sigterm_lost = False
                 raise _Terminated
+            if not _sigterm_holds and _sigint_waiting:
+                _sigint_waiting = False
+                raise KeyboardInterrupt
+
+
+def _run_held(action: Callable[[], object]) -> None:
+    """Run ``action`` under _sigterm_held to its end; then pass a signal on.
+
+    A SIGTERM or Ctrl-C taken as the hold began stops ``action`` before it
+    starts, so it runs again; one kept for the hold's end is raised once it
+    has run. A SIGTERM wins over a Ctrl-C. ``action`` must be safe to run
+    again after it has run.
+    """
+    done = False
+    pending: BaseException | None = None
+    while not done:
+        try:
+            with _sigterm_held():
+                action()
+                done = True
+        except (_Terminated, KeyboardInterrupt) as exc:
+            if pending is None or isinstance(exc, _Terminated):
+                pending = exc
+    if pending is not None:
+        raise pending
+
+
+def _raise_if_terminated() -> None:
+    """Raise _Terminated again if its first raise was lost.
+
+    A SIGTERM that arrives while Python runs a ``__del__`` method raises
+    there, and Python only reports that (sys.unraisablehook, which
+    _cleanup_on_sigterm notes it in). Checked before each command vld8 starts
+    and as a run's output is written, the run ends there instead; at the end
+    of a _sigterm_held block, if one was running.
+    """
+    global _sigterm_lost
+    if (
+        _sigterm_lost
+        and not _sigterm_holds
+        and threading.current_thread() is threading.main_thread()
+    ):
+        _sigterm_lost = False
+        raise _Terminated
+
+
+# Temporary refs a command may write, by name, with the repository and git
+# environment each is in and the thread that made it (register_temporary_ref).
+_temporary_refs: dict[str, tuple[Path, Mapping[str, str] | None, int]] = {}
+
+
+def register_temporary_ref(
+    repo: Path, name: str, *, env: Mapping[str, str] | None = None
+) -> str:
+    """Record ``name``, a ref a command is about to write, and return it.
+
+    Recorded before the command starts, so a run that ends before deleting it
+    with :func:`delete_temporary_ref`, at whatever moment a SIGTERM or Ctrl-C
+    lands, still deletes it as :func:`_cleanup_on_sigterm` ends.
+    """
+    _temporary_refs[name] = (repo, env, threading.get_ident())
+    return name
+
+
+def delete_temporary_ref(name: str) -> None:
+    """Delete a ref register_temporary_ref recorded, if it exists, and forget it.
+
+    A SIGTERM or Ctrl-C can't cut it short (see :func:`_run_held`). A failure
+    is ignored: the ref is then one a later ``--pr`` run sweeps.
+    """
+
+    def delete() -> None:
+        entry = _temporary_refs.get(name)
+        if entry is not None:
+            _delete_ref_quietly(entry[0], name, entry[1])
+            _temporary_refs.pop(name, None)
+
+    _run_held(delete)
+
+
+def _delete_temporary_refs(thread: int) -> None:
+    """Delete the temporary refs ``thread`` recorded and didn't delete."""
+    for name, (repo, env, owner) in list(_temporary_refs.items()):
+        if owner == thread:
+            _delete_ref_quietly(repo, name, env)
+            _temporary_refs.pop(name, None)
+
+
+def _delete_ref_quietly(repo: Path, name: str, env: Mapping[str, str] | None) -> None:
+    """``git update-ref --no-deref -d name``, ignoring any failure.
+
+    --no-deref: were the ref a symbolic one, the ref itself is deleted, never
+    the branch it names.
+    """
+    try:
+        argv, git_env = git_command(
+            repo, "update-ref", "--no-deref", "-d", name, env=env
+        )
+        subprocess.run(
+            argv,
+            cwd=str(repo),
+            env=git_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=MAX_COMMAND_TIMEOUT_S,
+        )
+    except OSError, subprocess.SubprocessError, ChecksError:
+        pass
 
 
 @contextmanager

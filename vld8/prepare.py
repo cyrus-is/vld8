@@ -240,7 +240,7 @@ def _fetch_pr_base(
     if remote is None or remote.startswith("-"):
         raise PrepareError("cannot fetch the PR base branch: no usable remote")
 
-    tmp_ref = trust._tmp_ref("base")
+    tmp_ref = trust.new_tmp_ref(repo_root, "base", env=env)
     try:
         argv, git_env = checks.git_command(
             repo_root,
@@ -260,7 +260,7 @@ def _fetch_pr_base(
             f"{exc}"
         ) from exc
     finally:
-        trust.delete_tmp_ref(repo_root, tmp_ref)
+        trust.delete_tmp_ref(tmp_ref)
 
     if fetch_source in ("origin", "upstream"):
         # Fully qualified, so a tag can't stand in for the remote-tracking ref.
@@ -1858,6 +1858,8 @@ def _compute_run_outputs(
         )
 
     prepare_json = _render_prepare_json(prepare_doc)
+    # A SIGTERM whose raise was lost ends the run before it writes anything.
+    checks._raise_if_terminated()
     run_dir: Path | None = None
     try:
         # A SIGTERM waits until the directory is made and named here, so that
@@ -1872,6 +1874,8 @@ def _compute_run_outputs(
         if prompt_md is not None:
             prompt_path = run_dir / "prompt.md"
             trust.atomic_write_text(prompt_path, prompt_md)
+        # Or while it wrote: the run dir then goes, as for any interrupt.
+        checks._raise_if_terminated()
     except BaseException as exc:
         # A run dir holding only prepare.json would look like a finished
         # fast-tier run; remove it, however the write was cut short, so a
@@ -1941,14 +1945,7 @@ def _compute_run_outputs(
 
 def _remove_run_dir(run_dir: Path) -> None:
     """Remove a run dir whose files weren't all written; SIGTERM waits."""
-    try:
-        with checks._sigterm_held():
-            shutil.rmtree(run_dir, ignore_errors=True)
-    except checks._Terminated:
-        # Taken as the hold began, or kept for its end. No later SIGTERM
-        # raises, so what is left is removed in full.
-        shutil.rmtree(run_dir, ignore_errors=True)
-        raise
+    checks._run_held(lambda: shutil.rmtree(run_dir, ignore_errors=True))
 
 
 def _render_prepare_json(prepare_doc: dict[str, Any]) -> str:

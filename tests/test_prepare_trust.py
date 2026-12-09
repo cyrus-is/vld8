@@ -118,13 +118,36 @@ def test_tmp_refs_are_swept_and_unsafe_evidence_names_skipped() -> None:
             "the sweep deletes stale, unstamped and future refs, keeping fresh ones",
             left == {names["fresh"], names["base"], "refs/vld8/keep"},
         )
-        made = trust._tmp_ref("pr-12")
+        # A symbolic ref there is left alone, and so is the branch it names;
+        # deleting one by name deletes only the symbolic ref.
+        link = f"{trust.TMP_REF_PREFIX}leftover-link"
+        _git(repo, "symbolic-ref", link, "refs/heads/main")
         trust.sweep_stale_tmp_refs(repo, now=now)
+        swept_link = _git(repo, "symbolic-ref", link)
+        checks.register_temporary_ref(repo, link)
+        trust.delete_tmp_ref(link)
         check(
-            "a new temporary ref's name carries the time it is made",
+            "the sweep skips a symbolic ref, and deleting one keeps its branch",
+            swept_link == "refs/heads/main"
+            and _git(repo, "rev-parse", "refs/heads/main") == head
+            and link not in _git(repo, "for-each-ref", "--format=%(refname)")
+            and link not in checks._temporary_refs,
+        )
+        made = trust.new_tmp_ref(repo, "pr-12")
+        recorded = checks._temporary_refs.get(made)
+        _git(repo, "update-ref", made, head)
+        trust.delete_tmp_ref(made)
+        trust.delete_tmp_ref(made)
+        check(
+            "a new temporary ref's name carries the time it is made, and is "
+            "recorded until it's deleted",
             made.startswith(f"{trust.TMP_REF_PREFIX}pr-12-")
             and trust._TMP_REF_RE.match(made.removeprefix(trust.TMP_REF_PREFIX))
-            is not None,
+            is not None
+            and recorded is not None
+            and recorded[0] == repo
+            and made not in checks._temporary_refs
+            and made not in _git(repo, "for-each-ref", "--format=%(refname)"),
         )
         with mock.patch.object(trust, "_run_git", side_effect=trust.TrustError("x")):
             trust.sweep_stale_tmp_refs(repo, now=now + 10_000)

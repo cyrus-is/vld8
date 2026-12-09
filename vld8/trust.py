@@ -17,6 +17,7 @@ import stat
 import subprocess
 import time
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,7 @@ _EVIDENCE_DOC_KEYS = frozenset(
     {"schemaVersion", "treeId", "tools", "exclusions", "findings"}
 )
 
-# Where fetches land for the moment it takes to check them (see _tmp_ref).
+# Where fetches land for the moment it takes to check them (see new_tmp_ref).
 TMP_REF_PREFIX = "refs/vld8/tmp/"
 # A run holds its temporary ref for one fetch and one check, each bounded by
 # checks.MAX_COMMAND_TIMEOUT_S. One stamped this far from now was left by a
@@ -748,7 +749,7 @@ def _try_fetch_pr_ref(
     # A private, per-run ref instead of FETCH_HEAD, which a concurrent fetch in
     # the same repo can overwrite; --refmap= keeps a configured refs/pull/*
     # refspec from also moving the user's remote-tracking refs.
-    tmp_ref = _tmp_ref(f"pr-{pr_number}")
+    tmp_ref = new_tmp_ref(repo_root, f"pr-{pr_number}")
     try:
         _run_git(
             repo_root,
@@ -763,7 +764,7 @@ def _try_fetch_pr_ref(
     except TrustError as exc:
         return False, str(exc)
     finally:
-        delete_tmp_ref(repo_root, tmp_ref)
+        delete_tmp_ref(tmp_ref)
     fetched_oid = out.decode("utf-8", errors="replace").strip()
     if fetched_oid != expected_oid:
         return (
@@ -774,30 +775,29 @@ def _try_fetch_pr_ref(
     return True, None
 
 
-def _tmp_ref(kind: str) -> str:
+def new_tmp_ref(
+    repo_root: Path, kind: str, *, env: Mapping[str, str] | None = None
+) -> str:
     """A new temporary ref's name, stamped with the time it's made.
 
     ``kind`` is ``base`` or ``pr-<number>``. The stamp tells
     sweep_stale_tmp_refs a ref a run left behind from one a run still holds.
+    The name is recorded before any fetch can write it (see
+    checks.register_temporary_ref), so the ref is deleted however the run
+    ends, short of SIGKILL.
     """
-    return f"{TMP_REF_PREFIX}{kind}-{int(time.time())}-{secrets.token_hex(8)}"
+    name = f"{TMP_REF_PREFIX}{kind}-{int(time.time())}-{secrets.token_hex(8)}"
+    return checks.register_temporary_ref(repo_root, name, env=env)
 
 
-def delete_tmp_ref(repo_root: Path, tmp_ref: str) -> None:
-    """Delete ``tmp_ref``, whatever happens; a SIGTERM waits until it's gone.
+def delete_tmp_ref(tmp_ref: str) -> None:
+    """Delete a ref new_tmp_ref named; a SIGTERM or Ctrl-C waits until it's gone.
 
     The ref keeps what was fetched reachable, a fork's commits included, and
     a ``git push --mirror`` would push it. A failure is ignored: the next
     ``--pr`` run sweeps the ref (see sweep_stale_tmp_refs).
     """
-    try:
-        with checks._sigterm_held():
-            _run_git_quietly(repo_root, "update-ref", "-d", tmp_ref)
-    except checks._Terminated:
-        # Taken as the hold began, or kept for its end. No later SIGTERM
-        # raises, so this deletes it, or finds it gone.
-        _run_git_quietly(repo_root, "update-ref", "-d", tmp_ref)
-        raise
+    checks.delete_temporary_ref(tmp_ref)
 
 
 def sweep_stale_tmp_refs(repo_root: Path, *, now: float | None = None) -> None:
@@ -806,15 +806,22 @@ def sweep_stale_tmp_refs(repo_root: Path, *, now: float | None = None) -> None:
     A ref under TMP_REF_PREFIX is stale when its stamp is more than
     TMP_REF_STALE_AFTER_S from ``now`` (default: the time now), or when it has
     none: only vld8 writes there. A ref a concurrent run still holds is newer,
-    and stays. Best effort: a failure leaves the refs for the next run.
+    and stays. A symbolic ref is left alone: vld8 makes none, and deleting
+    one could reach the branch it names. Best effort: a failure leaves the
+    refs for the next run.
     """
     now = time.time() if now is None else now
     try:
-        out = _run_git(repo_root, "for-each-ref", "--format=%(refname)", TMP_REF_PREFIX)
+        out = _run_git(
+            repo_root, "for-each-ref", "--format=%(refname)%00%(symref)", TMP_REF_PREFIX
+        )
     except TrustError:
         return
     stale: list[bytes] = []
-    for raw in out.splitlines():
+    for line in out.splitlines():
+        raw, _, symref = line.partition(b"\0")
+        if symref:
+            continue
         name = raw.decode("utf-8", "surrogateescape")
         stamp = _TMP_REF_RE.match(name.removeprefix(TMP_REF_PREFIX))
         if stamp is None or abs(now - int(stamp.group(1))) > TMP_REF_STALE_AFTER_S:
@@ -822,10 +829,14 @@ def sweep_stale_tmp_refs(repo_root: Path, *, now: float | None = None) -> None:
     if not stale:
         return
     # One transaction, with no old value: a ref that is already gone, as a
-    # concurrent sweep can leave it, is deleted without error.
+    # concurrent sweep can leave it, is deleted without error. --no-deref:
+    # the ref itself, never a branch it names, should it have become a
+    # symbolic ref since it was listed.
     with checks._sigterm_held():
         try:
-            argv, env = checks.git_command(repo_root, "update-ref", "--stdin", "-z")
+            argv, env = checks.git_command(
+                repo_root, "update-ref", "--no-deref", "--stdin", "-z"
+            )
             checks._run_command(
                 argv,
                 cwd=repo_root,
