@@ -2922,13 +2922,13 @@ def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
         root = Path(tmp)
         repo = root / "repo"
         repo.mkdir()
-        _write_repo_file(repo, "a\u202ecp.py", "x = 1\n")
+        _write_repo_file(repo, "a\u200bcp.py", "x = 1\n")
         model = _write_json(
             root / "m.json",
             _make_doc(
                 [
                     _make_finding(
-                        file="a\u202ecp.py",
+                        file="a\u200bcp.py",
                         claim="Spoofed \u2066name\u2069 and \\u202e text",
                         quote="x = 1",
                     )
@@ -2944,15 +2944,19 @@ def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
         ]["artifactLocation"]["uri"]
         check(
             "SARIF names the cited file with a percent-encoded URI",
-            uri == "a%E2%80%AEcp.py",
+            uri == "a%E2%80%8Bcp.py",
             uri,
         )
         check(
             "rendered reports carry no bidi control, and prose backslashes double",
-            not any(ch in out for out in (md, rendered, sarif) for ch in "\u202e\u2066")
-            and "a\\u202ecp.py" in md
+            not any(
+                ch in out
+                for out in (md, rendered, sarif)
+                for ch in "\u202e\u2066\u200b"
+            )
+            and "a\\u200bcp.py" in md
             and "Spoofed \\\\u2066name\\\\u2069 and \\\\\\\\u202e text" in md
-            and json.loads(rendered)["findings"][0]["file"] == "a\\u202ecp.py",
+            and json.loads(rendered)["findings"][0]["file"] == "a\\u200bcp.py",
             md,
         )
 
@@ -2971,7 +2975,7 @@ def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
         dismissed = _write_json(
             root / "d.json",
             _make_doc(
-                [_make_finding(file="a\u202ecp.py", quote="x = 1", claim="&#x202e;x")],
+                [_make_finding(file="a\u200bcp.py", quote="x = 1", claim="&#x202e;x")],
                 dismissals=[{"candidateId": "c1", "reason": "see &#8203;here"}],
             ),
         )
@@ -2996,7 +3000,7 @@ def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
 
         bad = _write_json(
             root / "bad.json",
-            _make_doc([_make_finding(file="gone\u202e.py", quote="x = 1")]),
+            _make_doc([_make_finding(file="gone\u200b.py", quote="x = 1")]),
         )
         err = io.StringIO()
         code = report.run_report(
@@ -3005,8 +3009,8 @@ def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
         check(
             "error messages escape a bidi control in a cited path",
             code == 2
-            and "\u202e" not in err.getvalue()
-            and "cited file not found: gone\\u202e.py" in err.getvalue(),
+            and "\u200b" not in err.getvalue()
+            and "cited file not found: gone\\u200b.py" in err.getvalue(),
             err.getvalue(),
         )
 
