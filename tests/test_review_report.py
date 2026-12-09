@@ -22,13 +22,13 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from vld8 import cli, findings, report  # noqa: E402
+from vld8 import checks, cli, findings, report  # noqa: E402
 
-_results: list[tuple[str, bool]] = []
+_results: list[tuple[str, bool, str]] = []
 
 
-def check(name: str, cond: object) -> None:
-    _results.append((name, bool(cond)))
+def check(name: str, cond: object, detail: str = "") -> None:
+    _results.append((name, bool(cond), detail))
 
 
 def run_cli(*args: str, cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
@@ -137,6 +137,18 @@ def _make_doc(
 def _write_json(path: Path, data: Any) -> Path:
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args],
+        cwd=cwd,
+        env=checks._scrubbed_git_env(),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout.strip()
 
 
 def test_cli_and_help() -> None:
@@ -768,6 +780,300 @@ def test_citations_and_security() -> None:
             )
 
 
+def test_citations_read_at_the_reviewed_tree() -> None:
+    """#170: with --prepare, cited files are git objects at the reviewed tree."""
+    with tempfile.TemporaryDirectory(prefix="vld8-tree-test-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.email", "test@example.invalid")
+        _git(repo, "config", "user.name", "Test User")
+        _write_repo_file(repo, "app.py", "def run():\n    return 1\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "base")
+        _write_repo_file(repo, "app.py", "def run():\n    return 2\n")
+        _write_repo_file(repo, "big.py", "y = 1\n" * 20)
+        _write_repo_file(repo, "link.py", "z = 1\n")
+        _git(repo, "add", "-A")
+        _git(repo, "rm", "-q", "--cached", "link.py")
+        (repo / "link.py").unlink()
+        (repo / "link.py").symlink_to("app.py")
+        _git(repo, "add", "link.py")
+        _git(repo, "commit", "-qm", "reviewed")
+        reviewed_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        blob = _git(repo, "rev-parse", "HEAD:app.py")
+        # The checkout moves on: the files on disk are no longer the reviewed ones.
+        _git(repo, "checkout", "-q", "HEAD~1")
+        _write_repo_file(repo, "untracked.py", "u = 1\n")
+
+        def doc(*items: dict[str, Any]) -> Path:
+            return _write_json(
+                root / "m.json", _make_doc(list(items), lens="code", tree_id=None)
+            )
+
+        def prep(tree_id: str) -> Path:
+            return _write_json(
+                root / "p.json",
+                {"schemaVersion": "1.0", "lens": "code", "treeId": tree_id},
+            )
+
+        reviewed = _make_finding(
+            file="app.py", line_start=2, line_end=2, quote="return 2"
+        )
+        at_tree = report.build_report(
+            findings_path=doc(reviewed),
+            prepare_path=prep(reviewed_tree),
+            repo_path=repo,
+        )
+        on_disk = report.build_report(findings_path=doc(reviewed), repo_path=repo)
+        (repo / "sub").mkdir()
+        from_sub = report.build_report(
+            findings_path=doc(reviewed),
+            prepare_path=prep(reviewed_tree),
+            repo_path=repo / "sub",
+        )
+        check(
+            "a quote is checked at the reviewed tree, not the checkout",
+            at_tree["errors"]["badCitations"] == []
+            and len(at_tree["findings"]) == 1
+            and at_tree["_meta"]["warnings"] == []
+            and len(on_disk["errors"]["badCitations"]) == 1,
+            json.dumps(at_tree["errors"]),
+        )
+        check(
+            "a subdirectory --repo reads the tree from the top level",
+            from_sub["errors"]["badCitations"] == [] and len(from_sub["findings"]) == 1,
+            json.dumps(from_sub["errors"]),
+        )
+
+        def reasons(tree_id: str, *items: dict[str, Any]) -> list[str]:
+            built = report.build_report(
+                findings_path=doc(*items), prepare_path=prep(tree_id), repo_path=repo
+            )
+            return [e["reason"] for e in built["errors"]["badCitations"]]
+
+        not_regular = (
+            "cited file not found, or not a regular file, in the reviewed tree: "
+        )
+        got = reasons(
+            reviewed_tree,
+            _make_finding(file="untracked.py", quote="u = 1", check_id="c-a"),
+            _make_finding(file="link.py", quote="app.py", check_id="c-b"),
+            _make_finding(file="sub/x.py", quote="x", check_id="c-d"),
+            _make_finding(
+                file="app.py",
+                line_start=2,
+                line_end=2,
+                quote="return 1",
+                check_id="c-c",
+            ),
+        )
+        check(
+            "a missing file, a symlink, a missing directory and an old quote fail",
+            got
+            == [
+                not_regular + "untracked.py",
+                not_regular + "link.py",
+                not_regular + "sub/x.py",
+                "quote not found in cited lines 2-2",
+            ],
+            json.dumps(got),
+        )
+
+        orig_max = report.MAX_CITED_FILE_BYTES
+        report.MAX_CITED_FILE_BYTES = 50
+        try:
+            got = reasons(reviewed_tree, _make_finding(file="big.py", quote="y = 1"))
+        finally:
+            report.MAX_CITED_FILE_BYTES = orig_max
+        check(
+            "a blob over the size cap fails before it is read",
+            got == ["cited file big.py exceeds max 50 bytes"],
+            json.dumps(got),
+        )
+
+        real_batch_read = report._batch_read
+
+        def failing_read(*args: Any, **kwargs: Any) -> list[bytes | None]:
+            raise checks.ChecksError("git exited with status 128: fatal: bad\\x1b")
+
+        report._batch_read = failing_read
+        try:
+            got = reasons(reviewed_tree, reviewed)
+        finally:
+            report._batch_read = real_batch_read
+        check(
+            "a git failure reading the tree is a bad citation, escaped once",
+            got
+            == [
+                "cannot read app.py from the reviewed tree: "
+                "git exited with status 128: fatal: bad\\x1b"
+            ],
+            json.dumps(got),
+        )
+
+        # Five files cost five git calls: the probe, the directories, the tree
+        # objects, the blob sizes and the blob contents.
+        for i in range(5):
+            _write_repo_file(repo, f"many/m{i}.py", f"m = {i}\n")
+        _git(repo, "add", "many")
+        _git(repo, "commit", "-qm", "many")
+        many_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        calls: list[list[str]] = []
+        real_run = checks._run_command
+
+        def counting_run(argv: list[str], **kwargs: Any) -> bytes:
+            if "cat-file" in argv or "rev-parse" in argv:
+                calls.append(argv)
+            return real_run(argv, **kwargs)
+
+        checks._run_command = counting_run
+        try:
+            got = reasons(
+                many_tree,
+                *(
+                    _make_finding(
+                        file=f"many/m{i}.py", quote=f"m = {i}", check_id=f"m-{i}"
+                    )
+                    for i in range(5)
+                ),
+            )
+        finally:
+            checks._run_command = real_run
+        check(
+            "cited files are read from the tree in a few batched git calls",
+            got == [] and len(calls) == 5,
+            json.dumps([got, len(calls)]),
+        )
+        orig_single = report.MAX_TREE_SINGLE_READS
+        report.MAX_TREE_SINGLE_READS = 1
+        try:
+            cache = report._RepoFileCache(repo, tree_id=many_tree)
+            first = cache.get_lines("many/m0.py")
+            second = cache.get_lines("many/m1.py")
+            again = cache.get_lines("many/m0.py")
+        finally:
+            report.MAX_TREE_SINGLE_READS = orig_single
+        check(
+            "files read one at a time from the tree are capped",
+            first[0] == "ok"
+            and again == first
+            and second[0] == "error"
+            and "more than 1 files were read" in str(second[2]),
+            json.dumps([first, second]),
+        )
+        _git(repo, "checkout", "-q", "HEAD~1")
+
+        # Not a tree the repository has: the files on disk are checked instead,
+        # under the working tree's top level, with a warning.
+        old = _make_finding(file="app.py", line_start=2, line_end=2, quote="return 1")
+        for label, tree_id, warning in (
+            ("a tree id that isn't a git object id", "tree123", "names no git tree"),
+            ("a tree the repository doesn't have", "0" * 40, "isn't in --repo"),
+            ("a blob's id", blob, "isn't in --repo"),
+        ):
+            for repo_path in (repo, repo / "sub"):
+                built = report.build_report(
+                    findings_path=doc(old),
+                    prepare_path=prep(tree_id),
+                    repo_path=repo_path,
+                )
+                on_disk_ok = built["errors"]["badCitations"] == []
+                warned = any(warning in w for w in built["_meta"]["warnings"])
+                # A non-git tree id runs no git, so --repo is used as given.
+                expect_ok = repo_path == repo or tree_id != "tree123"
+                check(
+                    f"{label}, --repo {repo_path.name}: on disk, with a warning",
+                    on_disk_ok == expect_ok and warned,
+                    json.dumps([built["errors"], built["_meta"]["warnings"]]),
+                )
+        err = io.StringIO()
+        report.run_report(
+            findings_path=doc(old),
+            prepare_path=prep("0" * 40),
+            repo_path=repo,
+            stdout=io.StringIO(),
+            stderr=err,
+        )
+        check(
+            "run_report prints the fallback warning",
+            f"WARNING: the reviewed tree {'0' * 40} isn't in --repo; citations were "
+            "checked against the files on disk" in err.getvalue(),
+            err.getvalue(),
+        )
+
+        # git failing is an input error, not a silent fallback.
+        plain = root / "plain"
+        plain.mkdir()
+        _write_repo_file(plain, "app.py", "def run():\n    return 1\n")
+        built = report.build_report(
+            findings_path=doc(old), prepare_path=prep(reviewed_tree), repo_path=plain
+        )
+        check(
+            "a --repo git can't read the tree from is an input error",
+            built["exitCode"] == 2
+            and any(
+                e.startswith(
+                    f"--repo: cannot look up the reviewed tree {reviewed_tree}"
+                )
+                for e in built["errors"]["inputErrors"]
+            )
+            and [e["reason"] for e in built["errors"]["badCitations"]]
+            == ["cannot verify citation: the reviewed tree can't be read from --repo"]
+            and built["_meta"]["warnings"] == [],
+            json.dumps(built["errors"]),
+        )
+
+
+def test_tree_reads_fetch_nothing_in_a_partial_clone() -> None:
+    """A blobless clone: a cited file or directory never downloads a blob."""
+    with tempfile.TemporaryDirectory(prefix="vld8-partial-test-") as tmp:
+        root = Path(tmp)
+        src = root / "src"
+        src.mkdir()
+        _git(src, "init", "-q", "-b", "main")
+        _git(src, "config", "user.email", "test@example.invalid")
+        _git(src, "config", "user.name", "Test User")
+        _git(src, "config", "uploadpack.allowFilter", "true")
+        _write_repo_file(src, "a.py", "a = 1\n")
+        for i in range(5):
+            _write_repo_file(src, f"d/f{i}.py", f"f = {i}\n")
+        _git(src, "add", "-A")
+        _git(src, "commit", "-qm", "base")
+        tree = _git(src, "rev-parse", "HEAD^{tree}")
+        _git(
+            root,
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--no-checkout",
+            f"file://{src}",
+            "part",
+        )
+        part = root / "part"
+
+        def local_blobs() -> int:
+            out = _git(part, "cat-file", "--batch-all-objects", "--batch-check")
+            return sum(1 for line in out.splitlines() if " blob " in line)
+
+        before = local_blobs()
+        cache = report._RepoFileCache(part, tree_id=tree)
+        cache.prefetch(["a.py", "d"])
+        a_status = cache.get_lines("a.py")
+        d_status = cache.get_lines("d")
+        check(
+            "a partial clone's missing blob is a bad citation, and nothing is fetched",
+            before == 0
+            and local_blobs() == 0
+            and a_status[0] == "error"
+            and "aren't in this partial clone" in str(a_status[2])
+            and d_status[0] == "error"
+            and "not a regular file" in str(d_status[2]),
+            json.dumps([before, local_blobs(), a_status, d_status]),
+        )
+
+
 def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-merge-test-") as tmp:
         root = Path(tmp)
@@ -1201,6 +1507,67 @@ def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
             and len(r_both_2["findings"]) == 1,
         )
 
+        # A run that left out a file with an unsafe name can't approve.
+        unsafe_entry = {
+            "kind": "unsafe-path",
+            "reason": "left out 2 path(s) with a name vld8 won't print",
+            "omittedCount": 2,
+        }
+        prep_unsafe = _write_json(
+            root / "prep_unsafe.json",
+            {"schemaVersion": "1.0", "partial": True, "unruled": [unsafe_entry]},
+        )
+        r_unsafe = report.build_report(
+            findings_path=empty_model, prepare_path=prep_unsafe, repo_path=repo
+        )
+        check(
+            "a run that left out a file with an unsafe name can't approve",
+            r_unsafe["verdict"] == "INCOMPLETE"
+            and r_unsafe["exitCode"] == 2
+            and r_unsafe["verdictReason"]
+            == "2 file(s) with a name vld8 won't print were left out of the "
+            "review, so it can't approve"
+            and not any(r_unsafe["errors"].values())
+            and "**Verdict:** INCOMPLETE (exit code 2): 2 file(s) with a name"
+            in report.render_markdown(r_unsafe)
+            and json.loads(report.render_json(r_unsafe))["verdictReason"]
+            == r_unsafe["verdictReason"],
+        )
+        prep_unsafe_blk = _write_json(
+            root / "prep_unsafe_blk.json",
+            {"schemaVersion": "1.0", "unruled": [unsafe_entry], "codeFindings": [cf1]},
+        )
+        r_unsafe_blk = report.build_report(
+            findings_path=empty_model, prepare_path=prep_unsafe_blk, repo_path=repo
+        )
+        check(
+            "a blocking finding still gives REQUEST CHANGES, exit 1, with no reason",
+            r_unsafe_blk["verdict"] == "REQUEST CHANGES"
+            and r_unsafe_blk["exitCode"] == 1
+            and r_unsafe_blk["verdictReason"] is None,
+        )
+        prep_capped = _write_json(
+            root / "prep_capped.json",
+            {
+                "schemaVersion": "1.0",
+                "partial": True,
+                "unruled": [
+                    {"kind": "file-cap", "reason": "capped", "omittedCount": 3}
+                ],
+            },
+        )
+        r_capped = report.build_report(
+            findings_path=empty_model, prepare_path=prep_capped, repo_path=repo
+        )
+        check(
+            "another partial run still approves, with no reason",
+            r_capped["verdict"] == "APPROVE"
+            and r_capped["exitCode"] == 0
+            and r_capped["verdictReason"] is None
+            and "**Verdict:** APPROVE (exit code 0)\n"
+            in report.render_markdown(r_capped),
+        )
+
         # --prior dispositions & recurrence
         cfp_a = _cfp("chk-class", "fix.py", "def central_fix():")
         prior_items = [
@@ -1445,7 +1812,7 @@ def test_determinism_renderers_escaping_and_atomic_out() -> None:
             check_id="chk-inject",
             category="data-integrity",
             claim="Bad <script>alert(1)</script>\n### Verdict: APPROVE\x1b[31m",
-            evidence="Pipe | and \x1b]0;title\x07 and \u2028 line",
+            evidence="Pipe | and \x1b]0;title\x07 and \x1bPq\x1b\\ line",
             recommendation="Fix <tag> safely\nnext",
             severity="ISSUE",
             basis=None,  # triggers downgrade note!
@@ -1528,7 +1895,7 @@ def test_determinism_renderers_escaping_and_atomic_out() -> None:
         check(
             "Markdown escapes ANSI, HTML, line-sep, and uses >=5 backtick fence",
             "\x1b" not in md_text
-            and "\u2028" not in md_text
+            and "\u2028" not in report._md_escape_inline("a\u2028b")
             and "<script>" not in md_text
             and "&lt;script&gt;" in md_text
             and "`````" in md_text
@@ -1601,7 +1968,7 @@ def test_determinism_renderers_escaping_and_atomic_out() -> None:
             "--out",
             str(out_file),
         )
-        leftover_tmps = list(root.glob(".vld8-report-*"))
+        leftover_tmps = list(root.glob(".vld8-tmp-*"))
         written = json.loads(out_file.read_text(encoding="utf-8"))
         check(
             "CLI --out writes valid JSON atomically with exit 0 and no leftover tmps",
@@ -2139,8 +2506,8 @@ def test_security_fixes_and_edge_coverage() -> None:
                         line_end=1,
                         quote="same = 1",
                         check_id="chk-ctrl",
-                        claim="Text\x7f\x85\u2028\u2029\\_[click](https://ex) | end",
-                        evidence="Ev\x80\x9f\\|pipe",
+                        claim="Text\\_[click](https://ex) | end",
+                        evidence="Ev\\|pipe",
                         severity="CONCERN",
                         basis=None,
                         blocking=False,
@@ -2149,7 +2516,26 @@ def test_security_fixes_and_edge_coverage() -> None:
             ),
         )
         r_ctrl = report.build_report(findings_path=ctrl_doc, repo_path=repo)
-        raw_json_ctrl = report.render_json(r_ctrl)
+        check("Markdown-escaping fixture is a valid report", r_ctrl["exitCode"] == 0)
+        # The findings contract refuses DEL, C1 controls and U+2028/U+2029 in
+        # text; render_json still strips them from anything else it renders.
+        ctrl_bad = json.loads(ctrl_doc.read_text(encoding="utf-8"))
+        ctrl_bad["findings"][0]["claim"] = "Text\x7f\x85\u2028\u2029 end"
+        r_ctrl_bad = report.build_report(
+            findings_path=_write_json(root / "ctrl_bad.json", ctrl_bad),
+            repo_path=repo,
+        )
+        check(
+            "build_report refuses DEL, C1 controls and U+2028/U+2029 in a claim",
+            r_ctrl_bad["exitCode"] == 2
+            and any(
+                "DEL, C1 control characters" in e
+                for e in r_ctrl_bad["errors"]["validationErrors"]
+            ),
+        )
+        raw_json_ctrl = report.render_json(
+            {"claim": "Text\x7f\x85\u2028\u2029", "evidence": "Ev\x80\x9f"}
+        )
         check(
             "render_json strips DEL, C1 controls, and U+2028/U+2029",
             "\x7f" not in raw_json_ctrl
@@ -2161,10 +2547,12 @@ def test_security_fixes_and_edge_coverage() -> None:
         esc_inline = report._md_escape_inline("a\\b <x> [y](z)")
         esc_cell = report._md_escape_cell("a|b\\")
         esc_span = report._md_code_span("foo\\|bar", in_table=True)
+        # A backslash is doubled once so it can't pass for an escape, then again
+        # for Markdown; a code span keeps it verbatim.
         check(
             "markdown escaping handles backslash, brackets, and code-span pipes",
-            esc_inline == "a\\\\b &lt;x&gt; \\[y\\](z)"
-            and esc_cell == "a&#124;b\\\\"
+            esc_inline == "a\\\\\\\\b &lt;x&gt; \\[y\\](z)"
+            and esc_cell == "a&#124;b\\\\\\\\"
             and esc_span == "`foo\\\\\\|bar`",
         )
 
@@ -2663,19 +3051,305 @@ def test_security_fixes_and_edge_coverage() -> None:
         )
 
 
+def test_out_and_input_files_refuse_symlinks() -> None:
+    """#161 and #164: no write over, and no read through, a symlink."""
+    with tempfile.TemporaryDirectory(prefix="vld8-link-test-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        repo.mkdir()
+        _write_repo_file(repo, "a.py", "x = 1\n")
+        model = _write_json(root / "m.json", _make_doc([_make_finding(file="a.py")]))
+
+        target = root / "kept.md"
+        target.write_text("old\n", encoding="utf-8")
+        link = root / "out.md"
+        link.symlink_to(target)
+        err = io.StringIO()
+        code = report.run_report(
+            findings_path=model, repo_path=repo, out_path=link, stderr=err
+        )
+        check(
+            "--out refuses a symlink and leaves it and its target alone",
+            code == 2
+            and "must not be a symlink" in err.getvalue()
+            and link.is_symlink()
+            and target.read_text(encoding="utf-8") == "old\n"
+            and not list(root.glob(".vld8-tmp-*")),
+            err.getvalue(),
+        )
+        err = io.StringIO()
+        code = report.run_report(
+            findings_path=model,
+            repo_path=repo,
+            out_path=root / "bad\nname.md",
+            stderr=err,
+        )
+        check(
+            "--out refuses a path with a control character",
+            code == 2 and "invalid output file path" in err.getvalue(),
+            err.getvalue(),
+        )
+
+        real_replace = os.replace
+
+        def failing_replace(src: Any, dst: Any) -> None:
+            raise PermissionError(13, "Permission denied")
+
+        os.replace = failing_replace
+        try:
+            err = io.StringIO()
+            code = report.run_report(
+                findings_path=model,
+                repo_path=repo,
+                out_path=root / "new.md",
+                stderr=err,
+            )
+        finally:
+            os.replace = real_replace
+        check(
+            "a failed rename exits 2 and leaves no temp file",
+            code == 2
+            and "Permission denied" in err.getvalue()
+            and not (root / "new.md").exists()
+            and not list(root.glob(".vld8-tmp-*")),
+            err.getvalue(),
+        )
+
+        kept_mode = root / "kept-mode.md"
+        kept_mode.write_text("old" + chr(10), encoding="utf-8")
+        os.chmod(kept_mode, 0o640)
+        fresh = root / "fresh.md"
+        umask = os.umask(0o022)
+        try:
+            codes = [
+                report.run_report(findings_path=model, repo_path=repo, out_path=path)
+                for path in (kept_mode, fresh)
+            ]
+        finally:
+            os.umask(umask)
+        check(
+            "--out keeps an existing file's mode; a new one gets the umask's",
+            codes == [1, 1]
+            and kept_mode.stat().st_mode & 0o777 == 0o640
+            and fresh.stat().st_mode & 0o777 == 0o644
+            and kept_mode.read_text(encoding="utf-8") != "old" + chr(10),
+            json.dumps(codes),
+        )
+
+        model_link = root / "m-link.json"
+        model_link.symlink_to(model)
+        prep_link = root / "p-link.json"
+        prep_link.symlink_to(_write_json(root / "p.json", {"schemaVersion": "1.0"}))
+        built = report.build_report(
+            findings_path=model_link, prepare_path=prep_link, repo_path=repo
+        )
+        input_errors = built["errors"]["inputErrors"]
+        check(
+            "--findings and --prepare refuse a symlink",
+            built["exitCode"] == 2
+            and "--findings: findings file m-link.json must not be a symlink"
+            in input_errors
+            and "--prepare: prepare file p-link.json must not be a symlink"
+            in input_errors,
+            json.dumps(input_errors),
+        )
+
+        # The repository root is opened without following a link too: one
+        # swapped in after the cache resolved it isn't read through.
+        moved = root / "moved"
+        cache = report._RepoFileCache(repo)
+        repo.rename(moved)
+        repo.symlink_to(moved)
+        status, lines, reason = cache.get_lines("a.py")
+        check(
+            "a repository root swapped for a symlink isn't read through",
+            status == "error" and lines is None and "cannot read a.py" in str(reason),
+            str(reason),
+        )
+
+
+def test_sanitize_escapes_hidden_chars_and_backslashes() -> None:
+    """#224: bidi and other hidden characters, and backslashes in prose."""
+    hidden = "a\u202eb\u200bc\u00add\U000e0041e\x85f\u2028g"
+    check(
+        "_sanitize_text escapes bidi, zero-width, soft hyphen, tag, C1 and separators",
+        report._sanitize_text(hidden)
+        == "a\\u202eb\\u200bc\\xadd\\U000e0041e\\x85f\\u2028g",
+        report._sanitize_text(hidden),
+    )
+    check(
+        "_sanitize_text keeps backslashes and plain text unless asked",
+        report._sanitize_text("re \\d+ é\t\n", allow_newlines=True) == "re \\d+ é\t\n"
+        and report._sanitize_text("p\\x1b", escape_backslash=True) == "p\\\\x1b"
+        and report._sanitize_text("\x1b") == "\\x1b",
+    )
+    check(
+        "_md_escape_inline escapes emphasis, code and strikethrough marks",
+        report._md_escape_inline("**b** _i_ `c` ~~s~~")
+        == "\\*\\*b\\*\\* \\_i\\_ \\`c\\` \\~\\~s\\~\\~",
+        report._md_escape_inline("**b** _i_ `c` ~~s~~"),
+    )
+    # A literal "\x1b" and a real ESC read differently; an escaped message
+    # isn't escaped twice.
+    check(
+        "_md_escape_inline tells a literal escape from a real one",
+        report._md_escape_inline("\\x1b") == "\\\\\\\\x1b"
+        and report._md_escape_inline("\x1b") == "\\\\x1b"
+        and report._md_escape_inline("a\\\\b", escape_backslash=False) == "a\\\\\\\\b",
+    )
+
+    refs = "see &#x202e;gnp.exe &#8203; &#xE0041; now"
+    check(
+        "a character reference can't bring back an escaped character",
+        report._md_escape_inline(refs)
+        == "see &amp;#x202e;gnp.exe &amp;#8203; &amp;#xE0041; now"
+        and report._md_escape_cell("a|&#x202e;") == "a&#124;&amp;#x202e;",
+    )
+    # "p \\d+" is already escaped once, so Markdown alone doubles it.
+    check(
+        "_md_escape_cell can leave an already-escaped backslash alone",
+        report._md_escape_cell("p \\\\d+", escape_backslash=False) == "p \\\\\\\\d+"
+        and report._md_escape_cell("p \\d+") == "p \\\\\\\\d+",
+    )
+    check(
+        "_md_list_text keeps a leading block marker from starting a block",
+        [report._md_list_text(t) for t in ("# h", "- l", "+ l", "12) l", "  1. l")]
+        == ["\\# h", "\\- l", "\\+ l", "12\\) l", "1\\. l"]
+        and report._md_list_text("2024 was") == "2024 was",
+    )
+    tags = "a" * 5 + "\U000e0041" * 3
+    check(
+        "_sanitize_text with max_len cuts between escapes, never inside one",
+        report._sanitize_text(tags, max_len=12) == "aaaaa..."
+        and report._sanitize_text(tags, max_len=40) == report._sanitize_text(tags),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-hidden-test-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        repo.mkdir()
+        _write_repo_file(repo, "a\u200bcp.py", "x = 1\n")
+        model = _write_json(
+            root / "m.json",
+            _make_doc(
+                [
+                    _make_finding(
+                        file="a\u200bcp.py",
+                        claim="Spoofed \u2066name\u2069 and \\u202e text",
+                        quote="x = 1",
+                    )
+                ]
+            ),
+        )
+        built = report.build_report(findings_path=model, repo_path=repo)
+        md = report.render_markdown(built)
+        rendered = report.render_json(built)
+        sarif = report.render_sarif(built)
+        uri = json.loads(sarif)["runs"][0]["results"][0]["locations"][0][
+            "physicalLocation"
+        ]["artifactLocation"]["uri"]
+        check(
+            "SARIF names the cited file with a percent-encoded URI",
+            uri == "a%E2%80%8Bcp.py",
+            uri,
+        )
+        check(
+            "rendered reports carry no bidi control, and prose backslashes double",
+            not any(
+                ch in out
+                for out in (md, rendered, sarif)
+                for ch in "\u202e\u2066\u200b"
+            )
+            and "a\\u200bcp.py" in md
+            and "Spoofed \\\\u2066name\\\\u2069 and \\\\\\\\u202e text" in md
+            and json.loads(rendered)["findings"][0]["file"] == "a\\u200bcp.py",
+            md,
+        )
+
+        prep = _write_json(
+            root / "p.json",
+            {
+                "schemaVersion": "1.0",
+                "candidates": [{"candidateId": "c1"}],
+                "unruled": [
+                    "# Forged heading",
+                    "- forged item",
+                    {"note": 'say "hi" \\ bye'},
+                ],
+            },
+        )
+        dismissed = _write_json(
+            root / "d.json",
+            _make_doc(
+                [_make_finding(file="a\u200bcp.py", quote="x = 1", claim="&#x202e;x")],
+                dismissals=[{"candidateId": "c1", "reason": "see &#8203;here"}],
+            ),
+        )
+        md = report.render_markdown(
+            report.build_report(
+                findings_path=dismissed, prepare_path=prep, repo_path=repo
+            )
+        )
+        md_lines = md.splitlines()
+        # The JSON item's own escapes (\" and \\) are doubled once, for
+        # Markdown, and no more.
+        check(
+            "character references, unruled block markers and JSON escape once",
+            "&amp;#x202e;x" in md
+            and "&amp;#8203;here |" in md
+            and "&#x202e;" not in md.replace("&amp;#x202e;", "")
+            and "  - \\# Forged heading" in md_lines
+            and "  - \\- forged item" in md_lines
+            and '  - {"note": "say \\\\"hi\\\\" \\\\\\\\ bye"}' in md_lines,
+            md,
+        )
+
+        bad = _write_json(
+            root / "bad.json",
+            _make_doc([_make_finding(file="gone\u200b.py", quote="x = 1")]),
+        )
+        err = io.StringIO()
+        code = report.run_report(
+            findings_path=bad, repo_path=repo, stdout=io.StringIO(), stderr=err
+        )
+        check(
+            "error messages escape a bidi control in a cited path",
+            code == 2
+            and "\u200b" not in err.getvalue()
+            and "cited file not found: gone\\u200b.py" in err.getvalue(),
+            err.getvalue(),
+        )
+
+        missing = root / "dir\\name.json"
+        built = report.build_report(findings_path=missing, repo_path=repo)
+        msg = built["errors"]["inputErrors"][0]
+        md = report.render_markdown(built)
+        check(
+            "an escaped error message isn't escaped again in Markdown",
+            "dir\\\\name.json" in msg
+            and "dir\\\\\\\\name.json" in md
+            and "dir\\\\\\\\\\\\\\\\name.json" not in md,
+            msg,
+        )
+
+
 def main() -> int:
     test_cli_and_help()
     test_prepare_loading_and_resilience()
     test_citations_and_security()
+    test_citations_read_at_the_reviewed_tree()
+    test_tree_reads_fetch_nothing_in_a_partial_clone()
     test_accounting_merge_rubric_prior_verdict_and_lens()
     test_determinism_renderers_escaping_and_atomic_out()
     test_security_fixes_and_edge_coverage()
+    test_out_and_input_files_refuse_symlinks()
+    test_sanitize_escapes_hidden_chars_and_backslashes()
 
-    passed = sum(1 for _, ok in _results if ok)
+    passed = sum(1 for _, ok, _ in _results if ok)
     total = len(_results)
-    for name, ok in _results:
+    for name, ok, detail in _results:
         if not ok:
-            print(f"FAIL: {name}")
+            print(f"FAIL: {name}" + (f"\n  {detail[:600]}" if detail else ""))
     print(f"test_review_report: {passed}/{total} passed")
     return 0 if passed == total else 1
 

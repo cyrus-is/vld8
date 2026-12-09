@@ -1139,12 +1139,25 @@ def test_round1_regressions_and_bounds() -> None:
         )
 
 
+def test_warning_clip_keeps_escapes_whole() -> None:
+    """A long warning is cut between escapes, never inside one."""
+    warnings: list[str] = []
+    packet._append_warning(warnings, "x" * 505 + chr(0xE0041) * 2)
+    packet._append_warning(warnings, "short " + chr(0xE0041))
+    check(
+        "a clipped warning ends before a whole escape, and a short one keeps it",
+        warnings == ["x" * 505 + "...", "short " + "\\U000e0041"],
+        str(warnings),
+    )
+
+
 def main() -> int:
     os.environ.pop("GIT_DIR", None)
     test_rules_discovery_and_trust_boundaries()
     test_intent_sources_spec_pr_body_and_design_docs()
     test_evidence_budget_quoting_and_prepare_contract()
     test_round1_regressions_and_bounds()
+    test_warning_clip_keeps_escapes_whole()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

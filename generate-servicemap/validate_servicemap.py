@@ -23,6 +23,7 @@ import reprlib
 import stat
 import subprocess
 import sys
+import unicodedata
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -45,6 +46,10 @@ MAX_TOTAL_EXACT_HASH_LINES = 2_000_000
 MAX_SEMVER_SEGMENT_DIGITS = 16
 # Characters of an untrusted value that _clip repeats in a message.
 MAX_CLIP_CHARS = 64
+# Characters of the report header's "Repository:" line, which lists every name.
+MAX_REPO_LABEL_CHARS = 256
+# Longest component path vld8 checks accepts (vld8.findings.MAX_PATH_LENGTH).
+MAX_REPO_PATH_CHARS = 1024
 
 VALID_COMPONENT_TYPES = {
     "service",
@@ -102,6 +107,42 @@ DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
 )
+# Characters that hide text or change how it reads: controls, format
+# characters (bidi controls, zero-width spaces, tag characters), surrogates,
+# line and paragraph separators, and the rest of Unicode 16's
+# Default_Ignorable_Code_Point ranges, inclusive. These two are vld8's
+# checks.HIDDEN_CATEGORIES and checks.IGNORABLE_RANGES, which this standalone
+# script can't import; tests/test_servicemap.py holds them equal.
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_IGNORABLE_RANGES = (
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x061C, 0x061C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+)
+# What a component path may not hold beyond controls and surrogates: bidi
+# controls and tag characters. vld8.findings.PATH_REFUSED_RANGES, which this
+# standalone script can't import; tests/test_servicemap.py holds them equal.
+_PATH_REFUSED_RANGES = (
+    (0x061C, 0x061C),
+    (0x200E, 0x200F),
+    (0x202A, 0x202E),
+    (0x2066, 0x2069),
+    (0xE0000, 0xE007F),
+)
 FINDING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("CVE reference", re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE)),
     ("CWE reference", re.compile(r"\bCWE-\d+\b", re.IGNORECASE)),
@@ -134,10 +175,11 @@ class ValidationResult:
 def sanitize_terminal(text: str) -> str:
     """Strip ANSI escape sequences and escape characters that could forge output.
 
-    Control characters become ``\\xNN``. Lone UTF-16 surrogates, which can't be
-    encoded for output, the U+2028/U+2029 line and paragraph separators, and the
-    bidi controls and marks become ``\\uNNNN``, as in vld8/findings.py's
-    _safe_label. A backslash becomes ``\\\\``, so input can't pass for an escape.
+    A backslash becomes ``\\\\``, so input can't pass for an escape. Controls,
+    and the characters that hide text or change how it reads (_ESCAPED_CATEGORIES
+    and _IGNORABLE_RANGES: bidi controls, zero-width and tag characters, lone
+    UTF-16 surrogates, which can't be encoded for output, line separators), become
+    ``\\xNN``, ``\\uNNNN`` or ``\\UNNNNNNNN``.
     """
     cleaned = ANSI_ESCAPE_RE.sub("", text)
     out: list[str] = []
@@ -145,18 +187,18 @@ def sanitize_terminal(text: str) -> str:
         code = ord(ch)
         if ch == "\\":
             out.append("\\\\")
-        elif code < 0x20 or 0x7F <= code <= 0x9F:
-            out.append(f"\\x{code:02x}")
-        elif (
-            0xD800 <= code <= 0xDFFF
-            or code in (0x2028, 0x2029)
-            # Bidi embeddings, overrides and isolates, and the directional marks
-            # (LRM, RLM, ALM), can make the text read differently from what it says.
-            or 0x202A <= code <= 0x202E
-            or 0x2066 <= code <= 0x2069
-            or code in (0x200E, 0x200F, 0x061C)
+        elif " " <= ch <= "~":
+            # Printable ASCII, most of any map: skip the category lookup.
+            out.append(ch)
+        elif unicodedata.category(ch) in _ESCAPED_CATEGORIES or any(
+            lo <= code <= hi for lo, hi in _IGNORABLE_RANGES
         ):
-            out.append(f"\\u{code:04x}")
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
         else:
             out.append(ch)
     return "".join(out)
@@ -211,6 +253,35 @@ def _is_safe_rel_posix(path_str: str) -> bool:
     return all(part not in ("", ".", "..") for part in parts)
 
 
+def _repo_path_error(path: str) -> str | None:
+    """Why vld8 checks refuses ``path`` as a repo-relative path, or None.
+
+    The rules of vld8.findings._validate_repo_relative_path, which this
+    standalone script can't import; tests/test_servicemap.py holds them equal.
+    """
+    if len(path) > MAX_REPO_PATH_CHARS:
+        return f"is longer than {MAX_REPO_PATH_CHARS} characters"
+    if any(
+        ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch in "\u2028\u2029" for ch in path
+    ):
+        return "has a control character"
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in path):
+        return "has an unpaired UTF-16 surrogate"
+    if not path.isascii() and any(
+        lo <= ord(ch) <= hi for ch in path for lo, hi in _PATH_REFUSED_RANGES
+    ):
+        return "has a bidi control or tag character"
+    if "\\" in path:
+        return "has a backslash"
+    if path.startswith("/") or path.endswith("/"):
+        return "starts or ends with '/'"
+    if DRIVE_PREFIX_RE.match(path):
+        return "starts with a drive prefix"
+    if any(seg in ("", ".", "..") for seg in path.split("/")):
+        return "has an empty, '.' or '..' segment"
+    return None
+
+
 def hash_lines(lines: list[str]) -> str:
     """Compute deterministic SHA-256 over LF-joined source lines."""
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
@@ -230,8 +301,8 @@ def _parse_schema_version(sv: object) -> tuple[int, int, int] | None:
 
 
 def _is_valid_iso_timestamp(value: object) -> tuple[bool, str]:
-    """(ok, reason). The reason holds the raw value: each caller escapes the
-    whole message once, so an escape added here would be escaped again."""
+    """(ok, reason). The reason holds the raw value, clipped: each caller escapes
+    the whole message once, so an escape added here would be escaped again."""
     if not isinstance(value, str):
         return False, f"must be a string, got {type(value).__name__}"
     # Normalize trailing 'z' to 'Z'; Python 3.14 rejects date-only 'YYYY-MM-DDZ'.
@@ -240,7 +311,7 @@ def _is_valid_iso_timestamp(value: object) -> tuple[bool, str]:
         datetime.fromisoformat(normalized)
         return True, ""
     except ValueError:
-        return False, f"is not a valid ISO 8601 timestamp: {value}"
+        return False, f"is not a valid ISO 8601 timestamp: {_clip(value)}"
 
 
 def check_iso_timestamp(value: object, field_name: str) -> bool:
@@ -414,6 +485,31 @@ class _Validator:
             return False
         return True
 
+    def check_component_paths(self, comp: dict, ctx: str) -> None:
+        """Error on each path vld8 checks would refuse, as it reads them: the
+        string ``path``, ``root_path`` and ``paths[]`` entries, each stripped of
+        surrounding whitespace and trailing '/', with "" and "." skipped."""
+        found: list[tuple[str, str]] = []
+        for key in ("path", "root_path"):
+            if isinstance(comp.get(key), str):
+                found.append((key, comp[key]))
+        if isinstance(comp.get("paths"), list):
+            found.extend(
+                (f"paths[{i}]", p)
+                for i, p in enumerate(comp["paths"])
+                if isinstance(p, str)
+            )
+        for key, raw in found:
+            cleaned = raw.strip().rstrip("/")
+            if cleaned in ("", "."):
+                continue
+            reason = _repo_path_error(cleaned)
+            if reason is not None:
+                self.error(
+                    f"{ctx}.{key} '{_clip(raw)}' {reason}; vld8 checks needs a "
+                    "path relative to the repository root"
+                )
+
     def validate_evidence_list(
         self,
         evidence: object,
@@ -539,8 +635,10 @@ class _Validator:
         if comp.get("stale") and "stale_since" not in comp:
             self.error(f"{ctx}: stale=true requires stale_since")
 
-        if not comp.get("stub") and comp_type != "external" and not comp.get("path"):
-            self.warn(f"{ctx}: non-stub, non-external component should have a path")
+        if not comp.get("stub") and comp_type != "external":
+            if not comp.get("path"):
+                self.warn(f"{ctx}: non-stub, non-external component should have a path")
+            self.check_component_paths(comp, ctx)
 
         if is_v1_1_plus and known_repos is not None and "source_repo" in comp:
             sr = comp["source_repo"]
@@ -1485,9 +1583,7 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(repos, list) and repos:
             repo_label = (
                 ", ".join(
-                    sanitize_terminal(str(r.get("name", "?")))
-                    for r in repos
-                    if isinstance(r, dict)
+                    _clip(r.get("name", "?")) for r in repos if isinstance(r, dict)
                 )
                 or "MISSING"
             )
@@ -1496,16 +1592,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         repo = data.get("repository", {})
         repo_label = (
-            sanitize_terminal(str(repo.get("name", "MISSING")))
-            if isinstance(repo, dict)
-            else "MISSING"
+            _clip(repo.get("name", "MISSING")) if isinstance(repo, dict) else "MISSING"
         )
+    repo_label = sanitize_terminal(_clip(repo_label, MAX_REPO_LABEL_CHARS))
 
     print(f"\n{'=' * 60}")
     print("  servicemap.json Validation Report")
     print(f"{'=' * 60}")
     sv_safe = sanitize_terminal(_clip(data.get("schema_version", "MISSING")))
-    ga_safe = sanitize_terminal(str(data.get("generated_at", "MISSING")))
+    ga_safe = sanitize_terminal(_clip(data.get("generated_at", "MISSING")))
     print(f"  Schema version: {sv_safe}")
     print(f"  Generated at:   {ga_safe}")
     print(f"  Repository:     {repo_label}")
