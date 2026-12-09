@@ -1400,6 +1400,71 @@ def test_tree_reads_through_a_linked_git() -> None:
         )
 
 
+def test_disk_fallback_ignores_core_worktree() -> None:
+    """The on-disk fallback reads --repo, wherever core.worktree points."""
+    with tempfile.TemporaryDirectory(prefix="vld8-worktree-test-") as tmp:
+        root = Path(tmp).resolve()
+        repo = root / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.email", "test@example.invalid")
+        _git(repo, "config", "user.name", "Test User")
+        _write_repo_file(repo, "app.py", "def run():\n    return 1\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "base")
+        # A directory outside the repository, which the repository's own
+        # config names as its working tree, holding a file the finding quotes.
+        elsewhere = root / "elsewhere"
+        _write_repo_file(elsewhere, "app.py", "def run():\n    return 2\n")
+        _git(repo, "config", "core.worktree", str(elsewhere))
+        finding = _make_finding(
+            file="app.py", line_start=2, line_end=2, quote="return 2"
+        )
+        cited = _write_json(
+            root / "m.json", _make_doc([finding], lens="code", tree_id=None)
+        )
+        # A tree the repository doesn't have, so the files on disk are read.
+        prep = _write_json(
+            root / "p.json",
+            {"schemaVersion": "1.0", "lens": "code", "treeId": "0" * 40},
+        )
+        built = report.build_report(
+            findings_path=cited, prepare_path=prep, repo_path=repo
+        )
+        check(
+            "the on-disk fallback reads --repo, not core.worktree's directory",
+            [e["reason"] for e in built["errors"]["badCitations"]] != []
+            and built["findings"] == [],
+            json.dumps(built["errors"]),
+        )
+        _write_repo_file(repo, "app.py", "def run():\n    return 2\n")
+        rebuilt = report.build_report(
+            findings_path=cited, prepare_path=prep, repo_path=repo
+        )
+        check(
+            "...where the same citation verifies",
+            rebuilt["errors"]["badCitations"] == [] and len(rebuilt["findings"]) == 1,
+            json.dumps(rebuilt["errors"]),
+        )
+        _git(repo, "config", "--unset", "core.worktree")
+
+        # A linked worktree made inside .git has its own .git file: on disk,
+        # it is read like any other working tree.
+        in_git = repo / ".git" / "wt"
+        _git(repo, "worktree", "add", "-q", "--detach", str(in_git))
+        _write_repo_file(in_git, "app.py", "def run():\n    return 2\n")
+        in_git_built = report.build_report(
+            findings_path=cited, prepare_path=None, repo_path=in_git
+        )
+        check(
+            "a linked worktree made inside .git is read on disk",
+            in_git_built["errors"]["inputErrors"] == []
+            and in_git_built["errors"]["badCitations"] == []
+            and len(in_git_built["findings"]) == 1,
+            json.dumps(in_git_built["errors"]),
+        )
+
+
 def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-merge-test-") as tmp:
         root = Path(tmp)
@@ -6179,6 +6244,7 @@ def main() -> int:
     test_tree_reads_fetch_nothing_in_a_partial_clone()
     test_tree_reads_in_a_treeless_clone()
     test_tree_reads_through_a_linked_git()
+    test_disk_fallback_ignores_core_worktree()
     test_accounting_merge_rubric_prior_verdict_and_lens()
     test_determinism_renderers_escaping_and_atomic_out()
     test_security_fixes_and_edge_coverage()
