@@ -1872,23 +1872,23 @@ verification:
   platforms:
     swift:
       per_diff:
-        - cmd: "swiftlint lint --strict --quiet <changed .swift files INSIDE the config's `included:` paths>"
+        - cmd: "swiftlint lint --strict --quiet -- <changed .swift files INSIDE the config's `included:` paths, each in single quotes>"
           when: "a .swiftlint.yml exists and the binary is installed"
           cost: "1-5s"
           note: "Intersect the changed files with the config's own scope first. Passing a changed file that the repo deliberately excludes reports violations the real gate never sees — a manifest or generated file failing `trailing_comma` is not a finding, it is a file the repo chose not to lint."
         - cmd: "swift build"
           when: "a Package.swift is at the repo root"
           cost: "5-20s incremental"
-        - cmd: "xcodebuild -scheme <scheme> -destination '<supported destination>' build"
+        - cmd: "xcodebuild -scheme '<scheme>' -destination '<supported destination>' build"
           when: "the diff touches Package.swift, an .xcconfig, a plist, or an .entitlements — the files `swift build` cannot validate"
           cost: "30s-3min"
-          note: "Pick `<supported destination>` from `xcodebuild -scheme <scheme> -showdestinations` (for example `platform=macOS`, or an available iOS Simulator destination for an iOS-only scheme). If `xcodebuild` fails with a destination or missing-SDK/runtime error rather than a build error in the diff, treat the stage as not run (cannot verify), not a red build — earn no exclusions, continue the review, and say why in the report."
+          note: "Pick `<supported destination>` from `xcodebuild -scheme '<scheme>' -showdestinations` (for example `platform=macOS`, or an available iOS Simulator destination for an iOS-only scheme). If `xcodebuild` fails with a destination or missing-SDK/runtime error rather than a build error in the diff, treat the stage as not run (cannot verify), not a red build — earn no exclusions, continue the review, and say why in the report."
       per_repo:
         - cmd: "<the repo's own gate script, run verbatim>"
           when: "one exists — it is this repo's definition of green, and it encodes rules no checklist can"
         - cmd: "swift test"
           when: "reviewing a whole component, or the diff changes behaviour under test"
-        - cmd: "xcodebuild -scheme <scheme> -destination 'id=<concrete simulator UDID>' build test"
+        - cmd: "xcodebuild -scheme '<scheme>' -destination 'id=<concrete simulator UDID>' build test"
           when: "the change could behave differently at the app target's deployment target"
         - cmd: "swift package diagnose-api-breaking-changes <merge-base>"
           when: "the package declares products: and the diff touches public API"
@@ -1929,10 +1929,10 @@ verification:
 
     python:
       per_diff:
-        - cmd: "ruff check <changed files>"
+        - cmd: "ruff check -- <changed files, each in single quotes>"
           when: "a ruff config exists in pyproject.toml or ruff.toml"
           cost: "<1s"
-        - cmd: "mypy <changed files>"
+        - cmd: "mypy -- <changed files, each in single quotes>"
           when: "the project is typed and mypy is configured"
           cost: "5-30s"
       per_repo:

@@ -1314,6 +1314,16 @@ class SkillGenerator:
             it, and mention it in your report. In those names, `\\xNN`, `\\uNNNN` and `\\UNNNNNNNN`
             each stand for the one character with that hex code, such as `\\x0a` for a newline.
 
+            Names from the code under review, such as a pull request's file names, and search
+            patterns made from it can hold shell syntax. In any command you run, put each one in
+            single quotes, writing a `'` inside it as `'\\''`; never leave one unquoted or put it
+            inside double quotes, where `$(...)` and backticks still run. Give `git grep` its pattern
+            after `-e`, with `--` after the commit, and mark a path after it as literal, so git
+            doesn't read it as a pattern. Give git `-c core.precomposeunicode=false` before a
+            command that takes such a name or pattern, or git on macOS rewrites an accented one to
+            another Unicode form, which can name another file:
+            `git -c core.precomposeunicode=false grep -e '<pattern>' <commit> -- ':(literal)<path>'`.
+
         """)
 
     def preview_on(self, milestone: str) -> bool:
@@ -1358,12 +1368,18 @@ class SkillGenerator:
             '`git fetch "$(gh repo view --json url -q .url)" pull/123/head` '
             "(`--json sshUrl -q .sshUrl` if you clone over SSH)."
         )
+        # Paths and patterns from the PR go in single quotes (see _header); the
+        # API path is percent-encoded too, so a "?" or "#" can't cut it short.
         read_at_head = (
-            "if `git cat-file -e <headRefOid>` succeeds, `git show <headRefOid>:<path>` and "
-            "`git grep <pattern> <headRefOid>`; otherwise one file at a time with "
+            "if `git cat-file -e <headRefOid>` succeeds, "
+            "`git -c core.precomposeunicode=false show <headRefOid>:'<path>'` and "
+            "`git -c core.precomposeunicode=false grep -e '<pattern>' <headRefOid> --`; "
+            "otherwise one file at a time with "
             "`gh api -H 'Accept: application/vnd.github.raw' "
-            '"repos/{owner}/{repo}/contents/<path>?ref=<headRefOid>"`, '
-            "saying in the report that the caller search was limited."
+            "'repos/{owner}/{repo}/contents/<encoded path>?ref=<headRefOid>'`, where "
+            "`<encoded path>` is the path with each segment percent-encoded: every byte "
+            "but letters, digits, `-`, `.`, `_` and `~` becomes `%XX`, and the `/` between "
+            "segments stays. Say in the report that the caller search was limited."
         )
         pr_checkout = (
             f"4. Check out the PR's head in its own worktree, so the user's checkout is untouched. Its\n"
@@ -1616,7 +1632,7 @@ class SkillGenerator:
             SQL literal formatted or concatenated in place, but passes the same query when the
             SQL text sits in a variable or constant (`QUERY % uid`), is built with `+=`, or goes
             through `join`. The tools can list
-            what is on: `ruff check --show-settings <file>` (`linter.rules.enabled`, with
+            what is on: `ruff check --show-settings -- '<file>'` (`linter.rules.enabled`, with
             exceptions under `linter.per_file_ignores`), and the "enabled in your config"
             column of `swiftlint rules`.
 
@@ -2130,8 +2146,10 @@ class SkillGenerator:
 
             For **Mode 2 (PR review)**: if the PR `url`'s repository differs from `origin`
             (`git remote get-url origin`), or there is no `origin` remote, confirm the target
-            repository with the user first; then post a single comment on the PR using
-            `gh pr comment <number> --body "$(cat <<'COMMENT' ... COMMENT)"`.
+            repository with the user first; then post a single comment on the PR. The comment
+            quotes the PR's code, so keep it out of the shell: write it with your file-writing tool
+            to a new file whose path `mktemp` gives, then run
+            `gh pr comment <number> --body-file '<file>'` and remove the file.
 
             For **Mode 1, 3, and 4**: output directly to terminal.
 
