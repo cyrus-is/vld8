@@ -99,6 +99,7 @@ _STUBS = (("git", _STUB_GIT), ("python", _STUB_PYTHON), ("curl", _STUB_CURL))
 _STEP_TOOLS = ("ls", "mkdir", "rm", "touch")
 _FLOOR_MANIFEST = '[project]\nname = "scrutineer"\ndependencies = ["vld8>=2.0.0,<3"]\n'
 _DIST_CHECK = "Publish only what the tag names"
+_REF_CHECK = "Only publish the tag this run is on"
 _VLD8_DISTS = ("vld8-2.0.2-py3-none-any.whl", "vld8-2.0.2.tar.gz")
 _TAG_EXPR = "${{ github.event.release.tag_name || inputs.tag }}"
 
@@ -165,11 +166,13 @@ def _run_publish_step(
     on_main: bool = True,
     dist: tuple[str, ...] = (),
     bare: bool = False,
+    ref: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str] | None]:
     """Run one publish.yml step as the runner does (`bash -e`), with stub tools.
 
     `dist` names files to put in dist/ first (a name ending in / is a
     directory). `bare` runs the step on an empty PATH, so it can call no tool.
+    `ref` is the run's GITHUB_REF, by default the tag's own ref (a release run).
     Returns the process and curl's arguments, or None if curl never ran.
     """
     with tempfile.TemporaryDirectory(prefix="vld8-wf-step-") as tmp:
@@ -198,6 +201,8 @@ def _run_publish_step(
             **os.environ,
             "PATH": str(stubs),
             "TAG": tag,
+            # Set even when unused, so the CI run's own GITHUB_REF can't leak in.
+            "GITHUB_REF": f"refs/tags/{tag}" if ref is None else ref,
             "STUB_LOG": str(work),
             "REAL_PYTHON": sys.executable,
             "FAKE_BUILT": built,
@@ -222,26 +227,39 @@ def _check_publish_steps(steps: list[dict], publish_steps: list[dict]) -> None:
     main_step = by_name.get("Only publish what's on main", {})
     build_step = by_name.get("Build sdist + wheel", {})
     dist_step = next((s for s in publish_steps if s.get("name") == _DIST_CHECK), {})
+    ref_step = by_name.get(_REF_CHECK, {})
 
     raw_tag = [
         line.strip()
         for step in steps + publish_steps
         for line in step.get("run", "").splitlines()
-        if "::error::" in line and re.search(r"\$\{?TAG\b", line)
+        if "::error::" in line and re.search(r"\$\{?(TAG|GITHUB_REF)\b", line)
     ]
     check(
-        f"publish.yml: no ::error:: message puts the unescaped $TAG in {raw_tag}",
+        "publish.yml: no ::error:: message puts the unescaped $TAG or $GITHUB_REF "
+        f"in {raw_tag}",
         not raw_tag,
     )
     escapes = [
         line.strip()
-        for step in (main_step, build_step, dist_step)
+        for step in (ref_step, main_step, build_step, dist_step)
         for line in step.get("run", "").splitlines()
         if line.strip().startswith("tag_msg=")
     ]
     check(
-        "publish.yml: all three tag-checking steps escape the tag with the same line",
-        len(escapes) == 3 and len(set(escapes)) == 1,
+        "publish.yml: all four tag-checking steps escape the tag with the same line",
+        len(escapes) == 4 and len(set(escapes)) == 1,
+    )
+    ref_escapes = [
+        line.strip()
+        for line in ref_step.get("run", "").splitlines()
+        if line.strip().startswith("ref_msg=")
+    ]
+    check(
+        "publish.yml: the ref is escaped with the tag's line, renamed",
+        bool(escapes)
+        and ref_escapes
+        == [escapes[0].replace("tag_msg", "ref_msg").replace("TAG", "GITHUB_REF")],
     )
 
     # The runner decodes %25, %0D and %0A in a command's message, so each must
@@ -322,6 +340,7 @@ def _check_publish_steps(steps: list[dict], publish_steps: list[dict]) -> None:
     )
 
     _check_dist_step(dist_step, hostile, escaped)
+    _check_ref_step(ref_step, hostile, escaped)
 
     # A step changed to install or fetch with a tool other than the stubbed
     # python must fail before it runs, not reach the network.
@@ -410,6 +429,61 @@ def _check_dist_step(step: dict, hostile: str, escaped: str) -> None:
         == f"::error::the build artifact for {escaped} must hold exactly its "
         "wheel and sdist\n",
     )
+
+
+def _check_ref_step(step: dict, hostile: str, escaped: str) -> None:
+    """The build job's first step: the run's ref must be refs/tags/<TAG>.
+
+    A release run carries its tag's ref; a manual run carries the ref it was
+    dispatched from, which must be the tag `inputs.tag` names.
+    """
+    for label, tag in (
+        ("a vld8 release", "v2.0.2"),
+        ("a scrutineer release", "scrutineer-v2.0.0"),
+    ):
+        proc, _ = _run_publish_step(step, tag, bare=True)
+        check(
+            f"publish.yml ref check: passes {label} on its own tag ref, on an "
+            "empty PATH",
+            proc.returncode == 0 and proc.stdout == "" and proc.stderr == "",
+        )
+    for label, ref, tag in (
+        ("a dispatch from main", "refs/heads/main", "v2.0.2"),
+        ("a dispatch from another tag", "refs/tags/v2.0.1", "v2.0.2"),
+        ("a branch named like the tag", "refs/heads/v2.0.2", "v2.0.2"),
+        ("a tag that only prefixes the ref", "refs/tags/v2.0.2", "v2.0"),
+        ("a glob in the tag", "refs/tags/v2.0.2", "v*"),
+        ("an empty tag", "refs/tags/v2.0.2", ""),
+    ):
+        proc, _ = _run_publish_step(step, tag, ref=ref, bare=True)
+        check(
+            f"publish.yml ref check: refuses {label}",
+            proc.returncode == 1
+            and proc.stdout
+            == f"::error::this run is on {ref}, not refs/tags/{tag}. Dispatch it "
+            "from the tag it publishes.\n",
+        )
+    proc, _ = _run_publish_step(
+        step, hostile, ref="refs/heads/x%0A::warning::y", bare=True
+    )
+    check(
+        "publish.yml ref check: escapes the ref and the tag in ::error::",
+        proc.returncode == 1
+        and proc.stdout
+        == "::error::this run is on refs/heads/x%250A::warning::y, not "
+        f"refs/tags/{escaped}. Dispatch it from the tag it publishes.\n",
+    )
+
+
+def _check_no_expressions_in_scripts(workflow_path: Path, workflow: dict) -> None:
+    """Values reach scripts through env, never `${{ }}` pasted into the script."""
+    bad = [
+        step.get("name") or f"{job_id} step {idx}"
+        for job_id, job in (workflow.get("jobs") or {}).items()
+        for idx, step in enumerate(job.get("steps") or [])
+        if "${{" in str(step.get("run", ""))
+    ]
+    check(f"{workflow_path.name}: no run block contains ${{{{ }}}} {bad}", not bad)
 
 
 def _check_bash_syntax(workflow_path: Path, steps: list[dict]) -> None:
@@ -509,6 +583,13 @@ def _check_publish_jobs(publish: dict) -> None:
             "persist-credentials": False,
         },
     )
+    check(
+        "publish.yml: the build checks the run's ref before anything else, on "
+        "every trigger",
+        bool(build_steps)
+        and build_steps[0].get("name") == _REF_CHECK
+        and "if" not in build_steps[0],
+    )
     upload = build_steps[-1] if build_steps else {}
     check(
         "publish.yml: the build's last step uploads dist/, failing if it is empty "
@@ -550,6 +631,7 @@ def _check_publish_workflow(publish: dict) -> None:
         PUBLISH_YML, [s for job in jobs.values() for s in job.get("steps") or []]
     )
     _check_publish_jobs(publish)
+    _check_no_expressions_in_scripts(PUBLISH_YML, publish)
 
     job = jobs.get("build") or {}
     steps = job.get("steps") or []
@@ -643,6 +725,7 @@ def _check_coverage_gate(test_wf: dict) -> None:
     by_name = {step.get("name"): step for step in steps}
     _check_action_pins(TEST_YML, test_wf)
     _check_bash_syntax(TEST_YML, steps)
+    _check_no_expressions_in_scripts(TEST_YML, test_wf)
 
     matrix = job.get("strategy", {}).get("matrix", {})
     coverage_legs = [
