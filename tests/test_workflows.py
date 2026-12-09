@@ -585,11 +585,11 @@ def _check_publish_jobs(publish: dict) -> None:
         (s for s in build_steps if _uses(s).startswith("actions/checkout@")), {}
     )
     check(
-        "publish.yml: the build checks out the tag's qualified ref with full "
-        "history, keeping no token in .git/config",
+        "publish.yml: the build checks out the commit the run was triggered on, "
+        "with full history, keeping no token in .git/config",
         checkout.get("with")
         == {
-            "ref": "refs/tags/${{ env.TAG }}",
+            "ref": "${{ github.sha }}",
             "fetch-depth": 0,
             "persist-credentials": False,
         },
