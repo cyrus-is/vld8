@@ -1435,7 +1435,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         check(
             "validator: is_fd_alias matches only descriptor aliases",
             all(
-                V.is_fd_alias(p)
+                A.is_fd_alias(p)
                 for p in (
                     "/dev/stdout",
                     "/dev/stderr",
@@ -1449,7 +1449,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
                 )
             )
             and not any(
-                V.is_fd_alias(p)
+                A.is_fd_alias(p)
                 for p in (
                     "/dev/shm/x",
                     "/dev/null",
@@ -1781,6 +1781,113 @@ try:
         check("behavioral: unknown schema refused", True)
 finally:
     _tmp.unlink(missing_ok=True)
+
+# --- terminal-safe text: vld8's hidden characters, held equal to its table ---
+sys.path.append(str(ROOT.parent))
+from vld8 import checks  # noqa: E402
+
+check(
+    "terminal_safe escapes vld8's hidden characters (copy held equal)",
+    A._HIDDEN_CATEGORIES == checks.HIDDEN_CATEGORIES
+    and A._IGNORABLE_RANGES == checks.IGNORABLE_RANGES,
+)
+_hidden = [chr(c) for c in range(0x10000) if not 0xD800 <= c <= 0xDFFF]
+_hidden += [chr(c) for lo, hi in checks.IGNORABLE_RANGES for c in range(lo, hi + 1)]
+check(
+    "terminal_safe escapes every hidden character",
+    all(A.terminal_safe(ch) != ch for ch in _hidden if checks.is_hidden_char(ch)),
+)
+check(
+    "terminal_safe escapes zero-width, BOM, tag, filler and variation characters",
+    A.terminal_safe("a\u200bb\ufeffc\U000e0041d\u3164e\ufe0ff\\")
+    == "a\\u200bb\\ufeffc\\U000e0041d\\u3164e\\ufe0ff\\\\",
+)
+check(
+    "terminal_safe keeps printable text and marks a cut",
+    A.terminal_safe("h\u00e9llo w\u00f6rld", 5) == "h\u00e9llo...",
+)
+
+with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
+    _sdir = Path(_stmp)
+    _tools = str(FIX / "sample_tools.json")
+    _hostile = str(_sdir / "no\x1b[31m\u202e.json")
+    _shown = A.terminal_safe(_hostile)
+    for _flag, _what in (
+        ("--config", "config"),
+        ("--tools-list", "tools-list"),
+        ("--behavioral", "behavioral record"),
+        ("--allowlist", "allowlist"),
+        ("--guidance", "guidance file"),
+    ):
+        _argv = ["--tools-list", _tools] if _flag != "--tools-list" else []
+        _acode, _aout, _aerr = _amain(*_argv, _flag, _hostile)
+        check(
+            f"analyzer CLI: a missing {_flag} path is printed escaped",
+            _acode == 1
+            and _aerr == f"Error: {_what} not found: {_shown}\n"
+            and "\\x1b[31m\\u202e" in _aerr
+            and "\x1b" not in _aerr,
+        )
+
+    # A behavioral record's schema is repeated clipped and escaped.
+    _bfile = _sdir / "behavioral.json"
+    _unusable = "Error: behavioral record is unusable: "
+    for _label, _record, _expected in (
+        (
+            "a schema of another type",
+            {"schema": {"a": 1}},
+            "unsupported behavioral schema of type dict "
+            "(expected 'mcp-review/behavioral@1')",
+        ),
+        (
+            "a long, hostile schema",
+            {"schema": "\x1b[2J" + "x" * 100_000},
+            "unsupported behavioral schema '\\x1b[2J"
+            + "x" * 60
+            + "...' (expected 'mcp-review/behavioral@1')",
+        ),
+    ):
+        _bfile.write_text(json.dumps(_record), encoding="utf-8")
+        _acode, _aout, _aerr = _amain(
+            "--tools-list", _tools, "--behavioral", str(_bfile)
+        )
+        check(
+            f"analyzer CLI: a behavioral record with {_label} exits 1 with one line",
+            _acode == 1 and _aerr == f"{_unusable}{_expected}\n",
+        )
+
+    # --out: a symlink to /dev/stdout, and stdout's own file, are appended to
+    # when stdout is a file, so a >> redirect keeps its earlier content.
+    _wlog = _sdir / "log.json"
+    _wlog.write_text("earlier\n", encoding="utf-8")
+    _winode = _wlog.stat().st_ino
+    _wlink = _sdir / "out.json"
+    _wlink.symlink_to("/dev/stdout")
+    sys.stdout.flush()
+    _saved_fd1 = os.dup(1)
+    with open(_wlog, "ab") as _wfh:
+        os.dup2(_wfh.fileno(), 1)
+    try:
+        A.write_atomic(str(_wlink), "through the link\n")
+        A.write_atomic(str(_wlog), "by its own name\n")
+    finally:
+        os.dup2(_saved_fd1, 1)
+        os.close(_saved_fd1)
+    check(
+        "write_atomic appends to the file stdout has open, by any name",
+        _wlog.read_text(encoding="utf-8")
+        == "earlier\nthrough the link\nby its own name\n"
+        and _wlog.stat().st_ino == _winode
+        and _wlink.is_symlink()
+        and not [p for p in _sdir.iterdir() if p.name.startswith(".vld8-")],
+    )
+    check(
+        "is_fd_alias matches a thread's descriptor under /proc",
+        A.is_fd_alias("/proc/self/task/123/fd/1")
+        and A.is_fd_alias("/proc/42/task/7/fd/2")
+        and not A.is_fd_alias("/proc/self/task/x/fd/1")
+        and not A.is_fd_alias("/proc/self/task/1/environ"),
+    )
 
 # --- suppression reconcile / stale exposure ---
 fs_only = [A.analyze_server("filesystem", A.find_server_map(cfg)["filesystem"], G)]

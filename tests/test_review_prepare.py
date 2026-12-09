@@ -26,7 +26,15 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from vld8 import checks, findings, packet, prepare, report, trust  # noqa: E402
+from vld8 import (  # noqa: E402
+    checks,
+    findings,
+    packet,
+    paths,
+    prepare,
+    report,
+    trust,
+)
 
 _results: list[tuple[str, bool]] = []
 
@@ -1310,6 +1318,142 @@ def test_config_service_map_and_component_branches() -> None:
             deep.prepare_doc["coverage"]["scopedPaths"] == ["src/a.py"]
             and deep.prepare_doc["coverage"]["skippedVendoredFiles"] == 3,
             json.dumps(deep.prepare_doc["coverage"]["scopedPaths"]),
+        )
+
+
+def test_unsafe_paths_are_counted_not_fatal() -> None:
+    """#168: a name vld8 won't print is left out and counted as unruled."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-unsafe-") as tmp:
+        root = Path(tmp)
+        state_dir = root / "state"
+        repo = root / "repo"
+        _init_git_repo(repo)
+        base = _commit_files(
+            repo,
+            {
+                "src/a.py": "A = 1\n",
+                "gone\tname.py": "g = 1\n",
+                "vendor/a\tb.py": "v = 1\n",
+                "odd/x\ty.py": "o = 1\n",
+                paths.SERVICEMAP_FILE: json.dumps(
+                    {
+                        "components": [
+                            {"id": "everything", "path": "."},
+                            {"id": "odd", "path": "odd"},
+                        ]
+                    }
+                ),
+            },
+        )
+        (repo / "gone\tname.py").unlink()
+        _commit_files(
+            repo,
+            {"src/a.py": "A = 2\n", "tab\there.py": "t = 1\n", "back\\slash.py": "b\n"},
+        )
+
+        res = prepare.prepare_review(
+            repo=repo, diff_range=f"{base}..HEAD", state_dir=state_dir, run_id="u-d"
+        )
+        diff = res.prepare_doc
+        unsafe = [u for u in diff["unruled"] if u["kind"] == "unsafe-path"]
+        check(
+            "a diff with unsafe names is prepared, and they are counted as unruled",
+            diff["coverage"]["scopedPaths"] == ["src/a.py"]
+            and diff["coverage"]["sizing"]["unsafePathCount"] == 3
+            and diff["coverage"]["sizing"]["additions"] == 3
+            and len(unsafe) == 1
+            and unsafe[0]["omittedCount"] == 3
+            and diff["partial"] is True
+            and any("left out 3 path(s)" in w for w in diff["coverage"]["warnings"]),
+            json.dumps(diff["unruled"]),
+        )
+        check(
+            "an unsafe deleted name is never marked deleted",
+            prepare._deleted_paths(repo, f"{base}..HEAD", env=trust._scrubbed_git_env())
+            == set(),
+        )
+        check(
+            "the prompt's size line counts the files left out",
+            res.prompt_markdown is not None
+            and "4 files (3 with unsafe names) total (1 scoped)" in res.prompt_markdown,
+        )
+        risks = prepare._build_risk_list(
+            lens="code",
+            mode="diff",
+            routing={"blocks": [], "unmatchedPaths": []},
+            sizing={
+                **diff["coverage"]["sizing"],
+                "partitionRecommended": True,
+                "tier": "large",
+                "strategy": "partition",
+            },
+            trusted=True,
+            scoped_paths=["src/a.py"],
+        )
+        check(
+            "the large-change note counts the files left out",
+            any(
+                r["kind"] == "large-change"
+                and "(4 files (3 with unsafe names), 1 commits)" in r["note"]
+                for r in risks
+            ),
+            json.dumps(risks),
+        )
+        deep = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=state_dir, run_id="u-deep"
+        ).prepare_doc
+        check(
+            "deep mode counts unsafe tracked names, and vendored ones as vendored",
+            deep["coverage"]["scopedPaths"] == [paths.SERVICEMAP_FILE, "src/a.py"]
+            and deep["coverage"]["sizing"]["unsafePathCount"] == 3
+            and deep["coverage"]["skippedVendoredFiles"] == 1,
+            json.dumps(deep["coverage"]["sizing"]),
+        )
+        comp = prepare.prepare_review(
+            repo=repo, component="everything", state_dir=state_dir, run_id="u-comp"
+        ).prepare_doc
+        check(
+            "a component whose path is '.' scopes the whole tree",
+            comp["coverage"]["scopedPaths"] == [paths.SERVICEMAP_FILE, "src/a.py"]
+            and comp["coverage"]["sizing"]["unsafePathCount"] == 3,
+            json.dumps(comp["coverage"]["scopedPaths"]),
+        )
+        _expect_error(
+            "a component whose files all have unsafe names says so",
+            prepare.prepare_review,
+            repo=repo,
+            component="odd",
+            state_dir=state_dir,
+            needle="no tracked files with a name vld8 will print (1 have unsafe names)",
+        )
+
+
+def test_format_characters_in_tracked_paths() -> None:
+    """--deep lists names with a ZWNJ or VS16, and counts a bidi control."""
+    zwnj = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.py"
+    vs16 = "notes \u2764\ufe0f.md"
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-format-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n", zwnj: "Z = 1\n", vs16: "n\n"})
+        deep = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=root / "state", run_id="fmt"
+        ).prepare_doc
+        check(
+            "--deep lists names with a ZWNJ or VS16",
+            deep["coverage"]["scopedPaths"] == sorted(["a.py", zwnj, vs16]),
+            json.dumps(deep["coverage"]["scopedPaths"]),
+        )
+        _commit_files(repo, {"a\u202eyp.exe": "x\n"})
+        deep = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=root / "state", run_id="fmt-bidi"
+        ).prepare_doc
+        check(
+            "--deep counts a tracked name with a bidi control as unsafe",
+            deep["coverage"]["scopedPaths"] == sorted(["a.py", zwnj, vs16])
+            and deep["coverage"]["sizing"]["unsafePathCount"] == 1,
+            json.dumps(deep["coverage"]["sizing"]),
         )
 
 
@@ -3019,6 +3163,8 @@ def main() -> int:
     test_skipped_context_marks_partial()
     test_run_dir_reuse_and_internal_errors()
     test_config_service_map_and_component_branches()
+    test_unsafe_paths_are_counted_not_fatal()
+    test_format_characters_in_tracked_paths()
     test_pr_mode_reads_objects_and_fetches_base()
     test_report_verifies_quotes_from_a_checkout_of_the_target()
     test_working_tree_id_branches_and_contract_constants()

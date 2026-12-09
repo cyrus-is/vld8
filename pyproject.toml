@@ -111,7 +111,7 @@ patch = ["subprocess"]
 # Also look for never-executed files in directories without an __init__.py
 # (legacy/scrutineer/, a new mcp-review/lib/), so they are reported at 0%
 # rather than left out of coverage.xml, where diff-cover would skip them.
-# A .py file there that doesn't parse makes `coverage xml` fail, so Python
+# A .py or .pyw file there that doesn't parse makes `coverage xml` fail, so
 # fixtures that aren't valid Python go under tests/ or mcp-review/tests/, which
 # aren't measured, rather than into `omit` (tests/test_workflows.py checks both).
 include_namespace_packages = true
