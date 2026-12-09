@@ -983,8 +983,23 @@ with tempfile.TemporaryDirectory() as td:
         ),
         (
             "an error answering initialize",
-            shaped({"initialize": {"error": {"code": -1, "message": "no"}}}),
-            "server answered initialize without a result object",
+            shaped({"initialize": {"error": {"code": -1, "message": "SEKRET"}}}),
+            "server answered initialize with an error (code -1)",
+        ),
+        (
+            "an error whose code isn't an integer",
+            shaped({"initialize": {"error": {"code": "SEKRET"}}}),
+            "server answered initialize with an error",
+        ),
+        (
+            "an error answering tools/list from a server declaring tools",
+            shaped(
+                {
+                    "initialize": {"result": {"capabilities": {"tools": {}}}},
+                    "tools/list": {"error": {"code": -32601, "message": "SEKRET"}},
+                }
+            ),
+            "server answered tools/list with an error (code -32601)",
         ),
         (
             "a tools/list result that isn't an object",
@@ -994,6 +1009,11 @@ with tempfile.TemporaryDirectory() as td:
         (
             "tools that aren't a list",
             shaped({"tools/list": {"result": {"tools": "x"}}}),
+            "server's tools/list result has no tools array",
+        ),
+        (
+            "a result without tools",
+            shaped({"tools/list": {"result": {}}}),
             "server's tools/list result has no tools array",
         ),
         ("a tool that isn't an object", listing(5), _tool0 + "entry must be an object"),
@@ -1019,6 +1039,35 @@ with tempfile.TemporaryDirectory() as td:
         ),
     ):
         check(f"shape: {label} ends the capture", _capture(entry) == expected)
+
+    # MCP has a server that supports tools declare the tools capability, so an
+    # error answering tools/list from one that declared none means it has no
+    # tool surface: a capture of no tools that says why, not a failed capture.
+    bare = C.run_capture(
+        shaped({"tools/list": {"error": {"code": -32601}}}),
+        "bare",
+        G,
+        probe=False,
+        relaunch=True,
+        baseline_path=None,
+        timeout=30,
+        call_timeout=15,
+        keep_home=False,
+    )
+    check(
+        "shape: a tools/list error with no tools capability is no tool surface",
+        bare["captured"] is True
+        and bare["tools_observed"] == []
+        and bare["coverage"]["warnings"]
+        == [C._NO_TOOL_SURFACE, f"Relaunch: {C._NO_TOOL_SURFACE}"],
+    )
+    undeclared = _capture(listing({"name": "a"}))
+    check(
+        "shape: tools served without the tools capability are still captured",
+        isinstance(undeclared, dict)
+        and undeclared["tools_observed"] == ["a"]
+        and undeclared["coverage"]["warnings"] == [],
+    )
 
     odd = _capture(
         listing(

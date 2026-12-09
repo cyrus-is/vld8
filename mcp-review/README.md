@@ -69,12 +69,15 @@ in a clone:
   --suppressions .claude/vld8-mcp-suppressions.json
 ```
 
-Each input's shape is checked before it is used. A config server entry needs strings for `command`,
-`url` and `type`, a list of strings for `args` and an object for `env`. Each tool needs a non-empty
-string `name`, a string `description` and an object `inputSchema`. An allowlist's `permissions` must
-be an object whose `allow` and `deny`, like `enabledMcpjsonServers`, are lists of strings. A missing or
-null field reads as absent. Anything else stops the analyzer with a one-line `Error:` that names the
-server, the tool's position or the field, never the value.
+Each input's shape is checked before it is used. A tools-list is an array of tools, an object with a
+`tools` array, or a JSON-RPC response whose `result` holds one; a JSON-RPC error response is refused.
+Each tool needs a non-empty string `name`, a string `description` and an object `inputSchema` (or
+`input_schema`). A config server entry needs strings for `command`, `url` and `type`, a list of
+strings for `args` and an object for `env`. An allowlist's `permissions` must be an object whose
+`allow` and `deny`, like `enabledMcpjsonServers`, are lists of strings. Apart from a tool's `name`, a
+missing or null field reads as absent, and so does an empty one in a tool or server entry. Anything
+else stops the analyzer with a one-line `Error:` that names the server, the tool's position or the
+field, never the value.
 
 Safely fetch a server's source for Pass 3 (never runs npm/pip/git, never executes fetched code):
 
@@ -155,9 +158,13 @@ and never part of the default review.
    blind spot: a server whose metadata never mentions file access gets `read_and_exfil` at HIGH once the read
    is *recorded* rather than inferred. Every record carries a `coverage` block — a probe only sees the paths
    its inputs trigger, so **absence of findings is never reported as clean**. A server whose `initialize`
-   or `tools/list` answer the analyzer couldn't read gets a `captured: false` record, as one that won't
-   start does. With `--run`, a file already at `--out` is removed first, so a failed run never leaves an
-   old record for `--behavioral` to read.
+   or `tools/list` answer is a JSON-RPC error or is malformed, including a tool that the analyzer's
+   `--tools-list` check would refuse, gets a `captured: false` record, as one that won't start does.
+   The exception is a server that declares no `tools` capability and answers `tools/list` with an
+   error: MCP has it serve no tools, so the record says it has no tool surface.
+
+   With `--run`, a file already at `--out` is removed first, so a failed run never leaves an old record
+   for `--behavioral` to read.
 
 Two cross-cutting evidence layers feed the verdict:
 

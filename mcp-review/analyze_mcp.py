@@ -1427,20 +1427,36 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def extract_tools(payload) -> list[dict]:
-    """Accept either an MCP tools/list response {"tools":[...]}, a JSON-RPC
-    envelope {"result":{"tools":[...]}}, or a bare list of tool objects."""
-    if isinstance(payload, dict):
-        if isinstance(payload.get("tools"), list):
-            return payload["tools"]
-        if isinstance(payload.get("result"), dict) and isinstance(
-            payload["result"].get("tools"), list
-        ):
-            return payload["result"]["tools"]
-        return []
+def rpc_error_code(error) -> str:
+    """ " (code N)" for a JSON-RPC error object whose code is an integer, else
+    "". The code is clipped, and the server's message is never repeated."""
+    code = error.get("code") if isinstance(error, dict) else None
+    return f" (code {terminal_safe(str(code), 20)})" if type(code) is int else ""
+
+
+def extract_tools(payload) -> list:
+    """The tool entries of a --tools-list payload: an MCP tools/list result
+    {"tools":[...]}, a JSON-RPC response {"result":{"tools":[...]}}, or a bare
+    list of tool objects. Raises InputError for any other shape, and for a
+    JSON-RPC error response, which holds no tools list."""
     if isinstance(payload, list):
         return payload
-    return []
+    if not isinstance(payload, dict):
+        raise InputError("--tools-list file must hold a JSON object or array")
+    body, where = payload, "tools"
+    if "tools" not in payload and "result" in payload:
+        body, where = payload["result"], "result.tools"
+        if not isinstance(body, dict):
+            raise InputError("--tools-list file's result must be an object")
+    elif "tools" not in payload and "error" in payload:
+        raise InputError(
+            "--tools-list file is a JSON-RPC error response"
+            f"{rpc_error_code(payload['error'])}, not a tools list"
+        )
+    tools = body.get("tools")
+    if not isinstance(tools, list):
+        raise InputError(f"--tools-list file's {where} must be a list")
+    return tools
 
 
 def tool_shape_error(tool) -> str | None:
@@ -1458,8 +1474,10 @@ def tool_shape_error(tool) -> str | None:
         return "name must be a non-empty string"
     if tool.get("description") and not isinstance(tool["description"], str):
         return "description must be a string"
-    if not isinstance(tool.get("inputSchema") or tool.get("input_schema") or {}, dict):
-        return "inputSchema must be an object"
+    # The key analyze_tool reads the schema from: inputSchema, unless it's empty.
+    key = "inputSchema" if tool.get("inputSchema") else "input_schema"
+    if tool.get(key) and not isinstance(tool[key], dict):
+        return f"{key} must be an object"
     return None
 
 

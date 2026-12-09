@@ -228,6 +228,20 @@ class SessionError(RuntimeError):
     pass
 
 
+def _rpc_result(resp: dict, method: str) -> dict:
+    """The result object of a JSON-RPC response to ``method``. An error
+    response, or a result that isn't an object, is a SessionError; an error's
+    integer code is given, its message (the server's text) never is."""
+    if "error" in resp and "result" not in resp:
+        raise SessionError(
+            f"server answered {method} with an error{A.rpc_error_code(resp['error'])}"
+        )
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        raise SessionError(f"server answered {method} without a result object")
+    return result
+
+
 class MCPSession:
     def __init__(
         self,
@@ -246,6 +260,10 @@ class MCPSession:
         self._q: queue.Queue = queue.Queue()
         self._stderr: list[str] = []
         self._next_id = 0
+        # Set by initialize(): whether the server declared the tools capability.
+        self.declares_tools = False
+        # Set by list_tools() when the server has no tool surface to list.
+        self.no_tool_surface = False
 
     # -- lifecycle ----------------------------------------------------------
     def __enter__(self):
@@ -368,22 +386,31 @@ class MCPSession:
                 "clientInfo": {"name": "vld8-capture-runtime", "version": "1"},
             },
         )
-        result = resp.get("result")
-        if not isinstance(result, dict):
-            raise SessionError("server answered initialize without a result object")
+        result = _rpc_result(resp, "initialize")
+        caps = result.get("capabilities")
+        self.declares_tools = isinstance(caps, dict) and caps.get("tools") is not None
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         return result
 
     def list_tools(self) -> list[dict]:
-        """The tools the server serves. A response the analyzer couldn't read
-        the same way, such as a tool whose name isn't a string, is a
-        SessionError, so the capture ends with an uncaptured record."""
+        """The tools the server serves. A malformed answer, such as a tool
+        whose name isn't a string (the analyzer's shape check for a
+        --tools-list), is a SessionError, so the capture ends with an
+        uncaptured record.
+
+        MCP has a server that supports tools declare the tools capability, and
+        both sides use only what was negotiated. So an error answering
+        tools/list from a server that declared no tools capability means it
+        has no tool surface: an empty list, with no_tool_surface set. The call
+        is made anyway, so tools a server serves without declaring them are
+        still seen.
+        """
         resp = self._request("tools/list", {})
-        result = resp.get("result")
-        if not isinstance(result, dict):
-            raise SessionError("server answered tools/list without a result object")
+        if "error" in resp and "result" not in resp and not self.declares_tools:
+            self.no_tool_surface = True
+            return []
+        result = _rpc_result(resp, "tools/list")
         tools = result.get("tools")
-        tools = [] if tools is None else tools
         if not isinstance(tools, list):
             raise SessionError("server's tools/list result has no tools array")
         for i, tool in enumerate(tools):
@@ -895,6 +922,12 @@ def declared_capabilities(tools: list[dict], server: str | None, g: A.Guidance) 
     return caps
 
 
+_NO_TOOL_SURFACE = (
+    "The server declares no tools capability and answered tools/list with an "
+    "error, so it has no tool surface: no tool was listed or called."
+)
+
+
 def run_capture(
     entry: dict,
     server: str,
@@ -938,6 +971,8 @@ def run_capture(
             with MCPSession(command, args, env, timeout=timeout) as session:
                 server_info = session.initialize()
                 tools = session.list_tools()
+                if session.no_tool_surface:
+                    warnings.append(_NO_TOOL_SURFACE)
                 tools_digest, per_tool = digest_tools(tools)
                 declared = declared_capabilities(tools, server, g)
 
@@ -994,6 +1029,8 @@ def run_capture(
                 with MCPSession(command, args, env, timeout=timeout) as s2:
                     s2.initialize()
                     tools2 = s2.list_tools()
+                    if s2.no_tool_surface:
+                        warnings.append(f"Relaunch: {_NO_TOOL_SURFACE}")
                     second_digest, second_per_tool = digest_tools(tools2)
                     second = {
                         "tools_digest": second_digest,

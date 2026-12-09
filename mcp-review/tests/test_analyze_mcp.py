@@ -1742,7 +1742,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         (
             "a list input_schema",
             {"result": {"tools": [{"name": "a", "input_schema": [1]}]}},
-            "0: inputSchema must be an object",
+            "0: input_schema must be an object",
         ),
     ):
         check(
@@ -1750,6 +1750,43 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
             _refused(
                 _shape_run("--tools-list", _body),
                 f"Error: --tools-list tool {_expected}\n",
+            ),
+        )
+
+    # The payload around the tools is checked too: capture_runtime.py refuses
+    # the same shapes from a running server.
+    _rpc_error = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601}}
+    _rpc_error["error"]["message"] = "SEKRET"
+    for _label, _body, _expected in (
+        ("tools that aren't a list", {"tools": 5}, "file's tools must be a list"),
+        ("no tools at all", {}, "file's tools must be a list"),
+        (
+            "result tools that aren't a list",
+            {"result": {"tools": "SEKRET"}},
+            "file's result.tools must be a list",
+        ),
+        (
+            "a result without tools",
+            {"result": {}},
+            "file's result.tools must be a list",
+        ),
+        ("a list result", {"result": [1]}, "file's result must be an object"),
+        (
+            "a JSON-RPC error",
+            _rpc_error,
+            "file is a JSON-RPC error response (code -32601), not a tools list",
+        ),
+        (
+            "a JSON-RPC error whose code isn't an integer",
+            {"error": {"code": True}},
+            "file is a JSON-RPC error response, not a tools list",
+        ),
+        ("a string", "SEKRET", "file must hold a JSON object or array"),
+    ):
+        check(
+            f"analyzer CLI: a tools-list with {_label} exits 1 with one line",
+            _refused(
+                _shape_run("--tools-list", _body), f"Error: --tools-list {_expected}\n"
             ),
         )
 
