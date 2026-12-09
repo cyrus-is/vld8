@@ -229,6 +229,21 @@ def validate_git_ref_or_range(value: Any) -> str:
     return value
 
 
+def _validate_diff_range(value: Any) -> str:
+    """validate_git_ref_or_range, refusing ":" as well.
+
+    ``<rev>:<path>`` names a tree inside a commit, whose paths are relative to
+    that subdirectory rather than the top level, and ``:/<text>`` searches
+    commit messages. vld8 needs neither.
+    """
+    validate_git_ref_or_range(value)
+    if ":" in value:
+        raise ChecksError(
+            f"ref/range: ':' is not allowed (got {safe_error_text(value)})"
+        )
+    return value
+
+
 def validate_pr_number(value: Any) -> int:
     """Validate a GitHub PR number (>= 1, non-bool int)."""
     if not findings._is_strict_int(value) or value < 1:
@@ -238,8 +253,19 @@ def validate_pr_number(value: Any) -> int:
     return int(value)
 
 
-def resolve_repo_root(repo: str | Path) -> tuple[Path, str]:
-    """Validate ``--repo`` directory exists and return (resolved_path, safe_label)."""
+def resolve_repo_root(
+    repo: str | Path,
+    *,
+    toplevel: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, str]:
+    """Validate ``--repo`` directory exists and return (resolved_path, safe_label).
+
+    With ``toplevel`` the path is the top level of the git working tree that
+    holds ``repo``, as the paths git prints are relative to it; a ``--repo``
+    naming a subdirectory would otherwise read each file under that
+    subdirectory instead. The label then names the top level too.
+    """
     if isinstance(repo, Path):
         raw = str(repo)
     elif isinstance(repo, str):
@@ -260,6 +286,8 @@ def resolve_repo_root(repo: str | Path) -> tuple[Path, str]:
             f"cannot access repo directory {safe_error_text(raw)}: "
             f"{safe_error_text(exc)}"
         ) from exc
+    if toplevel:
+        resolved = _git_toplevel(resolved, env)
     label = (
         "."
         if raw == "."
@@ -268,6 +296,30 @@ def resolve_repo_root(repo: str | Path) -> tuple[Path, str]:
         )
     )
     return resolved, label
+
+
+def _git_toplevel(repo: Path, env: Mapping[str, str] | None) -> Path:
+    """The top level of the git working tree that holds ``repo``, else ``repo``.
+
+    A directory in no working tree, such as a bare repository or a .git
+    directory, is used as given: a range diff reads only objects, and gh can
+    find its repository from GH_REPO. A git that can't run fails the next
+    command just the same.
+    """
+    argv, git_env = git_command(repo, "rev-parse", "--show-toplevel", env=env)
+    try:
+        out = _run_command(argv, cwd=repo, env=git_env)
+    except ChecksError:
+        return repo
+    raw = os.fsdecode(out.removesuffix(b"\n"))
+    if not raw or findings._has_control_char(raw) or findings._has_surrogate(raw):
+        raise ChecksError("git printed an unusable working tree top level")
+    try:
+        return Path(raw).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ChecksError(
+            f"cannot resolve the working tree top level: {safe_error_text(exc)}"
+        ) from exc
 
 
 def _as_bytes(data: bytes | str | None) -> bytes:
@@ -1043,7 +1095,8 @@ def _read_explicit_regular_file(
         st = file_path.lstat()
     except FileNotFoundError as exc:
         raise ChecksError(f"{label} not found: {safe_name}") from exc
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
+        # ValueError: a NUL byte in the path, which no file name holds.
         raise ChecksError(
             f"cannot access {label} {safe_name}: {safe_error_text(exc)}"
         ) from exc
@@ -1192,18 +1245,45 @@ def _load_guidance(path: Path) -> dict[str, Any]:
     return filtered
 
 
-def _diff_target_tree_ref(diff_range: str) -> str | None:
-    """Return right-hand tree ref for range diffs, or None for working-tree diff."""
-    if "..." in diff_range:
-        _, rhs = diff_range.split("...", 1)
-        target = rhs or "HEAD"
-    elif ".." in diff_range:
-        _, rhs = diff_range.split("..", 1)
-        target = rhs or "HEAD"
-    else:
-        return None
-    validate_git_ref_or_range(target)
-    return target
+def _resolve_commit(
+    repo_root: Path, ref: str, *, env: dict[str, str] | None = None
+) -> str:
+    """The commit id ``ref`` names now, so later reads can't see it move."""
+    _validate_diff_range(ref)
+    argv, git_env = git_command(
+        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", env=env
+    )
+    try:
+        out = _run_command(argv, cwd=repo_root, env=git_env)
+    except ChecksError as exc:
+        raise ChecksError(f"cannot resolve {safe_error_text(ref)} to a commit") from exc
+    oid = out.decode("ascii", "replace").strip()
+    if not _GIT_OID_RE.match(oid):
+        raise ChecksError(f"unexpected commit id for {safe_error_text(ref)}")
+    return oid
+
+
+def _pin_diff_range(
+    repo_root: Path, diff_range: str, *, env: dict[str, str] | None = None
+) -> tuple[str, str | None]:
+    """``diff_range`` with each side resolved to a commit id, and its target.
+
+    Every command for one diff then names the same commits, whatever a fetch
+    does to the refs meanwhile. The target is the right-hand side, whose files
+    a range diff reads; a single ref diffs the working tree, so it has none.
+    """
+    _validate_diff_range(diff_range)
+    for sep in ("...", ".."):
+        if sep in diff_range:
+            lhs, rhs = diff_range.split(sep, 1)
+            if ".." in lhs or ".." in rhs:
+                raise ChecksError(
+                    f"invalid git diff range: {safe_error_text(diff_range)}"
+                )
+            base = _resolve_commit(repo_root, lhs or "HEAD", env=env)
+            target = _resolve_commit(repo_root, rhs or "HEAD", env=env)
+            return f"{base}{sep}{target}", target
+    return _resolve_commit(repo_root, diff_range, env=env), None
 
 
 def _read_git_tree_regular_file(
@@ -1215,13 +1295,16 @@ def _read_git_tree_regular_file(
     raise_on_oversized: bool = False,
     env: dict[str, str] | None = None,
 ) -> bytes | None:
-    """Read a regular non-symlink blob from ``tree_ref`` bounded by ``max_bytes``."""
+    """Read a regular non-symlink blob from ``tree_ref`` bounded by ``max_bytes``.
+
+    ls-tree runs without -r, so a path that is a directory at ``tree_ref``
+    lists as one tree entry, not as its whole subtree.
+    """
     validate_repo_relative_path(rel_path)
     argv, git_env = git_command(
         repo_root,
         "ls-tree",
         "--full-tree",
-        "-r",
         "-z",
         "-l",
         tree_ref,
@@ -1281,24 +1364,35 @@ class _BoundedTextCache:
         self.env = env
         self._cache: OrderedDict[str, tuple[str | None, int]] = OrderedDict()
         self._cached_bytes = 0
+        # Paths whose content was over MAX_CONTENT_FILE_BYTES, so never scanned.
+        self.oversized: set[str] = set()
 
     def get_text(self, rel_path: str) -> str | None:
         if rel_path in self._cache:
             text, size = self._cache.pop(rel_path)
             self._cache[rel_path] = (text, size)
             return text
-        if self.tree_ref is not None:
-            raw = _read_git_tree_regular_file(
-                self.repo_root,
-                self.tree_ref,
-                rel_path,
-                max_bytes=MAX_CONTENT_FILE_BYTES,
-                env=self.env,
-            )
-        else:
-            raw = _read_repo_regular_file(
-                self.repo_root, rel_path, max_bytes=MAX_CONTENT_FILE_BYTES
-            )
+        try:
+            if self.tree_ref is not None:
+                raw = _read_git_tree_regular_file(
+                    self.repo_root,
+                    self.tree_ref,
+                    rel_path,
+                    max_bytes=MAX_CONTENT_FILE_BYTES,
+                    raise_on_oversized=True,
+                    env=self.env,
+                )
+            else:
+                raw = _read_repo_regular_file(
+                    self.repo_root,
+                    rel_path,
+                    max_bytes=MAX_CONTENT_FILE_BYTES,
+                    raise_on_oversized=True,
+                )
+        except OversizedFileError:
+            # Reported, not fatal: a large lock file is common in a diff.
+            self.oversized.add(rel_path)
+            raw = None
         if raw is None:
             text: str | None = None
             size = 0
@@ -1492,7 +1586,7 @@ def _git_changed_paths(
     env: dict[str, str] | None = None,
 ) -> tuple[list[str], int]:
     """The paths the diff changes, and how many it left out (_is_safe_repo_path)."""
-    validate_git_ref_or_range(diff_range)
+    _validate_diff_range(diff_range)
     argv, git_env = git_command(
         repo_root, "diff", "--name-only", "-z", diff_range, "--", env=env
     )
@@ -1528,24 +1622,26 @@ def select_checks(
             f"expected one of: {', '.join(sorted(VALID_LENSES))}"
         )
 
-    repo_root, repo_label = resolve_repo_root(repo)
+    repo_root, repo_label = resolve_repo_root(
+        repo, toplevel=diff_range is not None, env=env
+    )
     unsafe_paths = 0
     if changed is not None:
         if not changed:
             raise ChecksError("changed must include at least one path")
         mode = "changed"
-        effective_tree_ref: str | None = None
-        if tree_ref is not None:
-            validate_git_ref_or_range(tree_ref)
-            effective_tree_ref = tree_ref
         changed_paths = sorted({validate_repo_relative_path(p) for p in changed})
+        # Pinned once, so every file is read from the same commit.
+        effective_tree_ref = (
+            None if tree_ref is None else _resolve_commit(repo_root, tree_ref, env=env)
+        )
     else:
         assert diff_range is not None
         if tree_ref is not None:
             raise ChecksError("tree_ref cannot be combined with diff_range")
         mode = "diff"
-        effective_tree_ref = _diff_target_tree_ref(diff_range)
-        changed_paths, unsafe_paths = _git_changed_paths(repo_root, diff_range, env=env)
+        pinned, effective_tree_ref = _pin_diff_range(repo_root, diff_range, env=env)
+        changed_paths, unsafe_paths = _git_changed_paths(repo_root, pinned, env=env)
 
     guidance_sources: list[tuple[str, Path]] = []
     if lens in ("code", "both"):
@@ -1589,6 +1685,8 @@ def select_checks(
         "unmatchedPaths": unmatched_paths,
         # Changed paths left out because their names aren't safe to print.
         "unsafePathCount": unsafe_paths,
+        # Changed files too large to scan for detect_content patterns.
+        "oversizedPaths": sorted(text_cache.oversized),
         "blocks": blocks,
     }
 
@@ -1669,7 +1767,11 @@ def _git_diff_stats(
     env: dict[str, str] | None = None,
 ) -> tuple[list[_FileStat], int, _UnsafeStats]:
     """Per-file stats, the commit count, and the files left out as unsafe."""
-    validate_git_ref_or_range(diff_range)
+    _validate_diff_range(diff_range)
+    single_ref = ".." not in diff_range
+    # A single ref diffs the working tree; its commits are counted up to the
+    # HEAD of this moment, which can't move between the two commands.
+    head = _resolve_commit(repo_root, "HEAD", env=env) if single_ref else None
     argv, git_env = git_command(
         repo_root, "diff", "--numstat", "-z", diff_range, "--", env=env
     )
@@ -1678,10 +1780,10 @@ def _git_diff_stats(
 
     if "..." in diff_range:
         rev_args = ["--right-only", diff_range, "--"]
-    elif ".." in diff_range:
+    elif not single_ref:
         rev_args = [diff_range, "--"]
     else:
-        rev_args = [f"{diff_range}..HEAD", "--"]
+        rev_args = [f"{diff_range}..{head}", "--"]
     argv, git_env = git_command(repo_root, "rev-list", "--count", *rev_args, env=env)
     count_raw = _run_command(argv, cwd=repo_root, env=git_env)
     count_str = count_raw.decode("utf-8", "replace").strip()
@@ -1696,6 +1798,22 @@ def _git_diff_stats(
     return entries, commits, unsafe
 
 
+# Duplicate keys and NaN or Infinity are refused, as findings files refuse them.
+_STRICT_JSON = json.JSONDecoder(
+    object_pairs_hook=findings._reject_duplicate_keys,
+    parse_constant=findings._reject_json_constant,
+)
+
+
+def _loads_strict(text: str) -> Any:
+    """json.loads, refusing duplicate keys and NaN or Infinity."""
+    return json.loads(
+        text,
+        object_pairs_hook=findings._reject_duplicate_keys,
+        parse_constant=findings._reject_json_constant,
+    )
+
+
 def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
     try:
         text = raw.decode("utf-8")
@@ -1704,7 +1822,7 @@ def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
             f"gh api output is not valid UTF-8: {safe_error_text(exc)}"
         ) from exc
 
-    decoder = json.JSONDecoder()
+    decoder = _STRICT_JSON
     idx = 0
     length = len(text)
     items: list[dict[str, Any]] = []
@@ -1715,7 +1833,7 @@ def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
             break
         try:
             page, next_idx = decoder.raw_decode(text, idx)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ChecksError(
                 f"invalid JSON from gh api: {safe_error_text(exc)}"
             ) from exc
@@ -1743,6 +1861,9 @@ def _gh_pr_stats(
     """
     validate_pr_number(pr_number)
     pr_str = str(pr_number)
+    # gh runs git to find the repository, so the caller's GIT_DIR and the
+    # like would point it at another one.
+    gh_env = _scrubbed_git_env()
 
     view_raw = _run_command(
         [
@@ -1754,10 +1875,11 @@ def _gh_pr_stats(
             "changedFiles,additions,deletions,commits",
         ],
         cwd=repo_root,
+        env=gh_env,
     )
     try:
-        view_data = json.loads(view_raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        view_data = _loads_strict(view_raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         raise ChecksError(
             f"invalid JSON from gh pr view: {safe_error_text(exc)}"
         ) from exc
@@ -1796,6 +1918,7 @@ def _gh_pr_stats(
         ],
         cwd=repo_root,
         max_stdout_bytes=MAX_PR_API_BYTES,
+        env=gh_env,
     )
     page_items = _parse_concatenated_json_arrays(files_raw)
     entries: list[_FileStat] = []
@@ -1831,8 +1954,8 @@ def _gh_pr_stats(
 
 def _parse_service_map_json(raw: bytes, label: str) -> dict[str, Any]:
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = _loads_strict(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         raise ChecksError(f"invalid JSON in {label}: {safe_error_text(exc)}") from exc
     if not isinstance(data, dict):
         raise ChecksError(f"{label} root must be a JSON object")
@@ -1854,8 +1977,12 @@ def _load_service_map(
             raw, safe_error_text(sm_path.name or str(sm_path))
         )
 
+    # Oversized is an error, as invalid JSON is, not a map silently ignored.
     raw = _read_repo_regular_file(
-        repo_root, paths.SERVICEMAP_FILE, max_bytes=MAX_SERVICEMAP_BYTES
+        repo_root,
+        paths.SERVICEMAP_FILE,
+        max_bytes=MAX_SERVICEMAP_BYTES,
+        raise_on_oversized=True,
     )
     if raw is None:
         return None
@@ -2031,13 +2158,14 @@ def size_review(
     if (diff_range is None) == (pr_number is None):
         raise ChecksError("exactly one of diff_range or pr_number must be provided")
 
-    repo_root, _ = resolve_repo_root(repo)
+    repo_root, _ = resolve_repo_root(repo, toplevel=True)
     service_map_data = _load_service_map(repo_root, service_map)
 
     if diff_range is not None:
         mode = "diff"
         target = diff_range
-        entries, commits, unsafe = _git_diff_stats(repo_root, diff_range)
+        pinned, _ = _pin_diff_range(repo_root, diff_range)
+        entries, commits, unsafe = _git_diff_stats(repo_root, pinned)
         unsafe_paths = unsafe.files
         listed_files = len(entries)
         files = listed_files + unsafe_paths
