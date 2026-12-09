@@ -803,8 +803,9 @@ def git_command(
 
     Only the config of ``repo`` itself is read. A submodule's own config isn't,
     which is safe because vld8 never runs git inside an initialized submodule:
-    diffs ignore submodule contents, and ``submodule update`` runs only in a new
-    worktree, whose submodules are cloned fresh.
+    diffs ignore submodule contents, and vld8 initializes no submodules. A
+    caller that runs ``submodule update`` must do it in a new worktree, whose
+    submodules are cloned fresh.
     """
     git_env = _scrubbed_git_env(env)
     # refs/replace/* in the repo would otherwise swap the objects vld8 reads.
@@ -819,7 +820,7 @@ def git_command(
         # A caller's stricter list still holds.
         allowed = [name for name in allowed if name in caller_allowed.split(":")]
     git_env["GIT_ALLOW_PROTOCOL"] = ":".join(allowed)
-    # vld8's own checkouts leave LFS files as pointers and download nothing.
+    # A checkout by any caller leaves LFS files as pointers and downloads nothing.
     git_env["GIT_LFS_SKIP_SMUDGE"] = "1"
     # A credential prompt would wait out the command's timeout: fail at once.
     # GCM_INTERACTIVE does the same for Git Credential Manager's dialogs.
