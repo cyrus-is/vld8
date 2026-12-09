@@ -210,8 +210,9 @@ def _read_capped(stream, limit: int, sink: list[bytes]) -> None:
         pass
 
 
-# Copies of vld8/checks.py's _inside, _search_path, checkout_root and
-# _is_dot_git, since this script runs on its own; a test holds them equal.
+# Copies of vld8/checks.py's _inside, _search_path, checkout_root,
+# _as_written, _dot_git_holder and _is_dot_git, since this script runs on its
+# own; a test holds them equal.
 def _inside(entry: str, root: Path) -> bool:
     """True if the directory ``entry`` lies inside ``root``, or can't be resolved."""
     try:
@@ -248,20 +249,40 @@ def _checkout_root(path: Path) -> Path | None:
     """The nearest of ``path`` and its parents that holds a ``.git``, or None.
 
     A path inside a ``.git`` directory is in the checkout that holds the
-    first ``.git`` on it, counted from the filesystem root.
+    first ``.git`` on it, counted from the filesystem root, on ``path`` as
+    written first and then with its links resolved.
     """
     try:
         start = Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+        holder = _dot_git_holder(_as_written(path)) or _dot_git_holder(start)
+        if holder is not None:
+            return Path(os.path.realpath(holder, strict=os.path.ALLOW_MISSING))
     except OSError:
         return None
-    parts = start.parts
+    for candidate in (start, *start.parents):
+        if os.path.lexists(candidate / ".git"):
+            return candidate
+    return None
+
+
+def _as_written(path: Path) -> Path:
+    """``path`` made absolute, with its links resolved only up to its last ``..``."""
+    absolute = path.absolute()
+    parts = absolute.parts
+    if ".." not in parts:
+        return absolute
+    last = len(parts) - parts[::-1].index("..")
+    prefix = Path(os.path.realpath(Path(*parts[:last]), strict=os.path.ALLOW_MISSING))
+    return prefix.joinpath(*parts[last:])
+
+
+def _dot_git_holder(path: Path) -> Path | None:
+    """The directory that holds the first ``.git`` on ``path``, or None."""
+    parts = path.parts
     for i in range(1, len(parts)):
         holder = Path(*parts[:i])
         if _is_dot_git(holder, parts[i]):
             return holder
-    for candidate in (start, *start.parents):
-        if os.path.lexists(candidate / ".git"):
-            return candidate
     return None
 
 

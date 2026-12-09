@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1183,9 +1184,58 @@ def test_disk_fallback_root_ignores_core_worktree() -> None:
             "the on-disk fallback refuses a --repo in a .git directory that git "
             "gives a working tree",
             refused
-            == "--repo is inside a .git directory whose working tree is elsewhere; "
-            "pass the working tree as --repo",
+            == "--repo is in a .git directory that git gives a working tree; vld8 "
+            "reviews only a working tree outside .git",
             refused,
+        )
+
+        # A checkout whose .git links to a git directory outside it, named as
+        # --repo by that .git: the reviewed tree is read with a git found
+        # outside the checkout, never one it holds.
+        linked = root / "linked"
+        linked.mkdir()
+        _git(linked, "init", "-q", "-b", "main")
+        _git(linked, "config", "user.email", "test@example.invalid")
+        _git(linked, "config", "user.name", "Test User")
+        _write_repo_file(linked, "app.py", "def run():\n    return 3\n")
+        _git(linked, "add", "-A")
+        _git(linked, "commit", "-qm", "base")
+        tree = _git(linked, "rev-parse", "HEAD^{tree}").strip()
+        (root / "store").mkdir()
+        (linked / ".git").rename(root / "store" / "linked.git")
+        (linked / ".git").symlink_to(root / "store" / "linked.git")
+        ran = root / "planted-ran"
+        _write_repo_file(linked, "bin/git", f"#!/bin/sh\necho ran >> '{ran}'\nexit 1\n")
+        (linked / "bin" / "git").chmod(0o755)
+        real_git = shutil.which("git")
+        assert real_git is not None
+        tree_finding = _make_finding(
+            file="app.py", line_start=2, line_end=2, quote="return 3"
+        )
+        tree_findings = _write_json(
+            root / "m-tree.json", _make_doc([tree_finding], lens="code", tree_id=tree)
+        )
+        tree_prep = _write_json(
+            root / "p-tree.json",
+            {"schemaVersion": "1.0", "lens": "code", "treeId": tree},
+        )
+        planted_path = os.pathsep.join(
+            [str(linked / "bin"), os.path.dirname(real_git), "/usr/bin", "/bin"]
+        )
+        with mock.patch.dict(os.environ, {"PATH": planted_path}):
+            linked_built = report.build_report(
+                findings_path=tree_findings,
+                prepare_path=tree_prep,
+                repo_path=linked / ".git",
+            )
+        check(
+            "a --repo through a .git that links out of its checkout reads the "
+            "reviewed tree, and a git that checkout holds never runs",
+            linked_built["errors"]["badCitations"] == []
+            and linked_built["errors"]["inputErrors"] == []
+            and len(linked_built["findings"]) == 1
+            and not ran.exists(),
+            json.dumps(linked_built["errors"]),
         )
 
 

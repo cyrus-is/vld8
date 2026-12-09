@@ -897,8 +897,8 @@ def test_moved_worktree_is_refused() -> None:
         real_git = shutil.which("git")
         assert real_git is not None
         git_dir_message = (
-            "--repo is inside a .git directory whose working tree is elsewhere; "
-            "pass the working tree as --repo"
+            "--repo is in a .git directory that git gives a working tree; vld8 "
+            "reviews only a working tree outside .git"
         )
         planted_path = os.pathsep.join(
             [str(repo / "bin"), os.path.dirname(real_git), "/usr/bin", "/bin"]

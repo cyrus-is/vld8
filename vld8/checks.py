@@ -253,7 +253,7 @@ def resolve_repo_root(
             raise ChecksError(f"repo directory does not exist: {safe_error_text(raw)}")
         if not candidate.is_dir():
             raise ChecksError(f"repo path is not a directory: {safe_error_text(raw)}")
-        resolved = candidate.resolve()
+        resolved = resolve_repo_path(candidate)
     except OSError as exc:
         raise ChecksError(
             f"cannot access repo directory {safe_error_text(raw)}: "
@@ -269,6 +269,28 @@ def resolve_repo_root(
         )
     )
     return resolved, label
+
+
+def resolve_repo_path(path: Path) -> Path:
+    """``path`` with its links resolved, but for a ``.git`` that links out.
+
+    A ``.git`` on ``path`` that links to a git directory outside its checkout
+    stays on it, under that checkout with its links resolved, so that
+    :func:`checkout_root` still finds the checkout, and programs are found
+    outside it, as they are for any other path in it.
+    """
+    resolved = path.resolve()
+    try:
+        written = _as_written(path)
+        holder = _dot_git_holder(written)
+        if holder is None:
+            return resolved
+        checkout = resolve_links(holder)
+    except OSError:
+        return resolved
+    if checkout_root(resolved) == checkout:
+        return resolved
+    return checkout.joinpath(*written.parts[len(holder.parts) :])
 
 
 def _git_toplevel(repo: Path, env: Mapping[str, str] | None) -> Path:
@@ -345,12 +367,13 @@ def refuse_git_dir_worktree(repo: Path) -> None:
     whole checkout. The working tree git gives one comes from its own config
     (``core.worktree``, or a linked worktree's ``config.worktree``), which can
     name any directory, even one in the checkout laid out to look like a
-    checkout of its own. Call this once git has printed a top level for it.
+    checkout of its own, or is ``repo`` itself, for a linked worktree made
+    inside .git. Call this once git has printed a top level for it.
     """
     if _in_git_dir(repo):
         raise ChecksError(
-            "--repo is inside a .git directory whose working tree is elsewhere; "
-            "pass the working tree as --repo"
+            "--repo is in a .git directory that git gives a working tree; vld8 "
+            "reviews only a working tree outside .git"
         )
 
 
@@ -608,20 +631,45 @@ def checkout_root(path: Path) -> Path | None:
     it, as ``core.worktree`` moves what ``rev-parse --show-toplevel`` prints.
     A path inside a ``.git`` directory is in the checkout that holds the
     first ``.git`` on it, counted from the filesystem root: nothing inside a
-    ``.git`` directory, such as another ``.git`` laid out there, counts.
+    ``.git`` directory, such as another ``.git`` laid out there, counts. That
+    ``.git`` is looked for on ``path`` as written first (see
+    :func:`_as_written`), and then with its links resolved, so a ``.git``
+    that links to a git directory elsewhere still counts as its checkout's.
     """
     try:
         start = resolve_links(path)
+        holder = _dot_git_holder(_as_written(path)) or _dot_git_holder(start)
+        if holder is not None:
+            return resolve_links(holder)
     except OSError:
         return None
-    parts = start.parts
+    for candidate in (start, *start.parents):
+        if os.path.lexists(candidate / ".git"):
+            return candidate
+    return None
+
+
+def _as_written(path: Path) -> Path:
+    """``path`` made absolute, with its links resolved only up to its last ``..``.
+
+    The system follows a link before the ``..`` after it, so what precedes a
+    ``..`` is resolved, and what follows the last one is kept as written.
+    """
+    absolute = path.absolute()
+    parts = absolute.parts
+    if ".." not in parts:
+        return absolute
+    last = len(parts) - parts[::-1].index("..")
+    return resolve_links(Path(*parts[:last])).joinpath(*parts[last:])
+
+
+def _dot_git_holder(path: Path) -> Path | None:
+    """The directory that holds the first ``.git`` on ``path``, or None."""
+    parts = path.parts
     for i in range(1, len(parts)):
         holder = Path(*parts[:i])
         if _is_dot_git(holder, parts[i]):
             return holder
-    for candidate in (start, *start.parents):
-        if os.path.lexists(candidate / ".git"):
-            return candidate
     return None
 
 
@@ -645,16 +693,27 @@ def find_program(
 
     vld8 runs git and gh in a repository it doesn't trust, so they are looked
     up in :func:`_search_path` for the checkout that holds ``where`` (see
-    :func:`checkout_root`), or for ``where`` itself when none does. Callers
-    give the program that search path as its PATH too, for the programs it
-    runs in turn, such as ssh. ``env`` is the environment whose PATH is read
-    (default: vld8's own). Raises ChecksError when the program isn't there.
-    Found once per directory and PATH while git_config_cache() is active.
+    :func:`checkout_root`), or for ``where`` itself when none does, and
+    outside the checkout that holds where ``where``'s links lead, when that's
+    another. Callers give the program that search path as its PATH too, for
+    the programs it runs in turn, such as ssh. ``env`` is the environment
+    whose PATH is read (default: vld8's own). Raises ChecksError when the
+    program isn't there. Found once per directory and PATH while
+    git_config_cache() is active.
     """
     key = ("program", name, str(where), os.pathsep.join(os.get_exec_path(env)))
     if _run_cache is not None and key in _run_cache:
         return _run_cache[key]
-    search = _search_path(checkout_root(where) or where, env=env)
+    root = checkout_root(where) or where
+    search = _search_path(root, env=env)
+    try:
+        led_to = checkout_root(resolve_links(where))
+    except OSError:
+        led_to = None
+    if led_to is not None and led_to != root:
+        search = os.pathsep.join(
+            d for d in search.split(os.pathsep) if not _inside(d, led_to)
+        )
     found = shutil.which(name, path=search)
     if found is None:
         raise ChecksError(
@@ -1525,8 +1584,11 @@ def _sigterm_blocked() -> Iterator[None]:
     if not hasattr(signal, "pthread_sigmask"):
         yield
         return
-    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    # Changing the mask runs a pending handler, which may raise: the mask is
+    # read first, so that it's put back whenever SIGTERM has been blocked.
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, ())
     try:
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         yield
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, old)
@@ -2057,7 +2119,7 @@ class _BoundedTextCache:
         tree_ref: str | None = None,
         env: dict[str, str] | None = None,
     ) -> None:
-        self.repo_root = repo_root.resolve()
+        self.repo_root = resolve_repo_path(repo_root)
         self.tree_ref = tree_ref
         self.env = env
         self._cache: OrderedDict[str, tuple[str | None, int]] = OrderedDict()

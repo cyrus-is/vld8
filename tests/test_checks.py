@@ -3243,7 +3243,10 @@ def test_git_transport_settings() -> None:
         # A SIGTERM in the body, and another while the copy is removed; one
         # while, or just after, the copy is removed, with another thread
         # alive that doesn't block SIGTERM; one as the temporary directory is
-        # made; and one as the default handling is put back.
+        # made; one as the default handling is put back; and one whose handler
+        # runs as SIGTERM is blocked, as Python runs a pending handler when the
+        # mask changes, while a command's output readers start or as the
+        # default handling is put back.
         child_code = (
             "import os, shutil, signal, sys, tempfile, threading\n"
             "from pathlib import Path\n"
@@ -3280,15 +3283,37 @@ def test_git_transport_settings() -> None:
             "            os.kill(os.getpid(), signal.SIGTERM)\n"
             "        return real_signal(signum, handler)\n"
             "    signal.signal = set_handler\n"
+            "armed = False\n"
+            "real_sigmask = signal.pthread_sigmask\n"
+            "def sigmask(how, mask):\n"
+            "    global armed\n"
+            "    old = real_sigmask(how, mask)\n"
+            "    if armed and how == signal.SIG_BLOCK and signal.SIGTERM in mask:\n"
+            "        armed = False\n"
+            "        signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)\n"
+            "    return old\n"
+            "signal.pthread_sigmask = sigmask\n"
             "with checks.index_copy(Path(sys.argv[1])) as (copy, _):\n"
             "    if case != 'mkdtemp':\n"
             "        print(copy.parent, flush=True)\n"
             "    if case == 'body':\n"
             "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    armed = case in ('mask-run', 'mask-restore')\n"
+            "    if case == 'mask-run':\n"
+            "        checks._run_command([sys.executable, '-V'], cwd=copy.parent)\n"
             "print('still running', flush=True)\n"
         )
         endings = []
-        for case in ("body", "cleanup", "thread", "thread-after", "mkdtemp", "restore"):
+        for case in (
+            "body",
+            "cleanup",
+            "thread",
+            "thread-after",
+            "mkdtemp",
+            "restore",
+            "mask-run",
+            "mask-restore",
+        ):
             child = subprocess.run(
                 [sys.executable, "-c", child_code, str(repo), case],
                 env=dict(os.environ, PYTHONPATH=str(ROOT)),
@@ -3304,8 +3329,9 @@ def test_git_transport_settings() -> None:
             )
         check(
             "a SIGTERM while the copy is made, used or removed, first or second, "
-            "or as the default handling is put back, removes it and ends vld8",
-            endings == [True] * 6,
+            "as the default handling is put back, or as SIGTERM is blocked, "
+            "removes it and ends vld8",
+            endings == [True] * 8,
         )
         with checks._cleanup_on_sigterm():
             kept_handler = signal.getsignal(signal.SIGTERM)
@@ -3701,9 +3727,13 @@ def test_moved_worktree_is_refused() -> None:
             "core.worktree",
             "../../../planted",
         )
+        # A linked worktree made inside the .git directory: --repo is the
+        # working tree git gives it.
+        in_git = repo / ".git" / "wt"
+        _git(repo, "worktree", "add", "-q", "--detach", str(in_git))
         git_dir_message = (
-            "--repo is inside a .git directory whose working tree is elsewhere; "
-            "pass the working tree as --repo"
+            "--repo is in a .git directory that git gives a working tree; vld8 "
+            "reviews only a working tree outside .git"
         )
         try:
             os.environ["PATH"] = os.pathsep.join(
@@ -3711,7 +3741,7 @@ def test_moved_worktree_is_refused() -> None:
             )
             git_dir_runs = own_git_dir + [
                 _run_cli(*args, "--repo", str(where))
-                for where in (modules, linked)
+                for where in (modules, linked, in_git)
                 for args in (
                     ("checks", "--diff", "HEAD~1..HEAD"),
                     ("review", "size", "--diff", "HEAD~1..HEAD"),
@@ -3728,7 +3758,7 @@ def test_moved_worktree_is_refused() -> None:
         check(
             "a --repo in a .git directory that git gives a working tree is "
             "refused, before anything the checkout ships runs",
-            [r.returncode for r in git_dir_runs] == [1] * 6
+            [r.returncode for r in git_dir_runs] == [1] * 8
             and all(f"ERROR: {git_dir_message}" in r.stderr for r in git_dir_runs)
             and not ran.exists(),
         )
@@ -3772,6 +3802,81 @@ def test_moved_worktree_is_refused() -> None:
             "a checkout with its git directory elsewhere still works",
             checks.select_checks(diff_range="HEAD~1..HEAD", repo=split)["changedPaths"]
             == ["d.py"],
+        )
+
+        # A checkout whose .git is a link to a git directory outside it: a
+        # --repo of that .git is in the checkout, and nothing in it runs.
+        linked_git = tmp_path / "linked-git"
+        _init_git_repo(linked_git)
+        _commit_files(linked_git, {"g.py": "G = 1\n"}, "g")
+        _commit_files(linked_git, {"h.py": "H = 1\n"}, "h")
+        (tmp_path / "store").mkdir()
+        (linked_git / ".git").rename(tmp_path / "store" / "linked.git")
+        (linked_git / ".git").symlink_to(tmp_path / "store" / "linked.git")
+        link_ran = tmp_path / "link-planted-ran"
+        (linked_git / "bin").mkdir()
+        _planted(linked_git / "bin", "git", link_ran)
+        try:
+            os.environ["PATH"] = os.pathsep.join(
+                [
+                    str(linked_git / "bin"),
+                    os.path.dirname(real_git),
+                    "/usr/bin",
+                    "/bin",
+                ]
+            )
+            link_runs = [
+                _run_cli("checks", "--diff", "HEAD~1..HEAD", "--repo", str(where))
+                for where in (linked_git / ".git", linked_git)
+            ]
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        # One that links into another checkout's .git directory: programs
+        # for a --repo of that .git are found outside both checkouts.
+        host = tmp_path / "host"
+        _init_git_repo(host)
+        (host / "inner" / ".git").mkdir(parents=True)
+        (host / "bin").mkdir()
+        _planted(host / "bin", "git", link_ran)
+        (host / ".git" / "modules").mkdir()
+        (linked_git / ".git").unlink()
+        (tmp_path / "store" / "linked.git").rename(host / ".git" / "modules" / "l")
+        (linked_git / ".git").symlink_to(host / ".git" / "modules" / "l")
+        try:
+            os.environ["PATH"] = os.pathsep.join(
+                [
+                    str(linked_git / "bin"),
+                    str(host / "bin"),
+                    os.path.dirname(real_git),
+                    "/usr/bin",
+                    "/bin",
+                ]
+            )
+            link_runs.append(
+                _run_cli(
+                    "checks",
+                    "--diff",
+                    "HEAD~1..HEAD",
+                    "--repo",
+                    str(linked_git / ".git"),
+                )
+            )
+            _, link_search = checks.find_program("git", linked_git / ".git")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        check(
+            "a .git that links to a git directory elsewhere is its checkout's, "
+            "and a program there, or in a checkout it leads into, never runs",
+            checks.checkout_root(linked_git / ".git") == linked_git
+            and checks.checkout_root(linked_git / ".git" / "refs") == linked_git
+            and checks.checkout_root(host / ".git" / ".." / "inner") == host / "inner"
+            and checks.resolve_repo_root(linked_git / ".git")[0] == linked_git / ".git"
+            and link_search.split(os.pathsep)[0] == os.path.dirname(real_git)
+            and [r.returncode for r in link_runs] == [0] * 3
+            and all('"h.py"' in r.stdout for r in link_runs)
+            and not link_ran.exists(),
         )
 
 

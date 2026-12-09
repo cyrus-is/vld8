@@ -749,7 +749,7 @@ class _RepoFileCache:
     """
 
     def __init__(self, repo_root: Path, *, tree_id: str | None = None) -> None:
-        self.repo_root = repo_root.resolve()
+        self.repo_root = checks.resolve_repo_path(repo_root)
         self.tree_id = tree_id
         self._single_reads_left = MAX_TREE_SINGLE_READS
         self._cache: OrderedDict[str, tuple[str, list[str] | None, str | None, int]] = (
@@ -2048,7 +2048,7 @@ def build_report(
         repo_str = os.fspath(repo_path)
         if not repo_str.strip() or "\x00" in repo_str:
             raise OSError("empty or invalid --repo path")
-        resolved_repo = Path(repo_str).resolve()
+        resolved_repo = checks.resolve_repo_path(Path(repo_str))
         if not resolved_repo.is_dir():
             errors["inputErrors"].append(
                 f"--repo is not an existing directory: {findings._safe_label(repo_str)}"

@@ -2082,6 +2082,11 @@ with tempfile.TemporaryDirectory(prefix="vld8-vpath-") as _ptmp:
     # A .git laid out inside the checkout's own .git directory.
     _pinside = _prepo / ".git" / "modules" / "x"
     (_pinside / ".git").mkdir(parents=True)
+    # A checkout whose .git links to a git directory outside it.
+    _plinked = _pdir / "linked"
+    _plinked.mkdir()
+    (_pdir / "store" / "linked.git").mkdir(parents=True)
+    (_plinked / ".git").symlink_to(_pdir / "store" / "linked.git")
     _pwheres = [
         _prepo,
         _prepo / "sub",
@@ -2094,6 +2099,11 @@ with tempfile.TemporaryDirectory(prefix="vld8-vpath-") as _ptmp:
         _pdir / "linked-bin",
         _pdir / "loop-bin",
         _pdir,
+        _plinked / ".git",
+        _plinked / ".git" / "refs",
+        _pdir / "store" / "linked.git",
+        _plinked / ".git" / ".." / "linked.git",
+        _prepo / ".git" / ".." / "sub",
     ]
     check(
         "validator run: the PATH rule is vld8's (copy held equal)",
@@ -2103,7 +2113,8 @@ with tempfile.TemporaryDirectory(prefix="vld8-vpath-") as _ptmp:
         and [V._checkout_root(w) for w in _pwheres]
         == [checks.checkout_root(w) for w in _pwheres]
         and V._checkout_root(_prepo / "sub") == _proot
-        and V._checkout_root(_pinside) == _proot,
+        and V._checkout_root(_pinside) == _proot
+        and V._checkout_root(_plinked / ".git") == _plinked,
     )
 
 from vld8 import servicemap  # noqa: E402
