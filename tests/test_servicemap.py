@@ -3470,6 +3470,7 @@ def test_credential_warnings() -> None:
     key_values += ("a=&b=" + "!" * 41, "&a=b&c=" + "a" * 43 + ";")
     key_values += ("&&a", "a&&", "&sig=a", "&api_key=a", "a-", "a-1", "a-bcdfg-")
     key_values += ("&a[b]", "&a[", "&a%5B", "%5", "&debug", "#&a", "#a=", "a[b][")
+    key_values += ("&a=b#/", "&a=b#!/L1-")
     check(
         "the setting and key tests run in linear time",
         all(
@@ -3949,7 +3950,8 @@ def _key_sets() -> tuple[dict, dict, dict, dict]:
         "debug",
         "pretty",
     )
-    fragments = ("", "", "#step=details", "#tab=billing")
+    fragments = ("", "", "#step=details", "#tab=billing", "#/orders/12", "#!/home")
+    fragments += ("#L42", "#L10-L20", "#step-2")
 
     def with_id(r: _KeyStream) -> str:
         # A query string after `token=`: a placeholder, then an id among
@@ -4084,12 +4086,16 @@ def test_key_benchmark() -> None:
     generator.
     """
     classes, shapes, signatures, negatives = _key_sets()
-    missed = _key_count(classes, "class", 1000, keys=True)
+    # The bar is a rate, so it is held over enough keys a class that a class
+    # near it, such as the WordPress-salt alphabet's at about 1.6%, can't pass
+    # or fail by the luck of one draw.
+    per_class = 5000
+    missed = _key_count(classes, "class", per_class, keys=True)
     most = max(missed.values())
     check(
-        "the key test misses at most 2% of each class of 1,000 random keys "
-        f"(missed: {missed})",
-        most <= 20,
+        f"the key test misses at most 2% of each class of {per_class:,} random "
+        f"keys (missed: {missed})",
+        most * 50 <= per_class,
     )
 
     # Each shape as a setting, a field or a value of the key test.
@@ -4284,6 +4290,9 @@ def test_key_benchmark() -> None:
         "https://api.example.com/v1/hooks?api_key=$API_KEY"
         "&callback[url]=https://app.example.com/cb&debug",
         "https://app.example.com/orders?api_key=$API_KEY#step=details",
+        "https://app.example.com/orders?api_key=$API_KEY&page=2#/orders/42",
+        "https://github.com/acme/orders/blob/main/app.py?token=REDACTED&plain=1"
+        "#L10-L20",
         "curl 'https://api.example.com/x?token=$TOKEN&q=a+b&sort=desc'",
         "requests.get(url, params='token=' + tok + '&q=a+b')",
         "?api_key=xxx&query=SELECT+*+FROM+orders&format=json",
@@ -4316,6 +4325,18 @@ def test_key_benchmark() -> None:
         and SM._looks_like_key(cut + "#debug")
         and not SM._looks_like_key(cut + "&page=2&debug"),
     )
+    # After a query string, a fragment that isn't parameters (`#/orders/42`,
+    # `#L10-L20`) is judged on its own.
+    key = _KeyStream("a key and a fragment").text(
+        string.ascii_letters + string.digits, 32
+    )
+    check(
+        "a fragment that isn't parameters, after a query string, is judged on its "
+        "own, and the query string's first parameter still is",
+        SM._looks_like_key(f"$API_KEY&page=2#{key}")
+        and SM._looks_like_key(f"{key}&page=2#/orders/42")
+        and not SM._looks_like_key("$API_KEY&page=2#/orders/42"),
+    )
     # What it flags that is no key, as the README says: a name with digits
     # between letters or many short pieces, a call with short names, shell
     # arithmetic, command substitution in an assignment, an address with `+`,
@@ -4343,8 +4364,8 @@ def test_key_benchmark() -> None:
     )
     check(
         "the README quotes the benchmark's numbers",
-        f"Of 1,000 random keys in each of its {len(classes)} classes, it misses at "
-        f"most {most} ("
+        f"Of {per_class:,} random keys in each of its {len(classes)} classes, it "
+        f"misses at most {most} ("
         + " and ".join(name for name, n in missed.items() if n == most)
         + f"), {sum(missed.values())} in all, and none in "
         f"{sum(not n for n in missed.values())} of the classes."

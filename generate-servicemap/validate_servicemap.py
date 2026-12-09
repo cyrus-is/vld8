@@ -1884,22 +1884,25 @@ SECRET_KEY_RE = re.compile(SECRET_NAME + r"\Z", re.IGNORECASE)
 # `[…]` after it (KEY_PARAM_NAME_RE: `page[size]=20`, `page%5Bsize%5D=20`); or,
 # when another is `name=value`, a flag of letters, `_` and `-` alone
 # (KEY_FLAG_RE: `&debug`), so a key of letters, digits and symbols, which has
-# no `=`, isn't cut at a `&` or `#`. Its first parameter is judged on its own,
-# and of the others only the value of a secret's (one whose name SECRET_KEY_RE
-# matches, or Azure's signature, `sig`), so a URL or a reference in a later
-# parameter can't hide the first one's key, and an id in one can't pass for a
-# key. Any other piece is judged whole. What is judged is passed over when it
-# names where a secret is kept: when it starts with a secret store's scheme
-# (KEY_STORE_RE: `arn:`, `vault:`, Azure's `@Microsoft.KeyVault(`, …) or a
-# URL's, percent-encoded or not (KEY_URL_RE: `https://…`, `s3://…`,
-# `https%3A%2F%2F…`; `base64://…` is Laravel's `base64:` key, not a URL), is a
-# variable (KEY_VARIABLE_RE: `$TOKEN`, `${TOKEN}`), or holds a digest
-# (KEY_DIGEST_RE: `…@sha256:…`); and when it is a Kubernetes pod's name
-# (KEY_POD_RE) whose name before its pod's suffix isn't a key (_key_run), as a
-# Databricks token's `dapi…` before its `-2` is. Otherwise it is a key when it
-# holds a UUID, starts with a known key prefix, or doesn't read as words
-# (_key_run), a percent-escape (`%2F`) counting there as one character between
-# segments. About one Django key in 6,600 is missed in all.
+# no `=`, isn't cut at a `&` or `#`. When a fragment isn't parameters
+# (`#/orders/42`, `#L10-L20`) but the rest of its piece is a query string
+# (_key_query), the fragment is judged on its own and the rest as a query
+# string. A query string's first parameter is judged on its own, and of the
+# others only the value of a secret's (one whose name SECRET_KEY_RE matches, or
+# Azure's signature, `sig`), so a URL or a reference in a later parameter can't
+# hide the first one's key, and an id in one can't pass for a key. Any other
+# piece is judged whole. What is judged is passed over when it names where a
+# secret is kept: when it starts with a secret store's scheme (KEY_STORE_RE:
+# `arn:`, `vault:`, Azure's `@Microsoft.KeyVault(`, …) or a URL's,
+# percent-encoded or not (KEY_URL_RE: `https://…`, `s3://…`, `https%3A%2F%2F…`;
+# `base64://…` is Laravel's `base64:` key, not a URL), is a variable
+# (KEY_VARIABLE_RE: `$TOKEN`, `${TOKEN}`), or holds a digest (KEY_DIGEST_RE:
+# `…@sha256:…`); and when it is a Kubernetes pod's name (KEY_POD_RE) whose name
+# before its pod's suffix isn't a key (_key_run), as a Databricks token's
+# `dapi…` before its `-2` is. Otherwise it is a key when it holds a UUID,
+# starts with a known key prefix, or doesn't read as words (_key_run), a
+# percent-escape (`%2F`) counting there as one character between segments.
+# About one Django key in 6,600 is missed in all.
 KEY_STORE_RE = re.compile(
     r"(?:arn|vault|ssm|sm|secretsmanager|gcp|gcpsm|azure|azurekv|keyvault|env|file"
     r"|k8s|kubernetes):|@microsoft\.keyvault\(",
@@ -2242,6 +2245,15 @@ def _key_judged(value: str) -> bool:
     )
 
 
+def _key_query(params: list[str]) -> bool:
+    """True if ``params``, the parameters after a piece's first, make it a
+    query string: each is `name=value` or a flag, and one is `name=value`."""
+    flags = [param for param in params if not KEY_PARAM_NAME_RE.match(param)]
+    return len(flags) < len(params) and all(
+        KEY_FLAG_RE.fullmatch(flag) for flag in flags
+    )
+
+
 def _looks_like_key(value: str) -> bool:
     """True if a word of ``value`` looks like a generated API key, token or
     client secret, as the comment above KEY_STORE_RE describes."""
@@ -2257,12 +2269,12 @@ def _looks_like_key(value: str) -> bool:
             query, fragment, rest = piece.partition("#")
             first, *params = KEY_PARAM_RE.split(query)
             if fragment:
-                params += KEY_PARAM_RE.split(rest)
-            flags = [param for param in params if not KEY_PARAM_NAME_RE.match(param)]
-            if flags and (
-                len(flags) == len(params)
-                or not all(KEY_FLAG_RE.fullmatch(flag) for flag in flags)
-            ):
+                fragment_params = KEY_PARAM_RE.split(rest)
+                if not _key_query(params) or _key_query(params + fragment_params):
+                    params += fragment_params
+                elif _key_judged(rest):
+                    return True
+            if params and not _key_query(params):
                 first, params = piece, []
             if _key_judged(first):
                 return True
