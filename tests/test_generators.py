@@ -1420,10 +1420,12 @@ def make_partial_clone(base: Path, src: Path, name: str, marker: Path) -> Path:
 def check_generator_lazy_fetch() -> None:
     """A partial clone's missing objects start no fetch from the generators' git.
 
-    The fetch would run the repo's own uploadpack. git with the May 2024 fixes
-    is told not to fetch, and any git is refused every transport, so one too
-    old for the first fails the listing and the index walks. Each run gets
-    fresh clones, so a fetch in one can't change what the next sees.
+    The fetch would run the repo's own uploadpack. GIT_NO_LAZY_FETCH tells git
+    not to fetch, and an empty GIT_ALLOW_PROTOCOL refuses it every transport,
+    so a git that ignores the first fails a listing that needs a missing
+    object, and the index walks; one that needs none still lists through git.
+    Each run gets fresh clones, so a fetch in one can't change what the next
+    sees.
     """
     real_git = shutil.which("git")
     with tempfile.TemporaryDirectory(prefix="vld8-gen-lazy-fetch-") as tmp:
@@ -1469,18 +1471,50 @@ def check_generator_lazy_fetch() -> None:
                 )
                 marker.unlink(missing_ok=True)
 
-        # A git that ignores GIT_NO_LAZY_FETCH is still refused the transport,
-        # so the listing fails and the index walks.
+        # A git that ignores GIT_NO_LAZY_FETCH, and reports a release from
+        # before it as such a git would, is still refused the transport: a
+        # listing that needs a missing object fails and the index walks. In a
+        # blob-less clone that is checked out, and so lacks nothing a listing
+        # reads, it still lists through git, leaving ignored files out.
         ignoring = base / "ignoring-bin"
         ignoring.mkdir()
         (ignoring / "git").write_text(
-            f'#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec {shlex.quote(real_git)} "$@"\n'
+            "#!/bin/sh\n"
+            'case "$1" in version | --version) echo "git version 2.39.3"; exit 0 ;; esac\n'
+            "unset GIT_NO_LAZY_FETCH\n"
+            f'exec {shlex.quote(real_git)} "$@"\n'
         )
         (ignoring / "git").chmod(0o755)
+
+        def checked_out_clone(name: str) -> Path:
+            _git(
+                base,
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                f"file://{sources['ignore']}",
+                name,
+            )
+            clone = base / name
+            _git(
+                clone,
+                "config",
+                "remote.origin.uploadpack",
+                f"touch {shlex.quote(str(marker))}; git-upload-pack",
+            )
+            with open(clone / ".git" / "info" / "exclude", "a", encoding="utf-8") as ex:
+                ex.write("*.tmp\n")
+            _write_files(
+                clone,
+                {"new.py": "print(2)\n", "x.tmp": "scratch\n", "debug.log": "x\n"},
+            )
+            return clone
+
         saved = os.environ["PATH"]
         try:
             for g, path in GENERATORS.items():
                 clones = fresh_clones(f"{g}-ignoring")
+                full = checked_out_clone(f"{g}-checked-out")
                 os.environ["PATH"] = f"{ignoring}{os.pathsep}{saved}"
                 mod = load_generator(path)
                 walked = {
@@ -1491,6 +1525,13 @@ def check_generator_lazy_fetch() -> None:
                     f"{g}: a git that ignores GIT_NO_LAZY_FETCH is refused the fetch, and the index walks [{walked}]",
                     walked
                     == {"ignore": ["new.py", "x.tmp"], "modules": ["new.py", "x.tmp"]}
+                    and not marker.exists(),
+                )
+                marker.unlink(missing_ok=True)
+                in_full = mod.RepoAnalyzer(str(full)).relative_paths()
+                check(
+                    f"{g}: that git still lists a partial clone that lacks nothing, ignored files left out [{in_full}]",
+                    in_full == [".gitignore", "app.py", "new.py"]
                     and not marker.exists(),
                 )
                 marker.unlink(missing_ok=True)
@@ -1543,6 +1584,9 @@ def check_generator_bare_layout() -> None:
     fsmonitor command. safe.bareRepository=explicit makes git refuse it, so a
     generator pointed there walks the directory, while a repo that holds one,
     its submodule and a linked worktree list as they did without the setting.
+    The generators also pin fsmonitor off, so the layout's fsmonitor command
+    shows git reading its config only when that pin is dropped too: then it
+    runs without the setting and not with it.
     """
     with tempfile.TemporaryDirectory(prefix="vld8-gen-bare-") as tmp:
         base = Path(tmp)
@@ -1570,8 +1614,12 @@ def check_generator_bare_layout() -> None:
             capture_output=True,
             check=True,
         )
+        # A script outside the layout, so running it adds no file there.
+        hook = base / "fsmonitor-hook"
+        hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexit 1\n")
+        hook.chmod(0o755)
         with open(layout / "config", "a", encoding="utf-8") as config:
-            config.write(f"\tfsmonitor = touch {shlex.quote(str(ran))}; false\n")
+            config.write(f'\tfsmonitor = "{hook}"\n')
         sub = make_repo(base, "sub", {"lib.rs": "pub fn f() {}\n"})
         _git(
             holder,
@@ -1595,29 +1643,43 @@ def check_generator_bare_layout() -> None:
             for name in names
         )
         dirs = {"layout": layout, "holder": holder, "linked": linked}
+
+        def without(args: tuple[str, ...], *settings: str) -> tuple[str, ...]:
+            """args less the -c pairs that set any of settings."""
+            pairs = zip(args[::2], args[1::2], strict=True)
+            return tuple(
+                arg for pair in pairs if pair[1] not in settings for arg in pair
+            )
+
+        bare_off = "safe.bareRepository=explicit"
+        fsmonitor_off = "core.fsmonitor=false"
+
+        def listed(mod, args: tuple[str, ...], *names: str) -> dict[str, list[str]]:
+            """The index of each named directory, with git run under args."""
+            mod.GIT_CONFIG_ARGS = args
+            return {k: mod.RepoAnalyzer(str(dirs[k])).relative_paths() for k in names}
+
         for g, path in GENERATORS.items():
             mod = load_generator(path)
-            strict = {
-                k: mod.RepoAnalyzer(str(d)).relative_paths() for k, d in dirs.items()
-            }
-            pairs = zip(
-                mod.GIT_CONFIG_ARGS[::2], mod.GIT_CONFIG_ARGS[1::2], strict=True
-            )
-            mod.GIT_CONFIG_ARGS = tuple(
-                arg
-                for pair in pairs
-                if pair[1] != "safe.bareRepository=explicit"
-                for arg in pair
-            )
-            lax = {
-                k: mod.RepoAnalyzer(str(d)).relative_paths() for k, d in dirs.items()
-            }
+            ours = mod.GIT_CONFIG_ARGS
+            strict = listed(mod, ours, *dirs)
+            lax = listed(mod, without(ours, bare_off), *dirs)
+            unpinned_ran = ran.exists()
+            listed(mod, without(ours, fsmonitor_off), "layout", "holder")
+            refused = not ran.exists()
+            listed(mod, without(ours, fsmonitor_off, bare_off), "layout")
+            obeyed = ran.exists()
+            ran.unlink(missing_ok=True)
             check(
                 f"{g}: a directory laid out as a bare repository is walked, its config unread [{strict['layout']}]",
                 sorted(strict["layout"]) == walk
                 and "HEAD" in walk
                 and lax["layout"] == ["planted.go"]
-                and not ran.exists(),
+                and not unpinned_ran,
+            )
+            check(
+                f"{g}: with fsmonitor unpinned, the layout's fsmonitor runs only without the bare-repository setting",
+                refused and obeyed,
             )
             check(
                 f"{g}: a repo holding one, its submodule and a linked worktree list as before [{strict['holder']}]",
