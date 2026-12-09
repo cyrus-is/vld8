@@ -1011,9 +1011,13 @@ def test_citations_read_at_the_reviewed_tree() -> None:
         plain = root / "plain"
         plain.mkdir()
         _write_repo_file(plain, "app.py", "def run():\n    return 1\n")
-        built = report.build_report(
-            findings_path=doc(old), prepare_path=prep(reviewed_tree), repo_path=plain
-        )
+        # Not a repository above it either, wherever the temporary folder is.
+        with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(root)}):
+            built = report.build_report(
+                findings_path=doc(old),
+                prepare_path=prep(reviewed_tree),
+                repo_path=plain,
+            )
         check(
             "a --repo git can't read the tree from is an input error",
             built["exitCode"] == 2
@@ -4303,29 +4307,39 @@ def test_report_output_failures_exit_2() -> None:
             ("size", ["review", "size", "--repo", missing, "--diff", "a..b"]),
             ("checks", ["checks", "--repo", missing, "--changed", "a.py"]),
             ("usage", ["checks", "--repo", missing]),
+            ("install", ["install", missing]),
+            ("map script usage", ["map", "validate", "--repo", missing, "m.json"]),
         ):
             rc, out, _ = _vld8(cmd, redirect="2>&-")
             closed_err[label] = (rc, out)
-        no_stderr: dict[str, tuple[object, str]] = {}
-        for label, cmd in (
-            ("size", ["review", "size", "--repo", missing, "--diff", "a..b"]),
-            ("usage", ["checks", "--repo", missing]),
-        ):
-            out_io = io.StringIO()
-            with (
-                mock.patch.object(sys, "stderr", None),
-                mock.patch.object(sys, "stdout", out_io),
-            ):
-                try:
-                    result: object = cli.main(cmd)
-                except SystemExit as exc:
-                    result = exc.code
-            no_stderr[label] = (result, out_io.getvalue())
         check(
             "with stderr closed, error and usage lines never reach stdout",
-            closed_err == {"size": (1, b""), "checks": (1, b""), "usage": (2, b"")}
-            and no_stderr == {"size": (1, ""), "usage": (2, "")},
-            repr([closed_err, no_stderr]),
+            closed_err
+            == {
+                "size": (1, b""),
+                "checks": (1, b""),
+                "usage": (2, b""),
+                "install": (1, b""),
+                "map script usage": (2, b""),
+            },
+            repr(closed_err),
+        )
+        unwritable: dict[str, tuple[int, bytes]] = {}
+        read_only = os.open(os.devnull, os.O_RDONLY)
+        try:
+            for label, cmd in (
+                ("size", ["review", "size", "--repo", str(repo), "--diff", "HEAD"]),
+                ("checks", ["checks", "--repo", str(repo), "--changed", "a.py"]),
+            ):
+                rc, _, err = _vld8(cmd, stdout=read_only)
+                unwritable[label] = (rc, err)
+        finally:
+            os.close(read_only)
+        cannot = b"ERROR: cannot write the output: Bad file descriptor\n"
+        check(
+            "size and checks exit 1, saying why, when stdout can't be written",
+            unwritable == {"size": (1, cannot), "checks": (1, cannot)},
+            repr(unwritable),
         )
         usage = _vld8(["review", "report", "--format"], close="stderr")
         check(
@@ -4367,6 +4381,70 @@ def test_report_output_failures_exit_2() -> None:
             except SystemExit as exc:
                 exits.append(exc.code)
         check("argparse's exit status survives a stderr that fails", exits == [2])
+
+        # In process: the JSON commands' output, and a stderr Python made None.
+        json_out: dict[str, tuple[object, str]] = {}
+        for label, stream, cmd in (
+            (
+                "checks",
+                io.StringIO(),
+                ["checks", "--repo", str(repo), "--changed", "a.py"],
+            ),
+            (
+                "size",
+                io.StringIO(),
+                ["review", "size", "--repo", str(repo), "--diff", "HEAD"],
+            ),
+            (
+                "failing",
+                Failing(),
+                ["checks", "--repo", str(repo), "--changed", "a.py"],
+            ),
+        ):
+            err = io.StringIO()
+            with (
+                mock.patch.object(sys, "stdout", stream),
+                mock.patch.object(sys, "stderr", err),
+            ):
+                code = cli.main(cmd)
+            text = "" if isinstance(stream, Failing) else stream.getvalue()
+            json_out[label] = (code, err.getvalue() or str(sorted(json.loads(text))[0]))
+        check(
+            "in process, size and checks print JSON, or exit 1 saying why",
+            json_out
+            == {
+                "checks": (0, "blocks"),
+                "size": (0, "additions"),
+                "failing": (1, "ERROR: cannot write the output: Input/output error\n"),
+            },
+            json.dumps(json_out),
+        )
+
+        def without_stderr(close_fd: bool) -> tuple[object, str, bool]:
+            saved = os.dup(2)
+            out_io = io.StringIO()
+            try:
+                if close_fd:
+                    os.close(2)
+                with (
+                    mock.patch.object(sys, "stderr", None),
+                    mock.patch.object(sys, "stdout", out_io),
+                ):
+                    try:
+                        result: object = cli.main(["checks", "--repo", str(repo)])
+                    except SystemExit as exc:
+                        result = exc.code
+                    to_null = os.path.samestat(os.fstat(2), os.stat(os.devnull))
+            finally:
+                os.dup2(saved, 2)
+                os.close(saved)
+            return result, out_io.getvalue(), to_null
+
+        check(
+            "with no stderr, fd 2 goes to the null device and usage stays off stdout",
+            without_stderr(False) == (2, "", True)
+            and without_stderr(True) == (2, "", True),
+        )
 
 
 def test_citation_fallback_is_a_warning_in_every_output() -> None:
@@ -4699,13 +4777,16 @@ def test_disk_reads_start_at_the_work_tree_top() -> None:
 
 
 def test_disk_reads_use_repo_and_its_checkout_top() -> None:
-    """S6: on disk, paths are read under --repo, and under the top of the
-    checkout around it when that checkout tracks files in it."""
+    """S6: on disk, a prior finding's code is looked for under --repo and the
+    top of the checkout around it; a citation holds under that top only when
+    the checkout tracks files under --repo."""
     with tempfile.TemporaryDirectory(prefix="vld8-roots-") as tmp:
         root = Path(tmp).resolve()
 
-        def cite(file: str, quote: str = "bad = 1", **kw: Any) -> dict[str, Any]:
-            return _make_finding(file=file, quote=quote, check_id="p1", **kw)
+        def cite(
+            file: str, quote: str = "bad = 1", check_id: str = "p1", **kw: Any
+        ) -> dict[str, Any]:
+            return _make_finding(file=file, quote=quote, check_id=check_id, **kw)
 
         def run(
             repo_path: Path,
@@ -4734,8 +4815,17 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
                 built["errors"]["inputErrors"],
             )
 
+        def from_top(rel: str) -> tuple[Any, ...]:
+            # The prior's code is still there; a citation from the top fails.
+            return (
+                "INCOMPLETE",
+                2,
+                ["still-present"],
+                [f"cited file not found: {rel}"],
+                [],
+            )
+
         still = ("INCOMPLETE", 2, ["still-present"], [], [])
-        unverified = ("INCOMPLETE", 2, ["unverified"], [], [])
         seen: dict[str, tuple[Any, ...]] = {}
         want: dict[str, tuple[Any, ...]] = {}
 
@@ -4771,8 +4861,10 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
             {"services/foo/a.py": "bad = 1\n", "services/foo/b.py": "ok = 1\n"},
         )
         foo = svc_repo / "services" / "foo"
-        seen["monorepo service"] = run(foo, "services/foo/a.py")
-        want["monorepo service"] = still
+        b_cited = [cite("services/foo/b.py", quote="ok = 1", check_id="c1")]
+        seen["monorepo service"] = run(foo, "services/foo/a.py", b_cited)
+        # The cited finding blocks; the prior one, unruled, makes the exit 2.
+        want["monorepo service"] = ("REQUEST CHANGES", 2, ["still-present"], [], [])
         seen["monorepo service, a quote that differs"] = run(
             foo, "services/foo/a.py", [cite("services/foo/b.py")]
         )
@@ -4783,6 +4875,15 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
             ["quote not found in cited lines 1-1"],
             [],
         )
+        if (svc_repo / "SERVICES").exists():
+            # On a filesystem that ignores case, git matches the folder as the
+            # index spells it.
+            seen["monorepo service, --repo in another case"] = run(
+                Path(str(svc_repo / "Services" / "Foo")), "services/foo/a.py", b_cited
+            )
+            want["monorepo service, --repo in another case"] = want["monorepo service"]
+        else:
+            print("SKIP --repo in another case: this filesystem is case-sensitive")
         with mock.patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}):
             refuses = subprocess.run(
                 ["git", "-C", str(svc_repo), "ls-files"],
@@ -4790,8 +4891,10 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
                 capture_output=True,
             ).returncode
             if refuses:
-                seen["monorepo service, git refuses"] = run(foo, "services/foo/a.py")
-                want["monorepo service, git refuses"] = unverified
+                seen["monorepo service, git refuses"] = run(
+                    foo, "services/foo/a.py", b_cited
+                )
+                want["monorepo service, git refuses"] = from_top("services/foo/b.py")
             else:
                 print("SKIP git refusing an owner: this git has no test switch for it")
         real_run = checks._run_bounded
@@ -4802,9 +4905,33 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
             return real_run(argv, **kw)
 
         with mock.patch.object(checks, "_run_bounded", no_ls_files):
-            seen["monorepo service, no git"] = run(foo, "services/foo/a.py")
+            seen["monorepo service, no git"] = run(foo, "services/foo/a.py", b_cited)
             no_git = report._disk_roots(foo)
-        want["monorepo service, no git"] = unverified
+        want["monorepo service, no git"] = from_top("services/foo/b.py")
+
+        # Layouts where git says nothing under --repo is tracked: a new
+        # folder, a checkout with no index, and a work tree that config aims
+        # at a subfolder. Prior findings are still looked for at the top.
+        _write_repo_file(svc_repo, "services/new/n.py", "bad = 1\n")
+        seen["untracked new folder"] = run(
+            svc_repo / "services" / "new",
+            "services/new/n.py",
+            [cite("services/new/n.py", check_id="c1")],
+        )
+        want["untracked new folder"] = from_top("services/new/n.py")
+        no_index = root / "noindex"
+        _committed_repo(no_index, {"services/foo/a.py": "bad = 1\n"})
+        (no_index / ".git" / "index").unlink()
+        seen["no index"] = run(no_index / "services" / "foo", "services/foo/a.py")
+        want["no index"] = still
+        aimed = root / "aimed"
+        _committed_repo(aimed, {"services/foo/a.py": "bad = 1\n"})
+        _git(aimed, "config", "core.worktree", str(aimed / "services"))
+        seen["core.worktree at a subfolder"] = run(
+            aimed / "services" / "foo", "services/foo/a.py"
+        )
+        want["core.worktree at a subfolder"] = still
+
         (foo / "a.py").unlink()
         seen["monorepo service, file deleted"] = run(foo, "services/foo/a.py")
         want["monorepo service, file deleted"] = ("APPROVE", 0, ["closed"], [], [])
@@ -4814,8 +4941,10 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
         odd = root / "odd"
         (odd / ".git").mkdir(parents=True)
         _write_repo_file(odd, "sub/a.py", "bad = 1\n")
-        seen["a .git that isn't a repository"] = run(odd / "sub", "gone.py")
-        want["a .git that isn't a repository"] = unverified
+        seen["a .git that isn't a repository"] = run(
+            odd / "sub", "sub/a.py", [cite("sub/a.py", check_id="c1")]
+        )
+        want["a .git that isn't a repository"] = from_top("sub/a.py")
 
         # The repository's config names another work tree: the walk ignores it.
         moved = root / "moved"
@@ -4825,26 +4954,50 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
         seen["core.worktree elsewhere"] = run(moved, "a.py")
         want["core.worktree elsewhere"] = still
 
+        # A working tree laid out like a git directory too is still one.
+        gitlike = root / "gitlike"
+        _committed_repo(
+            gitlike,
+            {
+                "HEAD": "x\n",
+                "objects/k": "bad = 1\n",
+                "refs/k": "k\n",
+                "a.py": "bad = 1\n",
+            },
+        )
+        seen["a checkout with HEAD, objects and refs"] = run(gitlike, "a.py")
+        want["a checkout with HEAD, objects and refs"] = still
+        seen["its objects folder"] = run(gitlike / "objects", "objects/k")
+        want["its objects folder"] = still
+
         # A git directory is refused, with or without a tree id that isn't one.
-        refused = ("INCOMPLETE", 2, ["unverified"], [], [report._GIT_DIR_REPO])
+        def refused(where: str) -> tuple[Any, ...]:
+            return (
+                "INCOMPLETE",
+                2,
+                ["unverified"],
+                [],
+                [report._GIT_DIR_REPO.format(where)],
+            )
+
         bare = root / "bare.git"
         _git(root, "init", "-q", "--bare", str(bare))
-        for label, repo_path in (
-            (".git", moved / ".git"),
-            (".git/refs", moved / ".git" / "refs"),
-            ("bare", bare),
-            ("bare/refs", bare / "refs"),
+        for label, repo_path, where in (
+            (".git", moved / ".git", "is"),
+            (".git/refs", moved / ".git" / "refs", "is inside"),
+            ("bare", bare, "is"),
+            ("bare/refs", bare / "refs", "is inside"),
         ):
             seen[f"git directory {label}"] = run(repo_path, "config")
-            want[f"git directory {label}"] = refused
+            want[f"git directory {label}"] = refused(where)
         seen["git directory, no tree id"] = run(
             moved / ".git", "config", prepare={"schemaVersion": "1.0", "treeId": "x"}
         )
-        want["git directory, no tree id"] = refused
+        want["git directory, no tree id"] = refused("is")
         seen["bare, a tree it lacks"] = run(
             bare, "config", prepare={"schemaVersion": "1.0", "treeId": "0" * 40}
         )
-        want["bare, a tree it lacks"] = refused
+        want["bare, a tree it lacks"] = refused("is")
         config_line = (moved / ".git" / "config").read_text().splitlines()[0]
         seen["git directory, a config citation"] = run(
             moved / ".git", "config", [cite("config", quote=config_line)]
@@ -4854,24 +5007,34 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
             2,
             ["unverified"],
             ["cannot verify citation: --repo is unavailable"],
-            [report._GIT_DIR_REPO],
+            [report._GIT_DIR_REPO.format("is")],
         )
         check(
-            "on disk, paths are read under --repo and, when its checkout tracks "
-            "files in it, under the checkout's top",
+            "on disk, prior findings are looked for under --repo and its "
+            "checkout's top; citations hold at the top only for tracked files",
             seen == want,
-            json.dumps({k: (seen[k], want[k]) for k in want if seen.get(k) != want[k]}),
+            json.dumps(
+                {k: (seen.get(k), want[k]) for k in want if seen.get(k) != want[k]}
+            ),
         )
 
-        roots = report._DiskRoots([foo, svc_repo], fallback=False)
+        # A path separator above the top: git can't be kept from looking past it.
+        colon = root / "a:b" / "mono"
+        colon.parent.mkdir()
+        _committed_repo(colon, {"services/foo/a.py": "bad = 1\n"})
+        colon_foo = colon / "services" / "foo"
+        roots = report._DiskRoots([foo, svc_repo], cite_all=True, fallback=False)
+        only_repo = report._DiskRoots([foo, svc_repo], cite_all=False, fallback=False)
         (svc_repo / "services" / "foo" / "c.py").symlink_to("b.py")
         check(
             "with two roots, a region comes from the first that has it, and a "
             "failure from a root that read the file, else one that couldn't",
             report._disk_roots(foo) == ([foo, svc_repo], True)
-            and no_git == ([foo], False)
+            and no_git == ([foo, svc_repo], False)
+            and report._disk_roots(colon_foo) == ([colon_foo, colon], False)
             and roots.read_region("services/foo/b.py", 1, 1) == "ok = 1"
             and roots.read_region("services/foo/zz.py", 1, 1) is None
+            and only_repo.read_region("services/foo/b.py", 1, 1) is None
             and roots.verify_site_ref(
                 cite("services/foo/c.py", quote="ok = 1"), require_quote=True
             )
@@ -4912,6 +5075,9 @@ def test_tree_modes_and_disk_directories() -> None:
             (b"170000", b"strange", inner),
             (b"160000", b"sub", inner),
             (b"100644", b"plain.py", blob),
+            # Wider than any mode git writes.
+            (b"1000000000000000000100644", b"wide.py", blob),
+            (b"40000000000000000000000000", b"wide", inner),
         ]
         tree = _hash_object(
             repo,
@@ -4955,7 +5121,9 @@ def test_tree_modes_and_disk_directories() -> None:
             json.dumps(results),
         )
         cache = report._RepoFileCache(repo, tree_id=tree)
-        cache.prefetch(["fifo.py", "strange/x.py", "sub/x.py", "plain.py/x.py"])
+        cache.prefetch(
+            ["fifo.py", "strange/x.py", "sub/x.py", "plain.py/x.py", "wide.py"]
+        )
         under = "cited path is under a symlink or submodule in the reviewed tree"
         check(
             "an entry of another type is an error, there or above the path, "
@@ -4970,6 +5138,14 @@ def test_tree_modes_and_disk_directories() -> None:
             and cache.get_lines("strange/x.py")
             == ("error", None, f"{under}: strange/x.py")
             and cache.get_lines("sub/x.py") == ("error", None, f"{under}: sub/x.py")
+            and cache.get_lines("wide.py")
+            == (
+                "error",
+                None,
+                "cited path has a mode git doesn't recognize in the reviewed "
+                "tree: wide.py",
+            )
+            and cache.get_lines("wide/x.py") == ("error", None, f"{under}: wide/x.py")
             and report._mode_type(b"100699") is None
             and report._mode_type(b"") is None
             and cache.get_lines("plain.py/x.py")

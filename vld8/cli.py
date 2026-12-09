@@ -11,11 +11,12 @@ Reachable two ways, both running the same shared core:
 
 import argparse
 import json
+import os
 import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import NoReturn
+from typing import Any
 
 from . import (
     __version__,
@@ -534,6 +535,25 @@ def _add_checks_parser(sub: argparse._SubParsersAction) -> None:
     p.set_defaults(func=_cmd_checks)
 
 
+def _print_json(payload: dict[str, Any]) -> int:
+    """Print ``payload`` as JSON: 0, or 1 when stdout can't take it."""
+    try:
+        report.write_output(
+            sys.stdout,
+            json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        )
+    except OSError as exc:
+        # Python flushes stdout again at exit; don't let that fail too.
+        report.silence_stream(sys.stdout)
+        report.print_error(
+            sys.stderr,
+            "ERROR: cannot write the output: "
+            f"{checks.safe_error_text(exc.strerror or str(exc))}",
+        )
+        return 1
+    return 0
+
+
 def _cmd_checks(args: argparse.Namespace) -> int:
     try:
         payload = checks.select_checks(
@@ -547,8 +567,7 @@ def _cmd_checks(args: argparse.Namespace) -> int:
         msg = checks.safe_error_text(str(exc), escape_backslash=False)
         report.print_error(sys.stderr, f"ERROR: {msg}")
         return 1
-    print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
-    return 0
+    return _print_json(payload)
 
 
 def _add_review_parser(sub: argparse._SubParsersAction) -> None:
@@ -819,8 +838,7 @@ def _cmd_review_size(args: argparse.Namespace) -> int:
         msg = checks.safe_error_text(str(exc), escape_backslash=False)
         report.print_error(sys.stderr, f"ERROR: {msg}")
         return 1
-    print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
-    return 0
+    return _print_json(payload)
 
 
 def _cmd_review_report(args: argparse.Namespace) -> int:
@@ -834,21 +852,8 @@ def _cmd_review_report(args: argparse.Namespace) -> int:
     )
 
 
-class _ArgumentParser(argparse.ArgumentParser):
-    """argparse's parser, but a usage error prints nothing when stderr is closed.
-
-    Python makes sys.stderr None for a closed fd 2, and argparse then prints
-    the usage to stdout, which may be a program's input.
-    """
-
-    def error(self, message: str) -> NoReturn:
-        if sys.stderr is None:
-            self.exit(2)
-        super().error(message)
-
-
 def build_parser() -> argparse.ArgumentParser:
-    parser = _ArgumentParser(
+    parser = argparse.ArgumentParser(
         prog="vld8",
         description=(
             "Dev tooling for Claude Code: service map, code and security review, "
@@ -881,6 +886,17 @@ def _passthrough(argv: list[str]) -> int | None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if sys.stderr is None:
+        # Python makes it None for a closed fd 2, and print(file=None), as
+        # argparse's usage does, writes to stdout instead, which may be a
+        # program's input. fd 2 goes to the null device, for the scripts and
+        # commands run from here too.
+        null = os.open(os.devnull, os.O_WRONLY)
+        if null != 2:
+            os.dup2(null, 2)
+            os.close(null)
+        os.set_inheritable(2, True)
+        sys.stderr = open(2, "w", encoding="utf-8", closefd=False)
     argv = sys.argv[1:] if argv is None else argv
     code = _passthrough(argv)
     if code is not None:

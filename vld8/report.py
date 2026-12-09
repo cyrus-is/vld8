@@ -715,13 +715,14 @@ _S_IFGITLINK = 0o160000
 
 
 def _mode_type(mode: bytes) -> int | None:
-    """The file type bits of a tree entry's octal mode, None if it isn't octal.
+    """The file type bits of a tree entry's octal mode, None if it isn't one.
 
     Early git wrote other permission bits, such as 100664, for a regular file.
+    git never writes more than 7 digits.
     """
-    if not mode or not mode.isdigit() or b"8" in mode or b"9" in mode:
+    if not mode or len(mode) > 7 or not mode.isdigit() or b"8" in mode or b"9" in mode:
         return None
-    return stat.S_IFMT(int(mode, 8))
+    return int(mode, 8) & 0o170000
 
 
 def _dirs_above(directory: str) -> list[str]:
@@ -784,7 +785,7 @@ def _tree_in_repo(repo_root: Path, tree_id: str) -> bool:
 
 
 _GIT_DIR_REPO = (
-    "--repo is a git directory (a .git directory or a bare repository), not a "
+    "--repo {} a git directory (a .git directory or a bare repository), not a "
     "working tree; cited files are read from a working tree on disk, so point "
     "--repo at one"
 )
@@ -804,32 +805,39 @@ def _checkout_top(repo_root: Path) -> Path | None:
 
     Found on the filesystem, without running git, so no repository config
     (core.worktree, say) can aim it elsewhere. None when no parent holds one.
-    Raises ChecksError when ``repo_root`` is a git directory or inside one.
+    Raises ChecksError when ``repo_root`` is or is inside a git directory.
     """
     # To be unified with checks.checkout_root once that lands.
     for directory in (repo_root, *repo_root.parents):
-        if checks._names_git(directory.parent, directory.name) or _is_git_dir(
-            directory
-        ):
-            raise checks.ChecksError(_GIT_DIR_REPO)
+        where = "is" if directory == repo_root else "is inside"
+        if checks._names_git(directory.parent, directory.name):
+            raise checks.ChecksError(_GIT_DIR_REPO.format(where))
         if os.path.lexists(directory / ".git"):
             return directory
+        if _is_git_dir(directory):
+            raise checks.ChecksError(_GIT_DIR_REPO.format(where))
     return None
 
 
-def _tracks_files_under(top: Path, rel_dir: str) -> bool:
-    """Whether the checkout at ``top`` tracks a file under its directory ``rel_dir``.
+def _tracks_files_in(repo_root: Path, top: Path) -> bool:
+    """Whether the checkout at ``top`` tracks a file under its folder ``repo_root``.
 
-    git is stopped at the first byte it prints, so a large directory costs no
-    more than a small one. Raises ChecksError when git can't tell.
+    git runs in ``repo_root``, so the folder's name is matched as the index
+    spells it, whatever case or form ``--repo`` gave. It is stopped at the
+    first byte it prints, so a large folder costs no more than a small one.
+    Raises ChecksError when git can't tell.
     """
-    argv, env = checks.git_command(top, "ls-files", "-z", "--", f":(literal){rel_dir}/")
+    ceiling = str(top.parent)
+    if os.pathsep in ceiling:
+        # GIT_CEILING_DIRECTORIES is a list; it can't name such a folder.
+        raise checks.ChecksError("the checkout's parent folder has a path separator")
+    argv, env = checks.git_command(repo_root, "ls-files", "-z")
     # The repository at top, never one above it.
-    env["GIT_CEILING_DIRECTORIES"] = str(top.parent)
+    env["GIT_CEILING_DIRECTORIES"] = ceiling
     try:
         proc = checks._run_bounded(
             argv,
-            cwd=top,
+            cwd=repo_root,
             env=env,
             stdin=None,
             timeout=checks.MAX_COMMAND_TIMEOUT_S,
@@ -848,23 +856,24 @@ def _tracks_files_under(top: Path, rel_dir: str) -> bool:
 
 
 def _disk_roots(repo_root: Path) -> tuple[list[Path], bool]:
-    """Where cited paths are read on disk, and whether a miss there counts.
+    """Where cited paths are read on disk, and whether citations hold in all.
 
-    Paths are read under ``repo_root``. When it is a subdirectory of a
-    checkout (see _checkout_top) that tracks files under it, as in a
-    monorepo, they are read under the checkout's top too, where prepare's
-    paths start. When git can't tell what the checkout tracks, ``repo_root``
-    alone is read, and a file or quote missing there says nothing (False).
-    Raises ChecksError when ``repo_root`` is a git directory or inside one.
+    Paths are read under ``repo_root`` and, when it is a folder inside a
+    checkout (see _checkout_top), under the checkout's top too, where
+    prepare's paths start. A prior finding's code is looked for under both. A
+    citation holds under the top only when git says the checkout tracks files
+    under ``repo_root``, as in a monorepo (True); when it tracks none or git
+    can't tell, only under ``repo_root``, so a path from the top fails.
+    Raises ChecksError when ``repo_root`` is or is inside a git directory.
     """
     top = _checkout_top(repo_root)
     if top is None or top == repo_root:
         return [repo_root], True
     try:
-        tracked = _tracks_files_under(top, repo_root.relative_to(top).as_posix())
+        tracked = _tracks_files_in(repo_root, top)
     except checks.ChecksError:
-        return [repo_root], False
-    return ([repo_root, top] if tracked else [repo_root]), True
+        tracked = False
+    return [repo_root, top], tracked
 
 
 class _RepoFileCache:
@@ -1330,17 +1339,18 @@ class _RepoFileCache:
 class _DiskRoots:
     """Cited files on disk under one or more roots, as _disk_roots finds them.
 
-    A citation holds when any root holds its quoted lines, and a class fix
-    site's lines come from the first root that has them. With ``fallback``, a
-    file or quote missing under every root says nothing: the disk stands in
-    for a reviewed tree that couldn't be read, or git couldn't tell which
-    roots hold the reviewed files.
+    A prior finding's code is looked for under every root. A citation holds
+    when the first root, or with ``cite_all`` any root, holds its quoted
+    lines, and a class fix site's lines come from the first of those that has
+    them. With ``fallback``, a file or quote missing under every root says
+    nothing: the disk stands in for a reviewed tree that couldn't be read.
     """
 
     tree_id = None
 
-    def __init__(self, roots: list[Path], *, fallback: bool) -> None:
+    def __init__(self, roots: list[Path], *, cite_all: bool, fallback: bool) -> None:
         self.caches = [_RepoFileCache(root) for root in roots]
+        self.cite_caches = self.caches if cite_all else self.caches[:1]
         self.fallback = fallback
 
     def readers(self) -> list[_RepoFileCache]:
@@ -1351,7 +1361,7 @@ class _DiskRoots:
         """Nothing to read ahead: a file on disk is read when it's cited."""
 
     def read_region(self, rel_file: str, line_start: int, line_end: int) -> str | None:
-        for cache in self.caches:
+        for cache in self.cite_caches:
             region = cache.read_region(rel_file, line_start, line_end)
             if region is not None:
                 return region
@@ -1363,13 +1373,13 @@ class _DiskRoots:
         *,
         require_quote: bool,
     ) -> str | None:
-        """None when any root holds the cited lines, else why none does.
+        """None when a root citations hold in has the cited lines, else why not.
 
         The reason given is from the first root whose file was read, else the
         first that failed to read it, else the first root.
         """
         failures: list[tuple[int, str]] = []
-        for cache in self.caches:
+        for cache in self.cite_caches:
             reason = cache.verify_site_ref(site, require_quote=require_quote)
             if reason is None:
                 return None
@@ -2486,17 +2496,17 @@ def _citation_reader(
     else:
         note = (
             "--prepare names no git tree; citations were checked against the "
-            "files on disk under --repo's working tree"
+            "files on disk"
         )
     try:
-        roots, _ = _disk_roots(repo_root)
+        roots, cite_all = _disk_roots(repo_root)
     except checks.ChecksError as exc:
         errors["inputErrors"].append(
             checks.safe_error_text(str(exc), escape_backslash=False)
         )
         return None
     warnings.append(note)
-    return _DiskRoots(roots, fallback=True)
+    return _DiskRoots(roots, cite_all=cite_all, fallback=True)
 
 
 def _cited_files(
@@ -2679,13 +2689,13 @@ def build_report(
             )
         elif prepare_doc is None:
             try:
-                roots, certain = _disk_roots(resolved_repo)
+                roots, cite_all = _disk_roots(resolved_repo)
             except checks.ChecksError as exc:
                 errors["inputErrors"].append(
                     checks.safe_error_text(str(exc), escape_backslash=False)
                 )
             else:
-                file_cache = _DiskRoots(roots, fallback=not certain)
+                file_cache = _DiskRoots(roots, cite_all=cite_all, fallback=False)
                 repo_valid = True
         else:
             file_cache = _citation_reader(
