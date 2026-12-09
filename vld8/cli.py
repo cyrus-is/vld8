@@ -683,9 +683,9 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "report",
         help="Verify, merge, and render a review report.",
         description=(
-            "Check candidate accounting, verify citations against --repo, "
-            "enforce rubric form, merge code and model findings, and render "
-            "md, json, or sarif."
+            "Check candidate accounting, verify citations against the reviewed "
+            "tree in --repo, enforce rubric form, merge code and model findings, "
+            "and render md, json, or sarif."
         ),
     )
     rep.add_argument(
@@ -713,7 +713,11 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "--repo",
         metavar="PATH",
         default=".",
-        help="Repository root for citation checks (default: current directory).",
+        help=(
+            "Repository for citation checks (default: current directory). With "
+            "--prepare, cited files are read from its git objects at the reviewed "
+            "tree; without it, or if the repository lacks that tree, from disk."
+        ),
     )
     rep.add_argument(
         "--format",

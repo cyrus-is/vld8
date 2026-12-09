@@ -106,7 +106,6 @@ CONTENT_EXTS = frozenset(
 _NON_PLATFORM_SECTIONS = frozenset({"cross_cutting", "verification"})
 _MILESTONE_RE = re.compile(r"^\d+\.\d+\Z", re.ASCII)
 _GIT_OID_RE = re.compile(r"^[0-9a-f]{40,64}\Z")
-_SHELL_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]*\Z", re.ASCII)
 
 
 class ChecksError(ValueError):
@@ -585,8 +584,6 @@ _GIT_LAZY_FETCH_FIXES = {39: 4, 40: 2, 41: 1, 42: 2, 43: 4, 44: 1, 45: 1}
 # keychain credential helper).
 _GIT_REPO_SCOPES = frozenset({"local", "worktree"})
 _GIT_FILTER_COMMANDS = ("clean", "smudge", "process")
-# The most -c options a printed checkout command carries.
-_MAX_CHECKOUT_PINS = 32
 
 
 @dataclass(frozen=True)
@@ -861,40 +858,6 @@ def git_command(
 def is_partial_clone(repo: Path, env: Mapping[str, str] | None = None) -> bool:
     """Whether the repo's config names a promisor remote, which lazily fetches."""
     return _scan_git_config(repo, _scrubbed_git_env(env)).partial_clone
-
-
-def checkout_config_args(
-    repo: Path, env: Mapping[str, str] | None = None
-) -> tuple[list[str], bool] | None:
-    """What a `git worktree add` someone runs by hand needs to run nothing.
-
-    Returns the ``key=value`` settings for -c that switch off the repo's hooks
-    and filter drivers, and whether LFS downloads must be skipped because the
-    repo's config names a credential helper, askPass or sshCommand that a
-    download would run. Only names and values made of letters, digits, ".", "_"
-    and "-" are rendered, at most _MAX_CHECKOUT_PINS of them. None when anything
-    else would be needed: a conditional include, or a partial clone, whose
-    checkout fetches missing files with the repo's uploadpack, transports and
-    helpers, which -c options can't all cancel.
-    """
-    scan = _scan_git_config(repo, _scrubbed_git_env(env))
-    if scan.conditional_include or scan.partial_clone:
-        return None
-    pins = [
-        (key, value)
-        for key, value in scan.overrides
-        if key.startswith(("hook.", "filter."))
-    ]
-    # A key can't hold "=", which ends the key in -c.
-    if len(pins) > _MAX_CHECKOUT_PINS or not all(
-        _SHELL_SAFE_RE.match(key) and _SHELL_SAFE_RE.match(value) for key, value in pins
-    ):
-        return None
-    downloads_run_repo_commands = any(
-        key.startswith("credential.") or key in ("core.askpass", "core.sshcommand")
-        for key, _ in scan.overrides
-    )
-    return [f"{key}={value}" for key, value in pins], downloads_run_repo_commands
 
 
 def _read_fd_bounded(
