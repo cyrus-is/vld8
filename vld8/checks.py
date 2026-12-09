@@ -9,6 +9,7 @@ partitioning.
 from __future__ import annotations
 
 import contextlib
+import errno
 import fnmatch
 import functools
 import itertools
@@ -23,6 +24,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -276,7 +278,9 @@ def _git_toplevel(repo: Path, env: Mapping[str, str] | None) -> Path:
     directory, is used as given: a range diff reads only objects, and gh can
     find its repository from GH_REPO. A git that can't run fails the next
     command just the same. The top level must be the checkout that holds
-    ``repo`` (see :func:`own_worktree_top`).
+    ``repo`` (see :func:`own_worktree_top`). A directory in a checkout's .git,
+    such as a submodule's git directory, is used as given too, so programs are
+    still found outside that whole checkout.
     """
     argv, git_env = git_command(repo, "rev-parse", "--show-toplevel", env=env)
     try:
@@ -292,7 +296,19 @@ def _git_toplevel(repo: Path, env: Mapping[str, str] | None) -> Path:
         raise ChecksError(
             f"cannot resolve the working tree top level: {safe_error_text(exc)}"
         ) from exc
-    return own_worktree_top(repo, top)
+    top = own_worktree_top(repo, top)
+    return repo if _in_git_dir(repo) else top
+
+
+def _in_git_dir(repo: Path) -> bool:
+    """Whether ``repo`` lies in the .git directory of the checkout holding it."""
+    checkout = checkout_root(repo)
+    if checkout is None:
+        return False
+    try:
+        return repo_relative(resolve_links(repo), checkout / ".git") is not None
+    except OSError:
+        return False
 
 
 def own_worktree_top(repo: Path, top: Path) -> Path:
@@ -303,19 +319,28 @@ def own_worktree_top(repo: Path, top: Path) -> Path:
     find programs by that directory, and read its files, or another
     repository's. So the top level must be the checkout that holds ``repo``
     (see :func:`checkout_root`), which is also where git's working-tree reads
-    go; raises ChecksError when it isn't.
+    go; raises ChecksError when it isn't. A directory in that checkout's .git,
+    such as a submodule's git directory, has the working tree git itself set
+    with ``core.worktree``, which must lie in the checkout.
     """
     checkout = checkout_root(repo)
+    if _in_git_dir(repo):
+        if checkout is None or repo_relative(top, checkout) is None:
+            raise ChecksError(_MOVED_WORKTREE)
+        return top
     try:
         same = checkout is not None and os.path.samefile(checkout, top)
     except OSError:
         same = False
     if not same:
-        raise ChecksError(
-            "git's working tree isn't the checkout that holds --repo; vld8 "
-            "reviews only that checkout"
-        )
+        raise ChecksError(_MOVED_WORKTREE)
     return top
+
+
+_MOVED_WORKTREE = (
+    "git's working tree isn't the checkout that holds --repo; vld8 reviews only "
+    "that checkout"
+)
 
 
 def _as_bytes(data: bytes | str | None) -> bytes:
@@ -879,7 +904,9 @@ def _sq(text: str) -> str:
     return "'" + text.replace("'", "'\\''") + "'"
 
 
-def _git_argv(git: str, repo: Path, *args: str) -> list[str]:
+def _git_argv(
+    git: str, repo: Path, *args: str, env: Mapping[str, str] | None = None
+) -> list[str]:
     """``git`` with vld8's -c settings and subcommand flags, run in ``repo``.
 
     A working tree can hold a directory laid out as a bare repository, as
@@ -891,11 +918,11 @@ def _git_argv(git: str, repo: Path, *args: str) -> list[str]:
         if args[: len(prefix)] == prefix:
             args = (*prefix, *flags, *args[len(prefix) :])
             break
-    bare = ("-c", "safe.bareRepository=explicit") if _pins_bare(repo) else ()
+    bare = ("-c", "safe.bareRepository=explicit") if _pins_bare(repo, env) else ()
     return [git, *_GIT_CONFIG_ARGS, *bare, "-C", str(repo), *args]
 
 
-def _pins_bare(repo: Path) -> bool:
+def _pins_bare(repo: Path, env: Mapping[str, str] | None = None) -> bool:
     """Whether git run in ``repo`` gets safe.bareRepository=explicit.
 
     Not in a repository in no working tree, nor in a bare repository a
@@ -907,31 +934,45 @@ def _pins_bare(repo: Path) -> bool:
     key = ("pins-bare", str(repo))
     if _run_cache is not None and key in _run_cache:
         return _run_cache[key]
-    pins = _pins_bare_uncached(repo)
+    pins = _pins_bare_uncached(repo, env)
     if _run_cache is not None:
         _run_cache[key] = pins
     return pins
 
 
-def _pins_bare_uncached(repo: Path) -> bool:
+def _pins_bare_uncached(repo: Path, env: Mapping[str, str] | None) -> bool:
     checkout = checkout_root(repo)
     if checkout is None:
         return False
+    if _in_git_dir(repo):
+        return False
     try:
         resolved = resolve_links(repo)
-        if repo_relative(resolved, checkout / ".git") is not None:
-            return False
     except OSError:
         return True
     if resolved == checkout or not _is_git_dir(resolved):
         return True
     # Tracked files can only lay a bare repository out; one that git doesn't
     # track came from the user's own tools. git in the checkout itself finds
-    # its .git first, so this never asks about a bare repository again.
+    # its .git first, so this never asks about a bare repository again. The
+    # name may be spelled in another case, or with its accents composed
+    # another way, than the index has it, on a filesystem that doesn't tell
+    # them apart: every spelling is asked for, and matching too much only
+    # adds the pin.
     rel = resolved.relative_to(checkout).as_posix()
+    spellings = {unicodedata.normalize(form, rel) for form in ("NFC", "NFD")}
     try:
-        argv, env = git_command(checkout, "ls-files", "-z", "--", f":(literal){rel}")
-        tracked = _run_command(argv, cwd=checkout, env=env, max_stdout_bytes=1)
+        argv, git_env = git_command(
+            checkout,
+            "ls-files",
+            "-z",
+            "--",
+            *(f":(literal,icase){name}" for name in sorted(spellings)),
+            env=env,
+        )
+        # Pathspecs as given, not composed to NFC as git on macOS would.
+        argv = [argv[0], "-c", "core.precomposeunicode=false", *argv[1:]]
+        tracked = _run_command(argv, cwd=checkout, env=git_env, max_stdout_bytes=1)
     except ChecksError:
         return True  # More than one byte, or an error: treated as tracked.
     return bool(tracked)
@@ -986,7 +1027,7 @@ def _scan_git_config(
         **{f"credential.{var}": v for var, v in _GIT_CREDENTIAL_DEFAULTS.items()},
     }
     raw = _run_command(
-        _git_argv(git, repo, "config", "--null", "--show-scope", "--list"),
+        _git_argv(git, repo, "config", "--null", "--show-scope", "--list", env=env),
         cwd=repo,
         env=env,
     )
@@ -1184,7 +1225,7 @@ def git_command(
         split = f"{_sq('core.splitindex')}={_sq('false')}"
         caller = git_env.get("GIT_CONFIG_PARAMETERS")
         git_env["GIT_CONFIG_PARAMETERS"] = f"{caller} {split}" if caller else split
-    return _git_argv(git, repo, *args), git_env
+    return _git_argv(git, repo, *args, env=env), git_env
 
 
 def _git_env_true(value: str | None) -> bool:
@@ -1208,7 +1249,12 @@ MAX_INDEX_BYTES = 1 << 30
 # An index this much larger than the disk it takes is sparse, and its copy
 # wouldn't be. The margin allows for a filesystem that compresses files. A
 # file that reports no blocks at all says nothing, as a file whose data lives
-# elsewhere (a cloud-storage placeholder, some FUSE mounts) reports none.
+# elsewhere (a cloud-storage placeholder, some FUSE mounts) reports none. A
+# file that is all hole reports none either, but every index starts with git's
+# signature, which such a file reads as zeros in place of; where the system
+# can tell that a file has no data at all, the refusal says it is sparse. The
+# signature is read first, so a placeholder is read as git would read it.
+_INDEX_SIGNATURE = b"DIRC"
 _SPARSE_INDEX_RATIO = 16
 _SPARSE_INDEX_FLOOR = 1 << 20
 
@@ -1224,15 +1270,18 @@ def index_copy(
     file. The copy keeps the index's mtime: git trusts an entry's stat data
     only if the file is older than the index, so a fresh mtime would hide an
     edit made in the second the index was written. The index is copied only
-    as a regular file, never through a symlink, of at most MAX_INDEX_BYTES
-    and not sparse. The copy is removed even when SIGTERM ends vld8.
+    as a regular file, never through a symlink, of at most MAX_INDEX_BYTES,
+    not sparse, and starting with git's index signature. The copy is removed
+    even when SIGTERM ends vld8.
     """
     argv, git_env = git_command(repo, "rev-parse", "--git-path", "index", env=env)
     raw = _run_command(argv, cwd=repo, env=git_env).removesuffix(b"\n")
     index = repo / os.fsdecode(raw)
     with _cleanup_on_sigterm():
-        tmp = tempfile.mkdtemp(prefix="vld8-index-")
+        tmp = None
         try:
+            with _sigterm_held():
+                tmp = tempfile.mkdtemp(prefix="vld8-index-")
             copy = Path(tmp) / "index"
             try:
                 copied = _copy_index(index, copy)
@@ -1241,8 +1290,16 @@ def index_copy(
                 raise ChecksError(f"cannot copy the git index: {reason}") from exc
             yield copy, copied
         finally:
-            with _sigterm_held():
-                shutil.rmtree(tmp, ignore_errors=True)
+            if tmp is not None:
+                try:
+                    with _sigterm_held():
+                        shutil.rmtree(tmp, ignore_errors=True)
+                except _Terminated:
+                    # Taken as the hold began, or kept for its end. No later
+                    # SIGTERM raises, so what is left is removed in full.
+                    if os.path.lexists(tmp):
+                        shutil.rmtree(tmp, ignore_errors=True)
+                    raise
 
 
 def _copy_index(index: Path, copy: Path) -> bool:
@@ -1272,8 +1329,14 @@ def _copy_index(index: Path, copy: Path) -> bool:
             and blocks * 512 * _SPARSE_INDEX_RATIO < st.st_size
         ):
             raise OSError("the index is a sparse file")
-        left = st.st_size
+        head = src.read(len(_INDEX_SIGNATURE))
+        if head != _INDEX_SIGNATURE:
+            if st.st_size and _has_no_data(src.fileno()):
+                raise OSError("the index is a sparse file")
+            raise OSError("the index is not a git index")
+        left = st.st_size - len(head)
         with open(copy, "xb") as dst:
+            dst.write(head)
             while left > 0:
                 chunk = src.read(min(left, 1 << 20))
                 if not chunk:
@@ -1282,6 +1345,17 @@ def _copy_index(index: Path, copy: Path) -> bool:
                 left -= len(chunk)
     os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))
     return True
+
+
+def _has_no_data(fd: int) -> bool:
+    """Whether the file ``fd`` is all hole, where the system can tell."""
+    if not hasattr(os, "SEEK_DATA"):
+        return False
+    try:
+        os.lseek(fd, 0, os.SEEK_DATA)
+    except OSError as exc:
+        return exc.errno == errno.ENXIO
+    return False
 
 
 class _Terminated(BaseException):
@@ -1310,31 +1384,58 @@ def _cleanup_on_sigterm() -> Iterator[None]:
     received = False
 
     def terminate(signum: int, frame: object) -> None:
+        global _sigterm_waiting
         nonlocal received
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         received = True
+        if _sigterm_holds:
+            _sigterm_waiting = True
+            return
         raise _Terminated
 
     try:
         signal.signal(signal.SIGTERM, terminate)
         yield
     finally:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        # Setting a handler first runs a pending one, which may raise.
+        while True:
+            try:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                break
+            except _Terminated:
+                pass
         if received:
             os.kill(os.getpid(), signal.SIGTERM)
 
 
+# While a _sigterm_held() block runs in the main thread, a SIGTERM that
+# _cleanup_on_sigterm() takes is kept for the block's end. The system's own
+# hold covers only the thread that asks for it: with another thread alive, the
+# signal can still reach the handler, which always runs in the main thread.
+_sigterm_holds = 0
+_sigterm_waiting = False
+
+
 @contextmanager
 def _sigterm_held() -> Iterator[None]:
-    """SIGTERM waits until the block ends, where the system allows it."""
-    if not hasattr(signal, "pthread_sigmask"):
-        yield
-        return
-    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    """A SIGTERM that arrives while the block runs takes effect when it ends."""
+    global _sigterm_holds, _sigterm_waiting
+    main = threading.current_thread() is threading.main_thread()
+    if main:
+        _sigterm_holds += 1
+    old = None
     try:
+        if hasattr(signal, "pthread_sigmask"):
+            old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         yield
     finally:
-        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+        if old is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old)
+        if main:
+            _sigterm_holds -= 1
+            if not _sigterm_holds and _sigterm_waiting:
+                _sigterm_waiting = False
+                raise _Terminated
 
 
 @contextmanager

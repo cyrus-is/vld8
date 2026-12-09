@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import errno
 import json
 import os
 import re
@@ -2950,6 +2951,8 @@ def test_git_transport_settings() -> None:
                 "remote.<...>.proxy",
             ),
             ("fetch.bundleURI", "https://repo.invalid/b", "fetch.bundleuri"),
+            # Any other http setting, such as one only FTP transfers use.
+            ("http.noEPSV", "true", "http.noepsv"),
             # A credential helper's own settings, such as a trace file.
             ("credential.trace", str(Path(tmp) / "trace"), "credential.trace"),
             (
@@ -3012,7 +3015,7 @@ def test_git_transport_settings() -> None:
             many_message = str(exc)
         check(
             "a long list of such settings is cut short",
-            "http.proxy, http.curloptresolve, http.sslcainfo and 6 more,"
+            "http.proxy, http.curloptresolve, http.sslcainfo and 7 more,"
             in many_message,
         )
 
@@ -3099,13 +3102,24 @@ def test_git_transport_settings() -> None:
         sparse_st = index.stat()
         sparse_message = refusal()
         index.unlink()
+        # One that is all hole, which reports no blocks at all.
+        with open(index, "wb") as hole:
+            hole.truncate(1 << 30)
+        hole_message = refusal()
+        index.unlink()
+        index.write_bytes(b"\0" * 4096)
+        zeros_message = refusal()
+        index.write_bytes(b"")
+        empty_message = refusal()
+        index.unlink()
         without_index = checks.size_review(diff_range="HEAD", repo=repo)
         kept.rename(index)
         with mock.patch("vld8.checks.MAX_INDEX_BYTES", index.stat().st_size - 1):
             large_message = refusal()
         check(
-            "an index that is a symlink, not a regular file, sparse or over the "
-            "cap is refused, and a missing one is read as git reads it",
+            "an index that is a symlink, not a regular file, sparse, all hole, "
+            "not an index or over the cap is refused, and a missing one is read "
+            "as git reads it",
             link_message == "cannot copy the git index: the index is a symlink"
             and fifo_message
             == "cannot copy the git index: the index is not a regular file"
@@ -3115,6 +3129,15 @@ def test_git_transport_settings() -> None:
                 # A filesystem that can't store a sparse file has no such index.
                 or sparse_st.st_blocks * 512 >= sparse_st.st_size
             )
+            and hole_message
+            in (
+                "cannot copy the git index: the index is a sparse file",
+                # Where the system can't tell, it reads as no index at all.
+                "cannot copy the git index: the index is not a git index",
+            )
+            and zeros_message == empty_message
+            and empty_message
+            == "cannot copy the git index: the index is not a git index"
             and large_message
             == "cannot copy the git index: the index is larger than 0 MiB"
             and without_index["files"] == 1
@@ -3126,7 +3149,7 @@ def test_git_transport_settings() -> None:
         )
         # A file reporting no blocks at all may keep its data elsewhere.
         big = Path(tmp) / "big-index"
-        big.write_bytes(b"x" * (2 << 20))
+        big.write_bytes(b"DIRC" + b"x" * ((2 << 20) - 4))
         real_fstat = os.fstat
 
         def reporting(blocks: int) -> Any:
@@ -3153,7 +3176,24 @@ def test_git_transport_settings() -> None:
                     copied_sizes.append(str(exc))
         check(
             "an index reporting no blocks is copied, one with too few is sparse",
-            copied_sizes == [2 << 20, "the index is a sparse file"],
+            copied_sizes == [2 << 20, "the index is a sparse file"]
+            and Path(tmp, "big-copy-0").read_bytes() == big.read_bytes(),
+        )
+        # Whether a file is all hole, where the system can tell.
+        no_data = []
+        with open(big, "rb") as f:
+            for seek in (
+                OSError(errno.ENXIO, "past the data"),
+                OSError(errno.EINVAL, "not supported"),
+                0,
+            ):
+                with mock.patch("vld8.checks.os.lseek", side_effect=[seek]):
+                    no_data.append(checks._has_no_data(f.fileno()))
+            with mock.patch("vld8.checks.hasattr", create=True, return_value=False):
+                no_data.append(checks._has_no_data(f.fileno()))
+        check(
+            "a file is all hole only where the system says it has no data",
+            no_data == [True, False, False, False],
         )
 
         # A split index: refreshing the copy writes no shared index into the
@@ -3200,44 +3240,70 @@ def test_git_transport_settings() -> None:
             and not os.path.lexists(left[0])
             and Path(left[0]).name.startswith("vld8-index-"),
         )
-        # A SIGTERM in the body, and another while the copy is removed.
-        twice = []
-        for when in ("body", "cleanup"):
+        # A SIGTERM in the body, and another while the copy is removed; one
+        # while the copy is removed, with another thread alive, which the
+        # system's hold doesn't cover; one as the temporary directory is made;
+        # and one as the default handling is put back.
+        child_code = (
+            "import os, shutil, signal, sys, tempfile, threading\n"
+            "from pathlib import Path\n"
+            "from vld8 import checks\n"
+            "case = sys.argv[2]\n"
+            "def busy():\n"
+            "    for _ in range(100000):\n"
+            "        pass\n"
+            "real_rmtree = shutil.rmtree\n"
+            "def rmtree(path, *args, **kwargs):\n"
+            "    if case in ('body', 'cleanup', 'thread'):\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "        busy()\n"
+            "    real_rmtree(path, *args, **kwargs)\n"
+            "    print('removed', flush=True)\n"
+            "shutil.rmtree = rmtree\n"
+            "if case == 'thread':\n"
+            "    threading.Thread(target=threading.Event().wait, daemon=True).start()\n"
+            "if case == 'mkdtemp':\n"
+            "    real_mkdtemp = tempfile.mkdtemp\n"
+            "    def mkdtemp(*args, **kwargs):\n"
+            "        made = real_mkdtemp(*args, **kwargs)\n"
+            "        print(made, flush=True)\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "        busy()\n"
+            "        return made\n"
+            "    tempfile.mkdtemp = mkdtemp\n"
+            "if case == 'restore':\n"
+            "    real_signal = signal.signal\n"
+            "    def set_handler(signum, handler):\n"
+            "        if handler is signal.SIG_DFL:\n"
+            "            os.kill(os.getpid(), signal.SIGTERM)\n"
+            "        return real_signal(signum, handler)\n"
+            "    signal.signal = set_handler\n"
+            "with checks.index_copy(Path(sys.argv[1])) as (copy, _):\n"
+            "    if case != 'mkdtemp':\n"
+            "        print(copy.parent, flush=True)\n"
+            "    if case == 'body':\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
+            "print('still running', flush=True)\n"
+        )
+        endings = []
+        for case in ("body", "cleanup", "thread", "mkdtemp", "restore"):
             child = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "import os, shutil, signal, sys\n"
-                    "from pathlib import Path\n"
-                    "from vld8 import checks\n"
-                    "real_rmtree = shutil.rmtree\n"
-                    "def rmtree(path, *args, **kwargs):\n"
-                    "    os.kill(os.getpid(), signal.SIGTERM)\n"
-                    "    real_rmtree(path, *args, **kwargs)\n"
-                    "    print('removed', flush=True)\n"
-                    "shutil.rmtree = rmtree\n"
-                    "with checks.index_copy(Path(sys.argv[1])) as (copy, _):\n"
-                    "    print(copy.parent, flush=True)\n"
-                    "    if sys.argv[2] == 'body':\n"
-                    "        os.kill(os.getpid(), signal.SIGTERM)\n"
-                    "print('still running', flush=True)\n",
-                    str(repo),
-                    when,
-                ],
+                [sys.executable, "-c", child_code, str(repo), case],
                 env=dict(os.environ, PYTHONPATH=str(ROOT)),
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
             out = child.stdout.splitlines()
-            twice.append(
+            endings.append(
                 child.returncode == -signal.SIGTERM
                 and out[1:] == ["removed"]
                 and not os.path.lexists(out[0])
             )
         check(
-            "a SIGTERM while the copy is removed, first or second, waits for it",
-            twice == [True, True],
+            "a SIGTERM while the copy is made, used or removed, first or second, "
+            "or as the default handling is put back, removes it and ends vld8",
+            endings == [True] * 5,
         )
         with checks._cleanup_on_sigterm():
             kept_handler = signal.getsignal(signal.SIGTERM)
@@ -3350,6 +3416,66 @@ def test_tracked_bare_repository_is_not_used() -> None:
             "safe.bareRepository=explicit" not in git_dir[0] + in_git_dir[0]
             and "safe.bareRepository=explicit"
             in checks.git_command(outer, "rev-parse", "HEAD")[0],
+        )
+
+        # Tracked ones, named in another case or with their accents composed
+        # another way than the index has them, as a filesystem that doesn't
+        # tell those apart (macOS's, by default) lets them be named.
+        nfd, nfc = "e\u0301vil.git", "\u00e9vil.git"
+        for name in ("evil.git", nfd):
+            for sub in ("objects", "refs"):
+                (outer / name / sub).mkdir(parents=True)
+                (outer / name / sub / ".keep").touch()
+            (outer / name / "HEAD").write_text("ref: refs/heads/main\n")
+            (outer / name / "config").write_text("[core]\n\tbare = true\n")
+        _git(outer, "-c", "core.precomposeunicode=false", "add", "evil.git", nfd)
+        _git(outer, "-c", "core.precomposeunicode=false", "commit", "-qm", "more")
+        spellings = ["evil.git", "EVIL.git", "Evil.Git", nfd, nfc, nfc.upper()]
+        # Each spelling as if the filesystem took it, whichever one runs this.
+        with (
+            mock.patch("vld8.checks.resolve_links", side_effect=Path),
+            mock.patch("vld8.checks._is_git_dir", return_value=True),
+        ):
+            pins = [checks._pins_bare(outer / name) for name in spellings]
+            untracked = [
+                checks._pins_bare(outer / name) for name in ("mirror.git", "MIRROR.git")
+            ]
+        on_disk = [name for name in spellings if (outer / name).is_dir()]
+        refused = []
+        for name in on_disk:
+            try:
+                checks.select_checks(diff_range="HEAD~1..HEAD", repo=outer / name)
+                refused.append(False)
+            except checks.ChecksError:
+                refused.append(True)
+        check(
+            "a tracked one is pinned however its name is spelled, and an "
+            "untracked one still isn't",
+            pins == [True] * len(spellings)
+            and untracked == [False, False]
+            and {"evil.git", nfd} <= set(on_disk)
+            and refused == [True] * len(on_disk),
+        )
+        # git is asked with the caller's environment, as the command it pins.
+        wrap = tmp_path / "wrap"
+        wrap.mkdir()
+        logged = tmp_path / "wrap.log"
+        real_git = shutil.which("git")
+        assert real_git is not None
+        (wrap / "git").write_text(
+            f'#!/bin/sh\necho "$@" >> {shlex.quote(str(logged))}\n'
+            f'exec {shlex.quote(real_git)} "$@"\n',
+            encoding="utf-8",
+        )
+        (wrap / "git").chmod(0o755)
+        caller = dict(os.environ, PATH=os.pathsep.join([str(wrap), os.defpath]))
+        wrapped = checks.git_command(
+            outer / "evil.git", "rev-parse", "HEAD", env=caller
+        )
+        check(
+            "...and git is asked with the caller's environment",
+            "safe.bareRepository=explicit" in wrapped[0]
+            and " ls-files " in logged.read_text(encoding="utf-8"),
         )
 
 
@@ -3484,6 +3610,52 @@ def test_moved_worktree_is_refused() -> None:
             and not ran.exists(),
         )
         _git(repo, "config", "--unset", "core.worktree")
+
+        # A submodule's git directory, in the checkout's .git, named as --repo:
+        # its core.worktree, which git sets, names the submodule's checkout.
+        modules = repo / ".git" / "modules" / "nested"
+        nested = repo / "nested"
+        modules.parent.mkdir()
+        _git(repo, "init", "-q", f"--separate-git-dir={modules}", str(nested))
+        _git(modules, "config", "core.worktree", "../../../nested")
+        _git(nested, "config", "user.email", "test@example.invalid")
+        _git(nested, "config", "user.name", "Test")
+        _commit_files(nested, {"e.py": "E = 1\n"}, "e")
+        _commit_files(nested, {"f.py": "F = 1\n"}, "f")
+        (nested / "e.py").write_text("E = 2\n", encoding="utf-8")
+        try:
+            os.environ["PATH"] = os.pathsep.join(
+                [str(repo / "bin"), os.path.dirname(real_git), "/usr/bin", "/bin"]
+            )
+            sub_runs = [
+                _run_cli("checks", "--diff", diff, "--repo", str(modules))
+                for diff in ("HEAD~1..HEAD", "HEAD")
+            ]
+            sub_top = checks._git_toplevel(modules, None)
+            sub_pins = checks._pins_bare(modules)
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        check(
+            "a submodule's git directory is used as given, its working tree read, "
+            "and programs are still found outside the whole checkout",
+            sub_top == modules
+            and not sub_pins
+            and [r.returncode for r in sub_runs] == [0, 0]
+            and '"f.py"' in sub_runs[0].stdout
+            and '"e.py"' in sub_runs[1].stdout
+            and not ran.exists(),
+        )
+        _git(modules, "config", "core.worktree", str(other))
+        try:
+            checks._git_toplevel(modules, None)
+            sub_moved = ""
+        except checks.ChecksError as exc:
+            sub_moved = str(exc)
+        check(
+            "...but not when its core.worktree leaves the checkout",
+            "isn't the checkout that holds --repo" in sub_moved,
+        )
 
         # A checkout whose .git is a file naming its git directory elsewhere.
         split = tmp_path / "split"

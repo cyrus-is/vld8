@@ -1165,6 +1165,22 @@ def test_disk_fallback_root_ignores_core_worktree() -> None:
             rebuilt["errors"]["badCitations"] == [] and len(rebuilt["findings"]) == 1,
             json.dumps(rebuilt["errors"]),
         )
+        _git(repo, "config", "--unset", "core.worktree")
+
+        # A submodule's git directory, in the checkout's .git, named as --repo:
+        # its core.worktree, which git sets, names the submodule's checkout.
+        modules = repo / ".git" / "modules" / "nested"
+        nested = repo / "nested"
+        modules.parent.mkdir()
+        _git(repo, "init", "-q", f"--separate-git-dir={modules}", str(nested))
+        _git(modules, "config", "core.worktree", "../../../nested")
+        nested_top = report._work_tree_top(modules)
+        _git(modules, "config", "core.worktree", str(elsewhere))
+        check(
+            "a submodule's git directory reads its own checkout, and the checkout "
+            "holding it when its core.worktree leaves that",
+            nested_top == nested and report._work_tree_top(modules) == repo,
+        )
 
 
 def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:

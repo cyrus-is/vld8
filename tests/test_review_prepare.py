@@ -878,6 +878,41 @@ def test_moved_worktree_is_refused() -> None:
             needle="isn't the checkout that holds --repo",
         )
         check("...and nothing is written", not (root / "state").exists())
+        _git(repo, "config", "--unset", "core.worktree")
+
+        # A submodule's git directory, in the checkout's .git, named as --repo:
+        # its core.worktree, which git sets, names the submodule's checkout.
+        modules = repo / ".git" / "modules" / "nested"
+        nested = repo / "nested"
+        modules.parent.mkdir()
+        _git(repo, "init", "-q", f"--separate-git-dir={modules}", str(nested))
+        _git(modules, "config", "core.worktree", "../../../nested")
+        _git(nested, "config", "user.email", "test@example.invalid")
+        _git(nested, "config", "user.name", "Test User")
+        nested_base = _commit_files(nested, {"e.py": "E = 1\n"})
+        _commit_files(nested, {"e.py": "E = 2\n"}, "two")
+        check(
+            "a submodule's git directory has its own checkout as its top level",
+            prepare._toplevel(modules) == nested,
+        )
+        packet = prepare.prepare_review(
+            repo=modules,
+            diff_range=nested_base,
+            state_dir=root / "state-nested",
+            run_id="nested",
+        )
+        check(
+            "...and a review of it is prepared there",
+            packet.exit_code == 0
+            and packet.tree_id == trust.compute_tree_id(nested, "HEAD"),
+        )
+        _git(modules, "config", "core.worktree", str(other))
+        _expect_error(
+            "...but not when its core.worktree leaves the checkout",
+            prepare._toplevel,
+            modules,
+            needle="isn't the checkout that holds --repo",
+        )
 
 
 def test_single_ref_diff_names_the_working_tree() -> None:
