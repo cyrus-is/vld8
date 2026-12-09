@@ -2049,7 +2049,7 @@ _REF_LOOKUP_RULES = (
 _REV_SUFFIX_RE = re.compile(r"[~^]|@\{")
 _HEX_RE = re.compile(r"[0-9a-fA-F]+")
 # git describe output, <tag>-<n>-g<abbreviated id>: with no ref of that name,
-# git reads the hex digits after the last "-g" as an object id
+# git reads the hex digits after the last "-g" as the start of a commit's id
 # (object-name.c, get_describe_name).
 _DESCRIBE_RE = re.compile(r".+-g([0-9a-fA-F]+)", re.DOTALL)
 _OBJECT_ID_LENGTHS = {"sha1": 40, "sha256": 64}
@@ -2287,7 +2287,9 @@ def _resolve_git(
     """
     try:
         argv, git_env = git_command(repo_root, *args, env=env)
-        out = _run_command(argv, cwd=repo_root, env=git_env, stdin=stdin)
+        out = _run_command(
+            names_as_given(argv), cwd=repo_root, env=git_env, stdin=stdin
+        )
     except CommandFailedError as exc:
         text = exc.stderr.decode("utf-8", "replace")
         line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")

@@ -1407,6 +1407,43 @@ def test_resolve_commit_object_ids_and_spellings() -> None:
         )
 
 
+def test_resolve_commit_takes_names_as_given() -> None:
+    """A branch named in NFD resolves as itself, beside a twin named in NFC."""
+    nfd, nfc = "fe\u0301at", "f\u00e9at"
+    with tempfile.TemporaryDirectory(prefix="vld8-given-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        # As git init sets it on macOS, where git composes the names on its
+        # command line, and those it reads from a directory, to NFC.
+        _git(repo, "config", "core.precomposeunicode", "true")
+        _commit_files(repo, {"a.py": "A = 1\n"}, "base")
+        base = _rev(repo, "HEAD")
+        _commit_files(repo, {"a.py": "A = 2\n"}, "other")
+        other = _rev(repo, "HEAD")
+        exact = ("-c", "core.precomposeunicode=false")
+        _git(repo, *exact, "update-ref", f"refs/heads/{nfd}", base)
+        alone = [checks.resolve_commit(repo, ref) for ref in (nfd, f"refs/heads/{nfd}")]
+        # A file system that ignores the difference can't hold both names as
+        # files, so the twins are packed.
+        _git(repo, *exact, "pack-refs", "--all")
+        _git(repo, *exact, "update-ref", f"refs/heads/{nfc}", other)
+        _git(repo, *exact, "pack-refs", "--all")
+        twins = [checks.resolve_commit(repo, ref) for ref in (nfd, nfc)]
+        check(
+            "a branch named in NFD resolves as itself, not as its NFC twin",
+            alone
+            == [
+                checks.ResolvedCommit(base, f"refs/heads/{nfd}"),
+                checks.ResolvedCommit(base, f"refs/heads/{nfd}"),
+            ]
+            and twins
+            == [
+                checks.ResolvedCommit(base, f"refs/heads/{nfd}"),
+                checks.ResolvedCommit(other, f"refs/heads/{nfc}"),
+            ],
+        )
+
+
 def test_toplevel_and_pinned_refs() -> None:
     """#162 and #168: --repo at the top level, refs pinned, strict reads."""
     oid_re = re.compile(r"^[0-9a-f]{40,64}\Z")
@@ -2287,7 +2324,7 @@ def test_size_pr_mocked_gh() -> None:
             ),
             (b'{"changedFiles": 1} {"x": 1}', "trailing data"),
             (
-                b'{"changedFiles": 1}\u2028'.decode("unicode_escape").encode(),
+                '{"changedFiles": 1}\u2028'.encode(),
                 "U+2028 after it",
             ),
         ]:
@@ -4296,6 +4333,7 @@ def main() -> int:
     test_toplevel_and_pinned_refs()
     test_resolve_commit_refuses_ambiguous_names()
     test_resolve_commit_object_ids_and_spellings()
+    test_resolve_commit_takes_names_as_given()
     test_cli_integration()
     test_round1_review_regressions()
     test_git_command_isolation()

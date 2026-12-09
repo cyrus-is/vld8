@@ -2445,13 +2445,18 @@ def test_prompt_reads_names_as_given() -> None:
         target = _run_sh(read.replace("<blob>", link[1] if link else "-"), repo)
         check(
             "a symlink is marked, with the blob of the path it points to",
-            target.stdout == "README",
+            target.stdout == "README"
+            and "A *(symlink)*'s blob is the path it points to: cite the file it "
+            "points to, as `vld8 review report` rejects a citation of the link."
+            in flat,
             json.dumps(listed),
         )
         check(
             "a submodule is marked, with no blob id",
             listed["mod $(touch canary)"] == " *(submodule)*"
-            and "a *(submodule)*, or a file marked *(not found)*, has no blob to read"
+            and "A *(submodule)* has no blob to read, nor does a file marked "
+            "*(not found)*: review that file from the diff, and say so in your "
+            "report."
             in flat,
             json.dumps(listed),
         )
@@ -2485,6 +2490,92 @@ def test_prompt_reads_names_as_given() -> None:
             and "- `link it.py` *(not found)*" in lines,
             json.dumps(lines),
         )
+
+
+def test_git_takes_names_as_given() -> None:
+    """Each command given a name from the change tells git to take it as given.
+
+    git composes the names on its command line to NFC only on macOS, so the
+    commands themselves are checked, wherever the test runs.
+    """
+    nfd, nfc = "fe\u0301at", "f\u00e9at"
+    exact = ["-c", "core.precomposeunicode=false"]
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-given-") as tmp:
+        root = Path(tmp)
+        up = root / "up"
+        _init_git_repo(up)
+        real = _commit_files(up, {"a b.py": "REAL\n"})
+        decoy = _commit_files(up, {"a b.py": "DECOY\n"})
+        # The PR's base branch and a twin named in NFC, packed, as a file
+        # system that ignores the difference can't hold both as files.
+        _git(up, *exact, "update-ref", f"refs/heads/{nfd}", real)
+        _git(up, *exact, "pack-refs", "--all")
+        _git(up, *exact, "update-ref", f"refs/heads/{nfc}", decoy)
+        _git(up, *exact, "pack-refs", "--all")
+        repo = root / "repo"
+        _init_git_repo(repo)
+        # As git init sets it on macOS, where git composes names on argv.
+        _git(repo, "config", "core.precomposeunicode", "true")
+        _git(repo, "remote", "add", "origin", str(up))
+        env = trust._scrubbed_git_env()
+
+        seen: list[list[str]] = []
+        real_run = checks._run_command
+
+        def spy(argv: list[str], **kwargs: Any) -> bytes:
+            seen.append(list(argv))
+            return real_run(argv, **kwargs)
+
+        def run(call: Any, command: str) -> tuple[Any, list[list[str]]]:
+            """What ``call`` returns, and the argv of each ``command`` it ran."""
+            seen.clear()
+            with mock.patch("vld8.checks._run_command", side_effect=spy):
+                result = call()
+            return result, [argv for argv in seen if command in argv]
+
+        fetched, fetches = run(
+            lambda: prepare._fetch_pr_base(repo, "origin", nfd, env=env, warnings=[]),
+            "fetch",
+        )
+        readers = {
+            "prepare's blob ids": run(
+                lambda: prepare._tree_entries(repo, fetched, ["a b.py"], env=env),
+                "ls-tree",
+            ),
+            "packet's rules lookup": run(
+                lambda: packet._lookup_git_tree_blobs(repo, fetched, ["a b.py"]),
+                "ls-tree",
+            ),
+            "checks' file reads": run(
+                lambda: checks._read_git_tree_regular_file(
+                    repo, fetched, "a b.py", max_bytes=100
+                ),
+                "ls-tree",
+            ),
+            "the PR base fetch": (fetched, fetches),
+            "resolving a ref": run(
+                lambda: checks.resolve_commit(up, nfd), "for-each-ref"
+            ),
+        }
+        check(
+            "an NFD base branch fetches and resolves as itself, not its NFC twin",
+            fetched == real
+            and checks.resolve_commit(up, nfd).oid == real
+            and readers["checks' file reads"][0] == b"REAL\n",
+            json.dumps([fetched, real, decoy]),
+        )
+        for label, (_, argvs) in readers.items():
+            check(
+                f"{label} tells git to take names as given",
+                argvs
+                and all(
+                    any(argv[at : at + 2] == exact for at in range(argv.index(command)))
+                    for argv in argvs
+                    for command in ("fetch", "ls-tree", "for-each-ref")
+                    if command in argv
+                ),
+                json.dumps(argvs),
+            )
 
 
 def test_ambiguous_base_ref_is_refused() -> None:
@@ -4344,6 +4435,7 @@ def main() -> int:
     test_rendered_commands_use_commit_ids_only()
     test_prompt_quotes_file_names_in_commands()
     test_prompt_reads_names_as_given()
+    test_git_takes_names_as_given()
     test_ambiguous_base_ref_is_refused()
     test_subdirectory_repo_and_run_dir_cleanup()
     test_shallow_clone_without_merge_base_fails()

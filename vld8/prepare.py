@@ -246,7 +246,7 @@ def _fetch_pr_base(
             f"+refs/heads/{base_name}:{tmp_ref}",
             env=env,
         )
-        checks._run_command(argv, cwd=repo_root, env=git_env)
+        checks._run_command(checks.names_as_given(argv), cwd=repo_root, env=git_env)
         fetched = _resolve_commit(repo_root, tmp_ref, env=env, label="PR base").oid
     except checks.ChecksError as exc:
         raise PrepareError(
@@ -1111,8 +1111,10 @@ def _render_scope_section(
             "listed file whose name needs quoting comes with its blob id: read "
             f"it with `{git_cat_file} <blob>`, not by its name, which may be "
             "shown with characters escaped. A *(symlink)*'s blob is the path it "
-            "points to; a *(submodule)*, or a file marked *(not found)*, has no "
-            "blob to read. In a command you write yourself, put "
+            "points to: cite the file it points to, as `vld8 review report` "
+            "rejects a citation of the link. A *(submodule)* has no blob to read, "
+            "nor does a file marked *(not found)*: review that file from the "
+            "diff, and say so in your report. In a command you write yourself, put "
             "each path and search pattern in single quotes, writing a `'` inside "
             "it as `'\\''`, and give `git grep` its pattern after `-e`, with `--` "
             f"after the commit: `{git_grep} -e '<pattern>' <commit> --`, adding "
