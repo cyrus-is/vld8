@@ -210,8 +210,8 @@ def _read_capped(stream, limit: int, sink: list[bytes]) -> None:
         pass
 
 
-# Copies of vld8/checks.py's _inside, _search_path and checkout_root, since
-# this script runs on its own; a test holds them equal.
+# Copies of vld8/checks.py's _inside, _search_path, checkout_root and
+# _is_dot_git, since this script runs on its own; a test holds them equal.
 def _inside(entry: str, root: Path) -> bool:
     """True if the directory ``entry`` lies inside ``root``, or can't be resolved."""
     try:
@@ -245,43 +245,68 @@ def _search_path(target: Path | None = None) -> str:
 
 
 def _checkout_root(path: Path) -> Path | None:
-    """The nearest of ``path`` and its parents that holds a ``.git``, or None."""
+    """The nearest of ``path`` and its parents that holds a ``.git``, or None.
+
+    A path inside a ``.git`` directory is in the checkout that holds the
+    first ``.git`` on it, counted from the filesystem root.
+    """
     try:
         start = Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
     except OSError:
         return None
+    parts = start.parts
+    for i in range(1, len(parts)):
+        holder = Path(*parts[:i])
+        if _is_dot_git(holder, parts[i]):
+            return holder
     for candidate in (start, *start.parents):
         if os.path.lexists(candidate / ".git"):
             return candidate
     return None
 
 
+def _is_dot_git(holder: Path, name: str) -> bool:
+    """Whether ``name`` in ``holder`` is its ``.git``, in any case it folds."""
+    if name == ".git":
+        return True
+    if name.casefold() != ".git":
+        return False
+    try:
+        named, dot_git = os.lstat(holder / name), os.lstat(holder / ".git")
+    except OSError:
+        return False
+    return (named.st_dev, named.st_ino) == (dot_git.st_dev, dot_git.st_ino)
+
+
 def _excluded_root(here: Path | None) -> Path | None:
     """The directory whose PATH entries the sweep's claude can't come from.
 
-    The checkout that holds ``here``, as vld8 finds programs; but when that
-    checkout is the home directory or holds it, as an accidental ``git init``
-    in the home directory makes it, only ``here``; and when ``here`` is the
-    home directory or holds it, none. Otherwise every tool installed under the
-    home directory, claude's own installer's included, would be left out.
-    Empty and relative entries are always left out.
+    The checkout that holds ``here``, as vld8 finds programs, or ``here``
+    itself when none does. None when ``here`` is the home directory, or holds
+    it and is in no checkout: otherwise every tool installed under the home
+    directory, claude's own installer's included, would be left out. Empty
+    and relative entries, and ``here`` itself, are always left out (see
+    :func:`run_claude`).
     """
     if here is None:
         return None
-    try:
-        home: Path | None = Path(
-            os.path.realpath(Path.home(), strict=os.path.ALLOW_MISSING)
-        )
-    except OSError, RuntimeError:
-        home = None
-    if home is not None and home.is_relative_to(here):
-        return None
     root = _checkout_root(here)
-    if root is None:
-        return here
-    if home is not None and home.is_relative_to(root):
-        return here
-    return root
+    try:
+        home = Path(os.path.realpath(Path.home(), strict=os.path.ALLOW_MISSING))
+        at_home = os.path.samefile(home, here)
+    except OSError, RuntimeError:
+        return root or here
+    if at_home or (root is None and home.is_relative_to(here)):
+        return None
+    return root or here
+
+
+def _names_dir(entry: str, directory: Path) -> bool:
+    """Whether the PATH entry ``entry`` is ``directory`` itself."""
+    try:
+        return os.path.samefile(entry, directory)
+    except OSError:
+        return False
 
 
 # How the sweep runs claude, as vld8's map crawl does (vld8/servicemap.py):
@@ -318,9 +343,16 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
         here = None
     excluded = _excluded_root(here)
     search = _search_path(excluded)
+    if here is not None:
+        search = os.pathsep.join(
+            d for d in search.split(os.pathsep) if d and not _names_dir(d, here)
+        )
     claude = shutil.which("claude", path=search)
     if claude is None:
-        where = f" outside {terminal_safe(str(excluded), 300)}" if excluded else ""
+        if excluded is not None:
+            where = f" outside {terminal_safe(str(excluded), 300)}"
+        else:
+            where = " other than the current directory" if here is not None else ""
         raise ModelError(
             "cannot run claude: not found in PATH's absolute directories" + where
         )

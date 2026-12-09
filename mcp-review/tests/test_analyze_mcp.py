@@ -1346,56 +1346,66 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         )
 
         # A home directory that is itself a checkout, as an accidental
-        # `git init` there makes it: claude installed under it is still found
-        # from a directory in no other checkout, but not from one in a
-        # repository below it.
+        # `git init` there makes it: claude installed under it is found from
+        # the home directory itself, from a directory that holds it and is in
+        # no checkout, and from a repository below it; but not from elsewhere
+        # in that checkout, nor ever from the current directory itself.
         _rhome = _rdir / "home"
         _rhome_bin = _rhome / ".local" / "bin"
         _rhome_bin.mkdir(parents=True)
         (_rhome / ".git").mkdir()
         (_rhome_bin / "claude").symlink_to(_fake)
-        (_rhome / "Downloads" / "x").mkdir(parents=True)
+        _rx = _rhome / "Downloads" / "x"
+        _rx.mkdir(parents=True)
         _rproj = _rhome / "proj"
         _rproj_bin = _rproj / ".venv" / "bin"
         _rproj_bin.mkdir(parents=True)
         (_rproj / ".git").mkdir()
         (_rproj / "sub").mkdir()
-        (_rproj_bin / "claude").write_text(
-            f"#!/bin/sh\necho planted > {_planted}\nexit 7\n", encoding="utf-8"
-        )
-        (_rproj_bin / "claude").chmod(0o755)
+        for _rplant in (_rproj_bin, _rhome, _rx):
+            (_rplant / "claude").write_text(
+                f"#!/bin/sh\necho planted > {_planted}\nexit 7\n", encoding="utf-8"
+            )
+            (_rplant / "claude").chmod(0o755)
         _saved_home = os.environ.get("HOME")
         os.environ["HOME"] = str(_rhome)
         _rhome_paths = []
+        _rhome_missing = []
         try:
-            os.environ["PATH"] = str(_rhome_bin)
-            os.chdir(_rhome / "Downloads" / "x")
             _fake_reply(out="{}")
-            V.run_claude("p")
-            _rhome_paths.append(json.loads(_rlog.read_text(encoding="utf-8"))["path"])
-            os.environ["PATH"] = os.pathsep.join([str(_rproj_bin), str(_rhome_bin)])
-            os.chdir(_rproj / "sub")
-            V.run_claude("p")
-            _rhome_paths.append(json.loads(_rlog.read_text(encoding="utf-8"))["path"])
-            # From the home directory itself, or a directory that holds it.
-            os.environ["PATH"] = str(_rhome_bin)
-            for _rfrom in (_rhome, _rdir):
+            for _rfrom, _rpath in (
+                (_rproj / "sub", [_rproj_bin, _rhome_bin]),
+                (_rhome, [_rhome_bin]),
+                (_rdir, [_rhome_bin]),
+                (_rhome, [_rhome, _rhome_bin]),
+            ):
+                os.environ["PATH"] = os.pathsep.join(map(str, _rpath))
                 os.chdir(_rfrom)
                 V.run_claude("p")
                 _rhome_paths.append(
                     json.loads(_rlog.read_text(encoding="utf-8"))["path"]
                 )
-            # Never from the current directory, named or not.
-            _rx = _rhome / "Downloads" / "x"
-            for _rplant in (_rx, _rhome):
-                (_rplant / "claude").write_bytes((_rproj_bin / "claude").read_bytes())
-                (_rplant / "claude").chmod(0o755)
-            os.environ["PATH"] = os.pathsep.join(["", ".", str(_rx)])
-            os.chdir(_rx)
-            _rhome_missing = [_run_error()]
-            os.environ["PATH"] = os.pathsep.join(["", "."])
-            os.chdir(_rhome)
-            _rhome_missing.append(_run_error())
+            for _rfrom, _rpath in (
+                (_rx, [_rhome_bin]),
+                (_rx, ["", ".", str(_rx)]),
+                (_rhome, ["", ".", str(_rhome)]),
+            ):
+                os.environ["PATH"] = os.pathsep.join(map(str, _rpath))
+                os.chdir(_rfrom)
+                _rhome_missing.append(_run_error())
+            # A checkout the home directory is, or is inside, as a CI job or
+            # a container can set it: that checkout is still left out.
+            os.environ["PATH"] = os.pathsep.join([str(_rrepo_bin), str(_rbin)])
+            for _rhome_at, _rfrom in (
+                (_rrepo, _rrepo / "sub"),
+                (_rrepo / ".home", _rrepo),
+            ):
+                os.environ["HOME"] = str(_rhome_at)
+                os.chdir(_rfrom)
+                V.run_claude("p")
+                _rhome_paths.append(
+                    json.loads(_rlog.read_text(encoding="utf-8"))["path"]
+                )
         finally:
             os.chdir(_saved_cwd)
             os.environ["PATH"] = str(_rbin)
@@ -1404,18 +1414,22 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             else:
                 os.environ["HOME"] = _saved_home
         check(
-            "validator run: a home directory that is a checkout doesn't hide "
-            "claude installed under it, outside the repositories it holds, nor "
-            "does running from it or above it",
-            _rhome_paths == [str(_rhome_bin)] * 4 and not _planted.exists(),
+            "validator run: claude installed under a home directory that is a "
+            "checkout is found from it, from above it and from a repository "
+            "below it, and from a checkout holding the home directory, outside "
+            "that checkout",
+            _rhome_paths == [str(_rhome_bin)] * 4 + [str(_rbin)] * 2
+            and not _planted.exists(),
         )
+        _rnot_found = "cannot run claude: not found in PATH's absolute directories"
         check(
-            "validator run: claude is still not taken from the current directory",
+            "validator run: ...but not from elsewhere in the home checkout, nor "
+            "from the current directory",
             _rhome_missing
             == [
-                "cannot run claude: not found in PATH's absolute directories "
-                f"outside {(_rhome / 'Downloads' / 'x').resolve()}",
-                "cannot run claude: not found in PATH's absolute directories",
+                f"{_rnot_found} outside {_rhome.resolve()}",
+                f"{_rnot_found} outside {_rhome.resolve()}",
+                f"{_rnot_found} other than the current directory",
             ]
             and not _planted.exists(),
         )
@@ -2026,10 +2040,17 @@ with tempfile.TemporaryDirectory(prefix="vld8-vpath-") as _ptmp:
     _proot = _prepo.resolve()
     (_prepo / ".git").mkdir()
     (_prepo / "sub").mkdir()
+    # A .git laid out inside the checkout's own .git directory.
+    _pinside = _prepo / ".git" / "modules" / "x"
+    (_pinside / ".git").mkdir(parents=True)
     _pwheres = [
         _prepo,
         _prepo / "sub",
         _prepo / "no-such-dir",
+        _prepo / ".git",
+        _pinside,
+        _pinside / ".git",
+        _prepo / ".GIT" / "modules" / "x",
         _pinner,
         _pdir / "linked-bin",
         _pdir / "loop-bin",
@@ -2042,7 +2063,8 @@ with tempfile.TemporaryDirectory(prefix="vld8-vpath-") as _ptmp:
         == [checks._inside(e, _proot) for e in _pentries if e]
         and [V._checkout_root(w) for w in _pwheres]
         == [checks.checkout_root(w) for w in _pwheres]
-        and V._checkout_root(_prepo / "sub") == _proot,
+        and V._checkout_root(_prepo / "sub") == _proot
+        and V._checkout_root(_pinside) == _proot,
     )
 
 from vld8 import servicemap  # noqa: E402
