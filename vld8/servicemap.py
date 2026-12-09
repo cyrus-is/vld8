@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import checks, findings, paths
+from .checks import _inside, _search_path
 from .paths import SERVICEMAP_FILE
 
 
@@ -52,31 +53,6 @@ class ServiceMapResult:
     # True for the target's own servicemap.json, found or crawled: the
     # generators find it themselves, under the rule _existing_map applies.
     discovered: bool = False
-
-
-def _inside(entry: str, root: Path) -> bool:
-    """True if the directory ``entry`` lies inside ``root``, or can't be resolved."""
-    try:
-        resolved = checks.resolve_links(Path(entry))
-    except OSError:
-        return True
-    return checks.repo_relative(resolved, root) is not None
-
-
-def _search_path(target: Path | None = None) -> str:
-    """PATH without its empty or relative entries, nor any inside ``target``.
-
-    A relative entry names a directory relative to wherever a lookup runs,
-    and the crawl runs in the target. An absolute one inside the target, as a
-    project's virtualenv or direnv can add, is the target's too. Through
-    either, a ``claude``, ``go`` or other tool the repo ships would run in
-    place of the real one.
-    """
-    entries = [d for d in os.get_exec_path() if os.path.isabs(d)]
-    if target is not None:
-        root = target.resolve()
-        entries = [d for d in entries if not _inside(d, root)]
-    return os.pathsep.join(entries)
 
 
 def _claude_path(target: Path | None = None) -> str | None:
@@ -693,11 +669,10 @@ def _crawl_repo_name(target: Path) -> str | None:
     from . import evidence
 
     root = target.resolve()
-    # git_command finds git on the PATH of the environment it is given, here
-    # the crawl's, which leaves out the repository, and safe.bareRepository
-    # holds. Its version check (checks._git_lazy_fetch_is_safe) still asks the
-    # git on vld8's own PATH, and its config scan has checks' own timeout, not
-    # this lookup's 5 seconds, until checks resolves git that way itself.
+    # git_command finds git with checks.find_program in the environment it is
+    # given, here the crawl's, and asks that git its version, so no git the
+    # repository ships runs, and safe.bareRepository holds. Its config scan
+    # has checks' own timeout, not this lookup's 5 seconds.
     try:
         origin = evidence._origin_repo_name(
             evidence._map_validator(), root, env=_crawl_env(root)

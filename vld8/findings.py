@@ -8,6 +8,7 @@ import copy
 import errno
 import functools
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -36,6 +37,8 @@ MAX_VERSION_LENGTH = 128
 MAX_CATEGORY_LENGTH = 128
 MAX_SHORT_TEXT_LENGTH = 4096
 MAX_LONG_TEXT_LENGTH = 16384
+# Unknown keys named in an object's errors; the rest are counted.
+MAX_UNKNOWN_KEYS_LISTED = 10
 
 VALID_LENSES = frozenset({"code", "security", "mcp"})
 CODE_CATEGORIES = frozenset(
@@ -469,9 +472,18 @@ def _check_unknown_keys(
     prefix: str,
     errors: list[str],
 ) -> None:
-    extra = sorted(k for k in obj if k not in allowed)
-    for key in extra:
+    """Flag each key of ``obj`` not in ``allowed``, the first few by name.
+
+    Past MAX_UNKNOWN_KEYS_LISTED, one error counts the rest, so a document
+    with many keys can't produce an error for each.
+    """
+    extra = [k for k in obj if k not in allowed]
+    for key in heapq.nsmallest(MAX_UNKNOWN_KEYS_LISTED, extra):
         errors.append(f"{prefix}.{_safe_label(key)}: unknown property")
+    if len(extra) > MAX_UNKNOWN_KEYS_LISTED:
+        errors.append(
+            f"{prefix}: {len(extra) - MAX_UNKNOWN_KEYS_LISTED} more unknown properties"
+        )
 
 
 def _validate_line_range(

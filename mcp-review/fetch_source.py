@@ -264,10 +264,12 @@ def http_get(url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
     except (OSError, ValueError, http.client.HTTPException) as exc:
         # HTTPError and URLError are OSErrors; a bad URL is a ValueError.
         raise ValueError(
-            f"cannot download {terminal_safe(url)}: {terminal_safe(str(exc), 300)}"
+            f"cannot download {terminal_safe(str(url))}: {terminal_safe(str(exc), 300)}"
         ) from exc
     if buf.tell() > max_bytes:
-        raise ValueError(f"download exceeded {max_bytes} bytes: {terminal_safe(url)}")
+        raise ValueError(
+            f"download exceeded {max_bytes} bytes: {terminal_safe(str(url))}"
+        )
     return buf.getvalue()
 
 
@@ -276,6 +278,21 @@ def http_get_json(url: str) -> dict:
     of every mcp-review input (parse_json), which raise ValueError."""
     raw = http_get(url, max_bytes=32 * 1024 * 1024)
     return parse_json(raw.decode("utf-8"), "registry response")
+
+
+_SHAPE_NAMES = {dict: "an object", list: "a list", str: "a string"}
+
+
+def _shaped(value, kind: type, what: str):
+    """``value`` if it is a ``kind``, else a ValueError naming ``what``.
+
+    Registry metadata is untrusted, so each field a resolver reads is checked
+    before use, and a wrong shape is a one-line error rather than a traceback.
+    The error never quotes the value.
+    """
+    if not isinstance(value, kind):
+        raise ValueError(f"registry response: {what} must be {_SHAPE_NAMES[kind]}")
+    return value
 
 
 def verify_npm_integrity(data: bytes, integrity: str):
@@ -306,8 +323,8 @@ def resolve_npm(spec: str) -> dict:
     """Resolve an npm spec to a concrete artifact via the registry API."""
     name, ver = split_npm_spec(spec)
     meta = http_get_json(f"{NPM_REGISTRY}/{quote(name, safe='@/')}")
-    versions = meta.get("versions", {})
-    dist_tags = meta.get("dist-tags", {})
+    versions = _shaped(meta.get("versions", {}), dict, "versions")
+    dist_tags = _shaped(meta.get("dist-tags", {}), dict, "dist-tags")
     exact = is_exact_npm_version(ver)
     if exact and ver in versions:
         resolved = ver
@@ -315,19 +332,24 @@ def resolve_npm(spec: str) -> dict:
         resolved = dist_tags[ver]
     else:  # range / branch / unknown -> registry's latest
         resolved = dist_tags.get("latest")
+    if resolved is not None:
+        _shaped(resolved, str, "a dist-tag's version")
     if not resolved or resolved not in versions:
         raise ValueError(
             f"could not resolve npm version for '{terminal_safe(spec)}' "
             f"(resolved={terminal_safe(str(resolved))})"
         )
-    dist = versions[resolved].get("dist", {})
+    entry = _shaped(versions[resolved], dict, "the resolved version's entry")
+    dist = _shaped(entry.get("dist", {}), dict, "dist")
+    integrity, shasum = dist.get("integrity") or "", dist.get("shasum") or ""
     return {
         "ecosystem": "npm",
         "name": name,
         "resolved_version": resolved,
-        "artifact_url": dist.get("tarball"),
-        "integrity": dist.get("integrity") or "",  # SRI (base64); modern packages
-        "shasum": dist.get("shasum") or "",  # legacy sha1 hex fallback
+        "artifact_url": _shaped(dist.get("tarball"), str, "dist.tarball"),
+        # SRI (base64) on modern packages; a legacy sha1 hex as the fallback.
+        "integrity": _shaped(integrity, str, "dist.integrity"),
+        "shasum": _shaped(shasum, str, "dist.shasum"),
         "pin_is_exact": exact and ver == resolved,
         "archive_kind": "tar",
     }
@@ -337,7 +359,7 @@ def resolve_pypi(spec: str) -> dict:
     name, ver = split_pypi_spec(spec)
     meta = http_get_json(f"{PYPI_JSON}/{quote(name)}/json")
     exact = bool(ver)
-    releases = meta.get("releases", {})
+    releases = _shaped(meta.get("releases", {}), dict, "releases")
     if exact:
         resolved = ver
         # Do NOT fall back to another version's files: silently resolving a
@@ -350,22 +372,30 @@ def resolve_pypi(spec: str) -> dict:
                 f"{terminal_safe(name)}"
             )
     else:
-        resolved = meta.get("info", {}).get("version")
+        resolved = _shaped(meta.get("info", {}), dict, "info").get("version")
+        if resolved is not None:
+            _shaped(resolved, str, "info.version")
         files = releases.get(resolved) or meta.get("urls", []) or []
+    _shaped(files, list, "a release's files")
+    for f in files:
+        _shaped(f, dict, "each release file")
     sdist = next((f for f in files if f.get("packagetype") == "sdist"), None)
     if sdist is None:
         raise ValueError(
             f"no source distribution (sdist) published for {terminal_safe(name)} "
             f"{terminal_safe(str(resolved))}"
         )
-    url = sdist.get("url", "")
+    url = _shaped(sdist.get("url", ""), str, "the sdist's url")
+    sha256 = _shaped(sdist.get("digests") or {}, dict, "the sdist's digests").get(
+        "sha256"
+    )
     return {
         "ecosystem": "pypi",
         "name": name,
         "resolved_version": resolved,
         "artifact_url": url,
-        "integrity": "sha256-" + sdist["digests"]["sha256"]
-        if sdist.get("digests", {}).get("sha256")
+        "integrity": "sha256-" + _shaped(sha256, str, "the sdist's sha256 digest")
+        if sha256
         else "",
         "pin_is_exact": exact,
         "archive_kind": "zip" if url.endswith(".zip") else "tar",
@@ -627,7 +657,7 @@ def fetch_and_extract(resolved: dict, dest: Path) -> dict:
     """Download the resolved artifact, verify integrity, extract safely, and
     build the manifest. Performs network I/O; never executes fetched code."""
     url = resolved["artifact_url"]
-    if not url:
+    if not url or not isinstance(url, str):
         raise ValueError("no artifact URL resolved")
     data = http_get(url)
     content_sha256 = sha256_hex(data)

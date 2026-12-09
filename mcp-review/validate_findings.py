@@ -29,8 +29,11 @@ Usage:
   python validate_findings.py --analysis analysis.json --emit-prompt
 
   # 2. run the agentic sweep directly. Needs a `claude` CLI on PATH that has
-  #    --tools and --strict-mcp-config: the model runs with no tools and no
-  #    MCP servers, because the prompt carries the reviewed server's text.
+  #    --tools, --setting-sources, --disable-slash-commands and
+  #    --strict-mcp-config: the model runs with no tools and no
+  #    MCP servers, because the prompt carries the reviewed server's text, and
+  #    with none of the current repository's project settings, hooks,
+  #    CLAUDE.md or commands.
   python validate_findings.py --analysis analysis.json --run --model haiku --out validated.json
 
   # 3. apply a triage produced elsewhere
@@ -39,7 +42,9 @@ Usage:
 
 import argparse
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -205,27 +210,217 @@ def _read_capped(stream, limit: int, sink: list[bytes]) -> None:
         pass
 
 
+# Copies of vld8/checks.py's _inside, _search_path, checkout_root,
+# _as_written, _dot_git_holder and _is_dot_git, since this script runs on its
+# own; a test holds them equal.
+def _inside(entry: str, root: Path) -> bool:
+    """True if the directory ``entry`` lies inside ``root``, or can't be resolved."""
+    try:
+        resolved = Path(os.path.realpath(entry, strict=os.path.ALLOW_MISSING))
+    except OSError:
+        return True
+    if resolved.is_relative_to(root):
+        return True
+    # A spelling of the root in another case, on a case-insensitive filesystem.
+    try:
+        root_st = os.stat(root)
+    except OSError:
+        return False
+    for parent in (resolved, *resolved.parents):
+        try:
+            st = os.stat(parent)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino):
+            return True
+    return False
+
+
+def _search_path(target: Path | None = None) -> str:
+    """PATH without its empty or relative entries, nor any inside ``target``."""
+    entries = [d for d in os.get_exec_path() if os.path.isabs(d)]
+    if target is not None:
+        root = target.resolve()
+        entries = [d for d in entries if not _inside(d, root)]
+    return os.pathsep.join(entries)
+
+
+def _checkout_root(path: Path) -> Path | None:
+    """The nearest of ``path`` and its parents that holds a ``.git``, or None.
+
+    A path inside a ``.git`` directory is in the checkout that holds the
+    first ``.git`` on it, counted from the filesystem root, on ``path`` as
+    written first and then with its links resolved.
+    """
+    try:
+        start = Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+        holder = _dot_git_holder(_as_written(path)) or _dot_git_holder(start)
+        if holder is not None:
+            return Path(os.path.realpath(holder, strict=os.path.ALLOW_MISSING))
+    except OSError:
+        return None
+    for candidate in (start, *start.parents):
+        if os.path.lexists(candidate / ".git"):
+            return candidate
+    return None
+
+
+def _as_written(path: Path) -> Path:
+    """``path`` made absolute, with its links resolved only up to its last ``..``."""
+    absolute = path.absolute()
+    parts = absolute.parts
+    if ".." not in parts:
+        return absolute
+    last = len(parts) - parts[::-1].index("..")
+    prefix = Path(os.path.realpath(Path(*parts[:last]), strict=os.path.ALLOW_MISSING))
+    return prefix.joinpath(*parts[last:])
+
+
+def _dot_git_holder(path: Path) -> Path | None:
+    """The directory that holds the first ``.git`` on ``path``, or None."""
+    parts = path.parts
+    for i in range(1, len(parts)):
+        holder = Path(*parts[:i])
+        if _is_dot_git(holder, parts[i]):
+            return holder
+    return None
+
+
+def _is_dot_git(holder: Path, name: str) -> bool:
+    """Whether ``name`` in ``holder`` is its ``.git``, in any case it folds."""
+    if name == ".git":
+        return True
+    if name.casefold() != ".git":
+        return False
+    try:
+        named, dot_git = os.lstat(holder / name), os.lstat(holder / ".git")
+    except OSError:
+        return False
+    return (named.st_dev, named.st_ino) == (dot_git.st_dev, dot_git.st_ino)
+
+
+def _excluded_root(here: Path | None) -> Path | None:
+    """The directory whose PATH entries the sweep's claude can't come from.
+
+    The checkout that holds ``here``, as vld8 finds programs, even when that
+    checkout is the home directory or holds it. When no checkout holds
+    ``here``: None when ``here`` is the home directory or holds it, since
+    otherwise every tool installed under the home directory, claude's own
+    installer's included, would be left out; ``here`` itself otherwise. Empty
+    and relative entries, and ``here`` itself, are always left out (see
+    :func:`run_claude`).
+    """
+    if here is None:
+        return None
+    root = _checkout_root(here)
+    if root is not None:
+        return root
+    try:
+        home = Path(os.path.realpath(Path.home(), strict=os.path.ALLOW_MISSING))
+        at_home = os.path.samefile(home, here)
+    except OSError, RuntimeError:
+        return here
+    if at_home or home.is_relative_to(here):
+        return None
+    return here
+
+
+def _names_dir(entry: str, directory: Path) -> bool:
+    """Whether the PATH entry ``entry`` is ``directory`` itself."""
+    try:
+        return os.path.samefile(entry, directory)
+    except OSError:
+        return False
+
+
+def _without_dir(search: str, here: Path | None) -> str:
+    """``search`` without its empty entries, nor any that name ``here``."""
+    if here is None:
+        return search
+    return os.pathsep.join(
+        d for d in search.split(os.pathsep) if d and not _names_dir(d, here)
+    )
+
+
+def _claude_missing(here: Path | None, excluded: Path | None) -> str:
+    """Why no claude was found, naming the checkout when it is the reason."""
+    if excluded is None:
+        where = " other than the current directory" if here is not None else ""
+        return "cannot run claude: not found in PATH's absolute directories" + where
+    shown = terminal_safe(str(excluded), 300)
+    if here is not None and excluded == _checkout_root(here):
+        if shutil.which("claude", path=_without_dir(_search_path(), here)):
+            return (
+                f"cannot run claude: found only inside {shown}, the checkout that"
+                " holds the current directory; install claude outside it, or"
+                " link it from a PATH directory outside it"
+            )
+    return (
+        f"cannot run claude: not found in PATH's absolute directories outside {shown}"
+    )
+
+
+# How the sweep runs claude, as vld8's map crawl does (vld8/servicemap.py):
+# project and local settings aren't loaded, so the repository can add no hooks
+# or permissions, nor CLAUDE.md; no skill or slash command can be invoked; and
+# only MCP servers named on the command line (none) start.
+CLAUDE_OPTIONS = (
+    "-p",
+    "--setting-sources",
+    "user",
+    "--disable-slash-commands",
+    "--strict-mcp-config",
+)
+
+
 def run_claude(prompt: str, model: str = "haiku") -> dict:
     """Run ``claude -p`` on ``prompt`` and parse the JSON object in its reply.
 
     The prompt carries tool descriptions written by the server under review, a
     prompt-injection vector, so the model runs with no tools and no MCP servers:
-    the sweep only reads the prompt and answers. The prompt goes in on stdin,
-    because Linux caps a single argument at 128 KiB, and ``--model=`` keeps the
-    model name from being read as a flag. Errors never print raw model output.
+    the sweep only reads the prompt and answers. The current directory is the
+    repository whose MCP config is under review, so ``claude`` is found in
+    PATH's absolute entries outside the checkout that holds it, even when that
+    checkout is the home directory, and never in the current directory itself
+    (see :func:`_excluded_root`). It runs from a new, empty directory, with
+    that PATH and no PYTHONPATH, under :data:`CLAUDE_OPTIONS`. The prompt goes
+    in on stdin, because Linux caps a single argument at 128 KiB, and
+    ``--model=`` keeps the model name from being read as a flag. Errors never
+    print raw model output.
     """
     if not MODEL_NAME_RE.match(model):
         raise ModelError("invalid model name")
-    cmd = ["claude", "-p", "--strict-mcp-config", "--tools", "", f"--model={model}"]
+    try:
+        here: Path | None = Path.cwd()
+    except OSError:
+        here = None
+    excluded = _excluded_root(here)
+    search = _without_dir(_search_path(excluded), here)
+    claude = shutil.which("claude", path=search)
+    if claude is None:
+        raise ModelError(_claude_missing(here, excluded))
+    cmd = [claude, *CLAUDE_OPTIONS, "--tools", "", f"--model={model}"]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PATH"] = search
     limit = MAX_MODEL_OUTPUT_BYTES
     out: list[bytes] = []
     err: list[bytes] = []
-    with tempfile.TemporaryFile() as stdin:
+    with (
+        tempfile.TemporaryDirectory(
+            prefix="vld8-validate-", ignore_cleanup_errors=True
+        ) as cwd,
+        tempfile.TemporaryFile() as stdin,
+    ):
         stdin.write(prompt.encode("utf-8"))
         stdin.seek(0)
         try:
             proc = subprocess.Popen(
-                cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                cmd,
+                stdin=stdin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=cwd,
+                env=env,
             )
         except OSError as exc:
             raise ModelError(f"cannot run claude: {exc.strerror or exc}") from exc

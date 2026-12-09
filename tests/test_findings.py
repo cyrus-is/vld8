@@ -466,6 +466,25 @@ def test_schema_and_parity() -> None:
         and quote_re.match("  \n ") is None
         and quote_re.match("a\x00b") is None,
     )
+    site = {"file": "a.py", "lineStart": 1, "lineEnd": 1, "quote": verbatim}
+    cls = {
+        "rule": "One guard",
+        "sites": [site],
+        "fixSite": dict(site, file="fix.py"),
+        "closes": {"closed": 0, "total": 1},
+    }
+    with_class = _minimal_finding(classFingerprint=_valid_fp("b"))
+    with_class["class"] = cls
+    bad_rule = dict(with_class, **{"class": dict(cls, rule="One\x85guard")})
+    check(
+        "class site and fixSite quotes keep DEL, C1 and U+2028; the rule can't",
+        findings.validate_finding(with_class) == []
+        and findings.validate_finding(bad_rule)
+        == [
+            "finding.class.rule: DEL, C1 control characters and Unicode line or "
+            "paragraph separators are not allowed"
+        ],
+    )
     text_errs = findings.validate_finding(_minimal_finding(claim="fine\x9b31m"))
     check(
         "a C1 control in a claim names the rule",
@@ -1792,12 +1811,32 @@ def test_fingerprints() -> None:
             check(f"compute_class_fingerprint rejects {label}", True)
 
 
+def test_unknown_keys_are_capped() -> None:
+    doc = _minimal_doc()
+    doc.update({f"k{i:02d}": i for i in range(25)})
+    errors = findings.validate_findings_doc(doc)
+    check(
+        "unknown keys: the first few by name, then a count of the rest",
+        errors
+        == [f"root.k{i:02d}: unknown property" for i in range(10)]
+        + ["root: 15 more unknown properties"],
+    )
+    few = _minimal_doc()
+    few.update({"zz": 1, "aa": 2})
+    check(
+        "a few unknown keys are each named, in order",
+        findings.validate_findings_doc(few)
+        == ["root.aa: unknown property", "root.zz: unknown property"],
+    )
+
+
 def main() -> int:
     test_schema_and_parity()
     test_valid_documents()
     test_invalid_documents_and_edge_cases()
     test_file_loading()
     test_fingerprints()
+    test_unknown_keys_are_capped()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

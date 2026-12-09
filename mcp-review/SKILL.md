@@ -144,7 +144,9 @@ reach. The analyzer's severity is a **default**, not the last word.
 
 This pass answers: **what does the exposed tool surface actually let it do, and what data does it see?**
 
-Provide a captured `tools/list` response via `--tools`. Obtaining it safely:
+Provide a captured `tools/list` response via `--tools`. If the server pages its list (a response with a
+`nextCursor` other than null or `""`), merge every page's `tools` into one list before passing it in:
+the analyzer refuses a single page, since it isn't the whole surface. Obtaining it safely:
 
 - Best: a `tools/list` JSON captured out-of-band (the server's docs, a sandboxed probe, a prior session).
 - Acceptable: if the server is *already* connected in this Claude Code session and you can enumerate its
@@ -374,10 +376,15 @@ This pass may only **suppress or downgrade** — it can never escalate a finding
 source, which is Pass 3's job). Pass-1 config findings are deterministic facts and are not subject to it.
 
 The bundled `validate_findings.py` (`vld8 mcp validate`) runs this pass programmatically — `--run` shells to
-`claude -p` with no tools and no MCP servers (it needs a `claude` CLI that has `--tools` and
-`--strict-mcp-config`), or `--emit-prompt` to drive your own agent — and applies the triage back onto the
-analysis as a `validation` block with an auditable `validated_out` list. In an interactive review, do the
-same reasoning inline.
+`claude -p` with no tools and no MCP servers, or `--emit-prompt` to drive your own agent — and applies the
+triage back onto the analysis as a `validation` block with an auditable `validated_out` list. `--run` starts
+a `claude` found in PATH's absolute directories outside the checkout that holds the current directory, even
+when that checkout is your home directory: install `claude` outside it, or link it from a PATH directory
+outside it. Outside any checkout, the current directory and what's below it are left out, unless the current
+directory is your home directory or holds it, and the current directory itself is never searched. `claude`
+runs from an empty directory, with none of the repository's project settings, hooks, `CLAUDE.md` or
+commands; it needs a `claude` CLI that has `--tools`, `--setting-sources`, `--disable-slash-commands` and
+`--strict-mcp-config`. In an interactive review, do the same reasoning inline.
 
 ## Pass 5 — Behavioral capture (opt-in, `basis: observed`) — RUNS THE SERVER
 

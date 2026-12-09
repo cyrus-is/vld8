@@ -1216,7 +1216,17 @@ import json, os, sys
 with open(os.environ["VLD8_FAKE_CLAUDE"], encoding="utf-8") as fh:
     ctl = json.load(fh)
 with open(ctl["log"], "w", encoding="utf-8") as fh:
-    json.dump({"argv": sys.argv[1:], "stdin": sys.stdin.read()}, fh)
+    json.dump(
+        {
+            "argv": sys.argv[1:],
+            "stdin": sys.stdin.read(),
+            "cwd": os.getcwd(),
+            "cwd_entries": os.listdir("."),
+            "path": os.environ.get("PATH"),
+            "pythonpath": os.environ.get("PYTHONPATH"),
+        },
+        fh,
+    )
 sys.stdout.buffer.write(ctl.get("out", "").encode("utf-8"))
 sys.stderr.buffer.write(ctl.get("err", "").encode("utf-8"))
 sys.exit(ctl.get("exit", 0))
@@ -1233,9 +1243,12 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
     _rlog = _rdir / "log.json"
     _ranalysis = _rdir / "analysis.json"
     _ranalysis.write_text(json.dumps(_van), encoding="utf-8")
-    _saved_env = {k: os.environ.get(k) for k in ("PATH", "VLD8_FAKE_CLAUDE")}
+    _saved_env = {
+        k: os.environ.get(k) for k in ("PATH", "VLD8_FAKE_CLAUDE", "PYTHONPATH")
+    }
     os.environ["PATH"] = str(_rbin)
     os.environ["VLD8_FAKE_CLAUDE"] = str(_rctl)
+    _saved_cwd = os.getcwd()
 
     def _fake_reply(out="", err="", code=0):
         _rctl.write_text(
@@ -1261,21 +1274,212 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         )
         _rcall = json.loads(_rlog.read_text(encoding="utf-8"))
         check(
-            "validator run: claude -p gets no tools, no MCP servers and --model=",
+            "validator run: claude -p gets no tools, no MCP servers, no project "
+            "settings or slash commands, and --model=",
             _rcall["argv"]
-            == ["-p", "--strict-mcp-config", "--tools", "", "--model=haiku"],
+            == [
+                "-p",
+                "--setting-sources",
+                "user",
+                "--disable-slash-commands",
+                "--strict-mcp-config",
+                "--tools",
+                "",
+                "--model=haiku",
+            ],
         )
         check(
             "validator run: the prompt goes in on stdin", _rcall["stdin"] == _big_prompt
         )
 
-        _fake_reply(err="\x1b[2Jboom‮\nforged \\x1b", code=3)
+        # The current directory is in the repository under review: claude runs
+        # from a new, empty directory, with no PYTHONPATH, and neither a claude
+        # nor a PATH entry from anywhere in that repository's checkout.
+        _rrepo = _rdir / "repo"
+        _rrepo_bin = _rrepo / ".venv" / "bin"
+        _rrepo_bin.mkdir(parents=True)
+        (_rrepo / ".git").mkdir()
+        (_rrepo / "sub").mkdir()
+        _planted = _rdir / "planted.log"
+        for _where in (_rrepo, _rrepo / "sub", _rrepo_bin):
+            (_where / "claude").write_text(
+                f"#!/bin/sh\necho planted > {_planted}\nexit 7\n", encoding="utf-8"
+            )
+            (_where / "claude").chmod(0o755)
+        os.environ["PYTHONPATH"] = str(_rrepo)
+        os.environ["PATH"] = os.pathsep.join(
+            ["", ".", str(_rrepo_bin), str(_rbin), "relative/bin"]
+        )
+        os.chdir(_rrepo / "sub")
+        try:
+            _fake_reply(out="{}")
+            _risolated = V.run_claude("p")
+            _rcall = json.loads(_rlog.read_text(encoding="utf-8"))
+            os.environ["PATH"] = os.pathsep.join(["", ".", str(_rrepo_bin)])
+            _rmissing = _run_error()
+        finally:
+            os.chdir(_saved_cwd)
+            os.environ["PATH"] = str(_rbin)
+            os.environ.pop("PYTHONPATH", None)
+        check(
+            "validator run: claude runs from an empty directory outside the "
+            "repository, which is removed afterwards",
+            _risolated == {}
+            and Path(_rcall["cwd"]).resolve() != _rrepo.resolve()
+            and not Path(_rcall["cwd"]).resolve().is_relative_to(_rrepo.resolve())
+            and _rcall["cwd_entries"] == []
+            and not Path(_rcall["cwd"]).exists(),
+        )
+        check(
+            "validator run: claude is found, and runs with a PATH, without the "
+            "repository's or relative entries, and with no PYTHONPATH",
+            _rcall["path"] == str(_rbin)
+            and _rcall["pythonpath"] is None
+            and not _planted.exists(),
+        )
+        check(
+            "validator run: a claude only the repository ships is not run",
+            (_rmissing or "")
+            == f"cannot run claude: found only inside {_rrepo.resolve()}, the "
+            "checkout that holds the current directory; install claude outside "
+            "it, or link it from a PATH directory outside it"
+            and not _planted.exists(),
+        )
+
+        # A home directory that is itself a checkout, as an accidental
+        # `git init` there makes it: that checkout is left out wherever the
+        # current directory is in it, the home directory itself included, so
+        # claude installed under it is found only from outside it: from a
+        # directory that holds it and is in no checkout, or from a repository
+        # below it. Never from the current directory itself.
+        _rhome = _rdir / "home"
+        _rhome_bin = _rhome / ".local" / "bin"
+        _rhome_bin.mkdir(parents=True)
+        (_rhome / ".git").mkdir()
+        (_rhome_bin / "claude").symlink_to(_fake)
+        _rx = _rhome / "Downloads" / "x"
+        _rx.mkdir(parents=True)
+        _rproj = _rhome / "proj"
+        _rproj_bin = _rproj / ".venv" / "bin"
+        _rproj_bin.mkdir(parents=True)
+        (_rproj / ".git").mkdir()
+        (_rproj / "sub").mkdir()
+        # A home directory in no checkout, with a directory below it.
+        _rplain = _rdir / "plain"
+        _rplain_bin = _rplain / ".local" / "bin"
+        _rplain_bin.mkdir(parents=True)
+        (_rplain_bin / "claude").symlink_to(_fake)
+        _rplain_x = _rplain / "Downloads" / "x"
+        _rplain_x.mkdir(parents=True)
+        # A checkout that is the home directory, as a CI job or a container
+        # can set it, with a claude in its node_modules/.bin, which some tools
+        # put on PATH.
+        _rrepo_nm = _rrepo / "node_modules" / ".bin"
+        _rrepo_nm.mkdir(parents=True)
+        for _rplant in (_rproj_bin, _rhome, _rx, _rplain, _rplain_x, _rrepo_nm):
+            (_rplant / "claude").write_text(
+                f"#!/bin/sh\necho planted > {_planted}\nexit 7\n", encoding="utf-8"
+            )
+            (_rplant / "claude").chmod(0o755)
+        _rgone = _rdir / "gone"
+        _rgone.mkdir()
+        _saved_home = os.environ.get("HOME")
+        _rhome_paths = []
+        _rhome_missing = []
+        try:
+            _fake_reply(out="{}")
+            for _rhome_at, _rfrom, _rpath in (
+                (_rhome, _rproj / "sub", [_rproj_bin, _rhome_bin]),
+                (_rhome, _rdir, [_rhome_bin]),
+                (_rplain, _rplain, [_rplain_bin]),
+                (_rplain, _rplain, [_rplain, _rplain_bin]),
+                (_rplain, _rdir, [_rplain_bin]),
+                (_rplain, _rplain_x, [_rplain_x, _rplain_bin]),
+                (_rrepo, _rrepo, [_rrepo_nm, _rbin]),
+                (_rrepo, _rrepo / "sub", [_rrepo_bin, _rbin]),
+                (_rrepo / ".home", _rrepo, [_rrepo_bin, _rbin]),
+            ):
+                os.environ["HOME"] = str(_rhome_at)
+                os.environ["PATH"] = os.pathsep.join(map(str, _rpath))
+                os.chdir(_rfrom)
+                V.run_claude("p")
+                _rhome_paths.append(
+                    json.loads(_rlog.read_text(encoding="utf-8"))["path"]
+                )
+            for _rhome_at, _rfrom, _rpath in (
+                (_rhome, _rx, [_rhome_bin]),
+                (_rhome, _rhome, [_rhome_bin]),
+                (_rhome, _rhome, [_rhome, _rhome_bin]),
+                (_rrepo, _rrepo, [_rrepo_nm]),
+                (_rhome, _rx, ["", ".", str(_rx)]),
+                (_rhome, _rhome, ["", ".", str(_rhome)]),
+                (_rplain, _rplain, ["", ".", str(_rplain)]),
+                (_rplain, _rplain_x, ["", ".", str(_rplain_x)]),
+                # A home directory that can't be found: the current directory
+                # is left out, even when it would hold the home directory.
+                (_rdir / "missing", _rdir, [_rplain_bin]),
+            ):
+                os.environ["HOME"] = str(_rhome_at)
+                os.environ["PATH"] = os.pathsep.join(map(str, _rpath))
+                os.chdir(_rfrom)
+                _rhome_missing.append(_run_error())
+            # No current directory at all: PATH's absolute entries are searched.
+            os.chdir(_rgone)
+            _rgone.rmdir()
+            os.environ["PATH"] = os.pathsep.join(["", ".", str(_rbin)])
+            V.run_claude("p")
+            _rhome_paths.append(json.loads(_rlog.read_text(encoding="utf-8"))["path"])
+            os.environ["PATH"] = os.pathsep.join(["", "."])
+            _rhome_missing.append(_run_error())
+        finally:
+            os.chdir(_saved_cwd)
+            os.environ["PATH"] = str(_rbin)
+            if _saved_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = _saved_home
+        check(
+            "validator run: claude is found outside the checkout that holds the "
+            "current directory, even one that is the home directory, and under a "
+            "home directory in no checkout from it, from above it and from below "
+            "it, and with no current directory",
+            _rhome_paths
+            == [str(_rhome_bin)] * 2 + [str(_rplain_bin)] * 4 + [str(_rbin)] * 4
+            and not _planted.exists(),
+        )
+        _rnot_found = "cannot run claude: not found in PATH's absolute directories"
+        _rhome_only = (
+            "cannot run claude: found only inside {}, the checkout that holds the "
+            "current directory; install claude outside it, or link it from a PATH "
+            "directory outside it"
+        )
+        check(
+            "validator run: ...but never from inside that checkout, nor from the "
+            "current directory, and the refusal names the checkout when it is "
+            "the reason",
+            _rhome_missing
+            == [
+                _rhome_only.format(_rhome.resolve()),
+                _rhome_only.format(_rhome.resolve()),
+                _rhome_only.format(_rhome.resolve()),
+                _rhome_only.format(_rrepo.resolve()),
+                f"{_rnot_found} outside {_rhome.resolve()}",
+                f"{_rnot_found} outside {_rhome.resolve()}",
+                f"{_rnot_found} other than the current directory",
+                f"{_rnot_found} outside {_rplain_x.resolve()}",
+                f"{_rnot_found} outside {_rdir.resolve()}",
+                _rnot_found,
+            ]
+            and not _planted.exists(),
+        )
+
+        _fake_reply(err="\x1b[2Jboom\u202e\nforged \\x1b", code=3)
         _rerr = _run_error() or ""
         check(
             "validator run: a failure's stderr is escaped onto one line",
             _rerr.startswith("claude -p failed (exit 3): ")
             and "\\x1b[2Jboom\\u202e\\nforged \\\\x1b" in _rerr
-            and not any(ch in _rerr for ch in "\x1b‮\n"),
+            and not any(ch in _rerr for ch in "\x1b\u202e\n"),
         )
         _fake_reply(out="no json here \x07")
         check(
@@ -1431,6 +1635,21 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             and _rreal.read_text(encoding="utf-8").endswith("}\n")
             and stat.S_IMODE(_rreal.stat().st_mode) == 0o640,
         )
+        # A symlink that names nothing is replaced itself, not followed: a
+        # planted link can't send the output where it points.
+        _rnowhere = _rdir / "nowhere.json"
+        _rdangling = _rdir / "dangling.json"
+        _rdangling.symlink_to(_rnowhere)
+        _vcode, _vout, _verr = _vmain(
+            "--analysis", str(_ranalysis), "--run", "--out", str(_rdangling)
+        )
+        check(
+            "validator CLI: --out at a symlink that names nothing replaces the link",
+            _vcode == 0
+            and not _rdangling.is_symlink()
+            and "validation" in json.loads(_rdangling.read_text(encoding="utf-8"))
+            and not _rnowhere.exists(),
+        )
         # A trailing separator names a directory: refused, nothing created.
         _vcode, _vout, _verr = _vmain(
             "--analysis",
@@ -1551,6 +1770,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             (_run_error() or "").startswith("cannot run claude: "),
         )
     finally:
+        os.chdir(_saved_cwd)
         for _k, _v in _saved_env.items():
             if _v is None:
                 os.environ.pop(_k, None)
@@ -1701,6 +1921,272 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-in-") as _atmp:
         _alias_err == "guidance file uses a YAML anchor or alias at line 2 column 4",
     )
 
+# --- analyzer: tools-list, config and allowlist shapes are checked ---
+# The server under review writes the tools-list, and the reviewed repository the
+# config and allowlist, so a wrong shape is a one-line refusal that never quotes
+# the value, not a traceback.
+with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
+    _sin = Path(_stmp) / "in.json"
+    _stools = Path(_stmp) / "tools.json"
+    _stools.write_text('{"tools": []}', encoding="utf-8")
+
+    def _shape_run(flag, body, *extra):
+        _sin.write_text(json.dumps(body), encoding="utf-8")
+        return _amain(*extra, flag, str(_sin))
+
+    def _refused(result, expected):
+        code, out, err = result
+        return code == 1 and out == "" and err == expected and "SEKRET" not in err
+
+    _no_name = "name must be a non-empty string"
+    for _label, _body, _expected in (
+        (
+            "a tool that isn't an object",
+            {"tools": ["SEKRET"]},
+            "0: entry must be an object",
+        ),
+        ("a numeric name", {"tools": [{"name": "a"}, {"name": 1}]}, f"1: {_no_name}"),
+        ("a list name", {"tools": [{"name": ["SEKRET"]}]}, f"0: {_no_name}"),
+        ("no name", {"tools": [{"description": "d"}]}, f"0: {_no_name}"),
+        ("an empty name", [{"name": ""}], f"0: {_no_name}"),
+        (
+            "a list description",
+            {"tools": [{"name": "a", "description": ["SEKRET"]}]},
+            "0: description must be a string",
+        ),
+        (
+            "a string inputSchema",
+            {"tools": [{"name": "a", "inputSchema": "SEKRET"}]},
+            "0: inputSchema must be an object",
+        ),
+        (
+            "a list input_schema",
+            {"result": {"tools": [{"name": "a", "input_schema": [1]}]}},
+            "0: input_schema must be an object",
+        ),
+    ):
+        check(
+            f"analyzer CLI: a tools-list with {_label} exits 1 with one line",
+            _refused(
+                _shape_run("--tools-list", _body),
+                f"Error: --tools-list tool {_expected}\n",
+            ),
+        )
+
+    # The payload around the tools is checked too: capture_runtime.py refuses
+    # the same shapes from a running server.
+    _rpc_error = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601}}
+    _one_page = (
+        "file is one page of a paginated tools/list (it has a nextCursor): "
+        "put every page's tools in one list"
+    )
+    _rpc_error["error"]["message"] = "SEKRET"
+    for _label, _body, _expected in (
+        ("tools that aren't a list", {"tools": 5}, "file's tools must be a list"),
+        ("no tools at all", {}, "file's tools must be a list"),
+        (
+            "result tools that aren't a list",
+            {"result": {"tools": "SEKRET"}},
+            "file's result.tools must be a list",
+        ),
+        (
+            "a result without tools",
+            {"result": {}},
+            "file's result.tools must be a list",
+        ),
+        ("a list result", {"result": [1]}, "file's result must be an object"),
+        (
+            "a JSON-RPC error",
+            _rpc_error,
+            "file is a JSON-RPC error response (code -32601), not a tools list",
+        ),
+        (
+            "a JSON-RPC error whose code isn't an integer",
+            {"error": {"code": True}},
+            "file is a JSON-RPC error response, not a tools list",
+        ),
+        ("a string", "SEKRET", "file must hold a JSON object or array"),
+        (
+            "both tools and a result",
+            {"tools": [], "result": {"tools": []}},
+            "file holds both a tools list and a JSON-RPC result",
+        ),
+        ("a nextCursor", {"tools": [], "nextCursor": "SEKRET"}, _one_page),
+        (
+            "a result's nextCursor",
+            {"result": {"tools": [{"name": "a"}], "nextCursor": "SEKRET"}},
+            _one_page,
+        ),
+        (
+            "a numeric nextCursor",
+            {"tools": [], "nextCursor": 5},
+            "file's nextCursor must be a string",
+        ),
+        (
+            "a result's list nextCursor",
+            {"result": {"tools": [], "nextCursor": ["SEKRET"]}},
+            "file's result.nextCursor must be a string",
+        ),
+    ):
+        check(
+            f"analyzer CLI: a tools-list with {_label} exits 1 with one line",
+            _refused(
+                _shape_run("--tools-list", _body), f"Error: --tools-list {_expected}\n"
+            ),
+        )
+    # A last page (nextCursor null or "") is a whole list, and a response with
+    # both a result and an error reads its result, as capture_runtime.py does.
+    for _label, _body in (
+        ("a null nextCursor", {"tools": [{"name": "a"}], "nextCursor": None}),
+        (
+            "an empty nextCursor",
+            {"result": {"tools": [{"name": "a"}], "nextCursor": ""}},
+        ),
+        ("a result and an error", {"result": {"tools": [{"name": "a"}]}, "error": {}}),
+        # The corpus's record of a capture: an error string beside its tools.
+        ("an error beside its tools", {"tools": [{"name": "a"}], "error": "SEKRET"}),
+    ):
+        _acode, _aout, _aerr = _shape_run("--tools-list", _body)
+        check(
+            f"analyzer CLI: a tools-list with {_label} is read",
+            _acode == 0 and json.loads(_aout)["summary"]["tool_count"] == 1,
+        )
+
+    # Schema keywords of the wrong type are skipped, as other unknown shapes are.
+    _code, _out, _err = _shape_run(
+        "--tools-list",
+        {
+            "tools": [
+                {
+                    "name": "a",
+                    "description": None,
+                    "inputSchema": {
+                        "oneOf": 5,
+                        "anyOf": "x",
+                        "allOf": {"command": {}},
+                        "properties": [1, 2],
+                    },
+                },
+                {"name": "b", "inputSchema": {"properties": None}},
+            ]
+        },
+    )
+    check(
+        "analyzer CLI: schema keywords of the wrong type are skipped, not a crash",
+        _code == 0
+        and [t["param_names"] for t in json.loads(_out)["tools"]] == [[], []],
+    )
+    check(
+        "tool shape: an empty description or schema reads as absent, as before",
+        A.tool_shape_error({"name": "a", "description": "", "inputSchema": []}) is None
+        and A.analyze_tool({"name": "a", "inputSchema": []}, "s", G)["digest"]
+        == A.analyze_tool({"name": "a"}, "s", G)["digest"],
+    )
+
+    for _label, _entry, _expected in (
+        ("an entry that isn't an object", "npx SEKRET", "entry must be an object"),
+        ("a list command", {"command": ["npx"]}, "command must be a string"),
+        (
+            "non-string args",
+            {"command": "npx", "args": [1, "SEKRET"]},
+            "args must be a list of strings",
+        ),
+        (
+            "a string args",
+            {"command": "npx", "args": "SEKRET"},
+            "args must be a list of strings",
+        ),
+        ("a list env", {"command": "npx", "env": ["SEKRET"]}, "env must be an object"),
+        ("a numeric url", {"url": 5}, "url must be a string"),
+        (
+            "a numeric type",
+            {"url": "https://mcp.invalid/", "type": 3},
+            "type must be a string",
+        ),
+    ):
+        check(
+            f"analyzer CLI: a config server with {_label} exits 1, named escaped",
+            _refused(
+                _shape_run(
+                    "--config",
+                    {"mcpServers": {"ok": {"command": "x"}, "s\u202e": _entry}},
+                ),
+                f"Error: --config server 's\\u202e': {_expected}\n",
+            ),
+        )
+    _code, _out, _err = _shape_run(
+        "--config", {"mcpServers": {"ok": {"command": "x"}, "bad": 5}}, "--server", "ok"
+    )
+    check(
+        "analyzer CLI: only the config servers analyzed are checked",
+        _code == 0 and [s["name"] for s in json.loads(_out)["servers"]] == ["ok"],
+    )
+    check(
+        "server entry: empty or null fields read as absent, as before",
+        A.server_entry_error(
+            {"command": "x", "args": None, "env": None, "url": "", "type": None}
+        )
+        is None
+        and srv_digest({"command": "x", "args": None, "env": None})
+        == srv_digest({"command": "x"}),
+    )
+
+    _strings = "must be a list of strings"
+    for _label, _body, _expected in (
+        (
+            "a list permissions",
+            {"permissions": ["SEKRET"]},
+            "permissions must be an object",
+        ),
+        (
+            "a string allow",
+            {"permissions": {"allow": "SEKRET"}},
+            f"permissions.allow {_strings}",
+        ),
+        (
+            "a numeric allow",
+            {"permissions": {"allow": 5}},
+            f"permissions.allow {_strings}",
+        ),
+        (
+            "a non-string deny rule",
+            {"permissions": {"deny": [1]}},
+            f"permissions.deny {_strings}",
+        ),
+        (
+            "an object in enabledMcpjsonServers",
+            {"enabledMcpjsonServers": [{"SEKRET": 1}]},
+            f"enabledMcpjsonServers {_strings}",
+        ),
+    ):
+        check(
+            f"analyzer CLI: an allowlist with {_label} exits 1 with one line",
+            _refused(
+                _shape_run("--allowlist", _body, "--tools-list", str(_stools)),
+                f"Error: --allowlist {_expected}\n",
+            ),
+        )
+    for _label, _body in (
+        (
+            "null fields",
+            {
+                "permissions": {"allow": None, "deny": None},
+                "enabledMcpjsonServers": None,
+            },
+        ),
+        ("a null permissions", {"permissions": None}),
+        ("a top-level array", []),
+    ):
+        _code, _out, _err = _shape_run(
+            "--allowlist", _body, "--tools-list", str(_stools)
+        )
+        check(
+            f"analyzer CLI: an allowlist with {_label} reads as no grants",
+            _code == 0
+            and json.loads(_out)["granted"]["allow_servers"] == []
+            and json.loads(_out)["granted"]["enable_all_project"] is False,
+        )
+
 # --- Phase 10: behavioral plumbing (basis="observed", schema@4) ---
 # This module stays static: it never produces an observed finding, it only
 # INGESTS a capture_runtime.py record. These check the plumbing that record
@@ -1838,6 +2324,85 @@ check(
 check(
     "terminal_safe keeps printable text and marks a cut",
     A.terminal_safe("h\u00e9llo w\u00f6rld", 5) == "h\u00e9llo...",
+)
+
+# --- validator run: the PATH rule claude is found by, held equal to vld8's ---
+with tempfile.TemporaryDirectory(prefix="vld8-vpath-") as _ptmp:
+    _pdir = Path(_ptmp).resolve()
+    _prepo = _pdir / "repo"
+    _pinner = _prepo / ".venv" / "bin"
+    _pinner.mkdir(parents=True)
+    (_pdir / "bin").mkdir()
+    (_pdir / "linked-bin").symlink_to(_pinner)
+    (_pdir / "loop-bin").symlink_to("loop-bin")
+    _pentries = [
+        "",
+        ".",
+        "relative/bin",
+        str(_pinner),
+        str(_pdir / "linked-bin"),
+        str(_pdir / "loop-bin"),
+        str(_pdir / "bin"),
+        str(_pdir / "absent"),
+        str(_pdir / "bin" / ".." / "repo" / ".venv" / "bin"),
+        # Another spelling of the repository, on a case-insensitive filesystem.
+        str(_pinner).swapcase(),
+    ]
+    _psaved = os.environ.get("PATH")
+    _pseen = []
+    try:
+        for _ppath in (os.pathsep.join(_pentries), "", os.pathsep):
+            os.environ["PATH"] = _ppath
+            for _ptarget in (_prepo, None, _pdir / "no-such-target"):
+                _pseen.append(V._search_path(_ptarget) == checks._search_path(_ptarget))
+    finally:
+        os.environ["PATH"] = _psaved if _psaved is not None else ""
+    _proot = _prepo.resolve()
+    (_prepo / ".git").mkdir()
+    (_prepo / "sub").mkdir()
+    # A .git laid out inside the checkout's own .git directory.
+    _pinside = _prepo / ".git" / "modules" / "x"
+    (_pinside / ".git").mkdir(parents=True)
+    # A checkout whose .git links to a git directory outside it.
+    _plinked = _pdir / "linked"
+    _plinked.mkdir()
+    (_pdir / "store" / "linked.git").mkdir(parents=True)
+    (_plinked / ".git").symlink_to(_pdir / "store" / "linked.git")
+    _pwheres = [
+        _prepo,
+        _prepo / "sub",
+        _prepo / "no-such-dir",
+        _prepo / ".git",
+        _pinside,
+        _pinside / ".git",
+        _prepo / ".GIT" / "modules" / "x",
+        _pinner,
+        _pdir / "linked-bin",
+        _pdir / "loop-bin",
+        _pdir,
+        _plinked / ".git",
+        _plinked / ".git" / "refs",
+        _pdir / "store" / "linked.git",
+        _plinked / ".git" / ".." / "linked.git",
+        _prepo / ".git" / ".." / "sub",
+    ]
+    check(
+        "validator run: the PATH rule is vld8's (copy held equal)",
+        all(_pseen)
+        and [V._inside(e, _proot) for e in _pentries if e]
+        == [checks._inside(e, _proot) for e in _pentries if e]
+        and [V._checkout_root(w) for w in _pwheres]
+        == [checks.checkout_root(w) for w in _pwheres]
+        and V._checkout_root(_prepo / "sub") == _proot
+        and V._checkout_root(_pinside) == _proot
+        and V._checkout_root(_plinked / ".git") == _plinked,
+    )
+
+from vld8 import servicemap  # noqa: E402
+
+check(
+    "validator run: claude runs with the map crawl's options (copy held equal)",
+    V.CLAUDE_OPTIONS == servicemap.CRAWL_OPTIONS,
 )
 
 with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
@@ -2029,6 +2594,64 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
             and _aerr.endswith(")\n" if _expected.endswith("(") else f"{_expected}\n")
             and _aerr.count("\n") == 1,
         )
+    # A decoy path names a file inside the probe's HOME. One that's absolute,
+    # climbs out by "..", names HOME itself, or holds a backslash or NUL is
+    # refused with one line. (The YAML text spells a backslash \\ and NUL \0.)
+    _bad_decoy = (
+        "behavioral_probe.decoy_files[1] must be a relative path to a file "
+        "inside HOME, with no '..' part or backslash"
+    )
+    for _label, _decoy in (
+        ("a leading slash", "/etc/x"),
+        ("a '..' part", "../x"),
+        ("a '..' part further in", ".ssh/../../x"),
+        ("no parts", ""),
+        ("only '.' parts", "./"),
+        ("a backslash", "x\\\\y"),
+        ("a drive", "C:x"),
+        ("a NUL", "x\\0"),
+    ):
+        _gfile.write_text(
+            f'behavioral_probe:\n  decoy_files: [".env", "{_decoy}"]\n',
+            encoding="utf-8",
+        )
+        _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+        check(
+            f"analyzer CLI: a decoy path with {_label} exits 1 with one line",
+            _acode == 1 and _aerr == f"Error: guidance file: {_bad_decoy}\n",
+        )
+    # Nor may a decoy name another, a folder another is in, or tmp, which
+    # capture makes in HOME, even in another letter case or Unicode form.
+    _clash = (
+        "behavioral_probe.decoy_files[{}] names another decoy, a folder one is "
+        "in, or tmp (capture makes it)"
+    )
+    for _label, _decoys, _at in (
+        ("a folder of a later one", [".ssh", ".ssh/id_rsa"], 0),
+        ("a folder of an earlier one", [".ssh/id_rsa", ".ssh"], 1),
+        ("a repeat", [".env", ".env"], 1),
+        ("a repeat by another spelling", [".env", "./.env/"], 1),
+        ("a repeat in another case", [".env", ".ENV"], 1),
+        ("a repeat in another Unicode form", ["caf\u00e9", "cafe\u0301"], 1),
+        ("capture's tmp", [".env", "Tmp"], 1),
+    ):
+        _gfile.write_text(
+            f"behavioral_probe:\n  decoy_files: {json.dumps(_decoys)}\n",
+            encoding="utf-8",
+        )
+        _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+        check(
+            f"analyzer CLI: decoy_files with {_label} exits 1 with one line",
+            _acode == 1 and _aerr == f"Error: guidance file: {_clash.format(_at)}\n",
+        )
+    _gfile.write_text(
+        'behavioral_probe:\n  decoy_files: [".env", "a/./b/..x", "c/", "tmp/x"]\n',
+        encoding="utf-8",
+    )
+    check(
+        "guidance: decoy paths inside HOME load",
+        A.Guidance(_gfile).probe["decoy_files"] == [".env", "a/./b/..x", "c/", "tmp/x"],
+    )
     # re's message can quote the pattern: it's escaped and clipped. A pattern
     # too large or nested too deeply for re is one line too. re's own wording
     # isn't pinned, only that the quoted part comes out escaped.
@@ -2172,6 +2795,191 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         _wstdin_text[0] == "new\n"
         and all(t in ("old\n", "new\n") for t in _wstdin_text),
     )
+    # A name under /dev or /proc is a descriptor's or a device's, never a file
+    # to replace: /dev/stdin read from a regular file, or stdin in a directory
+    # that is a symlink to /dev, is refused and the file kept.
+    _wdev = _sdir / "devdir"
+    _wdev.symlink_to("/dev")
+    _wrefused = []
+    for _wname in ("/dev/stdin", str(_wdev / "stdin")):
+        _wstdin.write_text("old\n", encoding="utf-8")
+        _saved_fd0 = os.dup(0)
+        with open(_wstdin, "rb") as _wfh:
+            os.dup2(_wfh.fileno(), 0)
+        try:
+            A.write_atomic(_wname, "new\n")
+            _wrefused.append("written")
+        except OSError as e:
+            _wrefused.append(e.strerror)
+        finally:
+            os.dup2(_saved_fd0, 0)
+            os.close(_saved_fd0)
+        _wrefused.append(_wstdin.read_text(encoding="utf-8"))
+    _wnot_replaced = "a file under /dev or /proc isn't replaced"
+    check(
+        "write_atomic refuses /dev/stdin, by any directory, and keeps the file",
+        _wrefused == [_wnot_replaced, "old\n"] * 2,
+    )
+    # A symlink that names something under /dev is kept, and the write refused.
+    _wdev_link = _sdir / "dev-link.json"
+    _wdev_link.symlink_to("/dev/vld8-absent")
+    try:
+        A.write_atomic(str(_wdev_link), "x\n")
+        _wdev_result = "written"
+    except OSError as e:
+        _wdev_result = e.strerror
+    check(
+        "write_atomic refuses a symlink that names nothing in /dev, and keeps it",
+        _wdev_result == A.DEV_OR_PROC_REFUSAL and _wdev_link.is_symlink(),
+    )
+    _darwin = sys.platform == "darwin"
+    # /DEV is /dev on a case-insensitive root, such as macOS's by default.
+    _dev_folds = os.path.isdir("/DEV") and os.path.samefile("/DEV", "/dev")
+    check(
+        "in_dev_or_proc: a name in a directory on /dev's or /proc's file system",
+        A.in_dev_or_proc("/dev/null")
+        and A.in_dev_or_proc("//dev/null")
+        and A.in_dev_or_proc(str(_wdev / "absent"))
+        and A.in_dev_or_proc("/proc/self/environ") == os.path.isdir("/proc")
+        and A.in_dev_or_proc("/DEV/null") == _dev_folds
+        and not A.in_dev_or_proc("/dev")  # its name is in /
+        and not A.in_dev_or_proc(str(_sdir / "dev" / "x.json"))
+        and not A.in_dev_or_proc("/devices/x.json"),
+    )
+    # Where /dev isn't a mount of its own, a directory on the root's device
+    # is compared by path. Here the root's device is faked as /dev's, then as
+    # another, which puts /dev/null's directory on a device of its own under
+    # /dev, as a tmpfs mounted at /dev/shm would be.
+    _saved_mounts = A._special_mounts
+    _devdev, _tmpdev = os.stat("/dev").st_dev, os.stat(_sdir).st_dev
+    try:
+        A._special_mounts = lambda: [("/dev", _devdev, False)]
+        _wshared = (
+            A.in_dev_or_proc("/dev/null"),
+            A.in_dev_or_proc(str(_sdir / "x.json")),
+        )
+        A._special_mounts = lambda: [("/dev", _tmpdev, False)]
+        _wshared += (
+            A.in_dev_or_proc("/dev/null"),
+            A.in_dev_or_proc(str(_sdir / "x.json")),
+        )
+    finally:
+        A._special_mounts = _saved_mounts
+    check(
+        "in_dev_or_proc: a /dev that shares the root's device is matched by path",
+        _wshared == (True, False, False, False),
+    )
+    check(
+        "is_fd_alias ignores the case of /dev only on macOS; devfs names keep it",
+        A.is_fd_alias("/DEV/stdout") == _darwin
+        and A.is_fd_alias("/Dev/fd/1") == _darwin
+        and not A.is_fd_alias("/dev/STDOUT")
+        and not A.is_fd_alias("/DEV/Fd/1")
+        and not A.is_fd_alias("/PROC/self/fd/1")
+        and A.is_fd_alias("/dev/stdout"),
+    )
+    # check_writable refuses what write_atomic would, and writes nothing.
+    _wro = _sdir / "read-only"
+    _wro.mkdir()
+    _wfifo = _sdir / "fifo"
+    os.mkfifo(_wfifo)
+
+    def _writable(path):
+        try:
+            A.check_writable(str(path))
+            return "ok"
+        except OSError as e:
+            return e.strerror
+        except ValueError as e:
+            return type(e).__name__
+
+    _wbefore = sorted(os.listdir(_sdir))
+    _wro.chmod(0o555)
+    try:
+        _wchecks = {
+            "new": _writable(_sdir / "new.json"),
+            "existing": _writable(_sdir / "x.json"),
+            "directory": _writable(_sdir),
+            "dot": _writable(f"{_sdir}/."),
+            "missing": _writable(_sdir / "gone" / "x.json"),
+            "read-only": _writable(_wro / "x.json"),
+            "fifo": _writable(_wfifo),  # not opened, so this doesn't wait
+            "device": _writable("/dev/null"),
+            "dev link": _writable(_wdev_link),
+            "nul": _writable(f"{_sdir}/x\0.json"),
+        }
+    finally:
+        _wro.chmod(0o755)
+    _wexpect = {
+        "new": "ok",
+        "existing": "ok",
+        "directory": os.strerror(errno.EISDIR),
+        "dot": "path names a directory",
+        "missing": os.strerror(errno.ENOENT),
+        "read-only": "ok" if os.geteuid() == 0 else os.strerror(errno.EACCES),
+        "fifo": "ok",
+        "device": "ok",
+        "dev link": A.DEV_OR_PROC_REFUSAL,
+        "nul": "ValueError",
+    }
+    # An exception just after the temp file is made, as from a signal, still
+    # removes it.
+    _saved_close = os.close
+
+    def _close_then_stop(fd):
+        _saved_close(fd)
+        raise KeyboardInterrupt
+
+    os.close = _close_then_stop
+    try:
+        A.check_writable(str(_sdir / "stopped.json"))
+        _wstopped = "ran"
+    except KeyboardInterrupt:
+        _wstopped = "stopped"
+    finally:
+        os.close = _saved_close
+    _wchecks["stopped"] = _wstopped
+    _wexpect["stopped"] = "stopped"
+    # A temp name that is taken isn't its to remove.
+    _wtaken = _sdir / "taken.tmp"
+    _wtaken.write_text("kept", encoding="utf-8")
+    _saved_temp = A._temp_beside
+    A._temp_beside = lambda target: _wtaken
+    try:
+        _wchecks["taken"] = _writable(_sdir / "new.json")
+    finally:
+        A._temp_beside = _saved_temp
+    _wexpect["taken"] = os.strerror(errno.EEXIST)
+    _wtaken_kept = _wtaken.read_text(encoding="utf-8") == "kept"
+    _wtaken.unlink()
+    check(
+        "check_writable: refuses what write_atomic would, leaving nothing behind",
+        _wchecks == _wexpect
+        and _wtaken_kept
+        and sorted(os.listdir(_sdir)) == _wbefore
+        and os.listdir(_wro) == [],
+    )
+    # A file system mounted under /dev, such as Linux's tmpfs at /dev/shm, is
+    # its own device: a file there, or through a link to it, is written.
+    _shm = Path("/dev/shm")
+    if (
+        _shm.is_dir()
+        and os.access(_shm, os.W_OK)
+        and _shm.stat().st_dev != Path("/dev").stat().st_dev
+    ):
+        _shm_file = _shm / f"vld8-test-{os.getpid()}.json"
+        _shm_link = _sdir / "shm"
+        _shm_link.symlink_to(_shm)
+        try:
+            A.write_atomic(str(_shm_file), "first\n")
+            A.write_atomic(str(_shm_link / _shm_file.name), "second\n")
+            _shm_text = _shm_file.read_text(encoding="utf-8")
+        finally:
+            _shm_file.unlink(missing_ok=True)
+        check(
+            "write_atomic writes under /dev/shm, a tmpfs of its own",
+            _shm_text == "second\n" and not A.in_dev_or_proc(str(_shm_file)),
+        )
     check(
         "is_fd_alias matches a thread's descriptor under /proc",
         A.is_fd_alias("/proc/self/task/123/fd/1")
