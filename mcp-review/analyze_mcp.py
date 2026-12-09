@@ -875,7 +875,8 @@ class Guidance:
                 for it in items:
                     walk(it, depth + 1)
             for comb in ("oneOf", "anyOf", "allOf"):
-                for sub in node.get(comb, []) or []:
+                subs = node.get(comb)
+                for sub in subs if isinstance(subs, list) else ():
                     walk(sub, depth + 1)
             ap = node.get("additionalProperties")
             if isinstance(ap, dict):
@@ -955,6 +956,46 @@ def find_server_map(cfg: dict) -> dict:
     ):
         return cfg
     return {}
+
+
+def server_entry_error(entry) -> str | None:
+    """Why ``entry`` isn't a server entry analyze_server can read, or None.
+
+    command, url and type must be strings, args a list of strings and env an
+    object. An empty or null field reads as absent, as analyze_server reads it.
+    capture_runtime.py checks the entry it launches with this too.
+    """
+    if not isinstance(entry, dict):
+        return "entry must be an object"
+    for key in ("command", "url", "type"):
+        if entry.get(key) and not isinstance(entry[key], str):
+            return f"{key} must be a string"
+    args = entry.get("args")
+    if args and not (isinstance(args, list) and all(isinstance(a, str) for a in args)):
+        return "args must be a list of strings"
+    if entry.get("env") and not isinstance(entry["env"], dict):
+        return "env must be an object"
+    return None
+
+
+def check_server_entry(name: str, entry) -> None:
+    """Raise InputError, naming the server, if server_entry_error refuses
+    ``entry``."""
+    reason = server_entry_error(entry)
+    if reason:
+        raise InputError(f"--config server '{terminal_safe(name, 64)}': {reason}")
+
+
+def analyze_servers(server_map: dict, only: str | None, g: Guidance) -> list[dict]:
+    """analyze_server over each entry of ``server_map``, or only the one named
+    ``only``. Raises InputError for an entry check_server_entry refuses."""
+    servers = []
+    for name, entry in server_map.items():
+        if only and name != only:
+            continue
+        check_server_entry(name, entry)
+        servers.append(analyze_server(name, entry, g))
+    return servers
 
 
 def classify_transport(entry: dict) -> str:
@@ -1402,6 +1443,39 @@ def extract_tools(payload) -> list[dict]:
     return []
 
 
+def tool_shape_error(tool) -> str | None:
+    """Why ``tool`` isn't a tools/list entry analyze_tool can read, or None.
+
+    Its name must be a non-empty string, its description a string, and its
+    input schema an object; an empty or null description or schema reads as
+    absent, as analyze_tool reads it. capture_runtime.py checks the tools a
+    server serves with this too.
+    """
+    if not isinstance(tool, dict):
+        return "entry must be an object"
+    name = tool.get("name")
+    if not isinstance(name, str) or not name:
+        return "name must be a non-empty string"
+    if tool.get("description") and not isinstance(tool["description"], str):
+        return "description must be a string"
+    if not isinstance(tool.get("inputSchema") or tool.get("input_schema") or {}, dict):
+        return "inputSchema must be an object"
+    return None
+
+
+def analyze_tools(payload, server_name: str | None, g: Guidance) -> list[dict]:
+    """analyze_tool over each tool in a --tools-list payload (see
+    extract_tools). Raises InputError, naming the tool by its position, for an
+    entry tool_shape_error refuses."""
+    tools = []
+    for i, tool in enumerate(extract_tools(payload)):
+        reason = tool_shape_error(tool)
+        if reason:
+            raise InputError(f"--tools-list tool {i}: {reason}")
+        tools.append(analyze_tool(tool, server_name, g))
+    return tools
+
+
 def _schema_param_text(schema) -> tuple[list[str], list[str]]:
     """Recursively collect (property_names, descriptions) from a JSON Schema.
 
@@ -1431,7 +1505,8 @@ def _schema_param_text(schema) -> tuple[list[str], list[str]]:
             for it in items:
                 walk(it, depth + 1)
         for comb in ("oneOf", "anyOf", "allOf"):
-            for sub in node.get(comb, []) or []:
+            subs = node.get(comb)
+            for sub in subs if isinstance(subs, list) else ():
                 walk(sub, depth + 1)
         ap = node.get("additionalProperties")
         if isinstance(ap, dict):
@@ -1498,14 +1573,13 @@ def analyze_tool(tool: dict, server_name: str | None, g: Guidance) -> dict:
 
     identity = {"name": name, "description": description, "inputSchema": schema}
     tool_digest = digest(identity)
+    props = schema.get("properties") if isinstance(schema, dict) else None
 
     return {
         "server": server_name,
         "name": name,
         "description": description,
-        "param_names": sorted(schema.get("properties", {}).keys())
-        if isinstance(schema, dict)
-        else [],
+        "param_names": sorted(props) if isinstance(props, dict) else [],
         "candidate_capabilities": caps,
         "data_categories": data_categories,
         "schema_signals": schema_signals,
@@ -1880,15 +1954,31 @@ _SENSITIVE_PATH = re.compile(
 def parse_allowlist(path: Path) -> dict:
     """Parse Claude-Code-style permission rules from a settings.json / .mcp.json.
     MCP rules look like `mcp__server` (whole server) or `mcp__server__tool`.
-    Filesystem rules look like `Read(/path)` / `Write(/path/**)`."""
+    Filesystem rules look like `Read(/path)` / `Write(/path/**)`.
+
+    permissions must be an object, its allow and deny lists of strings, and
+    enabledMcpjsonServers a list of strings; a null one reads as absent. Any
+    other shape is an InputError."""
     data = load_json_file(path, "--allowlist", require_object=False)
-    perms = data.get("permissions", {}) if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        data = {}
+    perms = data.get("permissions")
+    perms = {} if perms is None else perms
+    if not isinstance(perms, dict):
+        raise InputError("--allowlist permissions must be an object")
+    for where, value in (
+        ("permissions.allow", perms.get("allow")),
+        ("permissions.deny", perms.get("deny")),
+        ("enabledMcpjsonServers", data.get("enabledMcpjsonServers")),
+    ):
+        if value is not None and not (
+            isinstance(value, list) and all(isinstance(v, str) for v in value)
+        ):
+            raise InputError(f"--allowlist {where} must be a list of strings")
 
     def split_rules(rules):
         servers, tools, fs_paths = set(), set(), []
         for r in rules or []:
-            if not isinstance(r, str):
-                continue
             if r.startswith("mcp__"):
                 rest = r[len("mcp__") :]
                 if "__" in rest:
@@ -1914,12 +2004,8 @@ def parse_allowlist(path: Path) -> dict:
         "sensitive_filesystem_granted": any(
             _SENSITIVE_PATH.search(p) for p in allow_fs
         ),
-        "enable_all_project": bool(data.get("enableAllProjectMcpServers"))
-        if isinstance(data, dict)
-        else False,
-        "enabled_mcpjson": set(data.get("enabledMcpjsonServers", []) or [])
-        if isinstance(data, dict)
-        else set(),
+        "enable_all_project": bool(data.get("enableAllProjectMcpServers")),
+        "enabled_mcpjson": set(data.get("enabledMcpjsonServers") or []),
     }
 
 
@@ -2200,11 +2286,7 @@ def main():
         server_map = find_server_map(cfg)
         if not server_map:
             print("Warning: no mcpServers map found in config", file=sys.stderr)
-        for sname, entry in server_map.items():
-            if args.server and sname != args.server:
-                continue
-            if isinstance(entry, dict):
-                servers.append(analyze_server(sname, entry, g))
+        servers = load_or_exit(analyze_servers, server_map, args.server, g)
 
     tools = []
     if args.tools_list:
@@ -2214,9 +2296,7 @@ def main():
         payload = load_or_exit(
             load_json_file, tl_path, "--tools-list", require_object=False
         )
-        for tool in extract_tools(payload):
-            if isinstance(tool, dict):
-                tools.append(analyze_tool(tool, args.server, g))
+        tools = load_or_exit(analyze_tools, payload, args.server, g)
 
     behavioral = {"captured": False}
     if args.behavioral:

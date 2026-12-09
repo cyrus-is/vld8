@@ -69,6 +69,13 @@ in a clone:
   --suppressions .claude/vld8-mcp-suppressions.json
 ```
 
+Each input's shape is checked before it is used. A config server entry needs strings for `command`,
+`url` and `type`, a list of strings for `args` and an object for `env`. Each tool needs a non-empty
+string `name`, a string `description` and an object `inputSchema`. An allowlist's `permissions` must
+be an object whose `allow` and `deny`, like `enabledMcpjsonServers`, are lists of strings. A missing or
+null field reads as absent. Anything else stops the analyzer with a one-line `Error:` that names the
+server, the tool's position or the field, never the value.
+
 Safely fetch a server's source for Pass 3 (never runs npm/pip/git, never executes fetched code):
 
 ```bash

@@ -1701,6 +1701,193 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-in-") as _atmp:
         _alias_err == "guidance file uses a YAML anchor or alias at line 2 column 4",
     )
 
+# --- analyzer: tools-list, config and allowlist shapes are checked ---
+# The server under review writes the tools-list, and the reviewed repository the
+# config and allowlist, so a wrong shape is a one-line refusal that never quotes
+# the value, not a traceback.
+with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
+    _sin = Path(_stmp) / "in.json"
+    _stools = Path(_stmp) / "tools.json"
+    _stools.write_text('{"tools": []}', encoding="utf-8")
+
+    def _shape_run(flag, body, *extra):
+        _sin.write_text(json.dumps(body), encoding="utf-8")
+        return _amain(*extra, flag, str(_sin))
+
+    def _refused(result, expected):
+        code, out, err = result
+        return code == 1 and out == "" and err == expected and "SEKRET" not in err
+
+    _no_name = "name must be a non-empty string"
+    for _label, _body, _expected in (
+        (
+            "a tool that isn't an object",
+            {"tools": ["SEKRET"]},
+            "0: entry must be an object",
+        ),
+        ("a numeric name", {"tools": [{"name": "a"}, {"name": 1}]}, f"1: {_no_name}"),
+        ("a list name", {"tools": [{"name": ["SEKRET"]}]}, f"0: {_no_name}"),
+        ("no name", {"tools": [{"description": "d"}]}, f"0: {_no_name}"),
+        ("an empty name", [{"name": ""}], f"0: {_no_name}"),
+        (
+            "a list description",
+            {"tools": [{"name": "a", "description": ["SEKRET"]}]},
+            "0: description must be a string",
+        ),
+        (
+            "a string inputSchema",
+            {"tools": [{"name": "a", "inputSchema": "SEKRET"}]},
+            "0: inputSchema must be an object",
+        ),
+        (
+            "a list input_schema",
+            {"result": {"tools": [{"name": "a", "input_schema": [1]}]}},
+            "0: inputSchema must be an object",
+        ),
+    ):
+        check(
+            f"analyzer CLI: a tools-list with {_label} exits 1 with one line",
+            _refused(
+                _shape_run("--tools-list", _body),
+                f"Error: --tools-list tool {_expected}\n",
+            ),
+        )
+
+    # Schema keywords of the wrong type are skipped, as other unknown shapes are.
+    _code, _out, _err = _shape_run(
+        "--tools-list",
+        {
+            "tools": [
+                {
+                    "name": "a",
+                    "description": None,
+                    "inputSchema": {
+                        "oneOf": 5,
+                        "anyOf": "x",
+                        "allOf": {"command": {}},
+                        "properties": [1, 2],
+                    },
+                },
+                {"name": "b", "inputSchema": {"properties": None}},
+            ]
+        },
+    )
+    check(
+        "analyzer CLI: schema keywords of the wrong type are skipped, not a crash",
+        _code == 0
+        and [t["param_names"] for t in json.loads(_out)["tools"]] == [[], []],
+    )
+    check(
+        "tool shape: an empty description or schema reads as absent, as before",
+        A.tool_shape_error({"name": "a", "description": "", "inputSchema": []}) is None
+        and A.analyze_tool({"name": "a", "inputSchema": []}, "s", G)["digest"]
+        == A.analyze_tool({"name": "a"}, "s", G)["digest"],
+    )
+
+    for _label, _entry, _expected in (
+        ("an entry that isn't an object", "npx SEKRET", "entry must be an object"),
+        ("a list command", {"command": ["npx"]}, "command must be a string"),
+        (
+            "non-string args",
+            {"command": "npx", "args": [1, "SEKRET"]},
+            "args must be a list of strings",
+        ),
+        (
+            "a string args",
+            {"command": "npx", "args": "SEKRET"},
+            "args must be a list of strings",
+        ),
+        ("a list env", {"command": "npx", "env": ["SEKRET"]}, "env must be an object"),
+        ("a numeric url", {"url": 5}, "url must be a string"),
+        (
+            "a numeric type",
+            {"url": "https://mcp.invalid/", "type": 3},
+            "type must be a string",
+        ),
+    ):
+        check(
+            f"analyzer CLI: a config server with {_label} exits 1, named escaped",
+            _refused(
+                _shape_run(
+                    "--config",
+                    {"mcpServers": {"ok": {"command": "x"}, "s\u202e": _entry}},
+                ),
+                f"Error: --config server 's\\u202e': {_expected}\n",
+            ),
+        )
+    _code, _out, _err = _shape_run(
+        "--config", {"mcpServers": {"ok": {"command": "x"}, "bad": 5}}, "--server", "ok"
+    )
+    check(
+        "analyzer CLI: only the config servers analyzed are checked",
+        _code == 0 and [s["name"] for s in json.loads(_out)["servers"]] == ["ok"],
+    )
+    check(
+        "server entry: empty or null fields read as absent, as before",
+        A.server_entry_error(
+            {"command": "x", "args": None, "env": None, "url": "", "type": None}
+        )
+        is None
+        and srv_digest({"command": "x", "args": None, "env": None})
+        == srv_digest({"command": "x"}),
+    )
+
+    _strings = "must be a list of strings"
+    for _label, _body, _expected in (
+        (
+            "a list permissions",
+            {"permissions": ["SEKRET"]},
+            "permissions must be an object",
+        ),
+        (
+            "a string allow",
+            {"permissions": {"allow": "SEKRET"}},
+            f"permissions.allow {_strings}",
+        ),
+        (
+            "a numeric allow",
+            {"permissions": {"allow": 5}},
+            f"permissions.allow {_strings}",
+        ),
+        (
+            "a non-string deny rule",
+            {"permissions": {"deny": [1]}},
+            f"permissions.deny {_strings}",
+        ),
+        (
+            "an object in enabledMcpjsonServers",
+            {"enabledMcpjsonServers": [{"SEKRET": 1}]},
+            f"enabledMcpjsonServers {_strings}",
+        ),
+    ):
+        check(
+            f"analyzer CLI: an allowlist with {_label} exits 1 with one line",
+            _refused(
+                _shape_run("--allowlist", _body, "--tools-list", str(_stools)),
+                f"Error: --allowlist {_expected}\n",
+            ),
+        )
+    for _label, _body in (
+        (
+            "null fields",
+            {
+                "permissions": {"allow": None, "deny": None},
+                "enabledMcpjsonServers": None,
+            },
+        ),
+        ("a null permissions", {"permissions": None}),
+        ("a top-level array", []),
+    ):
+        _code, _out, _err = _shape_run(
+            "--allowlist", _body, "--tools-list", str(_stools)
+        )
+        check(
+            f"analyzer CLI: an allowlist with {_label} reads as no grants",
+            _code == 0
+            and json.loads(_out)["granted"]["allow_servers"] == []
+            and json.loads(_out)["granted"]["enable_all_project"] is False,
+        )
+
 # --- Phase 10: behavioral plumbing (basis="observed", schema@4) ---
 # This module stays static: it never produces an observed finding, it only
 # INGESTS a capture_runtime.py record. These check the plumbing that record
