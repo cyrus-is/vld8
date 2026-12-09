@@ -693,13 +693,12 @@ def find_program(
 
     vld8 runs git and gh in a repository it doesn't trust, so they are looked
     up in :func:`_search_path` for the checkout that holds ``where`` (see
-    :func:`checkout_root`), or for ``where`` itself when none does, and
-    outside the checkout that holds where ``where``'s links lead, when that's
-    another. Callers give the program that search path as its PATH too, for
-    the programs it runs in turn, such as ssh. ``env`` is the environment
-    whose PATH is read (default: vld8's own). Raises ChecksError when the
-    program isn't there. Found once per directory and PATH while
-    git_config_cache() is active.
+    :func:`checkout_root`), or for ``where`` itself when none does, and the
+    same for where ``where``'s links lead, when that's elsewhere. Callers
+    give the program that search path as its PATH too, for the programs it
+    runs in turn, such as ssh. ``env`` is the environment whose PATH is read
+    (default: vld8's own). Raises ChecksError when the program isn't there.
+    Found once per directory and PATH while git_config_cache() is active.
     """
     key = ("program", name, str(where), os.pathsep.join(os.get_exec_path(env)))
     if _run_cache is not None and key in _run_cache:
@@ -707,7 +706,8 @@ def find_program(
     root = checkout_root(where) or where
     search = _search_path(root, env=env)
     try:
-        led_to = checkout_root(resolve_links(where))
+        target = resolve_links(where)
+        led_to = checkout_root(target) or target
     except OSError:
         led_to = None
     if led_to is not None and led_to != root:

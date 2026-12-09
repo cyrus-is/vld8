@@ -3829,6 +3829,18 @@ def test_moved_worktree_is_refused() -> None:
                 _run_cli("checks", "--diff", "HEAD~1..HEAD", "--repo", str(where))
                 for where in (linked_git / ".git", linked_git)
             ]
+            # Nor does one in the git directory that .git links to, which is
+            # in no checkout.
+            store_bin = tmp_path / "store" / "linked.git" / "bin"
+            store_bin.mkdir()
+            _planted(store_bin, "git", link_ran)
+            os.environ["PATH"] = os.pathsep.join(
+                [str(store_bin), os.path.dirname(real_git), "/usr/bin", "/bin"]
+            )
+            link_runs += [
+                _run_cli("checks", "--diff", "HEAD~1..HEAD", "--repo", str(where))
+                for where in (linked_git / ".git", linked_git / ".git" / "refs" / "..")
+            ]
         finally:
             os.environ.clear()
             os.environ.update(saved)
@@ -3874,7 +3886,7 @@ def test_moved_worktree_is_refused() -> None:
             and checks.checkout_root(host / ".git" / ".." / "inner") == host / "inner"
             and checks.resolve_repo_root(linked_git / ".git")[0] == linked_git / ".git"
             and link_search.split(os.pathsep)[0] == os.path.dirname(real_git)
-            and [r.returncode for r in link_runs] == [0] * 3
+            and [r.returncode for r in link_runs] == [0] * 5
             and all('"h.py"' in r.stdout for r in link_runs)
             and not link_ran.exists(),
         )
