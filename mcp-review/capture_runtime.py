@@ -80,6 +80,7 @@ import queue
 import re
 import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -240,9 +241,12 @@ class SendTimeout(SessionError):
 MAX_TOOL_PAGES = 100
 MAX_TOOLS = 10_000
 MAX_CURSOR_CHARS = 64 * 1024
-MAX_TOOLS_LIST_CHARS = 64 * 1024 * 1024  # all pages' responses together
-# A line of server output longer than this ends the capture (16 MiB of ASCII).
-MAX_MESSAGE_CHARS = 16 * 1024 * 1024
+# A line of server output longer than MAX_MESSAGE_CHARS, not counting its
+# newline, ends the capture, and so do tools/list responses that together run
+# past MAX_TOOLS_LIST_CHARS. Both are the most the analyzer reads from a file
+# (10 MiB); parsing a line takes several times its size in memory.
+MAX_MESSAGE_CHARS = A.MAX_JSON_BYTES
+MAX_TOOLS_LIST_CHARS = A.MAX_JSON_BYTES
 _OVERSIZE = object()  # queued by _drain_stdout for a line past MAX_MESSAGE_CHARS
 # The most server output held unread (see _Lines). Past this the reader waits,
 # so the server's stdout pipe fills and the server stalls.
@@ -250,18 +254,45 @@ MAX_QUEUED_LINES = 10_000
 MAX_QUEUED_CHARS = 2 * MAX_MESSAGE_CHARS
 
 
+# How long MCPSession.close() lets a server exit on SIGTERM before SIGKILL.
+STOP_GRACE_SECONDS = 5.0
+
 _KEEP_ALL = object()  # _Lines holds every line, not only one id's response
 
 
-def _answers(line: str, rid) -> bool:
-    """True if ``line`` is a JSON-RPC response to request ``rid``."""
-    if rid is None:
-        return False
+def _response(line: str, want_id) -> dict | None:
+    """What MCPSession._await makes of one line of server output while it
+    waits for the response to request ``want_id``: that response, or None for
+    a line it skips (blank, not JSON, a server request or notification, or a
+    message with another id). A response has an id and no method. Raises
+    SessionError for a line that ends the capture: valid JSON that Python
+    won't build, or a response nested too deep."""
+    text = line.strip()
+    if not text:
+        return None
     try:
-        msg = json.loads(line)
-    except ValueError, RecursionError:
-        return False
-    return isinstance(msg, dict) and msg.get("id") == rid
+        msg = json.loads(text)
+    except json.JSONDecodeError:
+        return None  # servers routinely log noise to stdout
+    except (ValueError, RecursionError) as e:
+        # Valid JSON that Python won't build: an integer past the digit limit,
+        # or nesting past the recursion limit.
+        raise SessionError(
+            "server sent a JSON line too large to parse "
+            "(an over-long integer or too much nesting)"
+        ) from e
+    if (
+        want_id is None
+        or not isinstance(msg, dict)
+        or "method" in msg
+        or msg.get("id") != want_id
+    ):
+        return None
+    if A._nests_deeper_than(msg, A.MAX_JSON_DEPTH):
+        raise SessionError(
+            f"server response nests JSON more than {A.MAX_JSON_DEPTH} levels"
+        )
+    return msg
 
 
 class _Lines:
@@ -274,12 +305,12 @@ class _Lines:
     it waits for a response.
 
     While a send waits for the server to read (MCPSession._send), keep_only()
-    drops every line held or arriving that isn't a response to the message
-    being sent: the server hasn't read that message whole, so other lines are
-    noise to _await too, and dropping them lets a server stalled on its own
-    output go on to read its input. A response is never dropped, even one
-    that comes just as the send completes. The high-water marks are kept, to
-    show the bound holds.
+    drops every line held or arriving that _await would skip as it waits for
+    the response to the message being sent (_response): the server hasn't
+    read that message whole, so they are noise, and dropping them lets a
+    server stalled on its own output go on to read its input. That response,
+    and a line that would end the capture, are never dropped, even as the
+    send completes.
     """
 
     def __init__(self, max_lines: int, max_chars: int):
@@ -289,6 +320,7 @@ class _Lines:
         self._cond = threading.Condition()
         self._closed = False
         self._only = _KEEP_ALL
+        # Read only by the tests, which show from them that the bound holds.
         self.peak_lines = self.peak_chars = self.total = 0
 
     @staticmethod
@@ -296,11 +328,12 @@ class _Lines:
         return len(item) if isinstance(item, str) else 0
 
     def _unwanted(self, item) -> bool:
-        return (
-            self._only is not _KEEP_ALL
-            and isinstance(item, str)
-            and not _answers(item, self._only)
-        )
+        if self._only is _KEEP_ALL or not isinstance(item, str):
+            return False
+        try:
+            return _response(item, self._only) is None
+        except SessionError:
+            return False  # _await ends the capture on it
 
     def put(self, item) -> None:
         """Add a line, or the None/_OVERSIZE end marker, once there is room."""
@@ -386,6 +419,7 @@ class MCPSession:
         self.cwd = cwd
         self.timeout = timeout
         self.proc: subprocess.Popen | None = None
+        self._readers: dict = {}  # each output pipe's reader thread
         self._lines = _Lines(MAX_QUEUED_LINES, MAX_QUEUED_CHARS)
         self._stderr: list[str] = []
         self._next_id = 0
@@ -408,6 +442,8 @@ class MCPSession:
                 cwd=self.cwd,
                 text=True,
                 bufsize=1,
+                # Its own process group, so close() stops what it starts too.
+                start_new_session=True,
             )
         except (OSError, ValueError) as e:
             # ValueError: a NUL in the command, an argument or an env value, or
@@ -419,37 +455,51 @@ class MCPSession:
         # _send writes without blocking, so a server that stops reading its
         # input can't hold a write past its deadline.
         os.set_blocking(self.proc.stdin.fileno(), False)
-        threading.Thread(target=self._drain_stdout, daemon=True).start()
-        threading.Thread(target=self._drain_stderr, daemon=True).start()
+        self._readers = {
+            self.proc.stdout: threading.Thread(target=self._drain_stdout, daemon=True),
+            self.proc.stderr: threading.Thread(target=self._drain_stderr, daemon=True),
+        }
+        for reader in self._readers.values():
+            reader.start()
         return self
 
     def __exit__(self, *exc):
         self.close()
 
     def close(self):
+        """Stop the server and everything it started: its process group gets
+        SIGTERM, then, once the server has exited or STOP_GRACE_SECONDS have
+        passed, SIGKILL. A process that left the group (one that started a
+        session of its own, say) can outlive it and keep the server's stdout
+        or stderr open. That pipe's reader is then left running, and the pipe
+        open, as closing it would wait for the reader to return."""
         if not self.proc:
             return
         self._lines.close()  # a reader waiting for room reads on, to EOF
-        for finish in (self.proc.terminate, self.proc.kill):
+        for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
-                finish()
-                self.proc.wait(timeout=5)
-                break
+                os.killpg(self.proc.pid, sig)
+            except OSError:
+                pass  # the group is gone
+            try:
+                self.proc.wait(timeout=STOP_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
-                continue
-            except OSError:
-                break
-        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-            try:
-                if pipe:
-                    pipe.close()
-            except OSError:
                 pass
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        # A reader sees EOF once every process holding its pipe has exited.
+        join_by = time.monotonic() + 2
+        for pipe, reader in self._readers.items():
+            reader.join(max(0.0, join_by - time.monotonic()))
+            if not reader.is_alive():
+                pipe.close()
 
     def _drain_stdout(self):
         try:
             while line := self.proc.stdout.readline(MAX_MESSAGE_CHARS + 1):
-                if len(line) > MAX_MESSAGE_CHARS:
+                if len(line) - line.endswith("\n") > MAX_MESSAGE_CHARS:
                     self._lines.put(_OVERSIZE)  # and read no further
                     return
                 self._lines.put(line)
@@ -485,6 +535,7 @@ class MCPSession:
         with selectors.DefaultSelector() as room:
             room.register(fd, selectors.EVENT_WRITE)
             try:
+                filtering = False
                 while data:
                     try:
                         data = data[os.write(fd, data) :]
@@ -493,8 +544,10 @@ class MCPSession:
                         pass
                     except OSError as e:
                         raise SessionError(f"server closed stdin: {e}") from e
-                    # Waiting: let a server stalled on its own output read on.
-                    self._lines.keep_only(msg.get("id"))
+                    if not filtering:
+                        # Let a server stalled on its own output read on.
+                        self._lines.keep_only(msg.get("id"))
+                        filtering = True
                     remaining = deadline - time.time()
                     if remaining <= 0 or not room.select(remaining):
                         raise SendTimeout(
@@ -516,26 +569,9 @@ class MCPSession:
                 raise SessionError(
                     f"server sent a message longer than {MAX_MESSAGE_CHARS} characters"
                 )
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue  # servers routinely log noise to stdout
-            except (ValueError, RecursionError) as e:
-                # Valid JSON that Python won't build: an integer past the
-                # digit limit, or nesting past the recursion limit.
-                raise SessionError(
-                    "server sent a JSON line too large to parse "
-                    "(an over-long integer or too much nesting)"
-                ) from e
-            if isinstance(msg, dict) and msg.get("id") == want_id:
-                if A._nests_deeper_than(msg, A.MAX_JSON_DEPTH):
-                    raise SessionError(
-                        f"server response nests JSON more than {A.MAX_JSON_DEPTH} levels"
-                    )
-                self.last_response_chars = len(line)
+            msg = _response(line, want_id)
+            if msg is not None:
+                self.last_response_chars = len(line) - line.endswith("\n")
                 return msg
         raise SessionError(f"timeout waiting for response id={want_id}")
 

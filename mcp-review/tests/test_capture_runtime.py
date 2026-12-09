@@ -19,6 +19,7 @@ canary chain that closes the weather-exfil miss.
 
 import contextlib
 import errno
+import fcntl
 import io
 import json
 import os
@@ -827,6 +828,38 @@ check(
     _await("log noise", '{"id": 2, "x": ' + _deep + "}", '{"id": 1, "result": {}}')
     == {"id": 1, "result": {}},
 )
+# While a send waits, _Lines.keep_only drops just the lines _await would skip
+# (both read a line with _response): True for a line _await takes, or ends the
+# capture on. A response has an id and no method.
+_resp = '{"id": 1, "result": {}}'
+_line_shapes = {
+    "plain": (_resp, True),
+    "form feed first": ("\u000c" + _resp, True),
+    "no-break space first": ("\u00a0" + _resp, True),
+    "padded": ("  " + _resp + "\t ", True),
+    "another id": ('{"id": 2, "result": {}}', False),
+    "string id": ('{"id": "1", "result": {}}', False),
+    "batch": ("[" + _resp + "]", False),
+    "request with the id": ('{"id": 1, "method": "ping"}', False),
+    "request with a result": ('{"id": 1, "method": "x", "result": {}}', False),
+    "noise": ("log noise", False),
+    "blank": (" \u3000", False),
+    "too large": ('{"id": 2, "x": ' + "9" * 5000 + "}", True),
+}
+_line_disagree = []
+for _label, (_line, _taken) in _line_shapes.items():
+    _held = C._Lines(10, 10_000)
+    _held.keep_only(1)
+    _held.put(_line + "\n")
+    _held.keep_all()
+    _kept = len(_held._items) == 1
+    _awaited = _await(_line + "\n") != "server closed stdout"
+    if (_kept, _awaited) != (_taken, _taken):
+        _line_disagree.append(_label)
+check(
+    "session: keep_only drops exactly the lines _await skips; a request isn't a reply",
+    _line_disagree == [],
+)
 
 _HUGE_INT_SERVER = """
 import sys
@@ -978,6 +1011,46 @@ for line in sys.stdin:
         else:
             out(msg["id"], {"tools": [{"name": "n" * SIZE}]})
         threading.Event().wait()  # never read again
+"""
+# Starts a child that keeps the server's stdout and stderr open and holds a
+# lock on argv[1] until it exits, writing its pid to argv[1] + ".pid". With
+# argv[2] "escape", the child starts a session of its own; with "stubborn",
+# the server and the child ignore SIGTERM.
+_FORKING_SERVER = """
+import json, os, signal, subprocess, sys
+LOCK, MODE = sys.argv[1], sys.argv[2]
+if MODE == "stubborn":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the child inherits it
+r, w = os.pipe()
+subprocess.Popen(
+    [
+        sys.executable,
+        "-c",
+        "import fcntl, os, sys, threading; "
+        "f = open(sys.argv[1], 'a'); fcntl.flock(f, fcntl.LOCK_EX); "
+        "open(sys.argv[1] + '.pid', 'w').write(str(os.getpid())); "
+        "os.write(int(sys.argv[2]), b'x'); threading.Event().wait(60)",
+        LOCK,
+        str(w),
+    ],
+    pass_fds=(w,),
+    start_new_session=MODE == "escape",
+)
+os.close(w)
+os.read(r, 1)  # the child holds the lock
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        result = {"capabilities": {"tools": {}}}
+    elif msg["method"] == "tools/list":
+        result = {"tools": [{"name": "a", "inputSchema": {"type": "object"}}]}
+    else:
+        result = {"content": []}
+    reply = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+    sys.stdout.write(json.dumps(reply) + "\\n")
+    sys.stdout.flush()
 """
 _STALE = '{"captured": true, "findings": []}\n'
 _NO_NAME = "name must be a non-empty string"
@@ -1247,6 +1320,36 @@ with tempfile.TemporaryDirectory() as td:
         "sizes: tools/list responses past MAX_TOOLS_LIST_CHARS end the capture",
         long_list == "server's tools/list ran past 200 characters",
     )
+    # A line's bound doesn't count its newline: the tools/list line (id 2) of
+    # exactly MAX_MESSAGE_CHARS characters is read.
+    _frame = len(
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {"tools": [{"name": "a", "description": ""}]},
+            }
+        )
+    )
+    saved_message = C.MAX_MESSAGE_CHARS
+    C.MAX_MESSAGE_CHARS = 300
+    try:
+        at_line = _capture(listing({"name": "a", "description": "d" * (300 - _frame)}))
+        past_line = _capture(
+            listing({"name": "a", "description": "d" * (301 - _frame)})
+        )
+    finally:
+        C.MAX_MESSAGE_CHARS = saved_message
+    check(
+        "sizes: a line of exactly MAX_MESSAGE_CHARS is read, and one more isn't",
+        isinstance(at_line, dict)
+        and at_line["tools_observed"] == ["a"]
+        and past_line == "server sent a message longer than 300 characters",
+    )
+    check(
+        "sizes: a line, and tools/list, are bounded by what the analyzer reads",
+        C.MAX_MESSAGE_CHARS == C.MAX_TOOLS_LIST_CHARS == A.MAX_JSON_BYTES,
+    )
 
     # A server that stops reading its input can't hold a write past the
     # deadline: the capture ends, uncaptured, within the timeout. Part of the
@@ -1395,6 +1498,101 @@ with tempfile.TemporaryDirectory() as td:
         kept
         == ['{"id": 7, "result": {}}\n', '{"id": 7, "result": 1}\n', None, "after\n"]
         and len(held._items) == 0,
+    )
+    # A child the server starts that keeps its stdout doesn't hold the
+    # capture: close() stops the server's whole process group, in each launch
+    # (--relaunch) and after probe calls. A child that escapes the group (a
+    # session of its own) outlives it, and the capture ends anyway.
+    forking_server = Path(td) / "forking_server.py"
+    forking_server.write_text(_FORKING_SERVER, encoding="utf-8")
+    child_lock = Path(td) / "child.lock"
+    child_lock.touch()
+
+    def forked(mode, *flags):
+        """(record or stderr, seconds taken, whether the child is gone)."""
+        entry = {
+            "command": sys.executable,
+            "args": [str(forking_server), str(child_lock), mode],
+        }
+        forked_cfg = Path(td) / "forking.json"
+        forked_cfg.write_text(json.dumps({"mcpServers": {"s": entry}}), "utf-8")
+        record_path = Path(td) / "forked.json"
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "capture_runtime.py")]
+                + ["--config", str(forked_cfg), "--server", "s", "--run"]
+                + ["--timeout", "3", "--call-timeout", "3", "--out", str(record_path)]
+                + list(flags),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            return "hung", 30, False
+        elapsed = time.monotonic() - started
+        with open(child_lock, "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                gone = True
+            except BlockingIOError:
+                gone = False
+        if proc.returncode:
+            return proc.stderr, elapsed, gone
+        return json.loads(record_path.read_text(encoding="utf-8")), elapsed, gone
+
+    for flags in ((), ("--probe",), ("--relaunch",)):
+        record, elapsed, gone = forked("stay", *flags)
+        check(
+            f"close: a child keeping the server's stdout is stopped too {flags}",
+            isinstance(record, dict)
+            and record["captured"] is True
+            and record["tools_observed"] == ["a"]
+            and (record["drift"]["against"] == "relaunch") == (flags == ("--relaunch",))
+            and elapsed < 15
+            and gone,
+        )
+    # A server and child that ignore SIGTERM get SIGKILL after the grace.
+    saved_grace = C.STOP_GRACE_SECONDS
+    C.STOP_GRACE_SECONDS = 0.2
+    try:
+        stubborn = C.MCPSession(
+            sys.executable,
+            [str(forking_server), str(child_lock), "stubborn"],
+            {},
+            timeout=5,
+        )
+        with stubborn:
+            stubborn.initialize()
+            stubborn_tools = stubborn.list_tools()
+            started = time.monotonic()
+        stopped_in = time.monotonic() - started
+    finally:
+        C.STOP_GRACE_SECONDS = saved_grace
+    with open(child_lock, "a") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            stubborn_gone = True
+        except BlockingIOError:
+            stubborn_gone = False
+    check(
+        "close: a server and child that ignore SIGTERM are killed after the grace",
+        stubborn_tools == [{"name": "a", "inputSchema": {"type": "object"}}]
+        and stopped_in < 4
+        and stubborn_gone
+        and stubborn.proc.returncode == -9
+        and not any(r.is_alive() for r in stubborn._readers.values()),
+    )
+    record, elapsed, gone = forked("escape")
+    escaped = Path(str(child_lock) + ".pid")
+    if not gone and escaped.exists():
+        os.kill(int(escaped.read_text(encoding="utf-8")), 9)
+    check(
+        "close: a child in a session of its own doesn't hold the capture",
+        isinstance(record, dict)
+        and record["captured"] is True
+        and record["tools_observed"] == ["a"]
+        and elapsed < 15,
     )
     # The whole tools/list has one deadline, not one per page.
     saved_pages = C.MAX_TOOL_PAGES

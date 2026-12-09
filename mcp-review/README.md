@@ -168,17 +168,18 @@ and never part of the default review.
    tools, so the record says it has no tool surface. Every page of a paginated `tools/list` is read, by
    sending back each page's `nextCursor` until one has none (null or `""`). These also get `captured:
    false`:
-   - a list that runs past 100 pages, 10,000 tools or 67,108,864 characters of responses (64 MiB of
-     ASCII);
+   - a list that runs past 100 pages, 10,000 tools or 10,485,760 characters of responses (10 MiB of
+     ASCII, the most the analyzer reads from a file);
    - a cursor sent twice, one that isn't a string, or one longer than 65,536 characters;
-   - a line of server output longer than 16,777,216 characters (16 MiB of ASCII);
+   - a line of server output longer than 10,485,760 characters, not counting its newline;
    - a server that stops reading its input, so a message to it can't be written in time.
 
    `--timeout` (30 seconds by default) bounds the `initialize` handshake, and separately the whole
    `tools/list`, every page together. `--call-timeout` bounds each probe call. Each includes sending to
    the server. Output the server writes before capture reads it is held up to 10,000 lines or
-   33,554,432 characters. Past that capture reads no more until it has room, so a server that floods
-   its output stalls, rather than filling memory, and runs into the timeout.
+   20,971,520 characters. Past that capture reads no more until it has room, so a server that floods
+   its output stalls, rather than filling memory, and runs into the timeout. When a capture ends, the
+   server is stopped along with every process it started that is still in its process group.
 
    With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
    starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink to
