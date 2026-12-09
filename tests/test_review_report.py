@@ -855,9 +855,8 @@ def test_citations_read_at_the_reviewed_tree() -> None:
             )
             return [e["reason"] for e in built["errors"]["badCitations"]]
 
-        not_regular = (
-            "cited file not found, or not a regular file, in the reviewed tree: "
-        )
+        not_found = "cited file not found in the reviewed tree: "
+        not_regular = "cited path is not a regular file in the reviewed tree: "
         got = reasons(
             reviewed_tree,
             _make_finding(file="untracked.py", quote="u = 1", check_id="c-a"),
@@ -875,9 +874,9 @@ def test_citations_read_at_the_reviewed_tree() -> None:
             "a missing file, a symlink, a missing directory and an old quote fail",
             got
             == [
-                not_regular + "untracked.py",
+                not_found + "untracked.py",
                 not_regular + "link.py",
-                not_regular + "sub/x.py",
+                not_found + "sub/x.py",
                 "quote not found in cited lines 2-2",
             ],
             json.dumps(got),
@@ -1070,14 +1069,14 @@ def test_tree_reads_fetch_nothing_in_a_partial_clone() -> None:
             and local_blobs() == 0
             and a_status[0] == "error"
             and "aren't in this partial clone" in str(a_status[2])
-            and d_status[0] == "missing"
+            and d_status[0] == "error"
             and "not a regular file" in str(d_status[2]),
             json.dumps([before, local_blobs(), a_status, d_status]),
         )
 
 
 def test_tree_reads_in_a_treeless_clone() -> None:
-    """A directory whose tree object the clone lacks is unreadable, not gone."""
+    """A path the reviewed tree can't show is unreadable, never gone."""
     with tempfile.TemporaryDirectory(prefix="vld8-treeless-test-") as tmp:
         root = Path(tmp)
         src = root / "src"
@@ -1086,16 +1085,20 @@ def test_tree_reads_in_a_treeless_clone() -> None:
             {"top.py": "t = 1\n", "sub/b.py": "b = 1\n", "sub/deep/c.py": "c = 1\n"},
         )
         _git(src, "config", "uploadpack.allowFilter", "true")
-        _git(
-            root,
-            "clone",
-            "-q",
-            "--filter=tree:1",
-            "--no-checkout",
-            f"file://{src}",
-            "part",
-        )
-        part = root / "part"
+
+        def clone(name: str, filt: str) -> Path:
+            _git(
+                root,
+                "clone",
+                "-q",
+                f"--filter={filt}",
+                "--no-checkout",
+                f"file://{src}",
+                name,
+            )
+            return root / name
+
+        part = clone("part", "tree:1")
 
         def local_objects() -> int:
             out = _git(part, "cat-file", "--batch-all-objects", "--batch-check")
@@ -1106,6 +1109,9 @@ def test_tree_reads_in_a_treeless_clone() -> None:
         rels = ["sub/b.py", "sub/deep/c.py", "nope/x.py", "top.py/x", "sub"]
         cache.prefetch(rels)
         status = {rel: cache.get_lines(rel)[0] for rel in rels}
+        listed = {
+            "": {b"d": (b"40000", ""), b"l": (b"120000", ""), b"m": (b"160000", "")}
+        }
         check(
             "in a treeless clone, a file under an absent tree is an error",
             status
@@ -1114,30 +1120,28 @@ def test_tree_reads_in_a_treeless_clone() -> None:
                 "sub/deep/c.py": "error",
                 "nope/x.py": "missing",
                 "top.py/x": "missing",
-                "sub": "missing",
+                "sub": "error",
             }
             and "aren't in this partial clone" in str(cache.get_lines("sub/b.py")[2])
             and local_objects() == before
-            and report._dir_object_absent("a/b", {})
-            and not report._dir_object_absent("", {"": {}}),
+            and report._dir_state("a/b", {}) == "absent"
+            and report._dir_state("", {"": {}}) == "listed"
+            and [report._dir_state(d, listed) for d in ("d/x", "l/x", "m", "n")]
+            == ["absent", "link", "link", "missing"],
             json.dumps(status),
         )
-        prior = _write_json(
-            root / "prior.json",
-            _make_doc(
-                [
-                    _make_finding(file="sub/b.py", quote="b = 1"),
-                    _make_finding(file="gone/b.py", quote="b = 1", check_id="chk-gone"),
-                ]
-            ),
+
+        def priors(*items: dict[str, Any]) -> Path:
+            return _write_json(root / "prior.json", _make_doc(list(items)))
+
+        empty = _write_json(root / "m.json", _make_doc([]))
+        prep = _write_json(root / "p.json", {"schemaVersion": "1.0", "treeId": tree})
+        prior = priors(
+            _make_finding(file="sub/b.py", quote="b = 1"),
+            _make_finding(file="gone/b.py", quote="b = 1", check_id="chk-gone"),
         )
         built = report.build_report(
-            findings_path=_write_json(root / "m.json", _make_doc([])),
-            prepare_path=_write_json(
-                root / "p.json", {"schemaVersion": "1.0", "treeId": tree}
-            ),
-            prior_path=prior,
-            repo_path=part,
+            findings_path=empty, prepare_path=prep, prior_path=prior, repo_path=part
         )
         check(
             "a prior finding under an absent tree is unverified, not closed",
@@ -1145,6 +1149,88 @@ def test_tree_reads_in_a_treeless_clone() -> None:
             == {"sub/b.py": "unverified", "gone/b.py": "closed"}
             and built["exitCode"] == 2,
             json.dumps(built["priorDispositions"]),
+        )
+
+        # Without the reviewed tree, the files on disk stand in: only a quote
+        # found there counts.
+        bare = clone("bare", "tree:0")
+        _write_repo_file(bare, "top.py", "t = 2\n")
+        _write_repo_file(bare, "sub/b.py", "b = 1\n")
+        fallback_priors = priors(
+            _make_finding(file="sub/b.py", quote="b = 1", check_id="chk-there"),
+            _make_finding(file="top.py", quote="t = 1", check_id="chk-changed"),
+            _make_finding(file="sub/deep/c.py", quote="c = 1", check_id="chk-absent"),
+        )
+        no_tree = _write_json(root / "p0.json", {"schemaVersion": "1.0", "treeId": "x"})
+        for label, prep_path in (("tree missing", prep), ("no tree id", no_tree)):
+            fell_back = report.build_report(
+                findings_path=empty,
+                prepare_path=prep_path,
+                prior_path=fallback_priors,
+                repo_path=bare,
+            )
+            check(
+                f"read from disk for a tree ({label}), a miss is unverified",
+                {p["checkId"]: p["disposition"] for p in fell_back["priorDispositions"]}
+                == {
+                    "chk-there": "still-present",
+                    "chk-changed": "unverified",
+                    "chk-absent": "unverified",
+                }
+                and fell_back["verdict"] == "INCOMPLETE"
+                and len(fell_back["errors"]["unruledPriorFindings"]) == 3
+                and len(fell_back["warnings"]) == 1,
+                json.dumps(fell_back["priorDispositions"]),
+            )
+        plain = report.build_report(
+            findings_path=empty, prior_path=fallback_priors, repo_path=bare
+        )
+        check(
+            "without --prepare, the disk is the reviewed tree: a miss is closed",
+            {p["checkId"]: p["disposition"] for p in plain["priorDispositions"]}
+            == {
+                "chk-there": "still-present",
+                "chk-changed": "closed",
+                "chk-absent": "closed",
+            },
+            json.dumps(plain["priorDispositions"]),
+        )
+
+        # A symlink or submodule in the tree isn't followed, and isn't gone.
+        links = root / "links"
+        _committed_repo(links, {"real.py": "r = 1\n"})
+        (links / "link.py").symlink_to("real.py")
+        (links / "linkdir").symlink_to(".")
+        commit = _git(links, "rev-parse", "HEAD")
+        _git(links, "update-index", "--add", "--cacheinfo", f"160000,{commit},vendor")
+        _git(links, "add", "link.py", "linkdir")
+        _git(links, "commit", "-qm", "links")
+        links_tree = _git(links, "rev-parse", "HEAD^{tree}")
+        link_priors = priors(
+            _make_finding(file="link.py", quote="r = 1", check_id="chk-symlink"),
+            _make_finding(file="linkdir/real.py", quote="r = 1", check_id="chk-under"),
+            _make_finding(file="vendor", quote="r = 1", check_id="chk-gitlink"),
+            _make_finding(file="vendor/x.py", quote="r = 1", check_id="chk-inside"),
+        )
+        linked = report.build_report(
+            findings_path=empty,
+            prepare_path=_write_json(
+                root / "pl.json", {"schemaVersion": "1.0", "treeId": links_tree}
+            ),
+            prior_path=link_priors,
+            repo_path=links,
+        )
+        check(
+            "a symlink or submodule at or above a prior's path leaves it unverified",
+            {p["checkId"]: p["disposition"] for p in linked["priorDispositions"]}
+            == {
+                "chk-symlink": "unverified",
+                "chk-under": "unverified",
+                "chk-gitlink": "unverified",
+                "chk-inside": "unverified",
+            }
+            and len(linked["errors"]["unruledPriorFindings"]) == 4,
+            json.dumps(linked["priorDispositions"]),
         )
 
 
@@ -3998,6 +4084,79 @@ def test_report_failures_exit_2() -> None:
         )
 
 
+def test_a_closed_stderr_exits_2() -> None:
+    """S6: a reader gone from stderr is a failure too, never exit 120."""
+    with tempfile.TemporaryDirectory(prefix="vld8-closed-err-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        tree = _committed_repo(repo, {"a.py": "x = 1\n"})
+        prep = _write_json(
+            root / "p.json",
+            {
+                "schemaVersion": "1.0",
+                "treeId": tree,
+                "partial": True,
+                "unruled": [
+                    {"kind": "unsafe-path", "reason": "names", "omittedCount": 1}
+                ],
+            },
+        )
+        model = _write_json(root / "m.json", _make_doc([], tree_id=None))
+        outcomes: dict[str, tuple[int, bool, bool]] = {}
+        for fmt in ("md", "json", "sarif"):
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-m",
+                    "vld8",
+                    "review",
+                    "report",
+                    "--findings",
+                    str(model),
+                    "--prepare",
+                    str(prep),
+                    "--repo",
+                    str(repo),
+                    "--format",
+                    fmt,
+                ],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            proc.stderr.close()
+            out = proc.stdout.read()
+            proc.stdout.close()
+            outcomes[fmt] = (proc.wait(), bool(out), b"Traceback" in out)
+        check(
+            "a closed stderr exits 2 in every format, the report still written",
+            outcomes == {fmt: (2, True, False) for fmt in ("md", "json", "sarif")},
+            json.dumps(outcomes),
+        )
+
+        class ClosedErr(io.StringIO):
+            def write(self, text: str) -> int:
+                raise BrokenPipeError(32, "Broken pipe")
+
+        out_io = io.StringIO()
+        with mock.patch.object(report, "_silence") as silenced:
+            code = report.run_report(
+                findings_path=model,
+                prepare_path=prep,
+                repo_path=repo,
+                stdout=out_io,
+                stderr=ClosedErr(),
+            )
+        check(
+            "both streams are silenced when either reader goes away",
+            code == 2
+            and [c.args[0] for c in silenced.call_args_list][0] is out_io
+            and len(silenced.call_args_list) == 2
+            and isinstance(silenced.call_args_list[1].args[0], ClosedErr),
+        )
+
+
 def test_citation_fallback_is_a_warning_in_every_output() -> None:
     """S6: checking citations on disk instead of the tree is said everywhere."""
     with tempfile.TemporaryDirectory(prefix="vld8-fallback-") as tmp:
@@ -4270,6 +4429,8 @@ def test_prior_code_check_windows_and_budget() -> None:
     """The presence check matches a multi-line quote line by line, within budget."""
 
     class Files:
+        fallback = False
+
         def __init__(self, status: str, lines: list[str] | None) -> None:
             self.status, self.lines = status, lines
 
@@ -4730,6 +4891,8 @@ def test_disk_citations_refuse_git_dirs_and_number_lines_by_lf() -> None:
             report._split_lines_deterministic("a\rb\nc\r\nd\x0ce\u2028f\ng")
             == ["a\rb", "c", "d\x0ce\u2028f", "g"]
             and report._split_lines_deterministic("a\r\r\n") == ["a\r"]
+            and report._split_lines_deterministic("a\r\nb\r\r\nc\rd")
+            == ["a", "b\r", "c\rd"]
             and len(built["findings"]) == 2,
             json.dumps(built["errors"]["badCitations"]),
         )
@@ -4838,6 +5001,7 @@ def main() -> int:
     test_files_left_out_withhold_approve_in_every_output()
     test_left_out_files_exit_2_in_every_combination()
     test_report_failures_exit_2()
+    test_a_closed_stderr_exits_2()
     test_citation_fallback_is_a_warning_in_every_output()
     test_prior_findings_close_only_when_their_code_is_gone()
     test_a_class_ruling_doesnt_close_a_prior_finding_whose_code_remains()

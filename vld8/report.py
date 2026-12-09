@@ -714,25 +714,29 @@ def _dirs_above(directory: str) -> list[str]:
     return ["/".join(parts[:depth]) for depth in range(len(parts) + 1)]
 
 
-def _dir_object_absent(
+def _dir_state(
     directory: str, listings: dict[str, dict[bytes, tuple[bytes, str]]]
-) -> bool:
-    """True if the tree names ``directory`` but this clone lacks its tree object.
+) -> str:
+    """How the reviewed tree holds ``directory``, given the trees read.
 
-    ``listings`` holds each directory whose tree object was read. Below the
-    deepest one read, the path is either not a directory in the tree (False)
-    or one whose tree object is absent, as in a treeless partial clone (True).
+    ``listings`` holds each directory whose tree object was read. The state is
+    "listed" for one of those; "absent" when the tree names the directory but
+    this clone lacks its tree object, as in a treeless partial clone; "link"
+    when a symlink or submodule stands on its path, which isn't followed; and
+    "missing" when nothing there is a directory.
     """
     child = directory
     while child not in listings:
         if not child:
-            return True  # The reviewed tree's own object can't be read.
+            return "absent"  # The reviewed tree's own object can't be read.
         parent, _, name = child.rpartition("/")
         if parent in listings:
             mode, _ = listings[parent].get(name.encode("utf-8"), (b"", ""))
-            return mode == b"40000"
+            if mode == b"40000":
+                return "absent"
+            return "link" if mode in (b"120000", b"160000") else "missing"
         child = parent
-    return False
+    return "listed"
 
 
 def _size_chunks(
@@ -780,7 +784,11 @@ class _RepoFileCache:
     a file read on its own, uncached, costs a few, so at most
     ``MAX_TREE_SINGLE_READS`` are.
 
-    Without it, files are read under ``repo_root`` with a strict symlink
+    With ``fallback``, the files on disk stand in for a reviewed tree that
+    couldn't be read: a quote found there is still evidence, but a file or
+    quote missing there says nothing about the tree.
+
+    Without a tree, files are read under ``repo_root`` with a strict symlink
     policy: no path component may name a .git directory, however spelled,
     every path component inside ``repo_root`` must be a non-symlink,
     ``O_NOFOLLOW`` is passed when supported, the resolved path must stay
@@ -788,9 +796,17 @@ class _RepoFileCache:
     within ``MAX_CITED_FILE_BYTES``.
     """
 
-    def __init__(self, repo_root: Path, *, tree_id: str | None = None) -> None:
+    def __init__(
+        self,
+        repo_root: Path,
+        *,
+        tree_id: str | None = None,
+        fallback: bool = False,
+    ) -> None:
         self.repo_root = repo_root.resolve()
         self.tree_id = tree_id
+        # The files on disk stand in for a --prepare tree that couldn't be read.
+        self.fallback = fallback
         self._single_reads_left = MAX_TREE_SINGLE_READS
         self._cache: OrderedDict[str, tuple[str, list[str] | None, str | None, int]] = (
             OrderedDict()
@@ -992,9 +1008,9 @@ class _RepoFileCache:
         The directories, with every directory above them, are looked up and
         read as tree objects, then the blobs' sizes and contents are read, each
         step in one ``git cat-file`` call (contents in runs of at most
-        MAX_CACHE_BYTES). A file is "missing" only when the tree shows it isn't
-        there; one under a directory whose tree object this clone lacks is an
-        error.
+        MAX_CACHE_BYTES). A file is "missing" only when the tree shows nothing
+        there; a directory, symlink or submodule at its path, or above it, or a
+        tree object this clone lacks, is an error.
         """
         done: set[str] = set()
 
@@ -1025,19 +1041,31 @@ class _RepoFileCache:
             blobs: dict[str, str] = {}
             for rel in rel_files:
                 d, _, name = rel.rpartition("/")
-                if _dir_object_absent(d, listings):
+                state = _dir_state(d, listings)
+                if state == "absent":
                     fail(rel, f"{_NOT_FETCHED}: {rel}")
+                    continue
+                if state == "link":
+                    fail(
+                        rel,
+                        "cited path is under a symlink or submodule in the "
+                        f"reviewed tree: {rel}",
+                    )
                     continue
                 mode, oid = listings.get(d, {}).get(name.encode("utf-8"), (b"", ""))
                 if mode in (b"100644", b"100755"):
                     blobs[rel] = oid
+                elif mode:
+                    fail(
+                        rel,
+                        f"cited path is not a regular file in the reviewed tree: {rel}",
+                    )
                 else:
                     self._remember(
                         rel,
                         "missing",
                         None,
-                        "cited file not found, or not a regular file, in the "
-                        f"reviewed tree: {rel}",
+                        f"cited file not found in the reviewed tree: {rel}",
                         0,
                     )
                     done.add(rel)
@@ -1853,12 +1881,21 @@ class _PriorCodeCheck:
         """True if the quote is in the file, False if it or the file is gone.
 
         None when that can't be told: no reviewed files, a file that can't be
-        read, or the read budget spent.
+        read, or the read budget spent. When the files on disk stand in for a
+        reviewed tree that couldn't be read (a fallback cache), a file or quote
+        missing there says nothing about the tree, so that is None too: only
+        a quote found counts.
         """
         if self.file_cache is None:
             return None
+        found = self._search(self.file_cache, prior)
+        if found is False and self.file_cache.fallback:
+            return None
+        return found
+
+    def _search(self, file_cache: _RepoFileCache, prior: dict[str, Any]) -> bool | None:
         rel = prior["file"]
-        status, lines, _ = self.file_cache.get_lines(rel)
+        status, lines, _ = file_cache.get_lines(rel)
         if status == "missing":
             return False
         if status != "ok" or lines is None:
@@ -2253,7 +2290,7 @@ def _citation_reader(
             "--prepare names no git tree; citations were checked against the "
             "files on disk under --repo"
         )
-        return _RepoFileCache(repo_root)
+        return _RepoFileCache(repo_root, fallback=True)
     try:
         if _tree_in_repo(repo_root, tree_id):
             return _RepoFileCache(repo_root, tree_id=tree_id)
@@ -2268,7 +2305,7 @@ def _citation_reader(
         f"the reviewed tree {tree_id} isn't in --repo; citations were checked "
         "against the files on disk"
     )
-    return _RepoFileCache(top)
+    return _RepoFileCache(top, fallback=True)
 
 
 def _cited_files(
@@ -2987,9 +3024,10 @@ def _sarif_text(value: Any) -> str:
     """_sarif_plain for a message object's text, with its braces doubled.
 
     A message string reads ``{0}`` as a placeholder, so a literal brace is
-    written twice (SARIF 2.1.0, 3.11.5). A multiformatMessageString such as a
-    rule's shortDescription has no placeholders (3.12), so it takes
-    _sarif_plain alone.
+    written twice (SARIF 2.1.0, 3.11.5). A rule's shortDescription is a
+    multiformatMessageString with no ``arguments`` and nothing that
+    substitutes into it, unlike a ``messageStrings`` template (3.49.11), so
+    it takes _sarif_plain alone and keeps its braces single.
     """
     return _sarif_plain(value).replace("{", "{{").replace("}", "}}")
 
@@ -3090,10 +3128,10 @@ def render_sarif(report: dict[str, Any]) -> str:
             ]
         results.append(result_obj)
 
-    withheld = report.get("verdictReason") is not None
+    # Files left out always exit 2 (verdictReason is set whenever they are).
     notifications: list[dict[str, Any]] = [
         {
-            "level": "error" if withheld else "warning",
+            "level": "error",
             "message": {"text": _sarif_text(entry["reason"])},
             "properties": {
                 "kind": entry["kind"],
@@ -3163,6 +3201,14 @@ def _print_line(stream: Any, line: str) -> None:
         print(line.encode(encoding, "backslashreplace").decode(encoding), file=stream)
 
 
+def _print_error(stream: Any, line: str) -> None:
+    """Print a line to stderr, or, when its reader is gone, silence the stream."""
+    try:
+        _print_line(stream, line)
+    except OSError:
+        _silence(stream)
+
+
 def _write_output(stream: Any, text: str) -> None:
     """Write the rendered report to ``stream`` as UTF-8, whatever its encoding."""
     buffer = getattr(stream, "buffer", None)
@@ -3179,8 +3225,8 @@ def _write_output(stream: Any, text: str) -> None:
 def _silence(stream: Any) -> None:
     """Point a stream whose reader went away at the null device.
 
-    Python flushes stdout once more at exit; into a closed pipe that would
-    print a traceback and exit 120.
+    Python flushes stdout and stderr once more at exit; into a closed pipe
+    that would print a traceback and exit 120.
     """
     try:
         fd = stream.fileno()
@@ -3239,17 +3285,16 @@ def run_report(
             err_stream=err_stream,
         )
     except BrokenPipeError:
+        # Either stream's reader may be gone; Python flushes both at exit.
         _silence(out_stream)
+        _silence(err_stream)
         return 2
     except Exception as exc:  # noqa: BLE001 - exit 1 means blocking findings
-        try:
-            _print_line(
-                err_stream,
-                f"ERROR: internal error ({type(exc).__name__}): "
-                f"{checks.safe_error_text(str(exc))}",
-            )
-        except OSError:
-            pass
+        _print_error(
+            err_stream,
+            f"ERROR: internal error ({type(exc).__name__}): "
+            f"{checks.safe_error_text(str(exc))}",
+        )
         return 2
 
 
@@ -3293,9 +3338,8 @@ def _run_report(
     else:
         _write_output(out_stream, rendered)
 
-    prefix = "INCOMPLETE" if report.get("verdictReason") is not None else "WARNING"
     for line in _not_assessed_lines(report):
-        _print_line(err_stream, f"{prefix}: {_sanitize_text(line)}")
+        _print_line(err_stream, f"INCOMPLETE: {_sanitize_text(line)}")
     for msg in report["warnings"]:
         _print_line(err_stream, f"WARNING: {_sanitize_text(msg)}")
     if report["exitCode"] == 2:

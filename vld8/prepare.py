@@ -765,15 +765,6 @@ def _build_risk_list(
     return risks[:MAX_RISK_ITEMS]
 
 
-def _unsafe_paths_reason(count: int) -> str:
-    return (
-        f"left out {count} path(s) with a name vld8 won't print, or that isn't a "
-        "plain repo-relative path: a control character, a backslash, a drive "
-        "prefix, bytes that aren't UTF-8, or more than "
-        f"{findings.MAX_PATH_LENGTH} characters"
-    )
-
-
 def _files_counted(sizing: dict[str, Any]) -> str:
     """The file count a size tier was set from, naming any left out of scope."""
     unsafe = sizing.get("unsafePathCount", 0)
@@ -795,7 +786,7 @@ def _build_unruled_entries(
         unruled.append(
             {
                 "kind": "unsafe-path",
-                "reason": _unsafe_paths_reason(unsafe_paths),
+                "reason": report.UNSAFE_PATH_REASON,
                 "omittedCount": unsafe_paths,
             }
         )
@@ -1082,7 +1073,7 @@ def _render_output_contract(lens: str, tree_id: str) -> list[str]:
         f'- `treeId`: `"{tree_id}"`',
         "- `findings`: an array. Each finding has:",
         "  - `file`: a repo-relative path; `lineStart` and `lineEnd`: 1-based, "
-        "inclusive;",
+        "inclusive; only LF ends a line, and a CR just before it isn't part of it;",
         "  - `quote`: the text of those lines, copied verbatim from the reviewed tree;",
         f'  - `lens`: `"{lens}"`; `checkId`: an applicable check ID above, or a '
         "short identifier of your own: up to 128 letters, digits and `._:/-`, "
@@ -1537,15 +1528,19 @@ def _compute_run_outputs(
     total_files = len(all_scoped_paths)
     files_truncated = total_files > MAX_SCOPED_FILES
     scoped_paths = all_scoped_paths[:MAX_SCOPED_FILES]
+    # Files left out: the one sentence for each kind, then the count on a line
+    # of its own, as the report says them.
     if files_truncated:
-        # The decided sentence, then the count on a line of its own.
         packet._append_warning(warnings, report.FILE_CAP_REASON)
         packet._append_warning(
             warnings,
             f"{total_files - MAX_SCOPED_FILES} file(s) not assessed (file-cap)",
         )
     if unsafe_paths:
-        packet._append_warning(warnings, _unsafe_paths_reason(unsafe_paths))
+        packet._append_warning(warnings, report.UNSAFE_PATH_REASON)
+        packet._append_warning(
+            warnings, f"{unsafe_paths} file(s) not assessed (unsafe-path)"
+        )
 
     if scoped_paths:
         try:
@@ -2198,13 +2193,13 @@ def run_prepare(
         checks.ChecksError,
     ) as exc:
         msg = checks.safe_error_text(str(exc), escape_backslash=False)
-        print(f"ERROR: {msg}", file=sys.stderr)
+        report._print_error(sys.stderr, f"ERROR: {msg}")
         return 2
     except Exception as exc:  # noqa: BLE001 - exit 1 means blocking findings
-        print(
+        report._print_error(
+            sys.stderr,
             f"ERROR: internal error ({type(exc).__name__}): "
             f"{checks.safe_error_text(str(exc))}",
-            file=sys.stderr,
         )
         return 2
 
@@ -2224,16 +2219,16 @@ def run_prepare(
                 f"({entry['kind']})",
             )
     except BrokenPipeError:
+        # Either stream's reader may be gone; Python flushes both at exit.
         report._silence(sys.stdout)
+        report._silence(sys.stderr)
         return 2
     except OSError as exc:
-        try:
-            report._print_line(
-                sys.stderr,
-                "ERROR: cannot write the summary: "
-                f"{checks.safe_error_text(exc.strerror or str(exc))}",
-            )
-        except OSError:
-            pass
+        report._silence(sys.stdout)
+        report._print_error(
+            sys.stderr,
+            "ERROR: cannot write the summary: "
+            f"{checks.safe_error_text(exc.strerror or str(exc))}",
+        )
         return 2
     return result.exit_code

@@ -1436,7 +1436,15 @@ def test_unsafe_paths_are_counted_not_fatal() -> None:
             and len(unsafe) == 1
             and unsafe[0]["omittedCount"] == 3
             and diff["partial"] is True
-            and any("left out 3 path(s)" in w for w in diff["coverage"]["warnings"]),
+            and unsafe[0]["reason"] == report.UNSAFE_PATH_REASON
+            and [
+                w
+                for w in diff["coverage"]["warnings"]
+                if "not assessed" in w or w == report.UNSAFE_PATH_REASON
+            ]
+            == [report.UNSAFE_PATH_REASON, "3 file(s) not assessed (unsafe-path)"]
+            and res.prompt_markdown is not None
+            and f"- {report.UNSAFE_PATH_REASON}\n" in res.prompt_markdown,
             json.dumps(diff["unruled"]),
         )
         check(
@@ -3385,7 +3393,9 @@ def test_fast_tier_status_agrees_with_report() -> None:
             [e for e in cap_doc["unruled"] if e["kind"] == "file-cap"] == [cap_entry]
             and f"- {report.FILE_CAP_REASON}\n" in deep_prompt
             and "- 1 file(s) not assessed (file-cap)\n" in deep_prompt
-            and "capped at" not in deep_prompt,
+            and "capped at" not in deep_prompt
+            and "only LF ends a line, and a CR just before it isn't part of it"
+            in deep_prompt,
             json.dumps(cap_doc["unruled"]),
         )
         check(
@@ -3562,6 +3572,43 @@ def test_prepare_output_failures_exit_2() -> None:
             rc == 2 and b"Traceback" not in piped_err,
             f"{rc} {piped_err!r}",
         )
+        base = _git(repo, "rev-parse", "HEAD")
+        _commit_files(repo, {"t\tab.py": "t = 1\n", "b.py": "b = 1\n"})
+        closed_err = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "vld8",
+                "review",
+                "prepare",
+                "--tier",
+                "fast",
+                "--repo",
+                str(repo),
+                "--diff",
+                f"{base}..HEAD",
+                "--state-dir",
+                str(state_dir),
+                "--run-id",
+                "closed-err",
+            ],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert closed_err.stdout is not None and closed_err.stderr is not None
+        closed_err.stderr.close()
+        err_out = closed_err.stdout.read()
+        closed_err.stdout.close()
+        err_rc = closed_err.wait()
+        check(
+            "a closed stderr exits 2, the summary still written",
+            err_rc == 2
+            and json.loads(err_out.decode("utf-8"))["notAssessed"][0]["kind"]
+            == "unsafe-path",
+            f"{err_rc} {err_out[-300:]!r}",
+        )
 
         class ClosedPipe(io.StringIO):
             def write(self, text: str) -> int:
@@ -3582,6 +3629,18 @@ def test_prepare_output_failures_exit_2() -> None:
                     repo=repo, deep=True, state_dir=state_dir, run_id=f"in-{name}"
                 )
             results[name] = (rc, "" if name == "both" else err.getvalue())
+        not_repo = root / "not-a-repo"
+        not_repo.mkdir()
+        for name, err in (("refused", io.StringIO()), ("refused-closed", Failing())):
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = prepare.run_prepare(repo=not_repo, state_dir=state_dir)
+            results[name] = (
+                rc,
+                "ERROR" if err.getvalue().startswith("ERROR: ") else "",
+            )
         check(
             "a summary that can't be written exits 2, saying why when it can",
             results
@@ -3589,6 +3648,8 @@ def test_prepare_output_failures_exit_2() -> None:
                 "pipe": (2, ""),
                 "eio": (2, "ERROR: cannot write the summary: Input/output error\n"),
                 "both": (2, ""),
+                "refused": (2, "ERROR"),
+                "refused-closed": (2, ""),
             },
             json.dumps(results),
         )
