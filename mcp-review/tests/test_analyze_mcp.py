@@ -1216,7 +1216,17 @@ import json, os, sys
 with open(os.environ["VLD8_FAKE_CLAUDE"], encoding="utf-8") as fh:
     ctl = json.load(fh)
 with open(ctl["log"], "w", encoding="utf-8") as fh:
-    json.dump({"argv": sys.argv[1:], "stdin": sys.stdin.read()}, fh)
+    json.dump(
+        {
+            "argv": sys.argv[1:],
+            "stdin": sys.stdin.read(),
+            "cwd": os.getcwd(),
+            "cwd_entries": os.listdir("."),
+            "path": os.environ.get("PATH"),
+            "pythonpath": os.environ.get("PYTHONPATH"),
+        },
+        fh,
+    )
 sys.stdout.buffer.write(ctl.get("out", "").encode("utf-8"))
 sys.stderr.buffer.write(ctl.get("err", "").encode("utf-8"))
 sys.exit(ctl.get("exit", 0))
@@ -1233,9 +1243,12 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
     _rlog = _rdir / "log.json"
     _ranalysis = _rdir / "analysis.json"
     _ranalysis.write_text(json.dumps(_van), encoding="utf-8")
-    _saved_env = {k: os.environ.get(k) for k in ("PATH", "VLD8_FAKE_CLAUDE")}
+    _saved_env = {
+        k: os.environ.get(k) for k in ("PATH", "VLD8_FAKE_CLAUDE", "PYTHONPATH")
+    }
     os.environ["PATH"] = str(_rbin)
     os.environ["VLD8_FAKE_CLAUDE"] = str(_rctl)
+    _saved_cwd = os.getcwd()
 
     def _fake_reply(out="", err="", code=0):
         _rctl.write_text(
@@ -1261,12 +1274,203 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         )
         _rcall = json.loads(_rlog.read_text(encoding="utf-8"))
         check(
-            "validator run: claude -p gets no tools, no MCP servers and --model=",
+            "validator run: claude -p gets no tools, no MCP servers, no project "
+            "settings or slash commands, and --model=",
             _rcall["argv"]
-            == ["-p", "--strict-mcp-config", "--tools", "", "--model=haiku"],
+            == [
+                "-p",
+                "--setting-sources",
+                "user",
+                "--disable-slash-commands",
+                "--strict-mcp-config",
+                "--tools",
+                "",
+                "--model=haiku",
+            ],
         )
         check(
             "validator run: the prompt goes in on stdin", _rcall["stdin"] == _big_prompt
+        )
+
+        # The current directory is in the repository under review: claude runs
+        # from a new, empty directory, with no PYTHONPATH, and neither a claude
+        # nor a PATH entry from anywhere in that repository's checkout.
+        _rrepo = _rdir / "repo"
+        _rrepo_bin = _rrepo / ".venv" / "bin"
+        _rrepo_bin.mkdir(parents=True)
+        (_rrepo / ".git").mkdir()
+        (_rrepo / "sub").mkdir()
+        _planted = _rdir / "planted.log"
+        for _where in (_rrepo, _rrepo / "sub", _rrepo_bin):
+            (_where / "claude").write_text(
+                f"#!/bin/sh\necho planted > {_planted}\nexit 7\n", encoding="utf-8"
+            )
+            (_where / "claude").chmod(0o755)
+        os.environ["PYTHONPATH"] = str(_rrepo)
+        os.environ["PATH"] = os.pathsep.join(
+            ["", ".", str(_rrepo_bin), str(_rbin), "relative/bin"]
+        )
+        os.chdir(_rrepo / "sub")
+        try:
+            _fake_reply(out="{}")
+            _risolated = V.run_claude("p")
+            _rcall = json.loads(_rlog.read_text(encoding="utf-8"))
+            os.environ["PATH"] = os.pathsep.join(["", ".", str(_rrepo_bin)])
+            _rmissing = _run_error()
+        finally:
+            os.chdir(_saved_cwd)
+            os.environ["PATH"] = str(_rbin)
+            os.environ.pop("PYTHONPATH", None)
+        check(
+            "validator run: claude runs from an empty directory outside the "
+            "repository, which is removed afterwards",
+            _risolated == {}
+            and Path(_rcall["cwd"]).resolve() != _rrepo.resolve()
+            and not Path(_rcall["cwd"]).resolve().is_relative_to(_rrepo.resolve())
+            and _rcall["cwd_entries"] == []
+            and not Path(_rcall["cwd"]).exists(),
+        )
+        check(
+            "validator run: claude is found, and runs with a PATH, without the "
+            "repository's or relative entries, and with no PYTHONPATH",
+            _rcall["path"] == str(_rbin)
+            and _rcall["pythonpath"] is None
+            and not _planted.exists(),
+        )
+        check(
+            "validator run: a claude only the repository ships is not run",
+            (_rmissing or "")
+            == f"cannot run claude: found only inside {_rrepo.resolve()}, the "
+            "checkout that holds the current directory; install claude outside "
+            "it, or link it from a PATH directory outside it"
+            and not _planted.exists(),
+        )
+
+        # A home directory that is itself a checkout, as an accidental
+        # `git init` there makes it: that checkout is left out wherever the
+        # current directory is in it, the home directory itself included, so
+        # claude installed under it is found only from outside it: from a
+        # directory that holds it and is in no checkout, or from a repository
+        # below it. Never from the current directory itself.
+        _rhome = _rdir / "home"
+        _rhome_bin = _rhome / ".local" / "bin"
+        _rhome_bin.mkdir(parents=True)
+        (_rhome / ".git").mkdir()
+        (_rhome_bin / "claude").symlink_to(_fake)
+        _rx = _rhome / "Downloads" / "x"
+        _rx.mkdir(parents=True)
+        _rproj = _rhome / "proj"
+        _rproj_bin = _rproj / ".venv" / "bin"
+        _rproj_bin.mkdir(parents=True)
+        (_rproj / ".git").mkdir()
+        (_rproj / "sub").mkdir()
+        # A home directory in no checkout, with a directory below it.
+        _rplain = _rdir / "plain"
+        _rplain_bin = _rplain / ".local" / "bin"
+        _rplain_bin.mkdir(parents=True)
+        (_rplain_bin / "claude").symlink_to(_fake)
+        _rplain_x = _rplain / "Downloads" / "x"
+        _rplain_x.mkdir(parents=True)
+        # A checkout that is the home directory, as a CI job or a container
+        # can set it, with a claude in its node_modules/.bin, which some tools
+        # put on PATH.
+        _rrepo_nm = _rrepo / "node_modules" / ".bin"
+        _rrepo_nm.mkdir(parents=True)
+        for _rplant in (_rproj_bin, _rhome, _rx, _rplain, _rplain_x, _rrepo_nm):
+            (_rplant / "claude").write_text(
+                f"#!/bin/sh\necho planted > {_planted}\nexit 7\n", encoding="utf-8"
+            )
+            (_rplant / "claude").chmod(0o755)
+        _rgone = _rdir / "gone"
+        _rgone.mkdir()
+        _saved_home = os.environ.get("HOME")
+        _rhome_paths = []
+        _rhome_missing = []
+        try:
+            _fake_reply(out="{}")
+            for _rhome_at, _rfrom, _rpath in (
+                (_rhome, _rproj / "sub", [_rproj_bin, _rhome_bin]),
+                (_rhome, _rdir, [_rhome_bin]),
+                (_rplain, _rplain, [_rplain_bin]),
+                (_rplain, _rplain, [_rplain, _rplain_bin]),
+                (_rplain, _rdir, [_rplain_bin]),
+                (_rplain, _rplain_x, [_rplain_x, _rplain_bin]),
+                (_rrepo, _rrepo, [_rrepo_nm, _rbin]),
+                (_rrepo, _rrepo / "sub", [_rrepo_bin, _rbin]),
+                (_rrepo / ".home", _rrepo, [_rrepo_bin, _rbin]),
+            ):
+                os.environ["HOME"] = str(_rhome_at)
+                os.environ["PATH"] = os.pathsep.join(map(str, _rpath))
+                os.chdir(_rfrom)
+                V.run_claude("p")
+                _rhome_paths.append(
+                    json.loads(_rlog.read_text(encoding="utf-8"))["path"]
+                )
+            for _rhome_at, _rfrom, _rpath in (
+                (_rhome, _rx, [_rhome_bin]),
+                (_rhome, _rhome, [_rhome_bin]),
+                (_rhome, _rhome, [_rhome, _rhome_bin]),
+                (_rrepo, _rrepo, [_rrepo_nm]),
+                (_rhome, _rx, ["", ".", str(_rx)]),
+                (_rhome, _rhome, ["", ".", str(_rhome)]),
+                (_rplain, _rplain, ["", ".", str(_rplain)]),
+                (_rplain, _rplain_x, ["", ".", str(_rplain_x)]),
+                # A home directory that can't be found: the current directory
+                # is left out, even when it would hold the home directory.
+                (_rdir / "missing", _rdir, [_rplain_bin]),
+            ):
+                os.environ["HOME"] = str(_rhome_at)
+                os.environ["PATH"] = os.pathsep.join(map(str, _rpath))
+                os.chdir(_rfrom)
+                _rhome_missing.append(_run_error())
+            # No current directory at all: PATH's absolute entries are searched.
+            os.chdir(_rgone)
+            _rgone.rmdir()
+            os.environ["PATH"] = os.pathsep.join(["", ".", str(_rbin)])
+            V.run_claude("p")
+            _rhome_paths.append(json.loads(_rlog.read_text(encoding="utf-8"))["path"])
+            os.environ["PATH"] = os.pathsep.join(["", "."])
+            _rhome_missing.append(_run_error())
+        finally:
+            os.chdir(_saved_cwd)
+            os.environ["PATH"] = str(_rbin)
+            if _saved_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = _saved_home
+        check(
+            "validator run: claude is found outside the checkout that holds the "
+            "current directory, even one that is the home directory, and under a "
+            "home directory in no checkout from it, from above it and from below "
+            "it, and with no current directory",
+            _rhome_paths
+            == [str(_rhome_bin)] * 2 + [str(_rplain_bin)] * 4 + [str(_rbin)] * 4
+            and not _planted.exists(),
+        )
+        _rnot_found = "cannot run claude: not found in PATH's absolute directories"
+        _rhome_only = (
+            "cannot run claude: found only inside {}, the checkout that holds the "
+            "current directory; install claude outside it, or link it from a PATH "
+            "directory outside it"
+        )
+        check(
+            "validator run: ...but never from inside that checkout, nor from the "
+            "current directory, and the refusal names the checkout when it is "
+            "the reason",
+            _rhome_missing
+            == [
+                _rhome_only.format(_rhome.resolve()),
+                _rhome_only.format(_rhome.resolve()),
+                _rhome_only.format(_rhome.resolve()),
+                _rhome_only.format(_rrepo.resolve()),
+                f"{_rnot_found} outside {_rhome.resolve()}",
+                f"{_rnot_found} outside {_rhome.resolve()}",
+                f"{_rnot_found} other than the current directory",
+                f"{_rnot_found} outside {_rplain_x.resolve()}",
+                f"{_rnot_found} outside {_rdir.resolve()}",
+                _rnot_found,
+            ]
+            and not _planted.exists(),
         )
 
         _fake_reply(err="\x1b[2Jboom\u202e\nforged \\x1b", code=3)
@@ -1566,6 +1770,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             (_run_error() or "").startswith("cannot run claude: "),
         )
     finally:
+        os.chdir(_saved_cwd)
         for _k, _v in _saved_env.items():
             if _v is None:
                 os.environ.pop(_k, None)
@@ -2119,6 +2324,85 @@ check(
 check(
     "terminal_safe keeps printable text and marks a cut",
     A.terminal_safe("h\u00e9llo w\u00f6rld", 5) == "h\u00e9llo...",
+)
+
+# --- validator run: the PATH rule claude is found by, held equal to vld8's ---
+with tempfile.TemporaryDirectory(prefix="vld8-vpath-") as _ptmp:
+    _pdir = Path(_ptmp).resolve()
+    _prepo = _pdir / "repo"
+    _pinner = _prepo / ".venv" / "bin"
+    _pinner.mkdir(parents=True)
+    (_pdir / "bin").mkdir()
+    (_pdir / "linked-bin").symlink_to(_pinner)
+    (_pdir / "loop-bin").symlink_to("loop-bin")
+    _pentries = [
+        "",
+        ".",
+        "relative/bin",
+        str(_pinner),
+        str(_pdir / "linked-bin"),
+        str(_pdir / "loop-bin"),
+        str(_pdir / "bin"),
+        str(_pdir / "absent"),
+        str(_pdir / "bin" / ".." / "repo" / ".venv" / "bin"),
+        # Another spelling of the repository, on a case-insensitive filesystem.
+        str(_pinner).swapcase(),
+    ]
+    _psaved = os.environ.get("PATH")
+    _pseen = []
+    try:
+        for _ppath in (os.pathsep.join(_pentries), "", os.pathsep):
+            os.environ["PATH"] = _ppath
+            for _ptarget in (_prepo, None, _pdir / "no-such-target"):
+                _pseen.append(V._search_path(_ptarget) == checks._search_path(_ptarget))
+    finally:
+        os.environ["PATH"] = _psaved if _psaved is not None else ""
+    _proot = _prepo.resolve()
+    (_prepo / ".git").mkdir()
+    (_prepo / "sub").mkdir()
+    # A .git laid out inside the checkout's own .git directory.
+    _pinside = _prepo / ".git" / "modules" / "x"
+    (_pinside / ".git").mkdir(parents=True)
+    # A checkout whose .git links to a git directory outside it.
+    _plinked = _pdir / "linked"
+    _plinked.mkdir()
+    (_pdir / "store" / "linked.git").mkdir(parents=True)
+    (_plinked / ".git").symlink_to(_pdir / "store" / "linked.git")
+    _pwheres = [
+        _prepo,
+        _prepo / "sub",
+        _prepo / "no-such-dir",
+        _prepo / ".git",
+        _pinside,
+        _pinside / ".git",
+        _prepo / ".GIT" / "modules" / "x",
+        _pinner,
+        _pdir / "linked-bin",
+        _pdir / "loop-bin",
+        _pdir,
+        _plinked / ".git",
+        _plinked / ".git" / "refs",
+        _pdir / "store" / "linked.git",
+        _plinked / ".git" / ".." / "linked.git",
+        _prepo / ".git" / ".." / "sub",
+    ]
+    check(
+        "validator run: the PATH rule is vld8's (copy held equal)",
+        all(_pseen)
+        and [V._inside(e, _proot) for e in _pentries if e]
+        == [checks._inside(e, _proot) for e in _pentries if e]
+        and [V._checkout_root(w) for w in _pwheres]
+        == [checks.checkout_root(w) for w in _pwheres]
+        and V._checkout_root(_prepo / "sub") == _proot
+        and V._checkout_root(_pinside) == _proot
+        and V._checkout_root(_plinked / ".git") == _plinked,
+    )
+
+from vld8 import servicemap  # noqa: E402
+
+check(
+    "validator run: claude runs with the map crawl's options (copy held equal)",
+    V.CLAUDE_OPTIONS == servicemap.CRAWL_OPTIONS,
 )
 
 with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:

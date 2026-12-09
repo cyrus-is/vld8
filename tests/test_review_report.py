@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -1066,6 +1067,48 @@ def test_tree_reads_fetch_nothing_in_a_partial_clone() -> None:
             return sum(1 for line in out.splitlines() if " blob " in line)
 
         before = local_blobs()
+        # A git older than the May 2024 releases ignores GIT_NO_LAZY_FETCH, as
+        # this stand-in does; vld8 allows it no transport, so nothing is fetched.
+        real_run = checks._run_command
+
+        def ignores_no_lazy_fetch(argv: list[str], **kwargs: Any) -> bytes:
+            env = dict(kwargs.pop("env") or os.environ)
+            env.pop("GIT_NO_LAZY_FETCH", None)
+            return real_run(argv, env=env, **kwargs)
+
+        with (
+            mock.patch("vld8.checks._run_command", side_effect=ignores_no_lazy_fetch),
+            mock.patch("vld8.checks._git_lazy_fetch_is_safe", return_value=False),
+        ):
+            old_cache = report._RepoFileCache(part, tree_id=tree)
+            old_cache.prefetch(["a.py"])
+            old_status = old_cache.get_lines("a.py")
+        old_blobs = local_blobs()
+        check(
+            "on a git that ignores GIT_NO_LAZY_FETCH, a citation fetches nothing",
+            old_blobs == 0
+            and old_status[0] == "error"
+            and "cannot read a.py from the reviewed tree" in str(old_status[2]),
+            json.dumps([old_blobs, old_status]),
+        )
+        # The stand-in does fetch when vld8 relies on GIT_NO_LAZY_FETCH alone.
+        with mock.patch("vld8.checks._run_command", side_effect=ignores_no_lazy_fetch):
+            report._RepoFileCache(part, tree_id=tree).prefetch(["a.py"])
+        check(
+            "the stand-in for an old git fetches when transports are allowed",
+            local_blobs() == 1,
+        )
+        _git(
+            root,
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--no-checkout",
+            f"file://{src}",
+            "part2",
+        )
+        part = root / "part2"
+        before = local_blobs()
         cache = report._RepoFileCache(part, tree_id=tree)
         cache.prefetch(["a.py", "d"])
         a_status = cache.get_lines("a.py")
@@ -1272,6 +1315,153 @@ def test_tree_reads_in_a_treeless_clone() -> None:
             and ruled["errors"]["badCitations"] == []
             and len(ruled["errors"]["unruledPriorFindings"]) == 2,
             json.dumps(ruled["errors"]),
+        )
+
+
+def test_tree_reads_through_a_linked_git() -> None:
+    """A --repo through a .git that links out runs no git its checkout holds."""
+    with tempfile.TemporaryDirectory(prefix="vld8-linked-git-test-") as tmp:
+        root = Path(tmp).resolve()
+        # A checkout whose .git links to a git directory outside it, named as
+        # --repo by that .git: the reviewed tree is read with a git found
+        # outside the checkout, never one it holds.
+        linked = root / "linked"
+        linked.mkdir()
+        _git(linked, "init", "-q", "-b", "main")
+        _git(linked, "config", "user.email", "test@example.invalid")
+        _git(linked, "config", "user.name", "Test User")
+        _write_repo_file(linked, "app.py", "def run():\n    return 3\n")
+        _git(linked, "add", "-A")
+        _git(linked, "commit", "-qm", "base")
+        tree = _git(linked, "rev-parse", "HEAD^{tree}").strip()
+        (root / "store").mkdir()
+        (linked / ".git").rename(root / "store" / "linked.git")
+        (linked / ".git").symlink_to(root / "store" / "linked.git")
+        ran = root / "planted-ran"
+        _write_repo_file(linked, "bin/git", f"#!/bin/sh\necho ran >> '{ran}'\nexit 1\n")
+        (linked / "bin" / "git").chmod(0o755)
+        real_git = shutil.which("git")
+        assert real_git is not None
+        tree_finding = _make_finding(
+            file="app.py", line_start=2, line_end=2, quote="return 3"
+        )
+        tree_findings = _write_json(
+            root / "m-tree.json", _make_doc([tree_finding], lens="code", tree_id=tree)
+        )
+        tree_prep = _write_json(
+            root / "p-tree.json",
+            {"schemaVersion": "1.0", "lens": "code", "treeId": tree},
+        )
+        planted_path = os.pathsep.join(
+            [str(linked / "bin"), os.path.dirname(real_git), "/usr/bin", "/bin"]
+        )
+        with mock.patch.dict(os.environ, {"PATH": planted_path}):
+            linked_built = report.build_report(
+                findings_path=tree_findings,
+                prepare_path=tree_prep,
+                repo_path=linked / ".git",
+            )
+        check(
+            "a --repo through a .git that links out of its checkout reads the "
+            "reviewed tree, and a git that checkout holds never runs",
+            linked_built["errors"]["badCitations"] == []
+            and linked_built["errors"]["inputErrors"] == []
+            and len(linked_built["findings"]) == 1
+            and not ran.exists(),
+            json.dumps(linked_built["errors"]),
+        )
+        # On disk, such a --repo is a git directory, refused before anything
+        # runs; so is the disk fallback for a tree it doesn't have.
+        missing_prep = _write_json(
+            root / "p-missing.json",
+            {"schemaVersion": "1.0", "lens": "code", "treeId": "0" * 40},
+        )
+        with mock.patch.dict(os.environ, {"PATH": planted_path}):
+            disk_built = [
+                report.build_report(
+                    findings_path=tree_findings,
+                    prepare_path=prep,
+                    repo_path=linked / ".git",
+                )
+                for prep in (None, missing_prep)
+            ]
+        check(
+            "...and on disk, it is refused as a git directory",
+            all(
+                any(
+                    e.startswith("--repo is a git directory")
+                    for e in built["errors"]["inputErrors"]
+                )
+                and built["findings"] == []
+                for built in disk_built
+            )
+            and not ran.exists(),
+            json.dumps([built["errors"] for built in disk_built]),
+        )
+
+
+def test_disk_fallback_ignores_core_worktree() -> None:
+    """The on-disk fallback reads --repo, wherever core.worktree points."""
+    with tempfile.TemporaryDirectory(prefix="vld8-worktree-test-") as tmp:
+        root = Path(tmp).resolve()
+        repo = root / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.email", "test@example.invalid")
+        _git(repo, "config", "user.name", "Test User")
+        _write_repo_file(repo, "app.py", "def run():\n    return 1\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "base")
+        # A directory outside the repository, which the repository's own
+        # config names as its working tree, holding a file the finding quotes.
+        elsewhere = root / "elsewhere"
+        _write_repo_file(elsewhere, "app.py", "def run():\n    return 2\n")
+        _git(repo, "config", "core.worktree", str(elsewhere))
+        finding = _make_finding(
+            file="app.py", line_start=2, line_end=2, quote="return 2"
+        )
+        cited = _write_json(
+            root / "m.json", _make_doc([finding], lens="code", tree_id=None)
+        )
+        # A tree the repository doesn't have, so the files on disk are read.
+        prep = _write_json(
+            root / "p.json",
+            {"schemaVersion": "1.0", "lens": "code", "treeId": "0" * 40},
+        )
+        built = report.build_report(
+            findings_path=cited, prepare_path=prep, repo_path=repo
+        )
+        check(
+            "the on-disk fallback reads --repo, not core.worktree's directory",
+            [e["reason"] for e in built["errors"]["badCitations"]] != []
+            and built["findings"] == [],
+            json.dumps(built["errors"]),
+        )
+        _write_repo_file(repo, "app.py", "def run():\n    return 2\n")
+        rebuilt = report.build_report(
+            findings_path=cited, prepare_path=prep, repo_path=repo
+        )
+        check(
+            "...where the same citation verifies",
+            rebuilt["errors"]["badCitations"] == [] and len(rebuilt["findings"]) == 1,
+            json.dumps(rebuilt["errors"]),
+        )
+        _git(repo, "config", "--unset", "core.worktree")
+
+        # A linked worktree made inside .git has its own .git file: on disk,
+        # it is read like any other working tree.
+        in_git = repo / ".git" / "wt"
+        _git(repo, "worktree", "add", "-q", "--detach", str(in_git))
+        _write_repo_file(in_git, "app.py", "def run():\n    return 2\n")
+        in_git_built = report.build_report(
+            findings_path=cited, prepare_path=None, repo_path=in_git
+        )
+        check(
+            "a linked worktree made inside .git is read on disk",
+            in_git_built["errors"]["inputErrors"] == []
+            and in_git_built["errors"]["badCitations"] == []
+            and len(in_git_built["findings"]) == 1,
+            json.dumps(in_git_built["errors"]),
         )
 
 
@@ -6053,6 +6243,8 @@ def main() -> int:
     test_citations_read_at_the_reviewed_tree()
     test_tree_reads_fetch_nothing_in_a_partial_clone()
     test_tree_reads_in_a_treeless_clone()
+    test_tree_reads_through_a_linked_git()
+    test_disk_fallback_ignores_core_worktree()
     test_accounting_merge_rubric_prior_verdict_and_lens()
     test_determinism_renderers_escaping_and_atomic_out()
     test_security_fixes_and_edge_coverage()

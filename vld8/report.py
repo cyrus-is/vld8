@@ -913,7 +913,13 @@ class _RepoFileCache:
     fallback = False
 
     def __init__(self, repo_root: Path, *, tree_id: str | None = None) -> None:
-        self.repo_root = repo_root.resolve()
+        # Reading a tree runs git there, which is found as it is for --repo
+        # (see checks.resolve_repo_path); the disk is read fully resolved.
+        self.repo_root = (
+            repo_root.resolve()
+            if tree_id is None
+            else checks.resolve_repo_path(repo_root)
+        )
         self.tree_id = tree_id
         self._single_reads_left = MAX_TREE_SINGLE_READS
         self._cache: OrderedDict[str, tuple[str, list[str] | None, str | None, int]] = (
@@ -2576,7 +2582,9 @@ def _citation_reader(
     missing, or ``tree_id`` isn't a git object id, the files on disk are read
     instead (see _DiskReader), with a warning, and only a quote found there
     counts. When git itself fails, or ``--repo`` is a git directory, that's an
-    input error and None is returned.
+    input error and None is returned. ``repo_root`` is ``--repo`` as
+    checks.resolve_repo_path gives it, where git is found as for any command;
+    the disk is read at it fully resolved.
     """
     if isinstance(tree_id, str) and checks._GIT_OID_RE.match(tree_id):
         try:
@@ -2597,15 +2605,16 @@ def _citation_reader(
             "--prepare names no git tree; citations were checked against the "
             "files on disk"
         )
+    disk_root = repo_root.resolve()
     try:
-        _refuse_git_dir(repo_root)
+        _refuse_git_dir(disk_root)
     except checks.ChecksError as exc:
         errors["inputErrors"].append(
             checks.safe_error_text(str(exc), escape_backslash=False)
         )
         return None
     warnings.append(note)
-    return _DiskReader(repo_root, fallback=True)
+    return _DiskReader(disk_root, fallback=True)
 
 
 def _cited_files(
@@ -2798,7 +2807,10 @@ def build_report(
                 repo_valid = True
         else:
             file_cache = _citation_reader(
-                resolved_repo, prepare_doc.get("treeId"), errors, warnings
+                checks.resolve_repo_path(Path(repo_str)),
+                prepare_doc.get("treeId"),
+                errors,
+                warnings,
             )
             if file_cache is None:
                 unavailable = (

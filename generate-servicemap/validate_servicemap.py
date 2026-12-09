@@ -19,6 +19,7 @@ import json
 import os
 import re
 import reprlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -461,15 +462,95 @@ def _declared_repos(data: dict, is_v1_1_plus: bool) -> list[str]:
     return []
 
 
+# Copies of vld8/checks.py's _inside, _search_path and the variables its
+# _scrubbed_git_env drops, since this script runs on its own; tests hold them
+# equal. git runs in the repository, so an empty or relative PATH entry, or one
+# inside the repository, would find a git it ships, and a GIT_DIR or the like
+# from the caller would point git at another repository.
+_GIT_SCRUBBED_ENV_VARS = frozenset(
+    {
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG",
+        "GIT_DIR",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_GRAFT_FILE",
+        "GIT_ICASE_PATHSPECS",
+        "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_INTERNAL_SUPER_PREFIX",
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_NO_REPLACE_OBJECTS",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_PREFIX",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SHALLOW_FILE",
+        "GIT_WORK_TREE",
+    }
+)
+
+
+def _inside(entry: str, root: Path) -> bool:
+    """True if the directory ``entry`` lies inside ``root``, or can't be resolved."""
+    try:
+        resolved = Path(os.path.realpath(entry, strict=os.path.ALLOW_MISSING))
+    except OSError:
+        return True
+    if resolved.is_relative_to(root):
+        return True
+    # A spelling of the root in another case, on a case-insensitive filesystem.
+    try:
+        root_st = os.stat(root)
+    except OSError:
+        return False
+    for parent in (resolved, *resolved.parents):
+        try:
+            st = os.stat(parent)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino):
+            return True
+    return False
+
+
+def _search_path(target: Path | None = None) -> str:
+    """PATH without its empty or relative entries, nor any inside ``target``."""
+    entries = [d for d in os.get_exec_path() if os.path.isabs(d)]
+    if target is not None:
+        root = target.resolve()
+        entries = [d for d in entries if not _inside(d, root)]
+    return os.pathsep.join(entries)
+
+
 def _git_origin_repo_name(repo_root: Path) -> str | None:
     if not (repo_root / ".git").exists():
         return None
+    search = _search_path(repo_root)
+    git = shutil.which("git", path=search)
+    if git is None:
+        return None
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_SCRUBBED_ENV_VARS}
+    env["PATH"] = search
     try:
         proc = subprocess.run(
-            ["git", "-C", str(repo_root), "remote", "get-url", "origin"],
+            # safe.bareRepository: a tracked directory laid out as a bare
+            # repository is never used as one.
+            [
+                git,
+                "-c",
+                "safe.bareRepository=explicit",
+                "-C",
+                str(repo_root),
+                "remote",
+                "get-url",
+                "origin",
+            ],
             capture_output=True,
             text=True,
             timeout=5,
+            env=env,
+            stdin=subprocess.DEVNULL,
         )
     except OSError, subprocess.SubprocessError:
         return None

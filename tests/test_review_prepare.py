@@ -844,6 +844,110 @@ def _write_evidence(path: Path, tree_id: str, exclusions: list[str]) -> Path:
     return path
 
 
+def test_moved_worktree_is_refused() -> None:
+    """A core.worktree naming another directory can't move what is reviewed."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-moved-") as tmp:
+        root = Path(tmp).resolve()
+        other = root / "other"
+        _init_git_repo(other)
+        _commit_files(other, {"secret.md": "s\n"})
+        repo = root / "repo"
+        _init_git_repo(repo)
+        base = _commit_files(repo, {"a.py": "A = 1\n"})
+        _commit_files(repo, {"a.py": "A = 2\n"}, "two")
+        (repo / "sub").mkdir()
+        _git(repo, "config", "core.worktree", str(repo))
+        check(
+            "a core.worktree naming the checkout itself is its top level",
+            prepare._toplevel(repo / "sub") == repo,
+        )
+        _git(repo, "config", "core.worktree", str(other))
+        _expect_error(
+            "a core.worktree naming another directory is refused",
+            prepare._toplevel,
+            repo / "sub",
+            needle="isn't the checkout that holds --repo",
+        )
+        _expect_error(
+            "...before a review is prepared",
+            prepare.prepare_review,
+            repo=repo,
+            diff_range=base,
+            state_dir=root / "state",
+            run_id="moved",
+            needle="isn't the checkout that holds --repo",
+        )
+        check("...and nothing is written", not (root / "state").exists())
+        _git(repo, "config", "--unset", "core.worktree")
+
+        # A --repo in the checkout's .git directory is used only as a git
+        # directory: one that git gives a working tree, from its own config,
+        # is refused, before anything the checkout ships runs. Its own .git,
+        # with a core.worktree naming a directory in the checkout laid out as
+        # another checkout:
+        (repo / "planted" / ".git").mkdir(parents=True)
+        _git(repo, "config", "core.worktree", "../planted")
+        ran = root / "planted-ran"
+        (repo / "bin").mkdir()
+        (repo / "bin" / "git").write_text(
+            f"#!/bin/sh\necho ran >> {shlex.quote(str(ran))}\nexit 1\n",
+            encoding="utf-8",
+        )
+        (repo / "bin" / "git").chmod(0o755)
+        real_git = shutil.which("git")
+        assert real_git is not None
+        git_dir_message = (
+            "--repo is in a .git directory that git gives a working tree; vld8 "
+            "reviews only a working tree outside .git"
+        )
+        planted_path = os.pathsep.join(
+            [str(repo / "bin"), os.path.dirname(real_git), "/usr/bin", "/bin"]
+        )
+        with mock.patch.dict(os.environ, {"PATH": planted_path}):
+            _expect_error(
+                "a --repo in a .git directory that git gives a working tree is refused",
+                prepare.prepare_review,
+                repo=repo / ".git",
+                diff_range=base,
+                state_dir=root / "state-git-dir",
+                run_id="git-dir",
+                needle=git_dir_message,
+            )
+        check(
+            "...before anything the checkout ships runs",
+            not ran.exists() and not (root / "state-git-dir").exists(),
+        )
+        _git(repo, "config", "--unset", "core.worktree")
+        # A submodule's git directory, whose core.worktree git sets: refused,
+        # while the submodule's own working tree works.
+        modules = repo / ".git" / "modules" / "nested"
+        nested = repo / "nested"
+        modules.parent.mkdir()
+        _git(repo, "init", "-q", f"--separate-git-dir={modules}", str(nested))
+        _git(modules, "config", "core.worktree", "../../../nested")
+        _git(nested, "config", "user.email", "test@example.invalid")
+        _git(nested, "config", "user.name", "Test User")
+        nested_base = _commit_files(nested, {"e.py": "E = 1\n"})
+        _commit_files(nested, {"e.py": "E = 2\n"}, "two")
+        _expect_error(
+            "...as is a submodule's git directory",
+            prepare._toplevel,
+            modules,
+            needle=git_dir_message,
+        )
+        packet = prepare.prepare_review(
+            repo=nested,
+            diff_range=nested_base,
+            state_dir=root / "state-nested",
+            run_id="nested",
+        )
+        check(
+            "...while a review of the submodule's working tree is prepared",
+            packet.exit_code == 0
+            and packet.tree_id == trust.compute_tree_id(nested, "HEAD"),
+        )
+
+
 def test_single_ref_diff_names_the_working_tree() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-prep-dirty-") as tmp:
         root = Path(tmp)
@@ -872,12 +976,24 @@ def test_single_ref_diff_names_the_working_tree() -> None:
         _git(repo, "add", "src/new.py")
         status_before = _git(repo, "status", "--porcelain")
         stale = _write_evidence(root / "stale.json", head_tree, ["ruff:S602"])
+        # Stat data that changed while the contents didn't: a porcelain diff
+        # of the working tree would refresh the index and write it back.
+        st = (repo / "src/new.py").stat()
+        later = st.st_mtime_ns + 120 * 10**9
+        os.utime(repo / "src/new.py", ns=(later, later))
+        index_before = (repo / ".git" / "index").stat()
         dirty = prepare.prepare_review(
             repo=repo,
             diff_range=base_oid,
             state_dir=state_dir,
             run_id="dirty",
             evidence_paths=[stale],
+        )
+        index_after = (repo / ".git" / "index").stat()
+        check(
+            "a single-ref diff leaves the user's index file as it was",
+            (index_after.st_mtime_ns, index_after.st_ino, index_after.st_size)
+            == (index_before.st_mtime_ns, index_before.st_ino, index_before.st_size),
         )
         ev = dirty.prepare_doc["packet"]["evidence"]
         check(
@@ -1877,11 +1993,21 @@ def test_working_tree_id_branches_and_contract_constants() -> None:
             prepare._working_tree_id(repo, env) == stash_tree,
         )
         _git(repo, "checkout", "--", "a.py")
-        (repo / ".git" / "index").unlink()
+        kept_index = root / "kept-index"
+        (repo / ".git" / "index").rename(kept_index)
         check(
             "with no index file, the tree is HEAD's plus working-tree edits",
             prepare._working_tree_id(repo, env) == trust.compute_tree_id(repo, "HEAD"),
         )
+        (repo / ".git" / "index").symlink_to(kept_index)
+        _expect_error(
+            "an index that is a symlink is refused, as for a diff",
+            prepare._working_tree_id,
+            repo,
+            env,
+            needle="cannot copy the git index: the index is a symlink",
+        )
+        (repo / ".git" / "index").unlink()
         orig_run = checks._run_command
 
         def fail_write_tree(argv: list[str], **kwargs: Any) -> bytes:
@@ -3688,6 +3814,7 @@ def main() -> int:
     test_component_deep_fast_tier_and_security_lens()
     test_cli_exit_codes_and_error_validation()
     test_single_ref_diff_names_the_working_tree()
+    test_moved_worktree_is_refused()
     test_working_tree_review_reads_the_saved_tree()
     test_risk_list_matches_scoped_paths()
     test_change_type_scrutiny_matches_generator()
