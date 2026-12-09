@@ -127,8 +127,8 @@ def _map_citations(
     """
     if not isinstance(data, dict):
         raise ValueError("the map is not a JSON object")
-    parsed = validator._parse_schema_version(data.get("schema_version", ""))
-    is_v1_1_plus = parsed is not None and (parsed[0], parsed[1]) >= (1, 1)
+    version = validator._rules_version(data.get("schema_version", ""))
+    is_v1_1_plus = version is not None and version[:2] >= (1, 1)
     current = validator.resolve_repo_name(
         data,
         is_v1_1_plus,

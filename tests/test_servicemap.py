@@ -2596,7 +2596,14 @@ def test_component_paths_match_vld8_checks() -> None:
     bad = {
         "absolute": ("/opt/lambda", "starts or ends with '/'"),
         "a '..' path": ("../../services/worker", "has an empty, '.' or '..' segment"),
-        "a leading './'": ("./lambda", "has an empty, '.' or '..' segment"),
+        "'..' after a leading './'": (
+            "./../lambda",
+            "has an empty, '.' or '..' segment",
+        ),
+        "an empty segment after a leading '.'": (
+            ".//lambda",
+            "has an empty, '.' or '..' segment",
+        ),
         "a '..' segment": ("infra/../lambda", "has an empty, '.' or '..' segment"),
         "a backslash": ("lambda\\worker", "has a backslash"),
         "an empty segment": ("lambda//worker", "has an empty, '.' or '..' segment"),
@@ -2627,6 +2634,8 @@ def test_component_paths_match_vld8_checks() -> None:
             and errs[0].startswith("ERROR: component 'svc-api'.path '")
             and f" {reason}; " in errs[0],
         )
+    # A leading "./" names the same path, which 2.0.1's crawls wrote: it is
+    # dropped before the check, however many times it repeats.
     good = [
         "services/api",
         "services/api/",
@@ -2635,6 +2644,9 @@ def test_component_paths_match_vld8_checks() -> None:
         ".",
         "./",
         "",
+        "./lambda",
+        " ././lambda/worker/ ",
+        "./.",
     ]
     for path in good:
         m = _base_v12_map()
@@ -2644,7 +2656,8 @@ def test_component_paths_match_vld8_checks() -> None:
             not _path_errors(SM.validate_map(m)),
         )
 
-    # The same paths, under each key vld8 checks reads, give the same verdict.
+    # The same paths, under each key vld8 checks reads, give the same verdict,
+    # once the leading "./" the validator drops is dropped for vld8 checks too.
     samples = [p for p, _ in bad.values()] + good + [" ../x ", "x/./y", "x/ "]
     samples += ["a" * 1025, "c:/x"]
     # A hidden character inside a path: each end of every ignorable range, a
@@ -2660,7 +2673,9 @@ def test_component_paths_match_vld8_checks() -> None:
             comp[key] = [7, path] if key == "paths" else path
             m = _base_v12_map()
             m["components"][0] = comp
-            if bool(_path_errors(SM.validate_map(m))) != checks_refuses(comp):
+            dropped = SM.LEADING_DOT_SLASH_RE.sub("", path.strip().rstrip("/"))
+            as_checks = {**comp, key: [7, dropped] if key == "paths" else dropped}
+            if bool(_path_errors(SM.validate_map(m))) != checks_refuses(as_checks):
                 agree = False
     check("map validate refuses exactly the component paths vld8 checks refuses", agree)
     m = _base_v12_map()
@@ -3004,8 +3019,15 @@ def test_credential_warnings() -> None:
         "AWS access key ID": ("AK" + "IA" + "ABCDEFGHIJ234567",),
         "Google API key": ("AI" + "za" + "Sy-abcdefghij",),
         "JSON Web Token": (jwt_sample,),
+        "GitLab token": ("gl" + "pat-" + "Ab1_Cd2-Ef3Gh4Ij5Kl6",),
+        "Stripe secret key": (
+            "sk" + "_live_" + "A1b2C3d4E5f6G7h8",
+            "rk" + "_test_" + "Z9y8X7w6V5",
+        ),
     }
     sk_sample = shape_samples["secret key"][1]
+    hex32 = "0123456789abcdef" * 2
+    aws_secret = "wJalr" + "XUtnFEMI/K7MDENG/bPxRfiCY" + "EXAMPLEKEY"
     # A token right after an attached short option or a percent-escape.
     attached = (
         ("secret key", "-k" + sk_sample),
@@ -3028,6 +3050,17 @@ def test_credential_warnings() -> None:
         ("password setting", f'Server=db.internal;Password="{sample};x";'),
         ("password setting", f'{{"password": "{sample}"}}'),
         ("password setting", f"POSTGRES_PASSWORD: {sample}"),
+        ("password setting", f"password: {sample} for the admin user"),
+        ("secret setting", f"api_key={hex32}"),
+        ("secret setting", f"client_secret: {hex32}"),
+        ("secret setting", f'{{"auth_token": "{hex32}"}}'),
+        ("secret setting", f"X-Api-Key: {hex32}"),
+        ("secret setting", f"aws_secret_access_key={aws_secret}"),
+        ("bearer token", f"Authorization: Bearer {hex32}"),
+        ("URL with a password", "postgres://app:" + "S3CRETPASS99" + "@db.internal/x"),
+        ("URL with a password", "mysql://root:" + "pass.word" + "@db.internal/x"),
+        ("URL with a password", "redis://app:" + "$ecr3tP4ss" + "@cache.internal"),
+        ("GitHub token", "conn-" + shape_samples["GitHub token"][0]),
         ("private key", "-----BEGIN " + f"OPENSSH PRIVATE KEY-----\n{sample}"),
         *(
             (kind, f"reads {text} at start")
@@ -3065,6 +3098,16 @@ def test_credential_warnings() -> None:
         "postgres://%s:%s@%s/%s",
         "docker://alpine:3.18@sha256:" + "ab12" * 16,
         'password::text, password: ${DB_PASSWORD} and password=""',
+        # Prose after a name, and secrets named rather than given.
+        "password: hashed with bcrypt before it is stored",
+        "pwd: current working directory of the worker",
+        "token: none; secret: managed by the vault agent",
+        "api_key=${STRIPE_API_KEY}, client_secret: CLIENT_SECRET",
+        "auth_token=settings.AUTH_TOKEN and access_key: short-1",
+        "uses Bearer tokens; Authorization: Bearer <token> or Bearer ${TOKEN}",
+        "max_tokens=4096 and token_count: 12",
+        "postgres://USER:PASSWORD@HOST:5432/DB and mysql://app:DB_PASSWORD@db",
+        "redis://app:${REDIS_PASSWORD}@cache and redis://app:$REDIS_PASSWORD@cache",
         *token_lookalikes,
     )
     check(
@@ -3128,13 +3171,20 @@ def test_credential_warnings() -> None:
         "smtp_password": "${SMTP_PASSWORD}",
         "password_hash": sample,
         "requires_password": True,
+        "client_secret": "Ab12Cd34Ef56Gh78",
+        "api_key": "STRIPE_API_KEY",
+        "auth_token": "short-1",
+        "secret_name": "prod/orders/db",
     }
     check(
-        "map validate warns about a field named for a password that holds a value",
+        "map validate warns about a field named for a password that holds a value, "
+        "or for a secret that holds a key",
         [w for w in SM.validate_map(fields).warnings if "credential" in w]
         == [
             "WARN: components[0].config.db_password looks like a credential "
-            f"(password field); {SM.CREDENTIAL_ADVICE}"
+            f"(password field); {SM.CREDENTIAL_ADVICE}",
+            "WARN: components[0].config.client_secret looks like a credential "
+            f"(secret field); {SM.CREDENTIAL_ADVICE}",
         ],
     )
 
@@ -3210,11 +3260,15 @@ def test_credential_warnings() -> None:
         ]
 
     at_cap = SM.MAX_MAP_DEPTH
+    deepest = ".".join(["x"] * (at_cap - 1) + ["dsn"])
     check(
-        "map validate checks strings at every depth main() accepts, and no deeper",
+        "map validate checks strings at every depth main() accepts, and no deeper, "
+        "naming a long field path by its start and end",
         not SM._nests_deeper_than(nested(at_cap), at_cap)
+        and len(deepest) > SM.MAX_FIELD_PATH_CHARS
         and warned_paths(nested(at_cap))
-        == ["WARN: " + ".".join(["x"] * (at_cap - 1) + ["dsn"])]
+        == ["WARN: " + SM._clip_middle(deepest, SM.MAX_FIELD_PATH_CHARS)]
+        and warned_paths(nested(at_cap))[0].endswith(".x.x.dsn")
         and warned_paths(nested(at_cap + 1)) == []
         and warned_paths(nested(100_000)) == [],
     )
@@ -3268,9 +3322,10 @@ def test_map_hash() -> None:
         (repo / "src").mkdir(parents=True)
         (repo / ".git").mkdir()
         (repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
-        # Line breaks a hand-rolled split gets wrong: CRLF, a lone CR, a form
-        # feed, NEL and U+2028, which str.splitlines() all splits on; bytes
-        # that aren't UTF-8; and no newline at the end.
+        # Lines end at LF only, a CR before it dropped, as git, grep and
+        # editors count them: a lone CR, a form feed, NEL and U+2028, which
+        # str.splitlines() splits on, stay inside their line. Then bytes that
+        # aren't UTF-8, and no newline at the end.
         tricky = (
             b"alpha\r\nbeta\rgamma\x0cdelta\xc2\x85eps\xe2\x80\xa8zeta\n"
             b"bad \xff\xfe bytes\nlast"
@@ -3285,15 +3340,22 @@ def test_map_hash() -> None:
         # A ZWNJ is legal in a path, and is printed escaped.
         (repo / "a\u200cb.py").write_text("zwnj\n", encoding="utf-8")
         (repo / "inner.py").symlink_to("src/a.py")
+        tricky_lines = [
+            "alpha",
+            "beta\rgamma\x0cdelta\x85eps\u2028zeta",
+            "bad \ufffd\ufffd bytes",
+            "last",
+        ]
         check(
-            "the tricky fixture's line breaks are ones a plain split on LF misses",
+            "the tricky fixture's lines are split on LF only, a CR before it "
+            "dropped, though str.splitlines() finds 8",
             len(tricky.decode("utf-8", "replace").splitlines()) == 8
-            and len(tricky.decode("utf-8", "replace").split("\n")) == 4,
+            and SM.split_lines(tricky.decode("utf-8", "replace")) == tricky_lines,
         )
 
         good = _evidence_map(
             [
-                _cite("src/tricky.txt", 1, 8),
+                _cite("src/tricky.txt", 1, 4),
                 _cite("src/tricky.txt", 2, 3),
                 _cite("src/a.py", 1, 2),
                 _cite("src/a:b.py", 2, 2),
@@ -3346,7 +3408,7 @@ def test_map_hash() -> None:
             and [p[1] for p in printed] == labels
             and [p[2] for p in printed]
             == [
-                "src/tricky.txt:1-8",
+                "src/tricky.txt:1-4",
                 "src/tricky.txt:2-3",
                 "src/a.py:1-2",
                 "src/a:b.py:2-2",
@@ -3366,7 +3428,7 @@ def test_map_hash() -> None:
             == SM.hash_lines(["def main():", "    return 1"])
             == digests.get("connections[0].evidence[1]")
             and digests.get("components[0].evidence[1]")
-            == SM.hash_lines(tricky.decode("utf-8", "replace").splitlines()[1:3])
+            == SM.hash_lines(tricky_lines[1:3])
             and map_file.read_bytes() == before,
         )
 
@@ -4050,15 +4112,732 @@ def test_map_hash() -> None:
     sm_readme = (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8")
     schema_md = (ROOT / "references" / "schema.md").read_text(encoding="utf-8")
     check(
-        "the READMEs list `vld8 map hash --map`, and the schema gives the decode step",
+        "the READMEs list `vld8 map hash --map`, and the schema gives the decode "
+        "and line steps",
         "vld8 map hash --repo DIR --map PATH [--repo-name NAME]" in readme_md
         and "vld8 map hash --repo <repo root> --map <map location>" in sm_readme
         and "An entry left alone with no valid hash has no baseline to keep, so the "
         "skill deletes it and says so."
         in " ".join(sm_readme.split())
-        and '`.decode("utf-8", errors="replace")` and then split with `.splitlines()`'
-        in schema_md,
+        and '`.decode("utf-8", errors="replace")`, split on `"\\n"` only, with a '
+        '`"\\r"` at the end of each line dropped'
+        in schema_md
+        and "splitlines" not in schema_md,
     )
+
+
+def _v11_map() -> dict:
+    m = _base_v12_map()
+    m["schema_version"] = "1.1.0"
+    return m
+
+
+def _http_conn(conn_id: str = "conn-api-to-worker", **overrides) -> dict:
+    conn = {
+        "id": conn_id,
+        "source": "svc-api",
+        "target": "app-worker",
+        "type": "http",
+        "async": False,
+        "confidence": 0.9,
+        "discovery_method": "fetch in api/client.py",
+    }
+    conn.update(overrides)
+    return conn
+
+
+def test_maps_from_2_0_1_keep_validating() -> None:
+    """A map 2.0.1's validator accepted still validates (design section 7).
+
+    Below schema 1.2 the rules 1.2 added are warnings that say so; a 1.2 map
+    gets the errors. A leading "./" in a component path is accepted in both.
+    """
+    fixture = ROOT / "tests" / "fixtures" / "servicemap-2.0.1" / "servicemap.json"
+    proc = run_validate_cli(str(fixture))
+    data = json.loads(fixture.read_text(encoding="utf-8"))
+    later = [w for w in SM.validate_map(data).warnings if "schema 1.2" in w]
+    # 2.0.1's crawls wrote "./" paths, and this one repeats a connection id;
+    # 2.0.1's validator passed it with no error or warning.
+    check(
+        "a map 2.0.1 accepted still validates, a leading './' accepted, and the "
+        "one rule 1.2 added that it breaks is a warning",
+        data["schema_version"] == "1.1.0"
+        and sum((c.get("path") or "").startswith("./") for c in data["components"]) >= 5
+        and proc.returncode == 0
+        and "ERROR" not in proc.stdout
+        and later
+        == [
+            "WARN: connection 'conn-api-to-orders-db': duplicate connection ID "
+            "(an error from schema 1.2)"
+        ],
+    )
+    data["schema_version"] = "1.2.0"
+    check(
+        "the same map declared 1.2.0 gets the error, and still none for './'",
+        SM.validate_map(data).errors
+        == ["ERROR: connection 'conn-api-to-orders-db': duplicate connection ID"],
+    )
+
+    def quirk(fn) -> dict:
+        m = _v11_map()
+        fn(m)
+        return m
+
+    comp0 = lambda m: m["components"][0]  # noqa: E731
+    # Each passed 2.0.1's validator, and fails a rule 1.2 added.
+    quirks = {
+        "an absolute path": lambda m: comp0(m).update(path="/srv/app/services/api"),
+        "a backslash path": lambda m: comp0(m).update(path="services\\api"),
+        "a '..' path": lambda m: comp0(m).update(path="services/api/../api"),
+        "a bad root_path": lambda m: comp0(m).update(root_path="/srv/app"),
+        "a bad paths[] entry": lambda m: comp0(m).update(paths=["../x"]),
+        "a duplicate connection id": lambda m: m.update(
+            connections=[_http_conn(), _http_conn()]
+        ),
+        "an empty connection id": lambda m: m.update(connections=[_http_conn("")]),
+        "a null target": lambda m: m.update(connections=[_http_conn(target=None)]),
+        "an empty source": lambda m: m.update(connections=[_http_conn(source="")]),
+        "an empty connection type": lambda m: m.update(
+            connections=[_http_conn(type="")]
+        ),
+        "a null component type": lambda m: comp0(m).update(type=None),
+        "an empty component id": lambda m: comp0(m).update(id=""),
+        "a target that is a blank id": lambda m: (
+            m["components"][1].update(id="   "),
+            m.update(connections=[_http_conn(target="   ")]),
+        ),
+        "a boolean confidence": lambda m: comp0(m).update(confidence=True),
+        "a NaN confidence": lambda m: comp0(m).update(confidence=float("nan")),
+        "a boolean endpoint confidence": lambda m: comp0(m).update(
+            endpoints=[
+                {"method": "GET", "path": "/", "public": False, "confidence": False}
+            ]
+        ),
+        "a number as auth mechanism": lambda m: comp0(m).update(
+            endpoints=[
+                {
+                    "method": "GET",
+                    "path": "/",
+                    "public": False,
+                    "confidence": 0.5,
+                    "authentication": {"mechanism": 5},
+                    "authorization": {"type": False},
+                }
+            ]
+        ),
+        "endpoints as an empty object": lambda m: comp0(m).update(endpoints={}),
+        "a date-only timestamp with Z": lambda m: m.update(generated_at="2026-11-24Z"),
+        "an empty repository name": lambda m: (
+            m["repositories"][0].update(name=""),
+            [c.update(source_repo="") for c in m["components"]],
+            m["metadata"].update(repo_staleness=[]),
+        ),
+        "repo_staleness as an object": lambda m: m["metadata"].update(
+            repo_staleness={}
+        ),
+        "connections as an empty object": lambda m: m.update(connections={}),
+        "components as an empty string": lambda m: m.update(components=""),
+        "an evidence file that isn't a string": lambda m: comp0(m).update(
+            evidence=[
+                {"repo": "sample-repo", "file": 7, "lines": [1, 1], "sha256": "a" * 64}
+            ]
+        ),
+        "an empty http via": lambda m: m.update(connections=[_http_conn(via="")]),
+        "infrastructure mounts not a list": lambda m: m.update(
+            connections=[
+                _http_conn(type="infrastructure", source="infra-box", mounts="x")
+            ]
+        ),
+        "evidence that isn't a list": lambda m: comp0(m).update(evidence="x"),
+        "a version in other digits": lambda m: m.update(schema_version="1.\u0661.0"),
+        "a long version segment": lambda m: m.update(schema_version="1.1." + "0" * 20),
+    }
+    wrong = []
+    for label, fn in quirks.items():
+        res = SM.validate_map(quirk(fn))
+        warned = [w for w in res.warnings if w.endswith("(an error from schema 1.2)")]
+        m12 = quirk(fn)
+        if m12["schema_version"] == "1.1.0":
+            m12["schema_version"] = "1.2.0"
+            errs12 = SM.validate_map(m12).errors
+        else:
+            errs12 = ["(a version, not a rule)"]
+        if res.errors or not warned or not errs12:
+            wrong.append(f"{label}: {res.errors} {warned} {errs12}")
+    check(
+        f"each rule 1.2 added is a warning below 1.2 and an error at 1.2 {wrong}",
+        not wrong,
+    )
+    m = quirk(lambda m: m.update(schema_version="1.\u0661.0"))
+    check(
+        "a version 2.0.1 read in other digits keeps its 1.1 shape",
+        SM._rules_version("1.\u0661.0") == (1, 1, 0)
+        and SM._rules_version("1.\u00b2.0") is None
+        and SM._rules_version("1." + "9" * 5000 + ".0") is None
+        and SM._rules_version("1.\u0662.0") is None
+        and not SM.validate_map(m).errors,
+    )
+
+    v10 = {
+        "schema_version": "",
+        "generated_at": "2026-04-22T12:00:00Z",
+        "repository": {"name": "legacy-app", "monorepo": False},
+        "components": [],
+        "connections": [],
+        "metadata": {
+            "total_components": 0,
+            "total_connections": 0,
+            "total_stubs": 0,
+            "component_counts": {},
+            "low_confidence_components": [],
+            "shared_datastores": [],
+            "unauthenticated_public_endpoints": [],
+            "unmonitored_services": [],
+        },
+    }
+    res = SM.validate_map(v10)
+    check(
+        "an empty schema_version, which 2.0.1 read as 1.0, is a warning",
+        not res.errors
+        and any(
+            w.startswith("WARN: schema_version must be semver")
+            and w.endswith("(an error from schema 1.2)")
+            for w in res.warnings
+        ),
+    )
+    v10["repository"]["name"] = None
+    check(
+        "a 1.0 repository name that isn't a string is a warning below 1.2",
+        not SM.validate_map(v10).errors,
+    )
+
+    # What 2.0.1 refused, or crashed on, stays an error below 1.2.
+    refused = {
+        "an invalid component type": lambda m: comp0(m).update(type="bogus"),
+        "a confidence over 1": lambda m: comp0(m).update(confidence=2),
+        "a component that isn't an object": lambda m: m["components"].append(5),
+        "a target that isn't a component": lambda m: m.update(
+            connections=[_http_conn(target="svc-missing")]
+        ),
+        "a number id with a typed component": lambda m: comp0(m).update(id=5),
+        "a missing repository name": lambda m: m["repositories"][0].pop("name"),
+        "a source_repo not declared": lambda m: comp0(m).update(source_repo="other"),
+        "an unparseable version": lambda m: m.update(schema_version="one"),
+        "an invalid connection type": lambda m: m.update(
+            connections=[_http_conn(type="sdk")]
+        ),
+        "components as a number": lambda m: m.update(components=5),
+    }
+    still = [
+        label for label, fn in refused.items() if not SM.validate_map(quirk(fn)).errors
+    ]
+    check(f"what 2.0.1 refused stays an error below 1.2 {still}", not still)
+
+
+def test_evidence_line_rule() -> None:
+    """Evidence lines are split on LF only, a CR at a line's end dropped."""
+    cases = {
+        "": [],
+        "\n": [""],
+        "a": ["a"],
+        "a\n": ["a"],
+        "a\r\n": ["a"],
+        "a\r": ["a"],
+        "a\rb\n": ["a\rb"],
+        "a\r\r\n": ["a\r"],
+        "a\n\n": ["a", ""],
+        "a\n\r": ["a", ""],
+        "a\x0cb\x0bc\x1cd\x85e\u2028f\u2029g": ["a\x0cb\x0bc\x1cd\x85e\u2028f\u2029g"],
+    }
+    wrong = {
+        t: SM.split_lines(t) for t, want in cases.items() if SM.split_lines(t) != want
+    }
+    check(f"split_lines numbers lines as git and grep do {wrong}", not wrong)
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-lines-") as tmp:
+        repo = Path(tmp).resolve() / "sample-repo"
+        (repo / "src").mkdir(parents=True)
+        # grep -n puts "line3" on line 3: the form feed and U+2028 don't
+        # break a line.
+        (repo / "src" / "lib.c").write_bytes(
+            'line1\n/* a */\x0cint check(void); s = "a\u2028b";\nline3\n'.encode()
+        )
+        m = _evidence_map([_cite("src/lib.c", 3, 3)])
+        map_file = repo / "servicemap.json"
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        rc, out, err = _run_hash("--repo", str(repo), "--map", str(map_file))
+        digest = out.split("  ")[0]
+        m["components"][0]["evidence"][0]["sha256"] = digest
+        res = SM.validate_map(
+            m, check_evidence=True, repo_path=repo, repo_name="sample-repo", strict=True
+        )
+        check(
+            "`vld8 map hash` and --check-evidence hash the line grep calls line 3",
+            rc == 0
+            and digest == SM.hash_lines(["line3"])
+            and res.evidence_counts["verified"] == 1
+            and not res.errors,
+        )
+
+
+def test_evidence_paths_and_reads() -> None:
+    """Evidence files follow the component path rule, and read each file once."""
+    from vld8 import checks
+
+    samples = [
+        "src/a.py",
+        "a" * 1024,
+        "a" * 1025,
+        "src/a\x07.py",
+        "src/a\x1b[31m.py",
+        "src/a\u2028.py",
+        "src/a\u202egnp.py",
+        "src/a\U000e0041.py",
+        json.loads('"src/a\\ud800.py"'),
+        "./src/a.py",
+        "src/",
+        "",
+        "C:/a.py",
+        "src//a.py",
+        "src/a\u200cb.py",
+    ]
+    disagree = []
+    for path in samples:
+        m = _base_v12_map()
+        m["components"][0]["evidence"] = [
+            {"repo": "sample-repo", "file": path, "lines": [1, 1], "sha256": "a" * 64}
+        ]
+        refused = any(".file " in e for e in SM.validate_map(m).errors)
+        try:
+            checks.validate_repo_relative_path(path)
+            hash_refuses = False
+        except checks.ChecksError:
+            hash_refuses = True
+        if refused != hash_refuses:
+            disagree.append(repr(path))
+    check(f"evidence files follow `vld8 map hash`'s path rule {disagree}", not disagree)
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-evread-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        repo = tmp_path / "sample-repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / ".git").mkdir()
+        (repo / "sub" / ".git").mkdir(parents=True)
+        (repo / "src" / "a.py").write_text("one\ntwo\n", encoding="utf-8")
+        (tmp_path / "outside.txt").write_text("x\n", encoding="utf-8")
+        (repo / "in.py").symlink_to("src/a.py")
+        (repo / "out.py").symlink_to(tmp_path / "outside.txt")
+        (repo / "outdir").symlink_to(tmp_path)
+        (repo / "gone.py").symlink_to(tmp_path / "nowhere.py")
+        (repo / "dangle.py").symlink_to("nowhere.py")
+        (repo / "loop").symlink_to("loop")
+        (repo / "gitlink").symlink_to(".git")
+        (repo / "src" / "up").symlink_to("..")
+
+        # A lone surrogate or NUL reaching the reader is refused, not raised.
+        surrogate = json.loads('"src/a\\ud800.py"')
+        check(
+            "the evidence reader refuses a lone surrogate or NUL without raising",
+            SM._safe_read_evidence_lines(repo, surrogate, {}) == ("unreadable", None)
+            and SM._safe_read_evidence_lines(repo, "a\x00b", {})
+            == ("unreadable", None),
+        )
+        m = _evidence_map([{**_cite(surrogate, 1, 1), "sha256": "a" * 64}])
+        try:
+            res = SM.validate_map(
+                m, check_evidence=True, repo_path=repo, repo_name="sample-repo"
+            )
+            ok = any(
+                "evidence[0].file has an unpaired UTF-16 surrogate" in e
+                for e in res.errors
+            )
+        except UnicodeError, ValueError:
+            ok = False
+        check("--check-evidence reports a lone surrogate in a file as an error", ok)
+
+        # The reader follows links as vld8's resolve_links and in_repo_tree do.
+        def vld8_verdict(rel: str) -> str:
+            try:
+                resolved = checks.resolve_links(repo / rel)
+            except OSError:
+                return "unreadable"
+            if checks.in_repo_tree(resolved, repo):
+                return "inside"
+            if checks.repo_relative(resolved, repo) is not None:
+                return "gitdir"
+            return "escape"
+
+        rels = [
+            "src/a.py",
+            "in.py",
+            "out.py",
+            "outdir/outside.txt",
+            "gone.py",
+            "dangle.py",
+            "loop",
+            ".git/config",
+            ".GIT/config",
+            "gitlink/config",
+            "sub/.git/HEAD",
+            "src/up/src/a.py",
+            "src/up/.git/x",
+            "src",
+            "missing.py",
+            "src/a.py/x",
+        ]
+        mismatched = []
+        for rel in rels:
+            ours = SM._evidence_target(repo, rel)[0]
+            theirs = vld8_verdict(rel)
+            expected = (
+                {"ok", "missing", "nonregular"} if theirs == "inside" else {theirs}
+            )
+            if theirs == "inside" and rel == "src/a.py/x":
+                expected = {"unreadable"}
+            if ours not in expected:
+                mismatched.append(f"{rel}: {ours} vs {theirs}")
+        check(
+            f"the evidence reader follows links as vld8's helpers do {mismatched}",
+            not mismatched,
+        )
+        check(
+            "the evidence reader's .git test is vld8's, by name and by identity",
+            SM._names_git(repo, "gitlink") is checks._names_git(repo, "gitlink") is True
+            and SM._names_git(repo, ".Git") is True
+            and SM._names_git(repo, "src") is checks._names_git(repo, "src") is False,
+        )
+
+        # Each outcome's message, as --check-evidence reports it.
+        locked = repo / "src" / "locked.py"
+        locked.write_text("x\n", encoding="utf-8")
+        locked.chmod(0)
+        m = _evidence_map(
+            [
+                {**_cite("gitlink/config", 1, 1), "sha256": "a" * 64},
+                {**_cite("src/a.py", 2, 5), "sha256": "a" * 64},
+                {**_cite("src/locked.py", 1, 1), "sha256": "a" * 64},
+                {**_cite("out.py", 1, 1), "sha256": "a" * 64},
+            ]
+            + [
+                {**_cite("src/a.py", 1, 1, repo="other-repo"), "sha256": "a" * 64}
+                for _ in range(SM.MAX_MESSAGES + 3)
+            ]
+        )
+        try:
+            unreadable = not os.access(locked, os.R_OK)
+            res = SM.validate_map(
+                m, check_evidence=True, repo_path=repo, repo_name="sample-repo"
+            )
+            cache: dict = {}
+            first = SM._safe_read_evidence_lines(repo, "src/locked.py", cache)
+            again = SM._safe_read_evidence_lines(repo, "src/locked.py", cache)
+        finally:
+            locked.chmod(0o644)
+        ctx = "component 'svc-api'.evidence"
+        check(
+            "--check-evidence reports a .git file, a short file, an unreadable file "
+            "and a link out, and counts details past MAX_MESSAGES",
+            f"ERROR: {ctx}[0]: path 'gitlink/config' is in a .git directory"
+            in res.errors
+            and f"ERROR: {ctx}[3]: path 'out.py' escapes repository root via symlink"
+            in res.errors
+            and f"WARN: {ctx}[1]: cited range src/a.py:2-5 exceeds file length "
+            "(2 lines)"
+            in res.warnings
+            and (
+                not unreadable
+                or (
+                    f"WARN: {ctx}[2]: cited file 'src/locked.py' is unreadable"
+                    in res.warnings
+                    and first == ("unreadable", None)
+                )
+            )
+            and again == first
+            and len(res.evidence_details) == SM.MAX_MESSAGES
+            and res.details_omitted == 3,
+        )
+
+        # The root is found by identity, as vld8 checks' repo_relative finds it.
+        alias = tmp_path / "alias"
+        alias.symlink_to(repo)
+        pairs = [
+            (alias / "src" / "a.py", repo),
+            (alias / "nowhere" / "x", repo),
+            (tmp_path / "outside.txt", repo),
+            (repo / "src", tmp_path / "missing-root"),
+        ]
+        check(
+            "the evidence reader finds the root by identity, as vld8 checks does",
+            [SM._repo_relative(p, r) for p, r in pairs]
+            == [checks.repo_relative(p, r) for p, r in pairs]
+            == [Path("src/a.py"), Path("nowhere/x"), None, None],
+        )
+
+        # Many paths to one file: it is read once, and its lines are held only
+        # while its citations are checked.
+        big = repo / "big.txt"
+        big.write_bytes(b"ab\n" * (512 * 1024 // 3))
+        links = [f"link{i}.txt" for i in range(12)]
+        for name in links:
+            (repo / name).symlink_to("big.txt")
+        digest = SM.hash_lines(["ab"])
+        m = _evidence_map(
+            [{**_cite(name, 1, 1), "sha256": digest} for name in links]
+            + [{**_cite("big.txt", 2, 2), "sha256": digest}]
+        )
+        reads: list[object] = []
+        real_read = SM._read_evidence_file
+
+        def counting_read(path):
+            reads.append(path)
+            return real_read(path)
+
+        SM._read_evidence_file = counting_read
+        tracemalloc.start()
+        try:
+            res = SM.validate_map(
+                m, check_evidence=True, repo_path=repo, repo_name="sample-repo"
+            )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+            SM._read_evidence_file = real_read
+        one_file = len(big.read_bytes().split(b"\n")) * 64
+        check(
+            "--check-evidence reads a file once however many links cite it, and "
+            "holds one file's lines at a time",
+            res.evidence_counts["verified"] == 13
+            and len(reads) == 1
+            and peak < 3 * one_file,
+        )
+
+
+def test_message_limits_and_redaction() -> None:
+    """Messages repeat a bounded part of a value, never a credential, and the
+    output keeps at most MAX_MESSAGES of each kind."""
+    long_id = "svc-" + "x" * 100_000
+    m = _base_v12_map()
+    m["components"][0]["id"] = long_id
+    m["components"][0]["endpoints"] = [{} for _ in range(200)]
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-limits-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    errors = [ln for ln in out.splitlines() if "ERROR:" in ln]
+    check(
+        "a long id is clipped in every message, so the output grows with the "
+        "number of errors, not the id's length",
+        rc == 1
+        and len(errors) == 800
+        and "x" * SM.MAX_CLIP_CHARS not in out
+        and len(out) < 800 * 200,
+    )
+
+    m = _base_v12_map()
+    m["connections"] = [
+        _http_conn(f"conn-{i}", target="svc-missing") for i in range(1500)
+    ]
+    m["components"][0]["type"] = "bogus"
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-limits-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    res = SM.validate_map(m)
+    check(
+        "past MAX_MESSAGES errors the rest are counted, not kept or printed",
+        rc == 1
+        and len(res.errors) == SM.MAX_MESSAGES
+        and res.errors_omitted == 1501 - SM.MAX_MESSAGES
+        and "  ERRORS: 1501\n" in out
+        and f"... and {1501 - SM.MAX_MESSAGES} more not shown" in out
+        and out.count("ERROR:") == SM.MAX_MESSAGES,
+    )
+
+    m = _v11_map()
+    m["components"] = [
+        dict(m["components"][1], id=f"app-{i}", path=f"/srv/app-{i}")
+        for i in range(1100)
+    ]
+    res = SM.validate_map(m)
+    check(
+        "past MAX_MESSAGES warnings the rest are counted, not kept",
+        not res.errors
+        and len(res.warnings) == SM.MAX_MESSAGES
+        and res.warnings_omitted > 0,
+    )
+
+    extra = {f"extra_{i}": 1 for i in range(9)}
+    m = _base_v12_map()
+    m["connections"] = [
+        _make_process_conn(passes=extra),
+        _http_conn(
+            "conn-box",
+            type="infrastructure",
+            source="infra-box",
+            mounts=[{"source": "/data", "target": "/mnt/data", **extra}],
+        ),
+    ]
+    unknown = [e for e in SM.validate_map(m).errors if "unknown field" in e]
+    check(
+        "a list of unknown fields names five and counts the rest",
+        len(unknown) == 2
+        and all(
+            e.endswith(
+                "unknown field(s): extra_0, extra_1, extra_2, extra_3, "
+                "extra_4 and 4 more"
+            )
+            for e in unknown
+        ),
+    )
+
+    m = _base_v12_map()
+    for i in range(SM.MAX_SUMMARY_TYPES + 5):
+        comp = dict(m["components"][0], id=f"svc-t{i}", type=f"kind-{i}-" + "y" * 500)
+        m["components"].append(comp)
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-limits-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    summary = out.split("Components:", 1)[1].split("Connections:", 1)[0]
+    check(
+        "the summary lists at most MAX_SUMMARY_TYPES types, each clipped",
+        "y" * SM.MAX_CLIP_CHARS not in summary
+        and "... and 8 more types" in summary
+        and summary.count("\n") <= SM.MAX_SUMMARY_TYPES + 3,
+    )
+
+    # Fake credentials, put together at run time.
+    pw = "s3cr" + "et-Value9"
+    gh = "gh" + "p_" + "A1b2C3d4" * 4
+    dsn = f"postgres://admin:{pw}@db.internal:5432/app"
+    m = _base_v12_map()
+    m["schema_version"] = f"Password={pw}"
+    m["generated_at"] = gh
+    m["components"][0]["id"] = f"svc-{gh}"
+    m["components"][1]["type"] = f"Password={pw}"
+    m["components"][1]["source_repo"] = dsn
+    m["components"][2]["path"] = f"/{gh}"
+    m["components"][0]["endpoints"] = [
+        {
+            "method": "GET",
+            "path": "/",
+            "public": False,
+            "confidence": 0.5,
+            "authentication": {"mechanism": f"api_key={pw}12345"},
+        }
+    ]
+    m["connections"] = [_http_conn(target=dsn, source=gh)]
+    m["metadata"]["component_counts"] = {f"Password={pw}": dsn}
+    m["metadata"]["total_components"] = dsn
+    m["components"][0]["evidence"] = [
+        {"repo": dsn, "file": "src/a.py", "lines": [1, 1], "sha256": "a" * 64}
+    ]
+    res = SM.validate_map(m)
+    every = res.errors + res.warnings
+    leaked = [ln for ln in every if pw in ln or gh in ln or "admin:" in ln]
+    check(
+        "no message repeats a credential, each says it was withheld",
+        not leaked
+        and sum(SM.CREDENTIAL_WITHHELD in ln for ln in every) >= 8
+        and any(
+            f"target '{SM.CREDENTIAL_WITHHELD}' does not match" in e for e in res.errors
+        ),
+    )
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-limits-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    check(
+        "the report header repeats no credential",
+        rc == 1 and pw not in out and gh not in out and "admin:" not in out,
+    )
+
+
+def test_strict_with_stale_components() -> None:
+    """--strict passes a correct incremental map: drift in a stale component's
+    evidence, which the crawl keeps as it was, stays a warning."""
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-stale-") as tmp:
+        repo = Path(tmp).resolve() / "sample-repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "a.py").write_text("one\ntwo\n", encoding="utf-8")
+        good = SM.hash_lines(["one"])
+        m = _evidence_map([{**_cite("src/a.py", 1, 1), "sha256": good}])
+        m["components"][1].update(
+            stale=True,
+            stale_since="2026-11-24T12:00:00Z",
+            evidence=[
+                {**_cite("src/removed.py", 1, 1), "sha256": good},
+                {**_cite("src/a.py", 2, 2), "sha256": SM.hash_lines(["gone"])},
+            ],
+        )
+        map_file = repo / "servicemap.json"
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        proc = run_validate_cli(
+            str(map_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+            "--strict",
+        )
+        stale_warnings = [
+            ln for ln in proc.stdout.splitlines() if "stale component's evidence" in ln
+        ]
+        res = SM.validate_map(
+            m,
+            check_evidence=True,
+            repo_path=repo,
+            repo_name="sample-repo",
+            strict=True,
+        )
+        check(
+            "validate_map(strict=True) warns about a stale component's drift",
+            not res.errors
+            and len([w for w in res.warnings if "stale component's evidence" in w])
+            == 2,
+        )
+        check(
+            "--strict passes when only a stale component's evidence drifted",
+            proc.returncode == 0
+            and "verified=1 moved=0 changed=1 missing=1" in proc.stdout
+            and len(stale_warnings) == 2
+            and all("WARN:" in ln for ln in stale_warnings),
+        )
+        m["components"][1]["stale"] = False
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        proc = run_validate_cli(
+            str(map_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+            "--strict",
+        )
+        check(
+            "--strict still fails the same drift in a component that isn't stale",
+            proc.returncode == 1 and proc.stdout.count("ERROR:") == 2,
+        )
+        # A link out of the repository is an error in any component.
+        (repo / "out.py").symlink_to(Path(tmp) / "outside.py")
+        m["components"][1].update(
+            stale=True, evidence=[{**_cite("out.py", 1, 1), "sha256": good}]
+        )
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        proc = run_validate_cli(
+            str(map_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+            "--strict",
+        )
+        check(
+            "a stale component's link out of the repository is still an error",
+            proc.returncode == 1 and "escapes repository root" in proc.stdout,
+        )
 
 
 def main() -> int:
@@ -4082,6 +4861,11 @@ def main() -> int:
     test_main_bounded_open()
     test_bounded_walks_and_reads()
     test_map_hash()
+    test_maps_from_2_0_1_keep_validating()
+    test_evidence_line_rule()
+    test_evidence_paths_and_reads()
+    test_message_limits_and_redaction()
+    test_strict_with_stale_components()
 
     for name, ok in _results:
         print(("PASS " if ok else "FAIL ") + name)

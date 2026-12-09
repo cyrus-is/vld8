@@ -621,7 +621,9 @@ removed from the map automatically. They can only be:
    required fields by `schema_version`, so a migrated map left at `1.0.x` fails it. Then fill what
    1.1 made required: `last_crawled` on the migrated repository entry (the old map's
    `generated_at`) and `source_repo` on the carried-over components (that repository's name;
-   `null` for stubs).
+   `null` for stubs). The validator reports the rules 1.2 added (the schema's "Schema 1.2 rules",
+   such as the `path` form) as warnings in a map below 1.2 and as errors from 1.2.0, so a
+   carried-over value it only warned about before must be fixed once the map is at `"1.2.0"`.
 3. Identify the current repo (from git remote or working directory name).
 4. Crawl the current repo as normal (all four phases).
 5. Merge strategy:

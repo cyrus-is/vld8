@@ -103,9 +103,16 @@ From a clone of the vld8 repo, `python3 generate-servicemap/validate_servicemap.
 arguments.
 
 It also warns about any string in the map that looks like a credential: a URL with a password, a
-password setting or field, a private key, or a token such as a GitHub or AWS key. The warning names
-the field and the kind of credential, never the value. The map should name a secret by where it is
-read from, such as `DATABASE_URL`.
+setting or field named for a password, secret, token or API key, a bearer token, a private key, or a
+token such as a GitHub, GitLab, AWS or Stripe key. The warning names the field and the kind of
+credential, never the value, and no other message repeats a value that looks like one. The map
+should name a secret by where it is read from, such as `DATABASE_URL`.
+
+A map that declares a schema version below 1.2 is held to the rules 1.2 added only as warnings, so
+a map that validated with an older vld8 still validates; see "Schema 1.2 rules" in the schema.
+`--strict` turns changed, missing or unreadable citations into errors, except in a stale
+component's evidence, which the skill keeps as it was so its drift stays visible: that stays a
+warning, so a correct incremental map can pass `--strict`.
 
 The skill writes each `evidence[]` entry without its hash, then runs
 `vld8 map hash --repo <repo root> --map <map location>`. That reads the map's citations for this repo

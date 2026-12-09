@@ -46,6 +46,15 @@ MAX_TOTAL_EXACT_HASH_LINES = 2_000_000
 MAX_SEMVER_SEGMENT_DIGITS = 16
 # Characters of an untrusted value that _clip repeats in a message.
 MAX_CLIP_CHARS = 64
+# Characters of one message, its values already clipped, kept before escaping.
+MAX_MESSAGE_CHARS = 512
+# Errors, warnings and evidence detail lines kept and printed; past this many
+# of a kind, the rest are only counted.
+MAX_MESSAGES = 1000
+# Characters of a field's path a credential warning repeats, start and end kept.
+MAX_FIELD_PATH_CHARS = 256
+# Distinct component types the report summary lists by name.
+MAX_SUMMARY_TYPES = 20
 # Characters of the report header's "Repository:" line, which lists every name.
 MAX_REPO_LABEL_CHARS = 256
 # Longest component path vld8 checks accepts (vld8.findings.MAX_PATH_LENGTH).
@@ -170,6 +179,10 @@ class ValidationResult:
     evidence_checked: bool = False
     evidence_counts: dict[str, int] = field(default_factory=dict)
     evidence_details: list[str] = field(default_factory=list)
+    # How many more of each there were past MAX_MESSAGES, counted, not kept.
+    errors_omitted: int = 0
+    warnings_omitted: int = 0
+    details_omitted: int = 0
 
 
 def sanitize_terminal(text: str) -> str:
@@ -232,6 +245,32 @@ def _clip(value: object, limit: int = MAX_CLIP_CHARS) -> str:
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
+def _clip_middle(text: str, limit: int) -> str:
+    """At most ``limit`` characters of ``text``, its start and end kept."""
+    if len(text) <= limit:
+        return text
+    head = (limit - 3) // 2
+    return f"{text[:head]}...{text[len(text) - (limit - 3 - head) :]}"
+
+
+CREDENTIAL_WITHHELD = "<value withheld: looks like a credential>"
+
+
+def _shown(value: object) -> str:
+    """A map value as a message repeats it: clipped, and never a credential.
+
+    A string that looks like a credential (credential_kind) is replaced by
+    CREDENTIAL_WITHHELD; it is tested whole, so clipping can't hide what makes
+    it one. A number, boolean or null is shown as it is, clipped; an object or
+    array only by its type, since its strings could hold a credential.
+    """
+    if isinstance(value, str):
+        return CREDENTIAL_WITHHELD if credential_kind(value) else _clip(value)
+    if value is None or isinstance(value, (bool, int, float)):
+        return _clip(value)
+    return f"<{type(value).__name__}>"
+
+
 def _is_non_empty_str(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
@@ -240,17 +279,18 @@ def _is_strict_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _is_safe_rel_posix(path_str: str) -> bool:
-    if not path_str or "\x00" in path_str:
-        return False
-    if (
-        path_str.startswith(("/", "\\"))
-        or "\\" in path_str
-        or DRIVE_PREFIX_RE.match(path_str)
-    ):
-        return False
-    parts = path_str.split("/")
-    return all(part not in ("", ".", "..") for part in parts)
+def _hashable(value: object) -> bool:
+    """True for a JSON scalar, which 2.0.1's validator could look up in a set."""
+    return value is None or isinstance(value, (str, int, float))
+
+
+def _falsy_scalar(value: object) -> bool:
+    """True for a null, false, zero or empty string, which 2.0.1 skipped as unset."""
+    return _hashable(value) and not value
+
+
+# A leading "./", which names the same path; maps from 2.0.1's crawls have it.
+LEADING_DOT_SLASH_RE = re.compile(r"\A(?:\./)+(?=[^/])")
 
 
 def _repo_path_error(path: str) -> str | None:
@@ -287,6 +327,20 @@ def hash_lines(lines: list[str]) -> str:
     return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
+def split_lines(text: str) -> list[str]:
+    """``text``'s lines, numbered as git, grep and editors number them.
+
+    A line ends at "\\n" only, and a "\\r" at its end is dropped, so a CRLF
+    file has the lines of its LF copy. A lone "\\r", a form feed, U+2028 and
+    the other breaks str.splitlines() splits on stay inside their line. A
+    final "\\n" ends the last line; it doesn't start an empty one.
+    """
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
+
+
 def _parse_schema_version(sv: object) -> tuple[int, int, int] | None:
     """Return (major, minor, patch) tuple, or None if unparseable."""
     if not isinstance(sv, str) or not sv:
@@ -300,6 +354,37 @@ def _parse_schema_version(sv: object) -> tuple[int, int, int] | None:
     return (int(parts[0]), int(parts[1]), int(parts[2]))
 
 
+def _schema_version_2_0_1(sv: object) -> tuple[int, ...] | None:
+    """The version 2.0.1's validator read from ``sv``, or None if it read none.
+
+    It took three dot-separated runs of decimal digits in any script, of any
+    length int() converts; it failed on a longer one.
+    """
+    if not isinstance(sv, str) or not sv:
+        return None
+    parts = sv.split(".")
+    if len(parts) != 3 or not all(p.isdecimal() for p in parts):
+        return None
+    try:
+        return tuple(int(p) for p in parts)
+    except ValueError:
+        return None
+
+
+def _rules_version(sv: object) -> tuple[int, ...] | None:
+    """The schema version whose rules a map follows, or None if unparseable.
+
+    That is ``sv`` as semver; or, for a version below 1.2 that 2.0.1's
+    validator read but semver refuses (digits in another script, a segment
+    over MAX_SEMVER_SEGMENT_DIGITS digits), the version 2.0.1 read.
+    """
+    parsed = _parse_schema_version(sv)
+    if parsed is not None:
+        return parsed
+    legacy = _schema_version_2_0_1(sv)
+    return legacy if legacy is not None and legacy[:2] < (1, 2) else None
+
+
 def _is_valid_iso_timestamp(value: object) -> tuple[bool, str]:
     """(ok, reason). The reason holds the raw value, clipped: each caller escapes
     the whole message once, so an escape added here would be escaped again."""
@@ -311,7 +396,18 @@ def _is_valid_iso_timestamp(value: object) -> tuple[bool, str]:
         datetime.fromisoformat(normalized)
         return True, ""
     except ValueError:
-        return False, f"is not a valid ISO 8601 timestamp: {_clip(value)}"
+        return False, f"is not a valid ISO 8601 timestamp: {_shown(value)}"
+
+
+def _iso_timestamp_2_0_1(value: object) -> bool:
+    """True if 2.0.1's validator accepted ``value`` as a timestamp."""
+    if not isinstance(value, str):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
 
 
 def check_iso_timestamp(value: object, field_name: str) -> bool:
@@ -325,8 +421,14 @@ def _validate_confidence(value: object, context: str) -> str | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return f"confidence in {context} must be a number, got {type(value).__name__}"
     if not math.isfinite(value) or value < 0.0 or value > 1.0:
-        return f"confidence in {context} must be 0.0–1.0, got {value}"
+        return f"confidence in {context} must be 0.0–1.0, got {_clip(value)}"
     return None
+
+
+def _confidence_2_0_1(value: object) -> bool:
+    """True if 2.0.1's validator accepted ``value`` as a confidence: it took a
+    boolean as a number, and NaN, which compares false with both bounds."""
+    return isinstance(value, (int, float)) and not (value < 0.0 or value > 1.0)
 
 
 def check_confidence(value: object, context: str) -> None:
@@ -410,24 +512,56 @@ class _Validator:
     def __init__(self) -> None:
         self.errors: list[str] = []
         self.warnings: list[str] = []
-        self.evidence_refs: list[tuple[str, dict]] = []
+        self.errors_omitted = 0
+        self.warnings_omitted = 0
+        # (label, entry, whether it is a stale component's own evidence)
+        self.evidence_refs: list[tuple[str, dict, bool]] = []
+        # Whether the map declares a schema version below 1.2 (see refuse).
+        self.legacy = False
+        # Component ids and repository names as 2.0.1's validator collected
+        # them, for the references it accepted.
+        self.legacy_ids: set[object] = set()
+        self.legacy_repos: set[object] = set()
 
     def error(self, msg: str) -> None:
-        self.errors.append(f"ERROR: {sanitize_terminal(msg)}")
+        if len(self.errors) >= MAX_MESSAGES:
+            self.errors_omitted += 1
+            return
+        self.errors.append(f"ERROR: {sanitize_terminal(_clip(msg, MAX_MESSAGE_CHARS))}")
 
     def warn(self, msg: str) -> None:
-        self.warnings.append(f"WARN: {sanitize_terminal(msg)}")
+        if len(self.warnings) >= MAX_MESSAGES:
+            self.warnings_omitted += 1
+            return
+        self.warnings.append(
+            f"WARN: {sanitize_terminal(_clip(msg, MAX_MESSAGE_CHARS))}"
+        )
+
+    def refuse(self, msg: str, *, ok_in_2_0_1: bool) -> None:
+        """Report a failed check: an error, or a warning for a legacy map.
+
+        Maps that validated under 2.0.1 keep validating: in a map that
+        declares a schema version below 1.2, a value 2.0.1's validator
+        accepted (``ok_in_2_0_1``) fails a rule 1.2 added, so it is a warning
+        that says so. Schema 1.2 maps get the error.
+        """
+        if ok_in_2_0_1 and self.legacy:
+            self.warn(f"{msg} (an error from schema 1.2)")
+        else:
+            self.error(msg)
 
     def check_iso_timestamp(self, value: object, field_name: str) -> bool:
         ok, reason = _is_valid_iso_timestamp(value)
         if not ok:
-            self.error(f"{field_name} {reason}")
+            self.refuse(
+                f"{field_name} {reason}", ok_in_2_0_1=_iso_timestamp_2_0_1(value)
+            )
         return ok
 
     def check_confidence(self, value: object, context: str) -> None:
         err = _validate_confidence(value, context)
         if err is not None:
-            self.error(err)
+            self.refuse(err, ok_in_2_0_1=_confidence_2_0_1(value))
 
     def check_findings_text(self, item: dict, ctx: str) -> None:
         for field_name in ("notes", "description"):
@@ -446,24 +580,36 @@ class _Validator:
                         )
                         break
 
-    def validate_mounts(self, mounts: object, ctx: str) -> None:
+    def validate_mounts(
+        self, mounts: object, ctx: str, *, ok_in_2_0_1: bool = False
+    ) -> None:
         if not isinstance(mounts, list):
-            self.error(f"{ctx}.mounts must be a list")
+            self.refuse(f"{ctx}.mounts must be a list", ok_in_2_0_1=ok_in_2_0_1)
             return
         allowed_keys = {"source", "target", "read_only"}
         for idx, mount in enumerate(mounts):
             mctx = f"{ctx}.mounts[{idx}]"
             if not isinstance(mount, dict):
-                self.error(f"{mctx} must be an object")
+                self.refuse(f"{mctx} must be an object", ok_in_2_0_1=ok_in_2_0_1)
                 continue
             unknown = set(mount) - allowed_keys
             if unknown:
-                self.error(f"{mctx} has unknown field(s): {', '.join(sorted(unknown))}")
+                names = ", ".join(_shown(name) for name in sorted(unknown)[:5])
+                more = f" and {len(unknown) - 5} more" if len(unknown) > 5 else ""
+                self.refuse(
+                    f"{mctx} has unknown field(s): {names}{more}",
+                    ok_in_2_0_1=ok_in_2_0_1,
+                )
             for req in ("source", "target"):
                 if not _is_non_empty_str(mount.get(req)):
-                    self.error(f"{mctx}.{req} must be a non-empty string")
+                    self.refuse(
+                        f"{mctx}.{req} must be a non-empty string",
+                        ok_in_2_0_1=ok_in_2_0_1,
+                    )
             if "read_only" in mount and not isinstance(mount["read_only"], bool):
-                self.error(f"{mctx}.read_only must be a boolean")
+                self.refuse(
+                    f"{mctx}.read_only must be a boolean", ok_in_2_0_1=ok_in_2_0_1
+                )
 
     def _check_enum(
         self,
@@ -473,22 +619,31 @@ class _Validator:
         *,
         warn_only: bool = False,
         kind_label: str = "value",
+        ok_in_2_0_1: bool = False,
     ) -> bool:
         if not isinstance(value, str):
-            self.error(f"{label} must be a string, got {type(value).__name__}")
+            self.refuse(
+                f"{label} must be a string, got {type(value).__name__}",
+                ok_in_2_0_1=ok_in_2_0_1,
+            )
             return False
         if value not in valid:
             if warn_only:
-                self.warn(f"{label}: unknown {kind_label} '{value}'")
+                self.warn(f"{label}: unknown {kind_label} '{_shown(value)}'")
             else:
-                self.error(f"{label} must be one of {sorted(valid)}, got '{value}'")
+                self.refuse(
+                    f"{label} must be one of {sorted(valid)}, got '{_shown(value)}'",
+                    ok_in_2_0_1=ok_in_2_0_1,
+                )
             return False
         return True
 
     def check_component_paths(self, comp: dict, ctx: str) -> None:
-        """Error on each path vld8 checks would refuse, as it reads them: the
+        """Refuse each path vld8 checks would refuse, as it reads them: the
         string ``path``, ``root_path`` and ``paths[]`` entries, each stripped of
-        surrounding whitespace and trailing '/', with "" and "." skipped."""
+        surrounding whitespace and trailing '/', with "" and "." skipped. A
+        leading "./" names the same path, so it is dropped first. 2.0.1's
+        validator didn't check paths, so below schema 1.2 these are warnings."""
         found: list[tuple[str, str]] = []
         for key in ("path", "root_path"):
             if isinstance(comp.get(key), str):
@@ -500,14 +655,15 @@ class _Validator:
                 if isinstance(p, str)
             )
         for key, raw in found:
-            cleaned = raw.strip().rstrip("/")
+            cleaned = LEADING_DOT_SLASH_RE.sub("", raw.strip().rstrip("/"))
             if cleaned in ("", "."):
                 continue
             reason = _repo_path_error(cleaned)
             if reason is not None:
-                self.error(
-                    f"{ctx}.{key} '{_clip(raw)}' {reason}; vld8 checks needs a "
-                    "path relative to the repository root"
+                self.refuse(
+                    f"{ctx}.{key} '{_shown(raw)}' {reason}; vld8 checks needs a "
+                    "path relative to the repository root",
+                    ok_in_2_0_1=True,
                 )
 
     def validate_evidence_list(
@@ -516,32 +672,35 @@ class _Validator:
         ctx: str,
         *,
         known_repos: set[str] | None = None,
+        stale: bool = False,
     ) -> None:
+        # 2.0.1's validator ignored evidence, so below 1.2 these are warnings.
         if not isinstance(evidence, list):
-            self.error(f"{ctx}.evidence must be a list")
+            self.refuse(f"{ctx}.evidence must be a list", ok_in_2_0_1=True)
             return
         for idx, entry in enumerate(evidence):
             ectx = f"{ctx}.evidence[{idx}]"
             if not isinstance(entry, dict):
-                self.error(f"{ectx} must be an object")
+                self.refuse(f"{ectx} must be an object", ok_in_2_0_1=True)
                 continue
-            valid_entry = True
+            problems: list[str] = []
             repo_val = entry.get("repo")
             if not _is_non_empty_str(repo_val):
-                self.error(f"{ectx}.repo must be a non-empty string")
-                valid_entry = False
+                problems.append(f"{ectx}.repo must be a non-empty string")
             elif known_repos is not None and repo_val not in known_repos:
-                self.error(
-                    f"{ectx}.repo '{repo_val}' does not match any declared repository"
+                problems.append(
+                    f"{ectx}.repo '{_shown(repo_val)}' does not match any declared "
+                    "repository"
                 )
-                valid_entry = False
+            # The rule component paths follow and `vld8 map hash` applies.
             file_val = entry.get("file")
-            if not isinstance(file_val, str) or not _is_safe_rel_posix(file_val):
-                self.error(
-                    f"{ectx}.file must be a safe repo-relative POSIX path "
-                    "without '..' or leading '/'"
+            if not isinstance(file_val, str):
+                problems.append(f"{ectx}.file must be a string")
+            elif (reason := _repo_path_error(file_val)) is not None:
+                problems.append(
+                    f"{ectx}.file {reason}; it must be a path relative to the "
+                    "repository root"
                 )
-                valid_entry = False
             lines_val = entry.get("lines")
             if (
                 not isinstance(lines_val, list)
@@ -551,14 +710,18 @@ class _Validator:
                 or lines_val[0] < 1
                 or lines_val[1] < lines_val[0]
             ):
-                self.error(f"{ectx}.lines must be [start, end] with 1 <= start <= end")
-                valid_entry = False
+                problems.append(
+                    f"{ectx}.lines must be [start, end] with 1 <= start <= end"
+                )
             sha_val = entry.get("sha256")
             if not isinstance(sha_val, str) or not SHA256_RE.match(sha_val):
-                self.error(f"{ectx}.sha256 must be a 64-character lowercase hex digest")
-                valid_entry = False
-            if valid_entry:
-                self.evidence_refs.append((ectx, entry))
+                problems.append(
+                    f"{ectx}.sha256 must be a 64-character lowercase hex digest"
+                )
+            for problem in problems:
+                self.refuse(problem, ok_in_2_0_1=True)
+            if not problems:
+                self.evidence_refs.append((ectx, entry, stale))
 
     def validate_component(
         self,
@@ -590,18 +753,34 @@ class _Validator:
 
         raw_id = comp.get("id")
         comp_id = raw_id if _is_non_empty_str(raw_id) else f"<unknown-{idx}>"
-        ctx = f"component '{comp_id}'"
+        ctx = f"component '{_shown(comp_id)}'"
+        comp_type = comp.get("type")
 
+        if "id" in comp and _hashable(raw_id):
+            self.legacy_ids.add(raw_id)
         if _is_non_empty_str(raw_id):
             if raw_id in all_ids:
                 self.error(f"{ctx}: duplicate component ID")
             all_ids.add(raw_id)
         elif "id" in comp:
-            self.error(f"{ctx}: id must be a non-empty string")
+            # 2.0.1 took any string id, and any other scalar while it didn't
+            # check the id against its type's prefix.
+            self.refuse(
+                f"{ctx}: id must be a non-empty string",
+                ok_in_2_0_1=isinstance(raw_id, str)
+                or (
+                    _hashable(raw_id)
+                    and not (_hashable(comp_type) and comp_type in ID_PREFIXES)
+                ),
+            )
 
-        comp_type = comp.get("type")
         if "type" in comp:
-            self._check_enum(comp_type, VALID_COMPONENT_TYPES, f"{ctx} type")
+            self._check_enum(
+                comp_type,
+                VALID_COMPONENT_TYPES,
+                f"{ctx} type",
+                ok_in_2_0_1=_falsy_scalar(comp_type),
+            )
 
         if (
             isinstance(comp_type, str)
@@ -643,14 +822,21 @@ class _Validator:
         if is_v1_1_plus and known_repos is not None and "source_repo" in comp:
             sr = comp["source_repo"]
             if sr is not None and (not isinstance(sr, str) or sr not in known_repos):
-                self.error(f"{ctx}: source_repo '{sr}' does not match repositories[]")
+                self.refuse(
+                    f"{ctx}: source_repo '{_shown(sr)}' does not match repositories[]",
+                    ok_in_2_0_1=_hashable(sr) and sr in self.legacy_repos,
+                )
             if sr is None and not comp.get("stub"):
                 self.warn(f"{ctx}: source_repo is null but component is not a stub")
 
         if comp_type in ("service", "app"):
             endpoints = comp.get("endpoints", [])
             if not isinstance(endpoints, list):
-                self.error(f"{ctx}.endpoints must be a list")
+                # 2.0.1 looped over an empty object or string without a word.
+                self.refuse(
+                    f"{ctx}.endpoints must be a list",
+                    ok_in_2_0_1=isinstance(endpoints, (dict, str)) and not endpoints,
+                )
             else:
                 for i, ep in enumerate(endpoints):
                     ep_ctx = f"{ctx}.endpoints[{i}]"
@@ -673,6 +859,7 @@ class _Validator:
                                     f"{ep_ctx}.authentication.mechanism",
                                     warn_only=True,
                                     kind_label="auth mechanism",
+                                    ok_in_2_0_1=_hashable(mech) or not mech,
                                 )
                         else:
                             self.error(f"{ep_ctx}.authentication must be an object")
@@ -687,6 +874,7 @@ class _Validator:
                                     f"{ep_ctx}.authorization.type",
                                     warn_only=True,
                                     kind_label="authz type",
+                                    ok_in_2_0_1=_hashable(authz_type) or not authz_type,
                                 )
                         else:
                             self.error(f"{ep_ctx}.authorization must be an object")
@@ -712,7 +900,12 @@ class _Validator:
         self.check_findings_text(comp, ctx)
 
         if "evidence" in comp:
-            self.validate_evidence_list(comp["evidence"], ctx, known_repos=known_repos)
+            self.validate_evidence_list(
+                comp["evidence"],
+                ctx,
+                known_repos=known_repos,
+                stale=bool(comp.get("stale")),
+            )
 
     def validate_connection(
         self,
@@ -742,29 +935,37 @@ class _Validator:
 
         raw_id = conn.get("id")
         conn_id = raw_id if _is_non_empty_str(raw_id) else f"<unknown-conn-{idx}>"
-        ctx = f"connection '{conn_id}'"
+        ctx = f"connection '{_shown(conn_id)}'"
+        # 2.0.1 checked neither a connection's id nor its uniqueness.
         if _is_non_empty_str(raw_id):
             if conn_ids is not None:
                 if raw_id in conn_ids:
-                    self.error(f"{ctx}: duplicate connection ID")
+                    self.refuse(f"{ctx}: duplicate connection ID", ok_in_2_0_1=True)
                 conn_ids.add(raw_id)
         elif "id" in conn:
-            self.error(f"{ctx}: id must be a non-empty string")
+            self.refuse(f"{ctx}: id must be a non-empty string", ok_in_2_0_1=True)
 
         conn_type = conn.get("type")
         if "type" in conn:
-            self._check_enum(conn_type, VALID_CONNECTION_TYPES, f"{ctx} type")
+            self._check_enum(
+                conn_type,
+                VALID_CONNECTION_TYPES,
+                f"{ctx} type",
+                ok_in_2_0_1=not conn_type,
+            )
 
-        source = conn.get("source")
-        target = conn.get("target")
-        if "source" in conn and (
-            not isinstance(source, str) or not source or source not in component_ids
-        ):
-            self.error(f"{ctx}: source '{source}' does not match any component ID")
-        if "target" in conn and (
-            not isinstance(target, str) or not target or target not in component_ids
-        ):
-            self.error(f"{ctx}: target '{target}' does not match any component ID")
+        # 2.0.1 skipped an empty endpoint, and matched one against every id
+        # it had collected.
+        for end_name in ("source", "target"):
+            end = conn.get(end_name)
+            if end_name in conn and (
+                not isinstance(end, str) or not end or end not in component_ids
+            ):
+                self.refuse(
+                    f"{ctx}: {end_name} '{_shown(end)}' does not match any "
+                    "component ID",
+                    ok_in_2_0_1=not end or (_hashable(end) and end in self.legacy_ids),
+                )
 
         if "confidence" in conn:
             self.check_confidence(conn["confidence"], ctx)
@@ -781,10 +982,10 @@ class _Validator:
                 and conn["via"] is not None
                 and not _is_non_empty_str(conn["via"])
             ):
-                self.error(f"{ctx}.via must be a non-empty string")
+                self.refuse(f"{ctx}.via must be a non-empty string", ok_in_2_0_1=True)
         elif conn_type == "infrastructure":
             if "mounts" in conn:
-                self.validate_mounts(conn["mounts"], ctx)
+                self.validate_mounts(conn["mounts"], ctx, ok_in_2_0_1=True)
 
         self.check_findings_text(conn, ctx)
 
@@ -814,7 +1015,11 @@ class _Validator:
             else:
                 unknown = set(passes) - {"argv", "stdin"}
                 if unknown:
-                    unknown_str = ", ".join(sorted(unknown))
+                    unknown_str = ", ".join(
+                        _shown(name) for name in sorted(unknown)[:5]
+                    )
+                    if len(unknown) > 5:
+                        unknown_str += f" and {len(unknown) - 5} more"
                     self.error(f"{ctx}.passes has unknown field(s): {unknown_str}")
                 if "argv" in passes and passes["argv"] is not None:
                     argv = passes["argv"]
@@ -884,7 +1089,8 @@ class _Validator:
         staleness = meta.get("repo_staleness")
         if is_v1_1_plus and "repo_staleness" in meta:
             if not isinstance(staleness, list):
-                self.error(f"{ctx}.repo_staleness must be an array")
+                # 2.0.1 skipped the entries' check for anything but a list.
+                self.refuse(f"{ctx}.repo_staleness must be an array", ok_in_2_0_1=True)
                 staleness = []
             for i, entry in enumerate(staleness):
                 ectx = f"{ctx}.repo_staleness[{i}]"
@@ -901,20 +1107,20 @@ class _Validator:
 
         if meta.get("total_components") != len(components):
             self.warn(
-                f"{ctx}: total_components ({meta.get('total_components')}) != "
-                f"actual component count ({len(components)})"
+                f"{ctx}: total_components ({_shown(meta.get('total_components'))}) "
+                f"!= actual component count ({len(components)})"
             )
         if meta.get("total_connections") != len(connections):
             self.warn(
-                f"{ctx}: total_connections ({meta.get('total_connections')}) != "
-                f"actual connection count ({len(connections)})"
+                f"{ctx}: total_connections ({_shown(meta.get('total_connections'))}) "
+                f"!= actual connection count ({len(connections)})"
             )
 
         actual_stubs = sum(
             1 for c in components if isinstance(c, dict) and c.get("stub")
         )
         if meta.get("total_stubs") != actual_stubs:
-            stubs_val = meta.get("total_stubs")
+            stubs_val = _shown(meta.get("total_stubs"))
             self.warn(f"{ctx}: total_stubs ({stubs_val}) != actual ({actual_stubs})")
 
         if "component_counts" in meta:
@@ -930,8 +1136,9 @@ class _Validator:
                 for comp_type, count in comp_counts.items():
                     if actual_counts.get(comp_type, 0) != count:
                         self.warn(
-                            f"{ctx}: component_counts.{comp_type} ({count}) != "
-                            f"actual ({actual_counts.get(comp_type, 0)})"
+                            f"{ctx}: component_counts.{_shown(comp_type)} "
+                            f"({_shown(count)}) != actual "
+                            f"({actual_counts.get(comp_type, 0)})"
                         )
 
     def validate(self, data: object) -> bool:
@@ -941,13 +1148,19 @@ class _Validator:
             return False
 
         sv = data.get("schema_version", "")
-        parsed = _parse_schema_version(sv)
-        if "schema_version" in data and parsed is None:
-            self.error(
-                f"schema_version must be semver (e.g., '1.0.0'), got '{_clip(sv)}'"
+        version = _rules_version(sv)
+        # Below 1.2, the rules 1.2 added are warnings (see refuse). 2.0.1 read
+        # an empty schema_version as none given, and the map as 1.0.
+        self.legacy = (version is not None and version[:2] < (1, 2)) or (
+            "schema_version" in data and not sv
+        )
+        if "schema_version" in data and _parse_schema_version(sv) is None:
+            self.refuse(
+                f"schema_version must be semver (e.g., '1.0.0'), got '{_shown(sv)}'",
+                ok_in_2_0_1=version is not None or not sv,
             )
 
-        is_v1_1_plus = parsed is not None and (parsed[0], parsed[1]) >= (1, 1)
+        is_v1_1_plus = version is not None and version[:2] >= (1, 1)
         repo_field = "repositories" if is_v1_1_plus else "repository"
 
         for fld in (
@@ -969,6 +1182,11 @@ class _Validator:
                 r["name"]
                 for r in data["repositories"]
                 if isinstance(r, dict) and _is_non_empty_str(r.get("name"))
+            }
+            self.legacy_repos = {
+                r["name"]
+                for r in data["repositories"]
+                if isinstance(r, dict) and "name" in r and _hashable(r["name"])
             }
         elif (
             not is_v1_1_plus
@@ -993,12 +1211,19 @@ class _Validator:
                     if not isinstance(repo, dict):
                         self.error(f"{rctx} must be an object")
                         continue
-                    if "name" not in repo or not _is_non_empty_str(repo.get("name")):
+                    name = repo.get("name")
+                    if "name" not in repo:
                         self.error(f"{rctx}.name is required")
+                    elif not _is_non_empty_str(name):
+                        # 2.0.1 took any name it could look up in a set.
+                        self.refuse(
+                            f"{rctx}.name must be a non-empty string",
+                            ok_in_2_0_1=_hashable(name),
+                        )
                     else:
-                        if repo["name"] in seen_names:
-                            self.error(f"{rctx}.name '{repo['name']}' is duplicated")
-                        seen_names.add(repo["name"])
+                        if name in seen_names:
+                            self.error(f"{rctx}.name '{_shown(name)}' is duplicated")
+                        seen_names.add(name)
                     if "monorepo" not in repo:
                         self.error(f"{rctx}.monorepo is required")
                     if "last_crawled" not in repo:
@@ -1013,15 +1238,25 @@ class _Validator:
             if not isinstance(repo, dict):
                 self.error("repository must be an object")
             else:
-                if "name" not in repo or not _is_non_empty_str(repo.get("name")):
+                if "name" not in repo:
                     self.error("repository.name is required")
+                elif not _is_non_empty_str(repo["name"]):
+                    # 2.0.1 checked only that the name was there.
+                    self.refuse(
+                        "repository.name must be a non-empty string", ok_in_2_0_1=True
+                    )
                 if "monorepo" not in repo:
                     self.error("repository.monorepo is required")
                 self.check_findings_text(repo, "repository")
 
+        # 2.0.1 looped over an empty object or string as over an empty array.
         raw_components = data.get("components", [])
         if not isinstance(raw_components, list):
-            self.error("components must be an array")
+            self.refuse(
+                "components must be an array",
+                ok_in_2_0_1=isinstance(raw_components, (dict, str))
+                and not raw_components,
+            )
             components: list = []
         else:
             components = raw_components
@@ -1038,7 +1273,11 @@ class _Validator:
 
         raw_connections = data.get("connections", [])
         if not isinstance(raw_connections, list):
-            self.error("connections must be an array")
+            self.refuse(
+                "connections must be an array",
+                ok_in_2_0_1=isinstance(raw_connections, (dict, str))
+                and not raw_connections,
+            )
             connections: list = []
         else:
             connections = raw_connections
@@ -1066,110 +1305,142 @@ def _in_git_dir(parts: list[str] | tuple[str, ...]) -> bool:
     return any(part.casefold() == ".git" for part in parts)
 
 
+def _repo_relative(path: Path, root: Path) -> Path | None:
+    """The resolved ``path`` relative to ``root``, or None when it lies outside.
+
+    The root is found among ``path`` and its parents by file identity, so a
+    spelling of it in another case still counts. A copy of
+    vld8.checks.repo_relative, which this standalone script can't import;
+    tests/test_servicemap.py holds the evidence reader to vld8's rule.
+    """
+    if path.is_relative_to(root):
+        return path.relative_to(root)
+    try:
+        root_st = os.stat(root)
+    except OSError:
+        return None
+    for parent in (path, *path.parents):
+        try:
+            st = os.stat(parent)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino):
+            return path.relative_to(parent)
+    return None
+
+
+def _names_git(parent: Path, name: str) -> bool:
+    """True if ``name`` in the directory ``parent`` is that directory's .git.
+
+    By name, ignoring case, and by file identity, which is exact whatever a
+    filesystem ignores in a name (HFS+ ignores a zero-width joiner, for one).
+    A copy of vld8.checks._names_git (see _repo_relative).
+    """
+    if name.casefold() == ".git":
+        return True
+    try:
+        git = os.stat(parent / ".git")
+        return os.path.samestat(os.stat(parent / name), git)
+    except OSError:
+        return False
+
+
+def _evidence_target(
+    repo_root: Path, rel_posix: str
+) -> tuple[str, Path | None, tuple[int, int] | None]:
+    """Where the evidence file ``rel_posix`` leads in ``repo_root``, unread.
+
+    ("ok", the file with every symlink resolved, its (st_dev, st_ino)), or a
+    status and two Nones: "gitdir" for a file in a .git directory, the repo's
+    own or a nested one's, however the path spells it; "escape" for one
+    outside ``repo_root``; "missing"; "nonregular" for a directory, device,
+    socket or FIFO, which is never opened; or "unreadable". Links are
+    followed as vld8's resolve_links and in_repo_tree follow them: realpath
+    resolves every link or fails, where Path.resolve() would stop at the
+    first part it can't stat and keep the rest as text.
+    """
+    if _in_git_dir(rel_posix.split("/")):
+        return "gitdir", None, None
+    try:
+        resolved = Path(
+            os.path.realpath(repo_root / rel_posix, strict=os.path.ALLOW_MISSING)
+        )
+    except OSError, ValueError:
+        # A link loop, a name too long, or one the filesystem can't encode.
+        return "unreadable", None, None
+    rel = _repo_relative(resolved, repo_root)
+    if rel is None:
+        return "escape", None, None
+    parent = repo_root
+    for name in rel.parts:
+        if _names_git(parent, name):
+            return "gitdir", None, None
+        parent = parent / name
+    try:
+        st = os.stat(resolved)
+    except FileNotFoundError:
+        return "missing", None, None
+    except OSError, ValueError:
+        return "unreadable", None, None
+    if not stat.S_ISREG(st.st_mode):
+        return "nonregular", None, None
+    return "ok", resolved, (st.st_dev, st.st_ino)
+
+
+def _read_evidence_file(path: Path) -> tuple[str, bytes | None]:
+    """("ok", the bytes) of the file _evidence_target found, or (status, None).
+
+    The open and the descriptor are checked too, in case the file was swapped
+    after the stat. O_NONBLOCK keeps a FIFO from blocking the open, O_NOFOLLOW
+    refuses a symlink at the last component ("escape"), and fstat sees the
+    file that is read ("nonregular"). A file over MAX_EVIDENCE_FILE_BYTES is
+    "oversized"; one gone is "missing"; any other failure "unreadable".
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return "missing", None
+    except OSError as exc:
+        return ("escape" if exc.errno == errno.ELOOP else "unreadable"), None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return "nonregular", None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(MAX_EVIDENCE_FILE_BYTES + 1)
+    except OSError:
+        return "unreadable", None
+    finally:
+        if fd != -1:
+            os.close(fd)
+    if len(raw) > MAX_EVIDENCE_FILE_BYTES:
+        return "oversized", None
+    return "ok", raw
+
+
 def _safe_read_evidence_lines(
     repo_root: Path,
     rel_posix: str,
     cache: dict[str, tuple[str, list[str] | None]],
 ) -> tuple[str, list[str] | None]:
+    """("ok", the lines) of the evidence file ``rel_posix``, or (status, None).
+
+    The lines are split_lines() of the file decoded as UTF-8, a bad byte
+    replaced. The statuses are _evidence_target's and _read_evidence_file's.
+    The result is kept in ``cache`` by ``rel_posix``.
+    """
     if rel_posix in cache:
         return cache[rel_posix]
-
-    # Nothing under a .git directory, the repo's own or a nested one's, is
-    # read: it is git's data, not the repository's code. The test ignores
-    # case, as a case-insensitive filesystem does.
-    if _in_git_dir(rel_posix.split("/")):
-        res = ("gitdir", None)
-        cache[rel_posix] = res
-        return res
-
-    cur = repo_root
-    for part in rel_posix.split("/"):
-        cur = cur / part
-        try:
-            st = cur.lstat()
-        except FileNotFoundError:
-            res = ("missing", None)
-            cache[rel_posix] = res
-            return res
-        except OSError:
-            res = ("unreadable", None)
-            cache[rel_posix] = res
-            return res
-        if stat.S_ISLNK(st.st_mode):
-            try:
-                resolved_link = cur.resolve()
-            except OSError, RuntimeError:
-                res = ("escape", None)
-                cache[rel_posix] = res
-                return res
-            if not resolved_link.is_relative_to(repo_root):
-                res = ("escape", None)
-                cache[rel_posix] = res
-                return res
-
-    try:
-        resolved = cur.resolve()
-        st = resolved.stat()
-    except FileNotFoundError:
-        res = ("missing", None)
-        cache[rel_posix] = res
-        return res
-    except OSError, RuntimeError:
-        res = ("unreadable", None)
-        cache[rel_posix] = res
-        return res
-
-    if not resolved.is_relative_to(repo_root):
-        res = ("escape", None)
-        cache[rel_posix] = res
-        return res
-    if _in_git_dir(resolved.relative_to(repo_root).parts):
-        res = ("gitdir", None)
-        cache[rel_posix] = res
-        return res
-    # A device, socket or FIFO is reported without ever being opened.
-    if not stat.S_ISREG(st.st_mode):
-        res = ("nonregular", None)
-        cache[rel_posix] = res
-        return res
-
-    # Then open the checked path and check the descriptor too, in case the file
-    # was swapped after the stat. O_NONBLOCK keeps a FIFO from blocking the
-    # open, O_NOFOLLOW refuses a symlink at the last component, and fstat sees
-    # the file that is read.
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(resolved, flags)
-    except FileNotFoundError:
-        res = ("missing", None)
-        cache[rel_posix] = res
-        return res
-    except OSError as exc:
-        res = ("escape" if exc.errno == errno.ELOOP else "unreadable", None)
-        cache[rel_posix] = res
-        return res
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            res = ("nonregular", None)
-            cache[rel_posix] = res
-            return res
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            raw = fh.read(MAX_EVIDENCE_FILE_BYTES + 1)
-    except OSError:
-        res = ("unreadable", None)
-        cache[rel_posix] = res
-        return res
-    finally:
-        if fd != -1:
-            os.close(fd)
-
-    if len(raw) > MAX_EVIDENCE_FILE_BYTES:
-        res = ("oversized", None)
-        cache[rel_posix] = res
-        return res
-
-    res = ("ok", raw.decode("utf-8", errors="replace").splitlines())
+    status, path, _ = _evidence_target(repo_root, rel_posix)
+    raw = None
+    if path is not None:
+        status, raw = _read_evidence_file(path)
+    res = (
+        (status, split_lines(raw.decode("utf-8", errors="replace")))
+        if raw is not None
+        else (status, None)
+    )
     cache[rel_posix] = res
     return res
 
@@ -1183,7 +1454,15 @@ def _find_moved_range(
     rel_file: str = "",
     move_cache: dict[tuple[str, int], dict[str, list[int]]] | None = None,
     move_budget: list[int] | None = None,
+    wanted: set[str] | None = None,
 ) -> tuple[tuple[int, int] | None, str | None]:
+    """The range of ``span`` lines nearest ``start`` whose hash is ``target_sha``.
+
+    ((start, end), None) when one is found; (None, reason) when the scan is
+    skipped for a limit; else (None, None). The index of window digests is
+    kept in ``move_cache`` by (``rel_file``, span); given ``wanted``, the
+    digests every lookup of that key will ask for, it holds only those.
+    """
     span = end - start + 1
     if span <= 0 or span > len(lines):
         return None, None
@@ -1214,7 +1493,8 @@ def _find_moved_range(
         digest_index = {}
         for idx in range(0, windows):
             digest = hash_lines(lines[idx : idx + span])
-            digest_index.setdefault(digest, []).append(idx)
+            if wanted is None or digest in wanted:
+                digest_index.setdefault(digest, []).append(idx)
         if move_budget is not None:
             move_budget[0] += work
         if move_cache is not None:
@@ -1233,6 +1513,124 @@ def _find_moved_range(
     return (best_idx + 1, best_idx + span), None
 
 
+# The counter each evidence outcome adds to, where it isn't the status itself.
+_OUTCOME_COUNT = {
+    "budget": "error",
+    "escape": "error",
+    "gitdir": "error",
+    "unreadable": "error",
+    "nonregular": "error",
+    "oversized": "error",
+}
+
+
+def _evidence_report(
+    ctx: str, entry: dict, status: str, info: object, current_repo: str | None
+) -> tuple[str | None, str | None, bool]:
+    """(detail line, message, whether the message is always an error) for one
+    evidence entry's outcome in _run_evidence_checks."""
+    rel = _shown(entry["file"])
+    start, end = entry["lines"]
+    if status == "verified":
+        return None, None, False
+    if status == "unverifiable":
+        checked = _shown(current_repo) if current_repo else "unknown"
+        return (
+            f"UNVERIFIABLE: {ctx} ({_shown(entry['repo'])}:{rel}:{start}-{end}; "
+            f"checked repo is {checked})",
+            None,
+            False,
+        )
+    if status == "moved":
+        new_start, new_end = info  # type: ignore[misc]
+        return (
+            f"MOVED: {ctx} ({rel} lines [{start}, {end}] -> [{new_start}, {new_end}])",
+            None,
+            False,
+        )
+    if status == "escape":
+        return None, f"{ctx}: path '{rel}' escapes repository root via symlink", True
+    if status == "gitdir":
+        return None, f"{ctx}: path '{rel}' is in a .git directory", True
+    if status == "missing":
+        return None, f"{ctx}: cited file '{rel}' not found (lines {start}-{end})", False
+    if status == "budget":
+        return (
+            None,
+            f"{ctx}: exact evidence verification skipped (exceeds cumulative "
+            f"{MAX_TOTAL_EXACT_HASH_LINES} hashed-line budget)",
+            False,
+        )
+    if status == "changed":
+        file_len, skip_reason = info  # type: ignore[misc]
+        if end > file_len:
+            msg = (
+                f"{ctx}: cited range {rel}:{start}-{end} exceeds file length "
+                f"({file_len} lines)"
+            )
+        else:
+            msg = f"{ctx}: cited lines {rel}:{start}-{end} changed (hash mismatch)"
+        if skip_reason:
+            msg = f"{msg} ({skip_reason})"
+        return None, msg, False
+    return None, f"{ctx}: cited file '{rel}' is {status}", False
+
+
+def _check_file_evidence(
+    lines: list[str],
+    entries: list[dict],
+    exact_budget: list[int],
+    move_budget: list[int],
+) -> list[tuple[str, object]]:
+    """(status, info) for each of one file's evidence entries, in their order.
+
+    "verified"; "budget" past the cumulative hashed-line budget; "moved" with
+    the new (start, end); or "changed" with the file's length and why the
+    move scan was skipped, if it was. A range is hashed once per file. Window
+    digests are kept only where they match a digest the file's entries cite,
+    and only while the file is checked.
+    """
+    outcomes: list[tuple[str, object] | None] = [None] * len(entries)
+    exact: dict[tuple[int, int], str] = {}
+    to_scan: list[int] = []
+    for i, entry in enumerate(entries):
+        start, end = entry["lines"]
+        if end <= len(lines):
+            if (start, end) not in exact:
+                span = end - start + 1
+                if exact_budget[0] + span > MAX_TOTAL_EXACT_HASH_LINES:
+                    outcomes[i] = ("budget", None)
+                    continue
+                exact[start, end] = hash_lines(lines[start - 1 : end])
+                exact_budget[0] += span
+            if exact[start, end] == entry["sha256"]:
+                outcomes[i] = ("verified", None)
+                continue
+        to_scan.append(i)
+    wanted: dict[int, set[str]] = {}
+    for i in to_scan:
+        start, end = entries[i]["lines"]
+        wanted.setdefault(end - start + 1, set()).add(entries[i]["sha256"])
+    move_cache: dict[tuple[str, int], dict[str, list[int]]] = {}
+    for i in to_scan:
+        start, end = entries[i]["lines"]
+        moved, skip_reason = _find_moved_range(
+            lines,
+            start,
+            end,
+            entries[i]["sha256"],
+            move_cache=move_cache,
+            move_budget=move_budget,
+            wanted=wanted[end - start + 1],
+        )
+        outcomes[i] = (
+            ("moved", moved)
+            if moved is not None
+            else ("changed", (len(lines), skip_reason))
+        )
+    return outcomes  # type: ignore[return-value]
+
+
 def _run_evidence_checks(
     validator: _Validator,
     data: dict,
@@ -1240,7 +1638,15 @@ def _run_evidence_checks(
     repo_path: Path,
     repo_name: str | None,
     strict: bool,
-) -> tuple[dict[str, int], list[str]]:
+) -> tuple[dict[str, int], list[str], int]:
+    """(counts, detail lines, detail lines omitted) for the map's evidence.
+
+    Each distinct file is read once, however many paths or links name it, and
+    its lines are dropped once its entries are checked, so memory holds one
+    file at a time. The outcomes are reported in map order. Under ``strict``,
+    drift is an error, except in a stale component's own evidence, which the
+    crawl keeps as it was so the drift stays visible: that stays a warning.
+    """
     counts = {
         "verified": 0,
         "moved": 0,
@@ -1250,22 +1656,24 @@ def _run_evidence_checks(
         "error": 0,
     }
     details: list[str] = []
+    details_omitted = 0
 
     try:
         repo_root = repo_path.resolve()
     except OSError:
         validator.error(f"evidence check repo path could not be resolved: {repo_path}")
-        return counts, details
+        return counts, details, details_omitted
 
     if not repo_root.is_dir():
         validator.error(f"evidence check repo path is not a directory: {repo_root}")
-        return counts, details
+        return counts, details, details_omitted
 
     declared = _declared_repos(data, is_v1_1_plus)
     current_repo = resolve_repo_name(
         data, is_v1_1_plus, repo_root, explicit_name=repo_name
     )
-    if validator.evidence_refs:
+    refs = validator.evidence_refs
+    if refs:
         if current_repo is None:
             msg = (
                 "could not determine a single repo name for this checkout; "
@@ -1276,145 +1684,119 @@ def _run_evidence_checks(
             else:
                 validator.warn(msg)
         elif repo_name is not None and declared and current_repo not in declared:
-            msg = f"--repo-name '{current_repo}' does not match any declared repository"
-            if strict:
-                validator.error(msg)
-            else:
-                validator.warn(msg)
-
-    cache: dict[str, tuple[str, list[str] | None]] = {}
-    exact_cache: dict[tuple[str, int, int], str] = {}
-    exact_budget = 0
-    move_cache: dict[tuple[str, int], dict[str, list[int]]] = {}
-    move_budget = [0]
-    for ctx, entry in validator.evidence_refs:
-        cite_repo = entry["repo"]
-        rel_file = entry["file"]
-        start, end = entry["lines"]
-        expected_sha = entry["sha256"]
-
-        if current_repo is None or cite_repo != current_repo:
-            counts["unverifiable"] += 1
-            details.append(
-                sanitize_terminal(
-                    f"UNVERIFIABLE: {ctx} ({cite_repo}:{rel_file}:{start}-{end}; "
-                    f"checked repo is {current_repo or 'unknown'})"
-                )
-            )
-            continue
-
-        status, file_lines = _safe_read_evidence_lines(repo_root, rel_file, cache)
-        if status == "escape":
-            counts["error"] += 1
-            validator.error(
-                f"{ctx}: path '{rel_file}' escapes repository root via symlink"
-            )
-            continue
-        if status == "gitdir":
-            counts["error"] += 1
-            validator.error(f"{ctx}: path '{rel_file}' is in a .git directory")
-            continue
-        if status == "missing":
-            counts["missing"] += 1
-            msg = f"{ctx}: cited file '{rel_file}' not found (lines {start}-{end})"
-            if strict:
-                validator.error(msg)
-            else:
-                validator.warn(msg)
-            continue
-        if status != "ok" or file_lines is None:
-            counts["error"] += 1
-            msg = f"{ctx}: cited file '{rel_file}' is {status}"
-            if strict:
-                validator.error(msg)
-            else:
-                validator.warn(msg)
-            continue
-
-        if end <= len(file_lines):
-            exact_key = (rel_file, start, end)
-            if exact_key in exact_cache:
-                actual_sha = exact_cache[exact_key]
-            else:
-                span = end - start + 1
-                if exact_budget + span > MAX_TOTAL_EXACT_HASH_LINES:
-                    counts["error"] += 1
-                    msg = (
-                        f"{ctx}: exact evidence verification skipped "
-                        f"(exceeds cumulative {MAX_TOTAL_EXACT_HASH_LINES} "
-                        f"hashed-line budget)"
-                    )
-                    if strict:
-                        validator.error(msg)
-                    else:
-                        validator.warn(msg)
-                    continue
-                actual_sha = hash_lines(file_lines[start - 1 : end])
-                exact_budget += span
-                exact_cache[exact_key] = actual_sha
-            if actual_sha == expected_sha:
-                counts["verified"] += 1
-                continue
-
-        moved, skip_reason = _find_moved_range(
-            file_lines,
-            start,
-            end,
-            expected_sha,
-            rel_file=rel_file,
-            move_cache=move_cache,
-            move_budget=move_budget,
-        )
-        if moved is not None:
-            counts["moved"] += 1
-            details.append(
-                sanitize_terminal(
-                    f"MOVED: {ctx} ({rel_file} lines [{start}, {end}] "
-                    f"-> [{moved[0]}, {moved[1]}])"
-                )
-            )
-            continue
-
-        counts["changed"] += 1
-        if end > len(file_lines):
             msg = (
-                f"{ctx}: cited range {rel_file}:{start}-{end} exceeds file length "
-                f"({len(file_lines)} lines)"
+                f"--repo-name '{_shown(current_repo)}' does not match any declared "
+                "repository"
             )
+            if strict:
+                validator.error(msg)
+            else:
+                validator.warn(msg)
+
+    outcomes: list[tuple[str, object]] = [("unverifiable", None)] * len(refs)
+    targets: dict[str, tuple[str, Path | None, tuple[int, int] | None]] = {}
+    by_file: dict[tuple[int, int], list[int]] = {}
+    for i, (_, entry, _) in enumerate(refs):
+        if current_repo is None or entry["repo"] != current_repo:
+            continue
+        rel = entry["file"]
+        if rel not in targets:
+            targets[rel] = _evidence_target(repo_root, rel)
+        status, _, identity = targets[rel]
+        if identity is None:
+            outcomes[i] = (status, None)
         else:
-            msg = f"{ctx}: cited lines {rel_file}:{start}-{end} changed (hash mismatch)"
-        if skip_reason:
-            msg = f"{msg} ({skip_reason})"
-        if strict:
+            by_file.setdefault(identity, []).append(i)
+
+    exact_budget = [0]
+    move_budget = [0]
+    for indices in by_file.values():
+        path = targets[refs[indices[0]][1]["file"]][1]
+        assert path is not None
+        status, raw = _read_evidence_file(path)
+        if raw is None:
+            for i in indices:
+                outcomes[i] = (status, None)
+            continue
+        lines = split_lines(raw.decode("utf-8", errors="replace"))
+        del raw
+        checked = _check_file_evidence(
+            lines, [refs[i][1] for i in indices], exact_budget, move_budget
+        )
+        for i, outcome in zip(indices, checked, strict=True):
+            outcomes[i] = outcome
+        del lines
+
+    for (ctx, entry, stale), (status, info) in zip(refs, outcomes, strict=True):
+        counts[_OUTCOME_COUNT.get(status, status)] += 1
+        detail, msg, always_error = _evidence_report(
+            ctx, entry, status, info, current_repo
+        )
+        if detail is not None:
+            if len(details) < MAX_MESSAGES:
+                details.append(sanitize_terminal(_clip(detail, MAX_MESSAGE_CHARS)))
+            else:
+                details_omitted += 1
+        if msg is None:
+            continue
+        if always_error or (strict and not stale):
             validator.error(msg)
+        elif strict:
+            validator.warn(
+                f"{msg} (a stale component's evidence, kept as it was, so --strict "
+                "reports it as a warning)"
+            )
         else:
             validator.warn(msg)
 
-    return counts, details
+    return counts, details, details_omitted
 
 
-# Credentials a crawl could copy into the map from a connection string or a
-# configuration file: a URL's userinfo password, and a password setting such as
-# ADO.NET's `Password=…`, compose's `POSTGRES_PASSWORD: …` or JSON's
-# `"password": "…"`, quoted or not. A comparison (`==`) isn't a setting. A value
-# that names where the secret comes from doesn't count (_names_no_secret), and
-# neither does a URL whose "host" is an image digest (`docker://a:3.18@sha256:…`).
+# Credentials a crawl could copy into the map from a connection string, a
+# configuration file or a request: a URL's userinfo password; a setting named
+# for a password, secret, token or key, such as ADO.NET's `Password=…`,
+# compose's `POSTGRES_PASSWORD: …`, `api_key=…`, `client_secret: …` or JSON's
+# `"password": "…"`, quoted or not; and an `Authorization: Bearer …` value. A
+# comparison (`==`) isn't a setting. A value that names where the secret comes
+# from doesn't count (_names_no_secret), and neither does a URL whose "host" is
+# an image digest (`docker://a:3.18@sha256:…`).
 URL_PASSWORD_RE = re.compile(
     r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://[^\s/?#@:]*:([^\s/?#@]+)@"
     r"(?![a-z0-9]+:[0-9A-Fa-f]{32,})"
 )
-PASSWORD_SETTING_RE = re.compile(
-    r"(?<![\w-])(?:[\w-]*[_-])?(?:password|passwd|pwd)[\"']?\s*(?:=>|=(?!=)|:(?!:))\s*"
-    r"(?:\"([^\"\n]*)\"|'([^'\n]*)'|([^\s;&,'\"}]+))",
+# The names a secret setting or field ends in: a password's, or a secret's,
+# token's or key's (`client_secret`, `auth_token`, `aws_secret_access_key`).
+SECRET_NAME = (
+    r"(?:password|passwd|pwd|secret|token|(?:api|access|secret|private)[_-]?key)"
+)
+SECRET_SETTING_RE = re.compile(
+    r"(?<![\w-])(?P<name>(?:[\w-]*[_-])?" + SECRET_NAME + r")[\"']?\s*"
+    r"(?P<sep>=>|=(?!=)|:(?!:))\s*"
+    r"(?:\"(?P<dq>[^\"\n]*)\"|'(?P<sq>[^'\n]*)'|(?P<bare>[^\s;&,'\"}]+))",
     re.IGNORECASE,
 )
-# A map field whose own name ends in one of these holds a password.
+# A setting or map field whose own name ends in one of these holds a password.
 PASSWORD_KEY_RE = re.compile(r"(?:password|passwd|pwd)\Z", re.IGNORECASE)
+# A map field whose own name ends in one of these holds a secret.
+SECRET_KEY_RE = re.compile(SECRET_NAME + r"\Z", re.IGNORECASE)
+# One word of prose after `name:`, with more to follow, as in "password: hashed
+# with bcrypt" or "pwd: current working directory": a description, not a value.
+PROSE_WORD_RE = re.compile(r"[A-Za-z]+")
+PROSE_NEXT_RE = re.compile(r"[ \t]+[A-Za-z]")
+BEARER_RE = re.compile(r"(?<![\w-])bearer[ \t]+([A-Za-z0-9._~+/\-]+=*)", re.IGNORECASE)
 # A value that names where a secret comes from rather than holding it: an
 # environment variable or constant (`DB_PASSWORD`), an accessor
 # (`settings.DB_PASSWORD`, `process.env.DB_PASSWORD`), or a boolean.
 REFERENCE_RE = re.compile(
     r"[A-Z_][A-Z0-9_]*|[A-Za-z_]\w*(?:\.\w+)+|(?i:true|false|yes|no|on|off|none|null)"
+)
+# In a URL's userinfo an all-caps or dotted word is a password, not a
+# reference. What names none there: a variable (`${DB_PASSWORD}`,
+# `$DB_PASSWORD`), an environment variable's name with an underscore
+# (`DB_PASSWORD`), or a placeholder word (`password`, `secret`, `xxx`).
+URL_PLACEHOLDER_RE = re.compile(
+    r"\$(?:\{[^}]*\}|[A-Z_][A-Z0-9_]*)|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+"
+    r"|(?i:pass(?:word|wd)?|pwd|secret|changeme|x{3,})"
 )
 PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 # Where a token may start: not after a letter, digit, `_` or `-`, except right
@@ -1422,13 +1804,18 @@ PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
 # token's run of characters can then start inside another's, so the token
 # patterns run in linear time.
 TOKEN_GUARD = r"(?:(?<![\w-])|(?<=(?<![\w-])-[A-Za-z])|(?<=%[0-9A-Fa-f]{2}))"
+# The same, but a token may also start right after a `-`, as in `conn-ghp_…`.
+# The fixed-prefix shapes use it: only the `sk-` and JWT shapes, which a
+# kebab-case name could otherwise contain, need TOKEN_GUARD.
+PREFIX_GUARD = r"(?:(?<!\w)|(?<=(?<![\w-])-[A-Za-z])|(?<=%[0-9A-Fa-f]{2}))"
 # Live-token shapes: the ones mcp-review/analyze_mcp.py's _SECRET_VALUE_RE
 # masks, split by kind. The scripts run standalone, so each keeps its own copy,
 # and tests/test_servicemap.py checks that the two agree. The `sk-` and JWT
 # shapes carry the guard themselves, as mcp-review needs it for them too. Here
-# every shape gets it, so the `sk-` in `svc-task-runner` isn't one. An `sk-`
-# key may have dashed parts (`sk-proj-…`), and ends in a run of 20 or more
-# characters, which a kebab-case name such as `sk-prod-database` doesn't have.
+# every shape gets a guard, so the `sk-` in `svc-task-runner` isn't one. An
+# `sk-` key may have dashed parts (`sk-proj-…`), and ends in a run of 20 or
+# more characters, which a kebab-case name such as `sk-prod-database` doesn't
+# have.
 TOKEN_SHAPES: tuple[tuple[str, str], ...] = (
     ("GitHub token", r"gh[opusr]_|github_pat_"),
     ("Slack token", r"xox[baprs]-"),
@@ -1436,9 +1823,18 @@ TOKEN_SHAPES: tuple[tuple[str, str], ...] = (
     ("AWS access key ID", r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}"),
     ("Google API key", r"AIza[0-9A-Za-z_\-]{10,}"),
     ("JSON Web Token", TOKEN_GUARD + r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."),
+    ("GitLab token", r"glpat-[0-9A-Za-z_\-]{20,}"),
+    ("Stripe secret key", r"[rs]k_(?:live|test)_[0-9A-Za-z]{10,}"),
 )
 TOKEN_PATTERNS = tuple(
-    (kind, re.compile(f"{TOKEN_GUARD}(?:{shape})")) for kind, shape in TOKEN_SHAPES
+    (
+        kind,
+        re.compile(
+            f"{TOKEN_GUARD if shape.startswith(TOKEN_GUARD) else PREFIX_GUARD}"
+            f"(?:{shape})"
+        ),
+    )
+    for kind, shape in TOKEN_SHAPES
 )
 CREDENTIAL_ADVICE = (
     "name the secret by where it is read from, such as an environment variable, "
@@ -1463,18 +1859,52 @@ def _names_no_secret(value: str) -> bool:
     )
 
 
+def _url_password_names_no_secret(value: str) -> bool:
+    """True for a URL userinfo password that holds no secret: empty, a
+    template, format verb or redaction mark, a call, or URL_PLACEHOLDER_RE."""
+    return (
+        not value
+        or value.startswith(("{", "<", "*", "[", "%", "#{"))
+        or "(" in value
+        or URL_PLACEHOLDER_RE.fullmatch(value) is not None
+    )
+
+
+def _looks_like_key(value: str) -> bool:
+    """True for a value long and mixed enough to be a generated secret: 12 or
+    more characters with a digit, as an API key, token or client secret has."""
+    return len(value) >= 12 and any(ch.isdigit() for ch in value)
+
+
 def credential_kind(text: str) -> str | None:
     """The kind of credential ``text`` seems to hold, or None."""
-    if any(not _names_no_secret(m[1]) for m in URL_PASSWORD_RE.finditer(text)):
+    if any(
+        not _url_password_names_no_secret(m[1]) for m in URL_PASSWORD_RE.finditer(text)
+    ):
         return "URL with a password"
-    for m in PASSWORD_SETTING_RE.finditer(text):
-        if not _names_no_secret(m[m.lastindex]):
+    for m in SECRET_SETTING_RE.finditer(text):
+        value = next(v for v in (m["dq"], m["sq"], m["bare"]) if v is not None)
+        if _names_no_secret(value):
+            continue
+        if (
+            m["sep"] == ":"
+            and m["bare"] is not None
+            and PROSE_WORD_RE.fullmatch(value)
+            and PROSE_NEXT_RE.match(text, m.end())
+        ):
+            continue
+        if PASSWORD_KEY_RE.search(m["name"]):
             return "password setting"
+        if _looks_like_key(value):
+            return "secret setting"
     if PRIVATE_KEY_RE.search(text):
         return "private key"
     for kind, pattern in TOKEN_PATTERNS:
         if pattern.search(text):
             return kind
+    for m in BEARER_RE.finditer(text):
+        if len(m[1]) >= 16 and _looks_like_key(m[1]) and not _names_no_secret(m[1]):
+            return "bearer token"
     return None
 
 
@@ -1487,7 +1917,9 @@ def _check_credentials(validator: _Validator, data: object) -> None:
     id or a name, which could hold the credential themselves; a field name that
     looks like one is warned about at its object and called ``<field>`` below
     it. A field whose own name ends in password, passwd or pwd is warned about
-    when it holds a value that _names_no_secret passes over. Like
+    when it holds a value that _names_no_secret passes over, and one named for
+    a secret, token or key (SECRET_KEY_RE) when that value also looks like a
+    generated key (_looks_like_key). Like
     _nests_deeper_than, the walk keeps one iterator per open
     container, and it goes no deeper than main() allows.
     """
@@ -1502,7 +1934,7 @@ def _check_credentials(validator: _Validator, data: object) -> None:
             name = _clip(str(key))
             kind = credential_kind(str(key))
             if kind:
-                where = path or "the map's root"
+                where = _clip_middle(path, MAX_FIELD_PATH_CHARS) or "the map's root"
                 validator.warn(
                     f"a field name in {where} looks like a credential ({kind}); "
                     f"{CREDENTIAL_ADVICE}"
@@ -1515,11 +1947,15 @@ def _check_credentials(validator: _Validator, data: object) -> None:
         for path, child, key in stack[-1]:
             if isinstance(child, str):
                 kind = credential_kind(child)
-                if not kind and PASSWORD_KEY_RE.search(key):
-                    kind = None if _names_no_secret(child) else "password field"
+                if not kind and not _names_no_secret(child):
+                    if PASSWORD_KEY_RE.search(key):
+                        kind = "password field"
+                    elif SECRET_KEY_RE.search(key) and _looks_like_key(child):
+                        kind = "secret field"
                 if kind:
                     validator.warn(
-                        f"{path} looks like a credential ({kind}); {CREDENTIAL_ADVICE}"
+                        f"{_clip_middle(path, MAX_FIELD_PATH_CHARS)} looks like a "
+                        f"credential ({kind}); {CREDENTIAL_ADVICE}"
                     )
             elif isinstance(child, (dict, list)) and len(stack) < MAX_MAP_DEPTH:
                 stack.append(members(child, path))
@@ -1548,13 +1984,16 @@ def validate_map(
                 "--repo is required when calling validate_map with check_evidence=True"
             )
         else:
-            counts, details = _run_evidence_checks(
+            counts, details, omitted = _run_evidence_checks(
                 validator, data, is_v1_1_plus, repo_path, repo_name, strict
             )
             res.evidence_checked = True
             res.evidence_counts = counts
             res.evidence_details = details
+            res.details_omitted = omitted
 
+    res.errors_omitted = validator.errors_omitted
+    res.warnings_omitted = validator.warnings_omitted
     return res
 
 
@@ -1563,6 +2002,14 @@ def validate(data: object) -> None:
     res = validate_map(data)
     errors[:] = res.errors
     warnings[:] = res.warnings
+
+
+def _print_capped(lines: list[str], omitted: int, indent: str) -> None:
+    """Print each line, then how many more past MAX_MESSAGES weren't kept."""
+    for line in lines:
+        print(f"{indent}{line}")
+    if omitted:
+        print(f"{indent}... and {omitted} more not shown")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1601,7 +2048,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--strict",
         action="store_true",
         help=(
-            "Treat changed or missing evidence citations as errors "
+            "Treat changed or missing evidence citations as errors, except in a "
+            "stale component's evidence, which stays a warning "
             "(requires --check-evidence)."
         ),
     )
@@ -1712,14 +2160,14 @@ def main(argv: list[str] | None = None) -> int:
         c.get("type") for c in dict_components if isinstance(c.get("type"), str)
     )
 
-    sv_parsed = _parse_schema_version(data.get("schema_version", ""))
-    is_v1_1 = sv_parsed is not None and (sv_parsed[0], sv_parsed[1]) >= (1, 1)
+    sv_parsed = _rules_version(data.get("schema_version", ""))
+    is_v1_1 = sv_parsed is not None and sv_parsed[:2] >= (1, 1)
     if is_v1_1:
         repos = data.get("repositories", [])
         if isinstance(repos, list) and repos:
             repo_label = (
                 ", ".join(
-                    _clip(r.get("name", "?")) for r in repos if isinstance(r, dict)
+                    _shown(r.get("name", "?")) for r in repos if isinstance(r, dict)
                 )
                 or "MISSING"
             )
@@ -1728,22 +2176,25 @@ def main(argv: list[str] | None = None) -> int:
     else:
         repo = data.get("repository", {})
         repo_label = (
-            _clip(repo.get("name", "MISSING")) if isinstance(repo, dict) else "MISSING"
+            _shown(repo.get("name", "MISSING")) if isinstance(repo, dict) else "MISSING"
         )
     repo_label = sanitize_terminal(_clip(repo_label, MAX_REPO_LABEL_CHARS))
 
     print(f"\n{'=' * 60}")
     print("  servicemap.json Validation Report")
     print(f"{'=' * 60}")
-    sv_safe = sanitize_terminal(_clip(data.get("schema_version", "MISSING")))
-    ga_safe = sanitize_terminal(_clip(data.get("generated_at", "MISSING")))
+    sv_safe = sanitize_terminal(_shown(data.get("schema_version", "MISSING")))
+    ga_safe = sanitize_terminal(_shown(data.get("generated_at", "MISSING")))
     print(f"  Schema version: {sv_safe}")
     print(f"  Generated at:   {ga_safe}")
     print(f"  Repository:     {repo_label}")
     print(f"{'=' * 60}")
     print(f"\n  Components: {len(components)}")
-    for t, count in sorted(type_counts.items()):
-        print(f"    {sanitize_terminal(t)}: {count}")
+    shown_types = sorted(type_counts.items())
+    for t, count in shown_types[:MAX_SUMMARY_TYPES]:
+        print(f"    {sanitize_terminal(_shown(t))}: {count}")
+    if len(shown_types) > MAX_SUMMARY_TYPES:
+        print(f"    ... and {len(shown_types) - MAX_SUMMARY_TYPES} more types")
     print(f"  Connections: {len(connections)}")
     print(f"  Stubs (TODOs): {len(stubs)}")
     print(f"  Low confidence (<0.5): {len(low_conf)}")
@@ -1756,18 +2207,15 @@ def main(argv: list[str] | None = None) -> int:
             f"changed={ec.get('changed', 0)} missing={ec.get('missing', 0)} "
             f"unverifiable={ec.get('unverifiable', 0)} error={ec.get('error', 0)}"
         )
-        for line in res.evidence_details:
-            print(f"    {line}")
+        _print_capped(res.evidence_details, res.details_omitted, "    ")
 
     if res.errors:
-        print(f"\n  ERRORS: {len(res.errors)}")
-        for err in res.errors:
-            print(f"    {err}")
+        print(f"\n  ERRORS: {len(res.errors) + res.errors_omitted}")
+        _print_capped(res.errors, res.errors_omitted, "    ")
 
     if res.warnings:
-        print(f"\n  WARNINGS: {len(res.warnings)}")
-        for warn in res.warnings:
-            print(f"    {warn}")
+        print(f"\n  WARNINGS: {len(res.warnings) + res.warnings_omitted}")
+        _print_capped(res.warnings, res.warnings_omitted, "    ")
 
     if not res.errors and not res.warnings:
         print("\n  ✓ All checks passed!")
