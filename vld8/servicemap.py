@@ -1174,7 +1174,8 @@ CRAWL_STOP_GRACE_SECONDS = 30
 # git opens no bare repository it finds by itself, only one named with
 # --git-dir, --bare or GIT_DIR. A repository can hold a bare one as
 # ordinary tracked files, and git run inside it would read that one's config,
-# which can name programs for git to run.
+# which can name programs for git to run. A git older than 2.38 ignores it
+# (see _check_crawl_git).
 CRAWL_GIT_CONFIG = (("safe.bareRepository", "explicit"),)
 _GIT_CONFIG_ENTRY = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+")
 
@@ -1230,6 +1231,143 @@ def _crawl_env(target: Path | None = None, go_dir: str | None = None) -> dict:
         env["GOFLAGS"] = f"{user_flags} {GO_FLAGS}" if user_flags else GO_FLAGS
     _add_git_config(env)
     return env
+
+
+# The first git that reads safe.bareRepository (see CRAWL_GIT_CONFIG). An
+# older one ignores it, and opens a bare repository it finds by itself.
+SAFE_BARE_REPOSITORY_GIT = (2, 38, 0)
+
+
+def _crawl_git(env: dict) -> tuple[str | None, tuple[int, int, int] | None]:
+    """The ``git`` on ``env``'s PATH, which the crawl runs, and its version.
+
+    The version is asked from ``/``, outside any repository; None when there
+    is no such git, or it doesn't say.
+    """
+    git = shutil.which("git", path=env.get("PATH", ""))
+    if git is None:
+        return None, None
+    try:
+        proc = subprocess.run(
+            [git, "version"],
+            cwd="/",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=checks.MAX_COMMAND_TIMEOUT_S,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return git, None
+    if proc.returncode != 0:
+        return git, None
+    return git, checks._parse_git_version(proc.stdout)
+
+
+class _UnfinishedScan(Exception):
+    """Why :func:`_repository_layouts` couldn't look at every directory."""
+
+
+def _opens_as_repository(names: set[str], env: dict) -> bool:
+    """Whether git could take a directory whose entries are ``names`` for a repository.
+
+    As git's is_git_directory does: one with a ``HEAD``, and ``objects`` and
+    ``refs``, or a ``commondir`` naming where those are, or with fewer when
+    ``env`` names where they are. It errs toward yes: ``names`` are
+    casefolded, as a case-insensitive filesystem matches them, and an entry of
+    any type or content counts, a link included, as git follows links.
+    """
+    if "head" not in names:
+        return False
+    if env.get("GIT_COMMON_DIR") or "commondir" in names:
+        return True
+    return "refs" in names and (
+        "objects" in names or bool(env.get("GIT_OBJECT_DIRECTORY"))
+    )
+
+
+def _repository_layouts(target: Path, env: dict, max_dirs: int) -> list[str]:
+    """The directories in ``target`` that a git could open as a bare repository.
+
+    Each is one :func:`_opens_as_repository` takes, given as its path from
+    ``target`` ("." for ``target`` itself). Every directory is looked at but
+    ``target``'s own ``.git``, and no link is followed: the directories a
+    link inside ``target`` leads to are looked at where they are.
+    :class:`_UnfinishedScan` when a directory can't be listed, or there are
+    more than ``max_dirs``.
+    """
+    root = target.resolve()
+    found = []
+    pending = [root]
+    walked = 0
+    while pending:
+        here = pending.pop()
+        walked += 1
+        if walked > max_dirs:
+            raise _UnfinishedScan(f"it holds more than {max_dirs} directories")
+        place = here.relative_to(root).as_posix()
+        try:
+            with os.scandir(here) as scan:
+                entries = [(e.name, e.is_dir(follow_symlinks=False)) for e in scan]
+        except OSError as exc:
+            raise _UnfinishedScan(
+                f"{_shown_name(place)} can't be listed: "
+                f"{checks.safe_error_text(exc.strerror or exc)}"
+            ) from None
+        if _opens_as_repository({name.casefold() for name, _ in entries}, env):
+            found.append(place)
+        pending.extend(
+            here / name
+            for name, is_dir in entries
+            if is_dir and not (here == root and name == ".git")
+        )
+    return sorted(found)
+
+
+def _check_crawl_git(target: Path, env: dict) -> None:
+    """Refuse a crawl whose git could open a bare repository ``target`` holds.
+
+    git 2.38 and later read :data:`CRAWL_GIT_CONFIG`, which keeps them out of
+    one. With an older git, one that doesn't say its version, or none on
+    ``env``'s PATH, the crawl doesn't start when ``target`` holds a directory
+    such a git could open (see :func:`_repository_layouts`), or when not
+    every directory could be looked at.
+    """
+    git, version = _crawl_git(env)
+    if version is not None and version >= SAFE_BARE_REPOSITORY_GIT:
+        return
+    if git is None:
+        which = (
+            "no git was found on the crawl's PATH, so a git its commands find "
+            "may be older than 2.38"
+        )
+    elif version is None:
+        which = (
+            f"the crawl's git, {checks.safe_error_text(git)}, didn't say its "
+            "version, so it may be older than 2.38"
+        )
+    else:
+        which = (
+            f"the crawl's git, {checks.safe_error_text(git)}, is version "
+            f"{'.'.join(map(str, version))}, older than 2.38"
+        )
+    upgrade = "upgrade git to 2.38 or later to crawl this target"
+    try:
+        layouts = _repository_layouts(target, env, MAX_WALKED_DIRECTORIES)
+    except _UnfinishedScan as exc:
+        raise RuntimeError(
+            f"{which}, which opens a bare repository it finds by itself, and vld8 "
+            f"couldn't check the target for one, since {exc}; {upgrade}"
+        ) from None
+    if layouts:
+        shown = ", ".join(_shown_name(place) for place in layouts[:5])
+        more = f" and {len(layouts) - 5} more" if len(layouts) > 5 else ""
+        raise RuntimeError(
+            f"{which}, which would treat these directories in the target as "
+            "repositories, whose config can name programs for git to run: "
+            f"{shown}{more}; {upgrade}"
+        )
 
 
 # How long vld8 waits for `go env GOROOT` before it treats go as untrusted.
@@ -1418,11 +1556,13 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     (see :func:`_crawl_repo_name`), which it would otherwise take from git. ``claude``
     and the tools the crawl runs are looked up in :func:`_search_path`, with
     the real ``go`` first (see :func:`_crawl_go`), and PYTHONPATH is dropped.
-    A crawl still running after :data:`CRAWL_TIMEOUT_HOURS`, one the user
-    interrupts, one whose vld8 gets SIGTERM, or one that exits non-zero, is
-    stopped (see :func:`_run_crawl`) or failed, and any map it left is
-    removed, not used; SIGTERM raises :class:`CrawlTerminated`. The map a
-    finished crawl leaves is held to :func:`_existing_map`'s rule.
+    With a git older than 2.38, the crawl doesn't start in a target that holds
+    a bare repository (see :func:`_check_crawl_git`). A crawl still running
+    after :data:`CRAWL_TIMEOUT_HOURS`, one the user interrupts, one whose vld8
+    gets SIGTERM, or one that exits non-zero, is stopped (see
+    :func:`_run_crawl`) or failed, and any map it left is removed, not used;
+    SIGTERM raises :class:`CrawlTerminated`. The map a finished crawl leaves
+    is held to :func:`_existing_map`'s rule.
     """
     out = target / SERVICEMAP_FILE
     claude = _claude_path(target)
@@ -1431,6 +1571,9 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
             "--crawl needs the `claude` CLI on PATH, which was not found."
         )
     go_dir, deny_go = _crawl_go(target)
+    env = _crawl_env(target, go_dir)
+    # Before any git runs in the target, vld8's own included.
+    _check_crawl_git(target, env)
     argv = _crawl_argv(claude, run_build_tools, deny_go=deny_go, target=target)
     # Some deny rules match text anywhere in a command, and each of the
     # skill's vld8 commands names vld8 and the target, so a path holding such
@@ -1473,7 +1616,7 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
             argv,
             input=_crawl_prompt(run_build_tools, target, repo_name).encode("utf-8"),
             cwd=str(target),
-            env=_crawl_env(target, go_dir),
+            env=env,
             timeout=CRAWL_TIMEOUT_HOURS * 3600,
         )
     except KeyboardInterrupt:

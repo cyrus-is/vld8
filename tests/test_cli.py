@@ -54,8 +54,8 @@ class FakeClaude:
     is what communicate raises instead of returning. ``linger`` makes the wait
     after SIGTERM time out. ``on_terminate`` runs when it gets SIGTERM, and
     ``on_wait`` when that wait begins. ``events`` lists terminate, wait and
-    kill in order. The git vld8 runs before the crawl, to name the
-    repository, runs for real.
+    kill in order. The git vld8 runs before the crawl, to ask its version and
+    name the repository, runs for real.
     """
 
     def __init__(
@@ -2361,15 +2361,234 @@ def main() -> int:
                     and root_log.stdout == "planted\n"
                     and docs_status.returncode == 0
                 )
-            check(
-                "under the crawl's environment, git in a bare repository the "
-                "target holds never runs the program its config names, whatever "
-                "git settings the caller's environment carries",
-                program_ran == {caller: [False, False, False] for caller in callers},
+            crawl_git, crawl_git_version = servicemap._crawl_git(
+                servicemap._crawl_env(cloned)
             )
+            reads_safe_bare = (
+                crawl_git_version is not None
+                and crawl_git_version >= servicemap.SAFE_BARE_REPOSITORY_GIT
+            )
+            if reads_safe_bare:
+                check(
+                    "under the crawl's environment, git in a bare repository the "
+                    "target holds never runs the program its config names, "
+                    "whatever git settings the caller's environment carries",
+                    program_ran
+                    == {caller: [False, False, False] for caller in callers},
+                )
+            else:
+                print(
+                    "SKIP git in a bare repository the target holds never runs its "
+                    "program: this git predates safe.bareRepository (2.38)"
+                )
             check(
                 "under the crawl's environment, git still works in the target",
                 git_works == dict.fromkeys(callers, True),
+            )
+            # A git older than 2.38 ignores safe.bareRepository, so the crawl
+            # doesn't start in this target. With such a git this runs as it
+            # is; with a newer one, the version is mocked.
+            old_git = (
+                mock.patch.object(
+                    servicemap, "_crawl_git", return_value=(crawl_git, (2, 31, 8))
+                )
+                if reads_safe_bare
+                else contextlib.nullcontext()
+            )
+            bare_fake = FakeClaude()
+            ran_marker.unlink(missing_ok=True)
+            with (
+                old_git,
+                mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+                mock.patch.object(servicemap, "_crawl_go", return_value=(None, True)),
+                mock.patch.object(servicemap.subprocess, "Popen", bare_fake),
+            ):
+                try:
+                    servicemap._crawl(cloned, log=lambda *_: None)
+                    bare_refusal = ""
+                except RuntimeError as err:
+                    bare_refusal = str(err)
+            check(
+                "with a git older than 2.38, the crawl doesn't start in a target "
+                "that holds a bare repository, names it, and the program its config "
+                "names never runs",
+                bare_refusal.startswith(f"the crawl's git, {crawl_git}, ")
+                and "older than 2.38, which would treat these directories in the "
+                "target as repositories, whose config can name programs for git to "
+                "run: lib; upgrade git to 2.38 or later to crawl this target"
+                in bare_refusal
+                and bare_fake.calls == []
+                and not ran_marker.exists(),
+            )
+
+        # With a git older than 2.38, mocked here, the crawl looks at every
+        # directory in the target, without following links, for one git would
+        # open as a repository, as is_git_directory does: one holding a HEAD
+        # and objects and refs, or a commondir, of any type and in any case.
+        with tempfile.TemporaryDirectory(prefix="vld8-cli-layouts-") as lay_tmp:
+            lay_base = Path(lay_tmp).resolve()
+
+            def layout(where: Path, *names: str) -> None:
+                where.mkdir(parents=True, exist_ok=True)
+                for name in names:
+                    if name in ("objects", "refs", "OBJECTS"):
+                        (where / name).mkdir()
+                    else:
+                        (where / name).write_text("ref: refs/heads/main\n")
+
+            planted_tree = lay_base / "planted"
+            planted_tree.mkdir()
+            _git(planted_tree, "init", "-q")
+            layout(planted_tree / "a", "HEAD", "objects", "refs")
+            layout(planted_tree / "b" / "c", "HEAD", "commondir")
+            layout(planted_tree / "d", "Head", "OBJECTS", "Refs")
+            layout(planted_tree / "e", "HEAD")
+            (planted_tree / "e" / "objects").symlink_to("../a/objects")
+            (planted_tree / "e" / "refs").symlink_to("../a/refs")
+            layout(planted_tree / "f\u202eg", "HEAD", "objects", "refs")
+            layout(planted_tree / "sub" / ".git", "HEAD", "objects", "refs")
+            # Not a repository to git: a part is missing.
+            layout(planted_tree / "n1", "HEAD")
+            layout(planted_tree / "n2", "objects", "refs")
+            layout(planted_tree / "n3", "HEAD", "refs")
+            # Under the target's own .git, a repository git made.
+            layout(planted_tree / ".git" / "modules" / "m", "HEAD", "objects", "refs")
+            outside_layout = lay_base / "outside"
+            layout(outside_layout, "HEAD", "objects", "refs")
+            (planted_tree / "out").symlink_to(outside_layout)
+            (planted_tree / "loop").symlink_to(".")
+            (planted_tree / "to-a").symlink_to("a")
+            old_crawl_git = mock.patch.object(
+                servicemap, "_crawl_git", return_value=("/opt/old/git", (2, 31, 8))
+            )
+
+            def crawl_git_refusal(target: Path, env=None) -> str:
+                try:
+                    servicemap._check_crawl_git(target, env or {})
+                except RuntimeError as err:
+                    return str(err)
+                return ""
+
+            with old_crawl_git:
+                planted_refusal = crawl_git_refusal(planted_tree)
+            old_prefix = (
+                "the crawl's git, /opt/old/git, is version 2.31.8, older than 2.38"
+            )
+            upgrade = "; upgrade git to 2.38 or later to crawl this target"
+            check(
+                "with a git older than 2.38, the crawl refuses a target holding "
+                "directories git would open as repositories, naming them escaped, "
+                "whatever the case or type of their entries",
+                servicemap._repository_layouts(planted_tree, {}, 100)
+                == ["a", "b/c", "d", "e", "f\u202eg", "sub/.git"]
+                and planted_refusal
+                == f"{old_prefix}, which would treat these directories in the target "
+                "as repositories, whose config can name programs for git to run: "
+                "a, b/c, d, e, f\\u202eg and 1 more"
+                + upgrade,
+            )
+            bare_target = lay_base / "bare-target"
+            _git(lay_base, "init", "-q", "--bare", str(bare_target))
+            check(
+                "the target itself counts, and so does a part git can take from "
+                "its environment",
+                servicemap._repository_layouts(bare_target, {}, 100) == ["."]
+                and servicemap._opens_as_repository({"head"}, {"GIT_COMMON_DIR": "x"})
+                and not servicemap._opens_as_repository({"head"}, {})
+                and servicemap._opens_as_repository(
+                    {"head", "refs"}, {"GIT_OBJECT_DIRECTORY": "x"}
+                )
+                and not servicemap._opens_as_repository({"head", "refs"}, {}),
+            )
+            clean_tree = lay_base / "clean"
+            (clean_tree / "src" / "deep").mkdir(parents=True)
+            (clean_tree / "src" / "HEAD").write_text("x\n")
+            _git(clean_tree, "init", "-q")
+            (clean_tree / "elsewhere").symlink_to(outside_layout)
+            with old_crawl_git:
+                clean_refusal = crawl_git_refusal(clean_tree)
+            with mock.patch.object(
+                servicemap, "_crawl_git", return_value=("/opt/git", (2, 38, 0))
+            ):
+                new_git_refusal = crawl_git_refusal(planted_tree)
+            check(
+                "the crawl starts in a target that holds no such directory but its "
+                "own .git and a link to one, and with git 2.38 or later in any target",
+                clean_refusal == "" and new_git_refusal == "",
+            )
+            with (
+                old_crawl_git,
+                mock.patch.object(servicemap, "MAX_WALKED_DIRECTORIES", 2),
+            ):
+                bound_refusal = crawl_git_refusal(clean_tree)
+            unread_refusal = None
+            if os.geteuid() != 0:
+                (clean_tree / "src").chmod(0)
+                try:
+                    with old_crawl_git:
+                        unread_refusal = crawl_git_refusal(clean_tree)
+                finally:
+                    (clean_tree / "src").chmod(0o755)
+            else:
+                print(
+                    "SKIP unreadable directory in the git layout scan: running as root"
+                )
+            unchecked = (
+                f"{old_prefix}, which opens a bare repository it finds by itself, "
+                "and vld8 couldn't check the target for one, since "
+            )
+            check(
+                "with a git older than 2.38, the crawl refuses a target it can't "
+                "look at all of",
+                bound_refusal == f"{unchecked}it holds more than 2 directories{upgrade}"
+                and unread_refusal
+                in (
+                    None,
+                    f"{unchecked}src can't be listed: Permission denied{upgrade}",
+                ),
+            )
+            fake_git_dir = lay_base / "fake-git"
+            fake_git_dir.mkdir()
+            fake_git = fake_git_dir / "git"
+            versions = {}
+            for label, body in (
+                ("old", "echo 'git version 2.31.8'"),
+                ("vendor", "echo 'git version 2.39.5 (Apple Git-154)'"),
+                ("silent", "exit 0"),
+                ("failing", "echo 'git version 2.40.0'; exit 1"),
+                ("unrunnable", None),
+            ):
+                shebang = lay_base / "absent" / "sh" if body is None else "/bin/sh"
+                fake_git.write_text(f"#!{shebang}\n{body}\n")
+                fake_git.chmod(0o755)
+                versions[label] = servicemap._crawl_git({"PATH": str(fake_git_dir)})
+            no_git = servicemap._crawl_git({"PATH": str(lay_base / "clean")})
+            with mock.patch.object(servicemap, "_crawl_git", return_value=(None, None)):
+                no_git_refusal = crawl_git_refusal(planted_tree)
+            with mock.patch.object(
+                servicemap, "_crawl_git", return_value=("/opt/git", None)
+            ):
+                silent_refusal = crawl_git_refusal(planted_tree)
+            check(
+                "the crawl asks the git on its PATH its version, and takes one that "
+                "doesn't say, or no git, for one older than 2.38",
+                versions
+                == {
+                    "old": (str(fake_git), (2, 31, 8)),
+                    "vendor": (str(fake_git), (2, 39, 5)),
+                    "silent": (str(fake_git), None),
+                    "failing": (str(fake_git), None),
+                    "unrunnable": (str(fake_git), None),
+                }
+                and no_git == (None, None)
+                and no_git_refusal.startswith(
+                    "no git was found on the crawl's PATH, so a git its commands find "
+                    "may be older than 2.38, which would treat these directories"
+                )
+                and silent_refusal.startswith(
+                    "the crawl's git, /opt/git, didn't say its version, so it may be "
+                    "older than 2.38, which would treat these directories"
+                ),
             )
 
         def crawl_stopped(fake: FakeClaude) -> str:
