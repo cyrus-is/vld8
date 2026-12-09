@@ -9,9 +9,15 @@ Tests YAML structure, pinned action SHAs, shell syntax via ``bash -n``,
 strict ``vld8`` floor extraction on real and synthetic manifests, the publish
 steps' failure paths (run with stub ``git``, ``python`` and ``curl``, on a PATH
 where no tool a step calls by name can reach the network; ``python -`` runs the
-step's floor heredoc on the real interpreter), the diff-coverage gate and its
-coverage config, and Dependabot coverage without running workflows or creating
-tags/releases.
+step's floor heredoc on the real interpreter), the split between the build job
+and the token-holding publish job, the build job's check that the run's ref is
+the tag it publishes and the publish job's dist check (both run on an empty
+PATH), the keys publish.yml and each of its jobs and steps may set (no
+workflow-level ``defaults``, no ``continue-on-error``, and no ``if``, ``env`` or
+``shell`` on a check step), that no ``run`` block in either workflow contains a
+``${{ }}`` expression, the smoke test's sdist-then-wheel build, the
+diff-coverage gate and its coverage config, and Dependabot coverage without
+running workflows or creating tags/releases.
 """
 
 from __future__ import annotations
@@ -90,11 +96,24 @@ _STUB_CURL = """#!/bin/sh
 printf '%s\\n' "$@" > "$STUB_LOG/curl.args"
 exit "$CURL_EXIT"
 """
+_STUBS = (("git", _STUB_GIT), ("python", _STUB_PYTHON), ("curl", _STUB_CURL))
 # A step's PATH holds only the stubs and links to these real tools, which the
 # steps and stubs run as well. A changed step that calls any other tool by name
 # (pip, python3, uv) gets "command not found" before it can reach the network.
 _STEP_TOOLS = ("ls", "mkdir", "rm", "touch")
 _FLOOR_MANIFEST = '[project]\nname = "scrutineer"\ndependencies = ["vld8>=2.0.0,<3"]\n'
+_DIST_CHECK = "Publish only what the tag names"
+_REF_CHECK = "Only publish the tag this run is on"
+_MAIN_CHECK = "Only publish what's on main"
+_BUILD_STEP = "Build sdist + wheel"
+# The keys each publish.yml job may set. Anything else (`if`,
+# `continue-on-error`, `env` on the publish job) could let a run past a check.
+_PUBLISH_JOB_KEYS = {
+    "build": {"runs-on", "permissions", "env", "steps"},
+    "publish": {"needs", "runs-on", "environment", "permissions", "steps"},
+}
+_VLD8_DISTS = ("vld8-2.0.2-py3-none-any.whl", "vld8-2.0.2.tar.gz")
+_TAG_EXPR = "${{ github.event.release.tag_name || inputs.tag }}"
 
 
 def _action_refs(workflow: dict) -> tuple[list[str], list[str]]:
@@ -157,34 +176,45 @@ def _run_publish_step(
     built: str = "",
     curl_exit: int = 0,
     on_main: bool = True,
+    dist: tuple[str, ...] = (),
+    bare: bool = False,
+    ref: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[str] | None]:
     """Run one publish.yml step as the runner does (`bash -e`), with stub tools.
 
+    `dist` names files to put in dist/ first (a name ending in / is a
+    directory). `bare` runs the step on an empty PATH, so it can call no tool.
+    `ref` is the run's GITHUB_REF, by default the tag's own ref (a release run).
     Returns the process and curl's arguments, or None if curl never ran.
     """
     with tempfile.TemporaryDirectory(prefix="vld8-wf-step-") as tmp:
         work = Path(tmp)
         stubs = work / "stubs"
         stubs.mkdir()
-        for name, body in (
-            ("git", _STUB_GIT),
-            ("python", _STUB_PYTHON),
-            ("curl", _STUB_CURL),
-        ):
+        for name, body in () if bare else _STUBS:
             (stubs / name).write_text(body, encoding="utf-8")
             (stubs / name).chmod(0o755)
-        for name in _STEP_TOOLS:
+        for name in () if bare else _STEP_TOOLS:
             (stubs / name).symlink_to(_real_tool(name))
         repo = work / "repo"
         legacy = repo / "legacy" / "scrutineer" / "pyproject.toml"
         legacy.parent.mkdir(parents=True)
         legacy.write_text(manifest, encoding="utf-8")
+        for name in dist:
+            path = repo / "dist" / name
+            if name.endswith("/"):
+                path.mkdir(parents=True)
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"")
         script = work / "step.sh"
         script.write_text(step.get("run", ""), encoding="utf-8")
         env = {
             **os.environ,
             "PATH": str(stubs),
             "TAG": tag,
+            # Set even when unused, so the CI run's own GITHUB_REF can't leak in.
+            "GITHUB_REF": f"refs/tags/{tag}" if ref is None else ref,
             "STUB_LOG": str(work),
             "REAL_PYTHON": sys.executable,
             "FAKE_BUILT": built,
@@ -204,30 +234,44 @@ def _run_publish_step(
     return proc, curl_args
 
 
-def _check_publish_steps(steps: list[dict]) -> None:
+def _check_publish_steps(steps: list[dict], publish_steps: list[dict]) -> None:
     by_name = {step.get("name"): step for step in steps}
     main_step = by_name.get("Only publish what's on main", {})
     build_step = by_name.get("Build sdist + wheel", {})
+    dist_step = next((s for s in publish_steps if s.get("name") == _DIST_CHECK), {})
+    ref_step = by_name.get(_REF_CHECK, {})
 
     raw_tag = [
         line.strip()
-        for step in steps
+        for step in steps + publish_steps
         for line in step.get("run", "").splitlines()
-        if "::error::" in line and re.search(r"\$\{?TAG\b", line)
+        if "::error::" in line and re.search(r"\$\{?(TAG|GITHUB_REF)\b", line)
     ]
     check(
-        f"publish.yml: no ::error:: message puts the unescaped $TAG in {raw_tag}",
+        "publish.yml: no ::error:: message puts the unescaped $TAG or $GITHUB_REF "
+        f"in {raw_tag}",
         not raw_tag,
     )
     escapes = [
         line.strip()
-        for step in (main_step, build_step)
+        for step in (ref_step, main_step, build_step, dist_step)
         for line in step.get("run", "").splitlines()
         if line.strip().startswith("tag_msg=")
     ]
     check(
-        "publish.yml: both steps escape the tag with the same line",
-        len(escapes) == 2 and escapes[0] == escapes[1],
+        "publish.yml: all four tag-checking steps escape the tag with the same line",
+        len(escapes) == 4 and len(set(escapes)) == 1,
+    )
+    ref_escapes = [
+        line.strip()
+        for line in ref_step.get("run", "").splitlines()
+        if line.strip().startswith("ref_msg=")
+    ]
+    check(
+        "publish.yml: the ref is escaped with the tag's line, renamed",
+        bool(escapes)
+        and ref_escapes
+        == [escapes[0].replace("tag_msg", "ref_msg").replace("TAG", "GITHUB_REF")],
     )
 
     # The runner decodes %25, %0D and %0A in a command's message, so each must
@@ -307,6 +351,9 @@ def _check_publish_steps(steps: list[dict]) -> None:
         proc.returncode != 0 and curl_args is None,
     )
 
+    _check_dist_step(dist_step, hostile, escaped)
+    _check_ref_step(ref_step, hostile, escaped)
+
     # A step changed to install or fetch with a tool other than the stubbed
     # python must fail before it runs, not reach the network.
     for cmd in ("python3 -m pip install build", "pip install build", "uv --version"):
@@ -315,6 +362,140 @@ def _check_publish_steps(steps: list[dict]) -> None:
             f"publish step stubs: `{cmd}` finds no real tool on PATH",
             proc.returncode == 127 and "not found" in proc.stderr,
         )
+
+
+def _check_dist_step(step: dict, hostile: str, escaped: str) -> None:
+    """The publish job's check of the downloaded artifact.
+
+    Each run has an empty PATH: the step runs with the token in reach, so it
+    may call no tool, the project's or any other.
+    """
+    vld8_error = (
+        "::error::the build artifact for v2.0.2 must hold exactly its wheel and sdist\n"
+    )
+    for label, tag, dist in (
+        ("the tagged vld8 wheel and sdist", "v2.0.2", _VLD8_DISTS),
+        (
+            "the tagged scrutineer wheel and sdist",
+            "scrutineer-v2.0.0",
+            ("scrutineer-2.0.0-py3-none-any.whl", "scrutineer-2.0.0.tar.gz"),
+        ),
+    ):
+        proc, _ = _run_publish_step(step, tag, dist=dist, bare=True)
+        check(
+            f"publish.yml dist check: passes {label} on an empty PATH",
+            proc.returncode == 0 and proc.stdout == "" and proc.stderr == "",
+        )
+    for label, dist in (
+        ("an empty artifact", ()),
+        ("a wheel with no sdist", _VLD8_DISTS[:1]),
+        ("an sdist with no wheel", _VLD8_DISTS[1:]),
+        ("another version", ("vld8-2.0.1-py3-none-any.whl", "vld8-2.0.1.tar.gz")),
+        (
+            "the other project",
+            ("scrutineer-2.0.2-py3-none-any.whl", "scrutineer-2.0.2.tar.gz"),
+        ),
+        ("a third dist", (*_VLD8_DISTS, "scrutineer-9.9.9-py3-none-any.whl")),
+        ("a hidden extra file", (*_VLD8_DISTS, ".extra")),
+        ("a directory in place of the sdist", (_VLD8_DISTS[0], "vld8-2.0.2.tar.gz/")),
+    ):
+        proc, _ = _run_publish_step(step, "v2.0.2", dist=dist, bare=True)
+        check(
+            f"publish.yml dist check: refuses {label}",
+            proc.returncode == 1 and proc.stdout == vld8_error,
+        )
+    # The artifact's file names come from the build, so they stay out of the
+    # log, where a line could be read as a workflow command.
+    planted = "::warning::planted-name"
+    proc, _ = _run_publish_step(step, "v2.0.2", dist=(*_VLD8_DISTS, planted), bare=True)
+    check(
+        "publish.yml dist check: never prints the artifact's file names",
+        proc.returncode == 1
+        and proc.stdout == vld8_error
+        and "planted" not in proc.stdout + proc.stderr,
+    )
+    # A tag can't widen the match: its glob characters and path separators
+    # are matched literally against dist/'s own entries.
+    for tag, dist in (
+        ("v*", _VLD8_DISTS),
+        ("v2.0.2/x", ("vld8-2.0.2/", "vld8-2.0.2/x-py3-none-any.whl")),
+    ):
+        proc, _ = _run_publish_step(step, tag, dist=dist, bare=True)
+        check(
+            f"publish.yml dist check: tag {tag!r} matches no other files",
+            proc.returncode == 1 and "::error::the build artifact for" in proc.stdout,
+        )
+    proc, _ = _run_publish_step(step, "x%0A::warning::x\r\ny", bare=True)
+    check(
+        "publish.yml dist check: a tag that is neither form fails, escaped",
+        proc.returncode == 1
+        and proc.stdout
+        == "::error::tag 'x%250A::warning::x%0D%0Ay' is neither vX.Y.Z nor "
+        "scrutineer-vX.Y.Z\n",
+    )
+    proc, _ = _run_publish_step(step, hostile, dist=_VLD8_DISTS, bare=True)
+    check(
+        "publish.yml dist check: a mismatched tag fails, escaped in ::error::",
+        proc.returncode == 1
+        and proc.stdout
+        == f"::error::the build artifact for {escaped} must hold exactly its "
+        "wheel and sdist\n",
+    )
+
+
+def _check_ref_step(step: dict, hostile: str, escaped: str) -> None:
+    """The build job's first step: the run's ref must be refs/tags/<TAG>.
+
+    A release run carries its tag's ref; a manual run carries the ref it was
+    dispatched from, which must be the tag `inputs.tag` names.
+    """
+    for label, tag in (
+        ("a vld8 release", "v2.0.2"),
+        ("a scrutineer release", "scrutineer-v2.0.0"),
+    ):
+        proc, _ = _run_publish_step(step, tag, bare=True)
+        check(
+            f"publish.yml ref check: passes {label} on its own tag ref, on an "
+            "empty PATH",
+            proc.returncode == 0 and proc.stdout == "" and proc.stderr == "",
+        )
+    for label, ref, tag in (
+        ("a dispatch from main", "refs/heads/main", "v2.0.2"),
+        ("a dispatch from another tag", "refs/tags/v2.0.1", "v2.0.2"),
+        ("a branch named like the tag", "refs/heads/v2.0.2", "v2.0.2"),
+        ("a tag that only prefixes the ref", "refs/tags/v2.0.2", "v2.0"),
+        ("a glob in the tag", "refs/tags/v2.0.2", "v*"),
+        ("an empty tag", "refs/tags/v2.0.2", ""),
+    ):
+        proc, _ = _run_publish_step(step, tag, ref=ref, bare=True)
+        check(
+            f"publish.yml ref check: refuses {label}",
+            proc.returncode == 1
+            and proc.stdout
+            == f"::error::this run is on {ref}, not refs/tags/{tag}. Dispatch it "
+            "from the tag it publishes.\n",
+        )
+    proc, _ = _run_publish_step(
+        step, hostile, ref="refs/heads/x%0A::warning::y", bare=True
+    )
+    check(
+        "publish.yml ref check: escapes the ref and the tag in ::error::",
+        proc.returncode == 1
+        and proc.stdout
+        == "::error::this run is on refs/heads/x%250A::warning::y, not "
+        f"refs/tags/{escaped}. Dispatch it from the tag it publishes.\n",
+    )
+
+
+def _check_no_expressions_in_scripts(workflow_path: Path, workflow: dict) -> None:
+    """Values reach scripts through env, never `${{ }}` pasted into the script."""
+    bad = [
+        step.get("name") or f"{job_id} step {idx}"
+        for job_id, job in (workflow.get("jobs") or {}).items()
+        for idx, step in enumerate(job.get("steps") or [])
+        if "${{" in str(step.get("run", ""))
+    ]
+    check(f"{workflow_path.name}: no run block contains ${{{{ }}}} {bad}", not bad)
 
 
 def _check_bash_syntax(workflow_path: Path, steps: list[dict]) -> None:
@@ -334,18 +515,183 @@ def _check_bash_syntax(workflow_path: Path, steps: list[dict]) -> None:
     check(f"{workflow_path.name}: every run block passes bash -n {bad}", not bad)
 
 
-def _check_publish_workflow(publish: dict) -> None:
-    _check_action_pins(PUBLISH_YML, publish)
-    _check_bash_syntax(PUBLISH_YML, publish["jobs"]["publish"]["steps"])
+def _uses(step: dict) -> str:
+    return str(step.get("uses", ""))
 
-    job = publish["jobs"]["publish"]
-    env = job.get("env", {})
+
+def _check_publish_jobs(publish: dict) -> None:
+    """Build without the token; publish with it, running no project code.
+
+    PyPI's trusted publisher for both projects names this repo, publish.yml
+    and the `pypi` environment, so the token-minting job keeps all three.
+    """
+    jobs = publish.get("jobs") or {}
+    build = jobs.get("build") or {}
+    pub = jobs.get("publish") or {}
     check(
-        "publish.yml: sets PIP_CONSTRAINT to requirements/ci-constraints.txt",
-        "requirements/ci-constraints.txt" in env.get("PIP_CONSTRAINT", ""),
+        "publish.yml: has exactly a build job and a publish job",
+        set(jobs) == {"build", "publish"},
+    )
+    # PyYAML reads the bare `on:` key as the boolean True.
+    trigger = publish.get(True) or {}
+    tag_input = ((trigger.get("workflow_dispatch") or {}).get("inputs") or {}).get(
+        "tag"
+    ) or {}
+    check(
+        "publish.yml: triggers on a published release or a manual run naming a tag",
+        set(trigger) == {"release", "workflow_dispatch"}
+        and trigger.get("release") == {"types": ["published"]}
+        and tag_input.get("required") is True,
+    )
+    check(
+        "publish.yml: TAG is set once, for both jobs, from the release or the input",
+        (publish.get("env") or {}).get("TAG") == _TAG_EXPR
+        and not any("TAG" in (job.get("env") or {}) for job in jobs.values()),
+    )
+    top_perms = publish.get("permissions")
+    holders = sorted(
+        name
+        for name, job in jobs.items()
+        if "environment" in job
+        or not isinstance(job.get("permissions"), dict)
+        or "id-token" in job["permissions"]
+    )
+    check(
+        "publish.yml: no top-level grant, and only the publish job can reach the "
+        f"token or the environment {holders}",
+        top_perms in (None, {}) and holders == ["publish"],
+    )
+    check(
+        "publish.yml: the build job can only read contents",
+        build.get("permissions") == {"contents": "read"},
+    )
+    check(
+        "publish.yml: the publish job needs the build, runs in pypi, may mint a "
+        "token and nothing else",
+        pub.get("needs") in ("build", ["build"])
+        and pub.get("environment") == "pypi"
+        and pub.get("permissions") == {"id-token": "write"},
+    )
+    check(
+        "publish.yml: only the build job sets PIP_CONSTRAINT, to the constraints file",
+        str((build.get("env") or {}).get("PIP_CONSTRAINT", "")).endswith(
+            "/requirements/ci-constraints.txt"
+        )
+        and "PIP_CONSTRAINT" not in (publish.get("env") or {})
+        and "env" not in pub,
     )
 
-    steps = job["steps"]
+    build_steps = build.get("steps") or []
+    checkout = next(
+        (s for s in build_steps if _uses(s).startswith("actions/checkout@")), {}
+    )
+    check(
+        "publish.yml: the build checks out the commit the run was triggered on, "
+        "with full history, keeping no token in .git/config",
+        checkout.get("with")
+        == {
+            "ref": "${{ github.sha }}",
+            "fetch-depth": 0,
+            "persist-credentials": False,
+        },
+    )
+    check(
+        "publish.yml: the build checks the run's ref before anything else, on "
+        "every trigger",
+        bool(build_steps)
+        and build_steps[0].get("name") == _REF_CHECK
+        and "if" not in build_steps[0],
+    )
+    upload = build_steps[-1] if build_steps else {}
+    check(
+        "publish.yml: the build's last step uploads dist/, failing if it is empty "
+        "and replacing an earlier attempt's",
+        _uses(upload).startswith("actions/upload-artifact@")
+        and upload.get("with")
+        == {
+            "name": "dist",
+            "path": "dist/",
+            "if-no-files-found": "error",
+            "overwrite": True,
+        },
+    )
+
+    pub_steps = pub.get("steps") or []
+    check(
+        "publish.yml: the publish job downloads the artifact, checks it in shell "
+        "and publishes it, and does nothing else",
+        [_uses(s).split("@")[0] or s.get("name") for s in pub_steps]
+        == ["actions/download-artifact", _DIST_CHECK, "pypa/gh-action-pypi-publish"]
+        and all(("uses" in s) != ("run" in s) for s in pub_steps),
+    )
+    download = pub_steps[0] if pub_steps else {}
+    check(
+        "publish.yml: the publish job takes the build's artifact into dist/",
+        download.get("with") == {"name": "dist", "path": "dist/"},
+    )
+    pypi = pub_steps[-1] if pub_steps else {}
+    check(
+        "publish.yml: the PyPI action runs with its defaults (dist/, attestations)",
+        not pypi.get("with"),
+    )
+
+
+def _check_publish_keys(publish: dict) -> None:
+    """No job or step can be told to skip, ignore or redefine a check.
+
+    A check step with `continue-on-error`, an `if`, its own `env` (TAG
+    redefined) or a custom `shell` would still pass every behavioural test
+    above, and could let a run past the gate on GitHub. A workflow-level
+    `defaults` would set the shell for every run step at once.
+    """
+    check(
+        "publish.yml: sets no workflow-level defaults",
+        "defaults" not in publish,
+    )
+    jobs = publish.get("jobs") or {}
+    steps = [s for job in jobs.values() for s in job.get("steps") or []]
+    lenient = [
+        name
+        for name, job in jobs.items()
+        if "continue-on-error" in job
+        or any("continue-on-error" in s for s in job.get("steps") or [])
+    ]
+    check(
+        f"publish.yml: no job or step sets continue-on-error {lenient}",
+        not lenient,
+    )
+    for name, keys in _PUBLISH_JOB_KEYS.items():
+        got = set(jobs.get(name) or {})
+        check(
+            f"publish.yml: the {name} job sets exactly {sorted(keys)}",
+            got == keys,
+        )
+    by_name = {s.get("name"): s for s in steps if s.get("name")}
+    for name in (_REF_CHECK, _MAIN_CHECK, _BUILD_STEP, _DIST_CHECK):
+        got = set(by_name.get(name) or {})
+        check(
+            f"publish.yml: step {name!r} sets only name and run, got {sorted(got)}",
+            got == {"name", "run"},
+        )
+    extra = sorted({key for s in steps for key in s} - {"name", "run", "uses", "with"})
+    check(
+        f"publish.yml: no step sets keys beyond name, run, uses and with {extra}",
+        not extra,
+    )
+
+
+def _check_publish_workflow(publish: dict) -> None:
+    _check_action_pins(PUBLISH_YML, publish)
+    jobs = publish.get("jobs") or {}
+    _check_bash_syntax(
+        PUBLISH_YML, [s for job in jobs.values() for s in job.get("steps") or []]
+    )
+    _check_publish_jobs(publish)
+    _check_publish_keys(publish)
+    _check_no_expressions_in_scripts(PUBLISH_YML, publish)
+
+    job = jobs.get("build") or {}
+    steps = job.get("steps") or []
     setup_python = [
         s for s in steps if str(s.get("uses", "")).startswith("actions/setup-python@")
     ]
@@ -374,7 +720,7 @@ def _check_publish_workflow(publish: dict) -> None:
         "publish.yml: fails closed if extracted vld8 floor is empty",
         0 <= guard < lookup,
     )
-    _check_publish_steps(steps)
+    _check_publish_steps(steps, (jobs.get("publish") or {}).get("steps") or [])
 
     match = _PY_HEREDOC_RE.search(run_text)
     check("publish.yml: contains python tomllib floor extraction heredoc", bool(match))
@@ -436,6 +782,7 @@ def _check_coverage_gate(test_wf: dict) -> None:
     by_name = {step.get("name"): step for step in steps}
     _check_action_pins(TEST_YML, test_wf)
     _check_bash_syntax(TEST_YML, steps)
+    _check_no_expressions_in_scripts(TEST_YML, test_wf)
 
     matrix = job.get("strategy", {}).get("matrix", {})
     coverage_legs = [
@@ -552,6 +899,58 @@ def _check_coverage_gate(test_wf: dict) -> None:
     check(
         "test.yml: the report runs exactly when the gate does",
         report and report.get("if") == gate_if,
+    )
+
+
+def _build_commands(run: str) -> list[list[str]]:
+    return [line.split() for line in run.splitlines() if "python -m build" in line]
+
+
+def _check_smoke_build(test_wf: dict, publish: dict) -> None:
+    """CI builds what publish.yml builds: the sdist, then the wheel from it."""
+    steps = test_wf["jobs"]["test"]["steps"]
+    smoke = next((s for s in steps if s.get("name") == "Wheel install smoke test"), {})
+    run = smoke.get("run", "")
+    builds = _build_commands(run)
+    flags = ["python", "-m", "build", "--no-isolation", "--outdir"]
+    check(
+        "test.yml: the smoke test builds each package's sdist, then its wheel "
+        "from that sdist",
+        builds
+        == [
+            [*flags, '"$work/dist"', "."],
+            [*flags, '"$work/dist"', "legacy/scrutineer"],
+        ],
+    )
+    publish_build = next(
+        (
+            s
+            for s in (publish.get("jobs") or {}).get("build", {}).get("steps") or []
+            if s.get("name") == "Build sdist + wheel"
+        ),
+        {},
+    )
+    check(
+        "publish.yml: builds with the flags the smoke test runs",
+        _build_commands(publish_build.get("run", "")) == [[*flags, "dist", '"$dir"']],
+    )
+    lines = [line.strip() for line in run.splitlines()]
+    names = [
+        'test -f "$work/dist/vld8-$pkg_version.tar.gz"',
+        'test -f "$work/dist/vld8-$pkg_version-py3-none-any.whl"',
+    ]
+    version = next(
+        (i for i, line in enumerate(lines) if line.startswith("pkg_version=")), -1
+    )
+    install = next(
+        (i for i, line in enumerate(lines) if 'wheel-venv/bin/pip" install' in line),
+        -1,
+    )
+    found = [lines.index(name) if name in lines else -1 for name in names]
+    check(
+        "test.yml: the smoke test checks the built names carry the version, as "
+        "publish.yml does, before installing the wheel",
+        -1 < version < min(found) and max(found) < install,
     )
 
 
@@ -695,6 +1094,7 @@ def main() -> int:
 
     _check_publish_workflow(publish)
     _check_coverage_gate(test_wf)
+    _check_smoke_build(test_wf, publish)
     _check_coverage_config()
     _check_action_pin_detection()
     _check_dependabot(dependabot)
