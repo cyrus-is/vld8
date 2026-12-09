@@ -1567,7 +1567,12 @@ def test_unsafe_paths_are_counted_not_fatal() -> None:
         )
         check(
             "an unsafe deleted name is never marked deleted",
-            prepare._deleted_paths(repo, f"{base}..HEAD", env=trust._scrubbed_git_env())
+            prepare._deleted_paths(
+                repo,
+                f"{base}..HEAD",
+                env=trust._scrubbed_git_env(),
+                among=set(diff["coverage"]["scopedPaths"]),
+            )
             == set(),
         )
         check(
@@ -3649,14 +3654,14 @@ def test_fast_tier_status_agrees_with_report() -> None:
 def test_tracked_listing_is_bounded() -> None:
     """S7a: --deep and --component read the listing as it comes, and cap it."""
     scope = prepare._TrackedScope([""], 3)
-    over_long = b"d/" + b"n" * prepare._MAX_TRACKED_NAME_BYTES
+    over_long = b"d/" + b"n" * checks.MAX_NAME_BYTES
     names = [b"z.py", b"b.py", b"tab\there.py", over_long, b"vendor/v.py"]
     names += [b"a.py", b"a.py", b"node_modules/m.js", b"c.py", b"y.py"]
     stream = b"\x00".join(names) + b"\x00last.py"
     most = 0
     for at in range(len(stream)):
         scope.feed(stream[at : at + 1])
-        most = max(most, len(scope.paths), len(scope._name))
+        most = max(most, len(scope.paths), len(scope._records._record))
     scope.finish()
     check(
         "names split across chunks are counted in full, and the first few kept",
@@ -3664,7 +3669,7 @@ def test_tracked_listing_is_bounded() -> None:
         and scope.total == 6
         and scope.unsafe == 2
         and scope.vendored == 2
-        and most <= prepare._MAX_TRACKED_NAME_BYTES + 1,
+        and most <= checks._MAX_RECORD_BYTES + 1,
         f"{scope.paths} {scope.total} {scope.unsafe} {scope.vendored} {most}",
     )
 
@@ -3734,6 +3739,46 @@ def test_tracked_listing_is_bounded() -> None:
             ],
             json.dumps(sizing),
         )
+        # The same files, as a change: its listings are read as they come too.
+        prior = _git(repo, "rev-parse", "HEAD~1")
+        with mock.patch.object(prepare, "MAX_SCOPED_FILES", 3):
+            diff_res = prepare.prepare_review(
+                repo=repo,
+                diff_range=f"{prior}..HEAD",
+                tier="fast",
+                state_dir=state_dir,
+                run_id="big-diff",
+            )
+        diff_sizing = diff_res.prepare_doc["coverage"]["sizing"]
+        check(
+            "a diff listing past the output cap is read in full, and capped",
+            diff_sizing["filesTotal"] == count
+            and diff_sizing["scopedFiles"] == 3
+            and diff_sizing["listedFiles"] == count
+            and diff_sizing["additions"] == count
+            and diff_sizing["commits"] == 1
+            and diff_res.exit_code == 2
+            and diff_res.summary["notAssessed"]
+            == [
+                {
+                    "kind": "file-cap",
+                    "reason": report.FILE_CAP_REASON,
+                    "omittedCount": count - 3,
+                }
+            ],
+            json.dumps(diff_sizing),
+        )
+        try:
+            checks.size_review(diff_range=f"{prior}..HEAD", repo=repo)
+            size_err = ""
+        except checks.ChecksError as exc:
+            size_err = str(exc)
+        check(
+            "review size names the listing it can't read whole, and what to do",
+            "git diff --numstat lists more changed files than vld8 reads" in size_err
+            and "narrow the range" in size_err,
+            size_err,
+        )
 
     with tempfile.TemporaryDirectory(prefix="vld8-prep-spec-") as tmp:
         root = Path(tmp)
@@ -3761,10 +3806,10 @@ def test_tracked_listing_is_bounded() -> None:
             return orig_git_command(repo_arg, *args, **kwargs)
 
         results = []
-        for cap in (prepare._MAX_PATHSPEC_CHARS, 1):
+        for cap in (checks.MAX_PATHSPEC_CHARS, 1):
             with (
                 mock.patch.object(checks, "git_command", side_effect=spy),
-                mock.patch.object(prepare, "_MAX_PATHSPEC_CHARS", cap),
+                mock.patch.object(checks, "MAX_PATHSPEC_CHARS", cap),
             ):
                 results.append(
                     prepare.prepare_review(

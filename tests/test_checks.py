@@ -1020,15 +1020,15 @@ def test_streamed_output_and_snapshot_diffs() -> None:
             needle="tree id",
         )
         with mock.patch.object(
-            checks, "_BoundedTextCache", wraps=checks._BoundedTextCache
-        ) as cache:
+            checks, "_scan_contents", wraps=checks._scan_contents
+        ) as scan:
             routed = checks.select_checks(
                 changed=["a.py"], lens="code", repo=repo, tree_ref=snap
             )
         check(
             "content routing reads a tree given as tree_ref",
             routed["changedPaths"] == ["a.py"]
-            and cache.call_args.kwargs["tree_ref"] == snap,
+            and scan.call_args.kwargs["tree_ref"] == snap,
         )
         _expect_error(
             "a tree_ref that names no tree is refused",
@@ -1296,13 +1296,13 @@ def test_toplevel_and_pinned_refs() -> None:
 
         # Every content read uses the commit id the ref named at the start.
         read_refs: list[str] = []
-        real_read = checks._read_git_tree_regular_file
+        real_read = checks._tree_blobs
 
-        def spy_read(repo_root, tree_ref, rel_path, **kwargs):
+        def spy_read(repo_root, tree_ref, rels, **kwargs):
             read_refs.append(tree_ref)
-            return real_read(repo_root, tree_ref, rel_path, **kwargs)
+            return real_read(repo_root, tree_ref, rels, **kwargs)
 
-        with mock.patch("vld8.checks._read_git_tree_regular_file", spy_read):
+        with mock.patch("vld8.checks._tree_blobs", spy_read):
             pinned = checks.select_checks(
                 changed=["app/auth.py"], repo=repo, tree_ref="HEAD"
             )
@@ -2255,33 +2255,39 @@ def test_round1_review_regressions() -> None:
             repo=repo,
         )
 
-        # Finding 3: _BoundedTextCache bounds bytes and zero-byte miss entries.
-        orig_bytes = checks.MAX_TEXT_CACHE_BYTES
-        orig_entries = checks.MAX_TEXT_CACHE_ENTRIES
-        try:
-            checks.MAX_TEXT_CACHE_BYTES = 12
-            checks.MAX_TEXT_CACHE_ENTRIES = 2
-            tcache = checks._BoundedTextCache(repo)
-            _commit_files(repo, {"c1.py": "12345678\n", "c2.py": "abcdefgh\n"}, "c")
-            t1 = tcache.get_text("c1.py")
-            t2 = tcache.get_text("c2.py")
-            check(
-                "_BoundedTextCache evicts under byte cap",
-                t1 == "12345678\n"
-                and t2 == "abcdefgh\n"
-                and len(tcache._cache) == 1
-                and "c2.py" in tcache._cache,
+        # Content routing reads each file once, all from one git process, and
+        # stops at the content-read cap; the files past it are listed.
+        _commit_files(repo, {"c1.py": "12345678\n", "c2.py": "abcdefgh\n"}, "c")
+        seen_git: list[list[str]] = []
+        real_run = checks._run_command
+
+        def spy_run(argv, **kwargs):
+            seen_git.append(argv)
+            return real_run(argv, **kwargs)
+
+        with mock.patch("vld8.checks._run_command", spy_run):
+            both = checks.select_checks(
+                changed=["c1.py", "c2.py"], lens="both", repo=repo, tree_ref="HEAD"
             )
-            tcache.get_text("missing1.py")
-            tcache.get_text("missing2.py")
-            tcache.get_text("missing3.py")
-            check(
-                "_BoundedTextCache evicts zero-byte miss entries under entry cap",
-                len(tcache._cache) == 2 and "c2.py" not in tcache._cache,
-            )
-        finally:
-            checks.MAX_TEXT_CACHE_BYTES = orig_bytes
-            checks.MAX_TEXT_CACHE_ENTRIES = orig_entries
+        check(
+            "content routing reads every file from one git cat-file --batch",
+            sum("cat-file" in argv for argv in seen_git) == 1
+            and sum("ls-tree" in argv for argv in seen_git) == 1
+            and any("--batch" in argv for argv in seen_git)
+            and both["contentCapPaths"] == [],
+        )
+        capped = {}
+        for where in ("HEAD", None):
+            for cap in ("MAX_CONTENT_READ_FILES", "MAX_CONTENT_READ_BYTES"):
+                with mock.patch.object(checks, cap, 1):
+                    capped[(where, cap)] = checks.select_checks(
+                        changed=["c1.py", "c2.py"], repo=repo, tree_ref=where
+                    )["contentCapPaths"]
+        check(
+            "files past the content-read cap, of files or bytes, aren't read, "
+            "and are listed",
+            all(paths == ["c2.py"] for paths in capped.values()),
+        )
 
         # Finding 4: symlinked --repo target basename with C1 controls is escaped.
         ctrl_target = root / "evil\x9b31m"
@@ -3513,6 +3519,142 @@ def test_git_transport_settings() -> None:
         )
 
 
+def test_streamed_listings_and_batched_reads() -> None:
+    """Diff listings are read as they come; file contents in one git process."""
+    long_name = b"d/" + b"n" * checks.MAX_NAME_BYTES
+
+    def fed(sink: Any, stream: bytes) -> Any:
+        for at in range(0, len(stream), 7):
+            sink.feed(stream[at : at + 7])
+        sink.finish()
+        return sink
+
+    names = fed(
+        checks._ChangedNames(2),
+        b"\x00".join([b"z.py", b"b.py", b"b.py", b"tab\there.py", long_name, long_name])
+        + b"\x00a.py\x00c.py",
+    )
+    every = fed(checks._ChangedNames(), b"b.py\x00a.py\x00")
+    check(
+        "changed names are counted in full, and the first few kept",
+        names.paths == ["a.py", "b.py"]
+        and names.total == 4
+        and names.unsafe == 3
+        and every.paths == ["a.py", "b.py"]
+        and every.total == 2,
+    )
+    stats = fed(
+        checks._DiffStats(2),
+        b"3\t1\tz.py\x00-\t-\tbin.dat\x00"
+        b"2\t0\t\x00old.py\x00new.py\x00"
+        b"5\t5\ttab\there.py\x00-\t-\tbad\tbin\x00"
+        b"1\t1\ta.py\x00",
+    )
+    check(
+        "line counts are totalled in full, and the first few files kept",
+        [(e.path, e.additions, e.deletions, e.binary) for e in stats.entries]
+        == [("a.py", 1, 1, False), ("bin.dat", 0, 0, True)]
+        and (stats.total, stats.additions, stats.deletions) == (4, 6, 2)
+        and stats.unsafe == checks._UnsafeStats(2, 5, 5, 1),
+    )
+    for name, stream, needle in (
+        ("a numstat record with no counts", b"a.py\x00", "malformed"),
+        ("a rename record cut short", b"1\t1\t\x00old.py\x00", "truncated"),
+    ):
+        try:
+            fed(checks._DiffStats(), stream)
+            raised = ""
+        except checks.ChecksError as exc:
+            raised = str(exc)
+        check(f"{name} is refused", needle in raised)
+
+    records: list[bytes] = []
+    split = checks._NulRecords(records.append)
+    split.feed(b"x" * (checks._MAX_RECORD_BYTES + 50) + b"\x00short")
+    split.finish()
+    split.finish()
+    check(
+        "a record is kept only to its bound, and a last one with no NUL counts",
+        [len(r) for r in records] == [checks._MAX_RECORD_BYTES + 1, 5],
+    )
+
+    blobs: list[tuple[str, bytes]] = []
+    one, two = "1" * 40, "2" * 40
+    batch = checks._BatchBlobs([one, two], 8, lambda oid, b: blobs.append((oid, b)))
+    stream = f"{one} blob 3\nabc\n{two} blob 0\n\n".encode()
+    for at in range(len(stream)):
+        batch.feed(stream[at : at + 1])
+    batch.finish()
+    check(
+        "git cat-file --batch output is parsed as it arrives",
+        blobs == [(one, b"abc"), (two, b"")],
+    )
+    bad_batches = (
+        ("an object git reports missing", f"{one} missing\n", "cannot read"),
+        ("another object than asked for", f"{two} blob 1\nx\n", "unexpected"),
+        ("an object larger than asked for", f"{one} blob 9\n", "unexpected"),
+        ("a tree in place of a blob", f"{one} tree 1\n", "unexpected"),
+        ("a header with no end", "x" * 300, "unexpected"),
+        ("output cut short", f"{one} blob 3\nab", "truncated"),
+        ("output that ends early", "", "truncated"),
+    )
+    for name, text, needle in bad_batches:
+        try:
+            batch = checks._BatchBlobs([one], 8, lambda oid, b: None)
+            batch.feed(text.encode())
+            batch.finish()
+            raised = ""
+        except checks.ChecksError as exc:
+            raised = str(exc)
+        check(f"{name} in git cat-file --batch output is refused", needle in raised)
+
+    with tempfile.TemporaryDirectory(prefix="vld8-batched-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(
+            repo,
+            {"a.py": "same\n", "b.py": "same\n", "dir/c.py": "c\n", "x.sh": "x\n"},
+            "init",
+        )
+        (repo / "link.py").symlink_to("a.py")
+        _git(repo, "add", "link.py")
+        _git(repo, "commit", "-qm", "link")
+        listings: list[list[str]] = []
+        real_run = checks._run_command
+
+        def spy_run(argv: list[str], **kwargs: Any) -> bytes:
+            if "ls-tree" in argv:
+                listings.append(argv)
+            return real_run(argv, **kwargs)
+
+        with (
+            mock.patch.object(checks, "MAX_PATHSPEC_CHARS", 20),
+            mock.patch("vld8.checks._run_command", spy_run),
+        ):
+            found = checks._tree_blobs(
+                repo, "HEAD", ["a.py", "b.py", "dir", "gone.py", "link.py", "x.sh"]
+            )
+        check(
+            "tree entries are listed in groups, regular files only",
+            sorted(found) == ["a.py", "b.py", "x.sh"]
+            and found["a.py"] == found["b.py"]
+            and len(listings) >= 3,
+        )
+        plan = checks._plan_block(
+            lens="code",
+            category="c",
+            key="k",
+            data={"detect_content": ["^same$"], "detect_mode": "any"},
+            changed_paths=["a.py", "b.py"],
+        )
+        checks._scan_contents(repo, [plan], tree_ref="HEAD", env=None)
+        check(
+            "files with the same contents are each matched, from one read",
+            plan.content_matches == {("a.py", "^same$"), ("b.py", "^same$")},
+        )
+        checks._read_tree_blobs(repo, [], lambda oid, b: None)
+
+
 _SIGNAL_CHILD = r"""
 import os, signal, subprocess, sys
 from pathlib import Path
@@ -4191,6 +4333,7 @@ def main() -> int:
     test_git_command_isolation()
     test_programs_found_outside_the_repo()
     test_git_transport_settings()
+    test_streamed_listings_and_batched_reads()
     test_signals_are_held_and_temporary_refs_deleted()
     test_tracked_bare_repository_is_not_used()
     test_moved_worktree_is_refused()

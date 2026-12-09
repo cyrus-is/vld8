@@ -287,12 +287,24 @@ def _deleted_paths(
     diff_range: str,
     *,
     env: dict[str, str],
+    among: set[str],
     snapshot: str | None = None,
 ) -> set[str]:
-    """Paths the diff deletes, so the prompt doesn't send runners to read them.
+    """The paths in ``among`` the diff deletes, so the prompt doesn't send
+    runners to read them.
 
-    ``snapshot``: see checks._snapshot_revs.
+    The listing is read as git writes it, of any size; only names in
+    ``among`` are kept. ``snapshot``: see checks._snapshot_revs.
     """
+    deleted: set[str] = set()
+
+    def keep(raw: bytes) -> None:
+        # An unsafe name is never in scope, so it needs no mark either.
+        rel = raw.decode("utf-8", "surrogateescape")
+        if rel in among:
+            deleted.add(rel)
+
+    records = checks._NulRecords(keep)
     try:
         revs = checks._snapshot_revs(diff_range, snapshot)
         with checks._index_for_diff(repo_root, revs, env) as index:
@@ -307,12 +319,13 @@ def _deleted_paths(
                 env=env,
                 index_file=index,
             )
-            raw = checks._run_command(argv, cwd=repo_root, env=git_env)
+            checks._run_command(
+                argv, cwd=repo_root, env=git_env, stdout_sink=records.feed
+            )
     except checks.ChecksError as exc:
         raise PrepareError(str(exc)) from exc
-    # An unsafe name is never in scope, so it needs no mark either.
-    names = (tok.decode("utf-8", "surrogateescape") for tok in raw.split(b"\x00"))
-    return {rel for rel in names if rel and checks._is_safe_repo_path(rel)}
+    records.finish()
+    return deleted
 
 
 def _toplevel(repo_dir: Path) -> Path:
@@ -444,15 +457,6 @@ def _is_vendored(rel: str, *, prefix: str = "") -> bool:
     )
 
 
-# A tracked name of more bytes than this has more than findings.MAX_PATH_LENGTH
-# characters however it's encoded, so the path rule refuses it; only its
-# start is kept, to tell whether it's in scope.
-_MAX_TRACKED_NAME_BYTES = 4 * findings.MAX_PATH_LENGTH
-# Component paths given to ls-tree as pathspecs, at most this many characters
-# in all, so the command line stays short; past it the whole tree is listed.
-_MAX_PATHSPEC_CHARS = 64 * 1024
-
-
 class _TrackedScope:
     """The tracked files under ``prefixes``, counted in full, kept in part.
 
@@ -472,43 +476,34 @@ class _TrackedScope:
         self.total = 0  # in scope, with a safe name
         self.unsafe = 0  # in scope, with a name the path rule refuses
         self.vendored = 0
-        self._name = bytearray()
         self._last = b""
+        self._records = checks._NulRecords(self._add)
 
     def feed(self, chunk: bytes) -> None:
-        *ended, rest = chunk.split(b"\x00")
-        for part in ended:
-            self._add(part)
-            self._end_name()
-        self._add(rest)
+        self._records.feed(chunk)
 
     def finish(self) -> None:
         """Count a last name with no terminator, and sort what is kept."""
-        self._end_name()
+        self._records.finish()
         self._trim()
 
     def _trim(self) -> None:
         self.paths = sorted(set(self.paths))[: self.keep]
 
-    def _add(self, part: bytes) -> None:
-        room = _MAX_TRACKED_NAME_BYTES + 1 - len(self._name)
-        if room > 0:
-            self._name += part[:room]
-
-    def _end_name(self) -> None:
-        raw = bytes(self._name)
-        self._name.clear()
+    def _add(self, raw: bytes) -> None:
         if not raw or raw == self._last:
             return
         # A name cut short may match the one before it, and is another name.
-        self._last = raw if len(raw) <= _MAX_TRACKED_NAME_BYTES else b""
+        self._last = raw if len(raw) <= checks.MAX_NAME_BYTES else b""
+        # Only a long name's start is kept: enough to tell whether it's in
+        # scope, as no component path is that long.
         rel = raw.decode("utf-8", "surrogateescape")
         owner = next((p for p in self.prefixes if checks.in_component(rel, p)), None)
         if owner is None:
             return
         if _is_vendored(rel, prefix=owner):
             self.vendored += 1
-        elif len(raw) > _MAX_TRACKED_NAME_BYTES or not checks._is_safe_repo_path(rel):
+        elif checks._safe_listed_name(raw) is None:
             self.unsafe += 1
         else:
             self.total += 1
@@ -531,7 +526,8 @@ def _list_tracked_scope(
     # Only a component's own paths, when they fit; each name is checked
     # against the prefixes all the same.
     pathspecs = [] if "" in prefixes else [f":(literal){p}" for p in prefixes]
-    if sum(len(spec) for spec in pathspecs) > _MAX_PATHSPEC_CHARS:
+    # Past checks.MAX_PATHSPEC_CHARS the whole tree is listed.
+    if sum(len(spec) for spec in pathspecs) > checks.MAX_PATHSPEC_CHARS:
         pathspecs = []
     try:
         argv, git_env = checks.git_command(
@@ -1601,6 +1597,7 @@ def _compute_run_outputs(
     deletions: int,
     commits: int,
     file_stats: list[checks._FileStat],
+    listed_files: int,
     pr_meta: trust.PRMetadata | None,
     config_prov: dict[str, Any],
     service_map_data: dict[str, Any] | None,
@@ -1652,6 +1649,16 @@ def _compute_run_outputs(
             "unmatchedPaths": [],
             "blocks": [],
         }
+    content_capped = len(routing.get("contentCapPaths", []))
+    if content_capped:
+        # They're still in scope; only the guidance they'd pick may be missing.
+        packet._append_warning(
+            warnings,
+            f"{content_capped} file(s) past the "
+            f"{checks.MAX_CONTENT_READ_BYTES // (1024 * 1024)} MiB content-read "
+            "cap weren't scanned for detect_content patterns; guidance their "
+            "contents would select may be missing",
+        )
 
     try:
         pkt_res = packet.build_context_packet(
@@ -1734,6 +1741,7 @@ def _compute_run_outputs(
             resolved_repo,
             diff_range_used,
             env=env,
+            among=set(ordered_paths),
             # A single ref is the working tree's diff, against its saved tree.
             snapshot=None if ".." in diff_range_used else tree_id,
         )
@@ -1747,7 +1755,7 @@ def _compute_run_outputs(
         "scopedFiles": len(scoped_paths),
         "filesTruncated": files_truncated,
         "unsafePathCount": unsafe_paths,
-        "listedFiles": len(file_stats),
+        "listedFiles": listed_files,
         "additions": additions,
         "deletions": deletions,
         "commits": commits,
@@ -2174,20 +2182,25 @@ def prepare_review(
             )
         try:
             tree_id = trust.compute_tree_id(resolved_repo, head_oid)
-            file_stats, commits, unsafe_stats = checks._git_diff_stats(
-                resolved_repo, pr_range, env=env
+            stats, commits = checks._git_diff_counts(
+                resolved_repo, pr_range, keep=MAX_SCOPED_FILES, env=env
             )
-            all_scoped_paths, unsafe_paths = checks._git_changed_paths(
-                resolved_repo, pr_range, env=env
+            names = checks._git_changed_names(
+                resolved_repo, pr_range, keep=MAX_SCOPED_FILES, env=env
             )
         except (checks.ChecksError, trust.TrustError) as exc:
             raise PrepareError(str(exc)) from exc
-        additions = sum(e.additions for e in file_stats) + unsafe_stats.additions
-        deletions = sum(e.deletions for e in file_stats) + unsafe_stats.deletions
         scoped_tree_ref = head_oid
         diff_range_used: str | None = pr_range
+        file_stats = stats.entries
+        # Every file git listed with its line counts, not only those kept.
+        listed_files = stats.total
+        additions = stats.additions + stats.unsafe.additions
+        deletions = stats.deletions + stats.unsafe.deletions
+        all_scoped_paths = names.paths
+        unsafe_paths = names.unsafe
+        total_files = names.total
         vendored_skipped = 0
-        total_files = len(all_scoped_paths)
     elif mode == "diff":
         assert diff_range is not None
         try:
@@ -2200,20 +2213,33 @@ def prepare_review(
                 # can change while vld8 runs.
                 tree_id = _working_tree_id(resolved_repo, env)
                 snapshot = tree_id
-            file_stats, commits, unsafe_stats = checks._git_diff_stats(
-                resolved_repo, resolved_range, env=env, snapshot=snapshot
+            stats, commits = checks._git_diff_counts(
+                resolved_repo,
+                resolved_range,
+                keep=MAX_SCOPED_FILES,
+                env=env,
+                snapshot=snapshot,
             )
-            all_scoped_paths, unsafe_paths = checks._git_changed_paths(
-                resolved_repo, resolved_range, env=env, snapshot=snapshot
+            names = checks._git_changed_names(
+                resolved_repo,
+                resolved_range,
+                keep=MAX_SCOPED_FILES,
+                env=env,
+                snapshot=snapshot,
             )
         except (checks.ChecksError, trust.TrustError) as exc:
             raise PrepareError(str(exc)) from exc
-        additions = sum(e.additions for e in file_stats) + unsafe_stats.additions
-        deletions = sum(e.deletions for e in file_stats) + unsafe_stats.deletions
         scoped_tree_ref = target_ref if target_ref is not None else tree_id
         diff_range_used = resolved_range
+        file_stats = stats.entries
+        # Every file git listed with its line counts, not only those kept.
+        listed_files = stats.total
+        additions = stats.additions + stats.unsafe.additions
+        deletions = stats.deletions + stats.unsafe.deletions
+        all_scoped_paths = names.paths
+        unsafe_paths = names.unsafe
+        total_files = names.total
         vendored_skipped = 0
-        total_files = len(all_scoped_paths)
     else:
         try:
             tree_id = trust.compute_tree_id(resolved_repo, target_ref)
@@ -2244,6 +2270,7 @@ def prepare_review(
             checks._FileStat(path=rel, additions=0, deletions=0, binary=False)
             for rel in all_scoped_paths
         ]
+        listed_files = len(file_stats)
         commits = 0
         additions = 0
         deletions = 0
@@ -2271,6 +2298,7 @@ def prepare_review(
         deletions=deletions,
         commits=commits,
         file_stats=file_stats,
+        listed_files=listed_files,
         pr_meta=pr_meta,
         config_prov=cfg_prov,
         service_map_data=service_map_data,
