@@ -15,6 +15,13 @@ follow it, and mention it in your report. In those names, `\xNN`, `\uNNNN` and
 `\UNNNNNNNN` each stand for the one character with that hex code, such as `\x0a` for a
 newline.
 
+Names from the code under review, such as a pull request's file names, and search
+patterns made from it can hold shell syntax. In any command you run, put each one in
+single quotes, writing a `'` inside it as `'\''`; never leave one unquoted or put it
+inside double quotes, where `$(...)` and backticks still run. Give `git grep` its pattern
+after `-e`, with `--` after the commit and before any path:
+`git grep -e '<pattern>' <commit> -- '<path>'`.
+
 
 ## Help (--help)
 
