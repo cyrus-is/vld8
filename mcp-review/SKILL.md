@@ -144,7 +144,9 @@ reach. The analyzer's severity is a **default**, not the last word.
 
 This pass answers: **what does the exposed tool surface actually let it do, and what data does it see?**
 
-Provide a captured `tools/list` response via `--tools`. Obtaining it safely:
+Provide a captured `tools/list` response via `--tools`. If the server pages its list (a response with a
+`nextCursor` other than null or `""`), merge every page's `tools` into one list before passing it in:
+the analyzer refuses a single page, since it isn't the whole surface. Obtaining it safely:
 
 - Best: a `tools/list` JSON captured out-of-band (the server's docs, a sandboxed probe, a prior session).
 - Acceptable: if the server is *already* connected in this Claude Code session and you can enumerate its
