@@ -10,10 +10,13 @@ strict ``vld8`` floor extraction on real and synthetic manifests, the publish
 steps' failure paths (run with stub ``git``, ``python`` and ``curl``, on a PATH
 where no tool a step calls by name can reach the network; ``python -`` runs the
 step's floor heredoc on the real interpreter), the split between the build job
-and the token-holding publish job, the publish job's dist check (run on an
-empty PATH), the smoke test's sdist-then-wheel build, the diff-coverage gate
-and its coverage config, and Dependabot coverage without running workflows or
-creating tags/releases.
+and the token-holding publish job, the build job's check that the run's ref is
+the tag it publishes and the publish job's dist check (both run on an empty
+PATH), the keys each publish job and step may set (no ``continue-on-error``,
+and no ``if``, ``env`` or ``shell`` on a check step), that no ``run`` block in
+either workflow contains a ``${{ }}`` expression, the smoke test's
+sdist-then-wheel build, the diff-coverage gate and its coverage config, and
+Dependabot coverage without running workflows or creating tags/releases.
 """
 
 from __future__ import annotations
@@ -100,6 +103,14 @@ _STEP_TOOLS = ("ls", "mkdir", "rm", "touch")
 _FLOOR_MANIFEST = '[project]\nname = "scrutineer"\ndependencies = ["vld8>=2.0.0,<3"]\n'
 _DIST_CHECK = "Publish only what the tag names"
 _REF_CHECK = "Only publish the tag this run is on"
+_MAIN_CHECK = "Only publish what's on main"
+_BUILD_STEP = "Build sdist + wheel"
+# The keys each publish.yml job may set. Anything else (`if`,
+# `continue-on-error`, `env` on the publish job) could let a run past a check.
+_PUBLISH_JOB_KEYS = {
+    "build": {"runs-on", "permissions", "env", "steps"},
+    "publish": {"needs", "runs-on", "environment", "permissions", "steps"},
+}
 _VLD8_DISTS = ("vld8-2.0.2-py3-none-any.whl", "vld8-2.0.2.tar.gz")
 _TAG_EXPR = "${{ github.event.release.tag_name || inputs.tag }}"
 
@@ -624,6 +635,45 @@ def _check_publish_jobs(publish: dict) -> None:
     )
 
 
+def _check_publish_keys(publish: dict) -> None:
+    """No job or step can be told to skip, ignore or redefine a check.
+
+    A check step with `continue-on-error`, an `if`, its own `env` (TAG or
+    GITHUB_REF redefined) or a `shell` without -e would still pass every
+    behavioural test above, and could let a run past the gate on GitHub.
+    """
+    jobs = publish.get("jobs") or {}
+    steps = [s for job in jobs.values() for s in job.get("steps") or []]
+    lenient = [
+        name
+        for name, job in jobs.items()
+        if "continue-on-error" in job
+        or any("continue-on-error" in s for s in job.get("steps") or [])
+    ]
+    check(
+        f"publish.yml: no job or step sets continue-on-error {lenient}",
+        not lenient,
+    )
+    for name, keys in _PUBLISH_JOB_KEYS.items():
+        got = set(jobs.get(name) or {})
+        check(
+            f"publish.yml: the {name} job sets exactly {sorted(keys)}",
+            got == keys,
+        )
+    by_name = {s.get("name"): s for s in steps if s.get("name")}
+    for name in (_REF_CHECK, _MAIN_CHECK, _BUILD_STEP, _DIST_CHECK):
+        got = set(by_name.get(name) or {})
+        check(
+            f"publish.yml: step {name!r} sets only name and run, got {sorted(got)}",
+            got == {"name", "run"},
+        )
+    extra = sorted({key for s in steps for key in s} - {"name", "run", "uses", "with"})
+    check(
+        f"publish.yml: no step sets keys beyond name, run, uses and with {extra}",
+        not extra,
+    )
+
+
 def _check_publish_workflow(publish: dict) -> None:
     _check_action_pins(PUBLISH_YML, publish)
     jobs = publish.get("jobs") or {}
@@ -631,6 +681,7 @@ def _check_publish_workflow(publish: dict) -> None:
         PUBLISH_YML, [s for job in jobs.values() for s in job.get("steps") or []]
     )
     _check_publish_jobs(publish)
+    _check_publish_keys(publish)
     _check_no_expressions_in_scripts(PUBLISH_YML, publish)
 
     job = jobs.get("build") or {}
