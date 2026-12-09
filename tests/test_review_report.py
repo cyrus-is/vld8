@@ -856,7 +856,9 @@ def test_citations_read_at_the_reviewed_tree() -> None:
             return [e["reason"] for e in built["errors"]["badCitations"]]
 
         not_found = "cited file not found in the reviewed tree: "
-        not_regular = "cited path is not a regular file in the reviewed tree: "
+        symlink = (
+            "cited path is a symlink in the reviewed tree; cite the file it points to: "
+        )
         got = reasons(
             reviewed_tree,
             _make_finding(file="untracked.py", quote="u = 1", check_id="c-a"),
@@ -875,7 +877,7 @@ def test_citations_read_at_the_reviewed_tree() -> None:
             got
             == [
                 not_found + "untracked.py",
-                not_regular + "link.py",
+                symlink + "link.py",
                 not_found + "sub/x.py",
                 "quote not found in cited lines 2-2",
             ],
@@ -982,11 +984,9 @@ def test_citations_read_at_the_reviewed_tree() -> None:
                 )
                 on_disk_ok = built["errors"]["badCitations"] == []
                 warned = any(warning in w for w in built["warnings"])
-                # A non-git tree id runs no git, so --repo is used as given.
-                expect_ok = repo_path == repo or tree_id != "tree123"
                 check(
                     f"{label}, --repo {repo_path.name}: on disk, with a warning",
-                    on_disk_ok == expect_ok and warned,
+                    on_disk_ok and warned,
                     json.dumps([built["errors"], built["warnings"]]),
                 )
         err = io.StringIO()
@@ -1069,8 +1069,8 @@ def test_tree_reads_fetch_nothing_in_a_partial_clone() -> None:
             and local_blobs() == 0
             and a_status[0] == "error"
             and "aren't in this partial clone" in str(a_status[2])
-            and d_status[0] == "error"
-            and "not a regular file" in str(d_status[2]),
+            and d_status[0] == "missing"
+            and "a directory or submodule" in str(d_status[2]),
             json.dumps([before, local_blobs(), a_status, d_status]),
         )
 
@@ -1120,7 +1120,7 @@ def test_tree_reads_in_a_treeless_clone() -> None:
                 "sub/deep/c.py": "error",
                 "nope/x.py": "missing",
                 "top.py/x": "missing",
-                "sub": "error",
+                "sub": "missing",
             }
             and "aren't in this partial clone" in str(cache.get_lines("sub/b.py")[2])
             and local_objects() == before
@@ -1196,41 +1196,75 @@ def test_tree_reads_in_a_treeless_clone() -> None:
             json.dumps(plain["priorDispositions"]),
         )
 
-        # A symlink or submodule in the tree isn't followed, and isn't gone.
+        # A symlink at the path, or one or a submodule above it, isn't followed:
+        # unverified. A directory or submodule at the path holds no such file.
         links = root / "links"
-        _committed_repo(links, {"real.py": "r = 1\n"})
+        _committed_repo(links, {"real.py": "r = 1\n", "cfg": "bd = 1\n"})
         (links / "link.py").symlink_to("real.py")
         (links / "linkdir").symlink_to(".")
+        (links / "cfg").unlink()
+        _write_repo_file(links, "cfg/x.py", "other = 1\n")
         commit = _git(links, "rev-parse", "HEAD")
+        _git(links, "add", "-A")
         _git(links, "update-index", "--add", "--cacheinfo", f"160000,{commit},vendor")
-        _git(links, "add", "link.py", "linkdir")
         _git(links, "commit", "-qm", "links")
         links_tree = _git(links, "rev-parse", "HEAD^{tree}")
+        on_symlink = _make_finding(
+            file="link.py", quote="r = 1", check_id="chk-symlink"
+        )
         link_priors = priors(
-            _make_finding(file="link.py", quote="r = 1", check_id="chk-symlink"),
+            on_symlink,
             _make_finding(file="linkdir/real.py", quote="r = 1", check_id="chk-under"),
-            _make_finding(file="vendor", quote="r = 1", check_id="chk-gitlink"),
             _make_finding(file="vendor/x.py", quote="r = 1", check_id="chk-inside"),
+            _make_finding(file="vendor", quote="r = 1", check_id="chk-gitlink"),
+            _make_finding(file="cfg", quote="bd = 1", check_id="chk-now-dir"),
         )
-        linked = report.build_report(
-            findings_path=empty,
-            prepare_path=_write_json(
-                root / "pl.json", {"schemaVersion": "1.0", "treeId": links_tree}
-            ),
-            prior_path=link_priors,
-            repo_path=links,
+        links_prep = _write_json(
+            root / "pl.json", {"schemaVersion": "1.0", "treeId": links_tree}
         )
+
+        def linked(*current: dict[str, Any]) -> dict[str, Any]:
+            return report.build_report(
+                findings_path=_write_json(
+                    root / "lm.json", _make_doc(list(current), tree_id=None)
+                ),
+                prepare_path=links_prep,
+                prior_path=link_priors,
+                repo_path=links,
+            )
+
+        unruled = linked()
+        link_cache = report._RepoFileCache(links, tree_id=links_tree)
         check(
-            "a symlink or submodule at or above a prior's path leaves it unverified",
-            {p["checkId"]: p["disposition"] for p in linked["priorDispositions"]}
+            "symlinks and submodules aren't followed; a directory or submodule "
+            "at the path is no file",
+            {p["checkId"]: p["disposition"] for p in unruled["priorDispositions"]}
             == {
                 "chk-symlink": "unverified",
                 "chk-under": "unverified",
-                "chk-gitlink": "unverified",
                 "chk-inside": "unverified",
+                "chk-gitlink": "closed",
+                "chk-now-dir": "closed",
             }
-            and len(linked["errors"]["unruledPriorFindings"]) == 4,
-            json.dumps(linked["priorDispositions"]),
+            and len(unruled["errors"]["unruledPriorFindings"]) == 3
+            and link_cache.get_lines("linkdir/real.py")[2]
+            == "cited path is under a symlink or submodule in the reviewed tree: "
+            "linkdir/real.py",
+            json.dumps(unruled["priorDispositions"]),
+        )
+        # Citing the symlink's target with the same check and quote rules on it.
+        ruled = linked(
+            dict(on_symlink, file="real.py", disposition="closed", blocking=False)
+        )
+        check(
+            "a prior finding on a symlink is ruled on by citing its target",
+            {p["checkId"]: p["disposition"] for p in ruled["priorDispositions"]}[
+                "chk-symlink"
+            ]
+            == "closed"
+            and ruled["errors"]["badCitations"] == []
+            and len(ruled["errors"]["unruledPriorFindings"]) == 2,
+            json.dumps(ruled["errors"]),
         )
 
 
@@ -4084,31 +4118,63 @@ def test_report_failures_exit_2() -> None:
         )
 
 
+def _vld8(
+    args: list[str],
+    *,
+    stdout: Any = subprocess.PIPE,
+    stderr: Any = subprocess.PIPE,
+    close: str = "",
+    redirect: str = "",
+) -> tuple[int, bytes, bytes]:
+    """Run ``python -m vld8 args``; ``close`` names pipes to close at once.
+
+    ``redirect`` is a shell redirection such as ``2>&-``, to start vld8 with
+    that descriptor closed.
+    """
+    argv = [sys.executable, "-m", "vld8", *args]
+    if redirect:
+        argv = ["sh", "-c", f'exec "$@" {redirect}', "sh", *argv]
+    proc = subprocess.Popen(argv, cwd=ROOT, stdout=stdout, stderr=stderr)
+    for name in ("stdout", "stderr"):
+        stream = getattr(proc, name)
+        if stream is not None and name in close:
+            stream.close()
+    out = b"" if proc.stdout is None or "stdout" in close else proc.stdout.read()
+    err = b"" if proc.stderr is None or "stderr" in close else proc.stderr.read()
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None and not stream.closed:
+            stream.close()
+    return proc.wait(), out, err
+
+
 def test_a_closed_stderr_exits_2() -> None:
     """S6: a reader gone from stderr is a failure too, never exit 120."""
     with tempfile.TemporaryDirectory(prefix="vld8-closed-err-") as tmp:
         root = Path(tmp)
         repo = root / "repo"
         tree = _committed_repo(repo, {"a.py": "x = 1\n"})
+        # A context cut: the report approves, or asks for changes, with a
+        # warning on stderr, so only the closed stderr can make it exit 2.
         prep = _write_json(
             root / "p.json",
             {
                 "schemaVersion": "1.0",
                 "treeId": tree,
                 "partial": True,
-                "unruled": [
-                    {"kind": "unsafe-path", "reason": "names", "omittedCount": 1}
-                ],
+                "unruled": [{"kind": "packet-rules", "reason": "budget-exceeded"}],
             },
         )
-        model = _write_json(root / "m.json", _make_doc([], tree_id=None))
-        outcomes: dict[str, tuple[int, bool, bool]] = {}
-        for fmt in ("md", "json", "sarif"):
-            proc = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-m",
-                    "vld8",
+        cases = {
+            "approve": _write_json(root / "ok.json", _make_doc([], tree_id=None)),
+            "request changes": _write_json(
+                root / "blk.json",
+                _make_doc([_make_finding(file="a.py")], tree_id=None),
+            ),
+        }
+        outcomes: dict[str, tuple[int, int, bool]] = {}
+        for label, model in cases.items():
+            for fmt in ("md", "json", "sarif"):
+                args = [
                     "review",
                     "report",
                     "--findings",
@@ -4119,19 +4185,18 @@ def test_a_closed_stderr_exits_2() -> None:
                     str(repo),
                     "--format",
                     fmt,
-                ],
-                cwd=ROOT,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            assert proc.stdout is not None and proc.stderr is not None
-            proc.stderr.close()
-            out = proc.stdout.read()
-            proc.stdout.close()
-            outcomes[fmt] = (proc.wait(), bool(out), b"Traceback" in out)
+                ]
+                normal = _vld8(args)
+                closed = _vld8(args, close="stderr")
+                outcomes[f"{label} {fmt}"] = (normal[0], closed[0], bool(closed[1]))
         check(
             "a closed stderr exits 2 in every format, the report still written",
-            outcomes == {fmt: (2, True, False) for fmt in ("md", "json", "sarif")},
+            outcomes
+            == {
+                f"{label} {fmt}": (want, 2, True)
+                for label, want in (("approve", 0), ("request changes", 1))
+                for fmt in ("md", "json", "sarif")
+            },
             json.dumps(outcomes),
         )
 
@@ -4142,7 +4207,7 @@ def test_a_closed_stderr_exits_2() -> None:
         out_io = io.StringIO()
         with mock.patch.object(report, "_silence") as silenced:
             code = report.run_report(
-                findings_path=model,
+                findings_path=cases["approve"],
                 prepare_path=prep,
                 repo_path=repo,
                 stdout=out_io,
@@ -4155,6 +4220,105 @@ def test_a_closed_stderr_exits_2() -> None:
             and len(silenced.call_args_list) == 2
             and isinstance(silenced.call_args_list[1].args[0], ClosedErr),
         )
+
+
+def test_report_output_failures_exit_2() -> None:
+    """S6: stdout that can't be written, or no stdout or stderr at all."""
+    with tempfile.TemporaryDirectory(prefix="vld8-out-fail-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        tree = _committed_repo(repo, {"a.py": "x = 1\n"})
+        prep = _write_json(
+            root / "p.json",
+            {
+                "schemaVersion": "1.0",
+                "treeId": tree,
+                "partial": True,
+                "unruled": [{"kind": "file-cap", "reason": "cap", "omittedCount": 3}],
+            },
+        )
+        model = _write_json(root / "m.json", _make_doc([], tree_id=None))
+        args = [
+            "review",
+            "report",
+            "--findings",
+            str(model),
+            "--prepare",
+            str(prep),
+            "--repo",
+            str(repo),
+        ]
+        read_only = os.open(os.devnull, os.O_RDONLY)
+        try:
+            ebadf = _vld8([*args, "--format", "json"], stdout=read_only)
+        finally:
+            os.close(read_only)
+        master, follower = os.openpty()
+        os.close(master)
+        try:
+            eio = _vld8([*args, "--format", "sarif"], stdout=follower)
+        finally:
+            os.close(follower)
+        check(
+            "stdout that fails to write exits 2, saying why, with no traceback",
+            ebadf[0] == 2
+            and ebadf[2].startswith(b"ERROR: cannot write the report: ")
+            and eio[0] == 2
+            and eio[2].startswith(b"ERROR: cannot write the report: ")
+            and b"Traceback" not in ebadf[2] + eio[2]
+            and b"Exception ignored" not in ebadf[2] + eio[2],
+            repr([ebadf, eio]),
+        )
+        no_err = _vld8([*args, "--format", "json"], redirect="2>&-")
+        no_out = _vld8([*args, "--format", "json"], redirect="1>&-")
+        check(
+            "with no stderr, stdout holds the report alone; with no stdout, exit 2",
+            no_err[0] == 2
+            and json.loads(no_err[1])["verdict"] == "INCOMPLETE"
+            and no_out[0] == 2
+            and no_out[2] == b"ERROR: cannot write the report: stdout is closed\n",
+            repr([no_err[0], no_err[1][-200:], no_out]),
+        )
+        usage = _vld8(["review", "report", "--format"], close="stderr")
+        check(
+            "a usage error with stderr closed keeps exit 2", usage[0] == 2, repr(usage)
+        )
+        check(
+            "a None stream takes nothing",
+            report._print_line(None, "x") is None,
+        )
+
+        class Failing(io.StringIO):
+            def write(self, text: str) -> int:
+                raise OSError(5, "Input/output error")
+
+            def flush(self) -> None:
+                raise OSError(5, "Input/output error")
+
+        in_process: dict[str, tuple[int, str]] = {}
+        for label, out in (("eio", Failing()), ("none", None)):
+            err = io.StringIO()
+            with mock.patch.object(sys, "stdout", out):
+                code = report.run_report(
+                    findings_path=model, prepare_path=prep, repo_path=repo, stderr=err
+                )
+            in_process[label] = (code, err.getvalue())
+        check(
+            "in process, a stdout that fails or is None exits 2, saying why",
+            in_process
+            == {
+                "eio": (2, "ERROR: cannot write the report: Input/output error\n"),
+                "none": (2, "ERROR: cannot write the report: stdout is closed\n"),
+            },
+            json.dumps(in_process),
+        )
+        exits: list[object] = []
+        with mock.patch.object(sys, "stderr", Failing()):
+            try:
+                cli.main(["review", "report", "--format"])
+            except SystemExit as exc:
+                exits.append(exc.code)
+        check("argparse's exit status survives a stderr that fails", exits == [2])
 
 
 def test_citation_fallback_is_a_warning_in_every_output() -> None:
@@ -4422,6 +4586,59 @@ def test_a_class_ruling_doesnt_close_a_prior_finding_whose_code_remains() -> Non
             statuses(own) == ["partly-closed", "partly-closed"]
             and own["errors"]["unruledPriorFindings"] == [],
             json.dumps(own["priorDispositions"]),
+        )
+
+
+def test_disk_reads_start_at_the_work_tree_top() -> None:
+    """S6: a --repo in a subdirectory still reads repo-relative paths."""
+    with tempfile.TemporaryDirectory(prefix="vld8-subdir-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _committed_repo(repo, {"pkg/a.py": "bad = 1\n"})
+        prior = _write_json(
+            root / "prior.json",
+            _make_doc([_make_finding(file="pkg/a.py", quote="bad = 1")]),
+        )
+        current = _write_json(
+            root / "m.json",
+            _make_doc(
+                [_make_finding(file="pkg/a.py", quote="bad = 1", check_id="chk-new")],
+                tree_id=None,
+            ),
+        )
+        no_tree = _write_json(root / "p.json", {"schemaVersion": "1.0", "treeId": "x"})
+        seen: dict[str, tuple[Any, ...]] = {}
+        for label, prepare_path in (("no --prepare", None), ("no tree id", no_tree)):
+            for repo_path in (repo, repo / "pkg"):
+                built = report.build_report(
+                    findings_path=current,
+                    prepare_path=prepare_path,
+                    prior_path=prior,
+                    repo_path=repo_path,
+                )
+                seen[f"{label}, {repo_path.name}"] = (
+                    built["verdict"],
+                    built["exitCode"],
+                    [p["disposition"] for p in built["priorDispositions"]],
+                    len(built["errors"]["badCitations"]),
+                )
+        want = ("REQUEST CHANGES", 2, ["still-present"], 0)
+        check(
+            "a subdirectory --repo reads from the working tree's top level",
+            seen == {key: want for key in seen} and len(seen) == 4,
+            json.dumps(seen),
+        )
+        plain = root / "plain"
+        _write_repo_file(plain, "pkg/a.py", "bad = 1\n")
+        outside = report.build_report(
+            findings_path=current, prior_path=prior, repo_path=plain
+        )
+        check(
+            "outside a working tree, --repo itself is the top",
+            outside["errors"]["badCitations"] == []
+            and [p["disposition"] for p in outside["priorDispositions"]]
+            == ["still-present"],
+            json.dumps(outside["errors"]),
         )
 
 
@@ -4893,6 +5110,7 @@ def test_disk_citations_refuse_git_dirs_and_number_lines_by_lf() -> None:
             and report._split_lines_deterministic("a\r\r\n") == ["a\r"]
             and report._split_lines_deterministic("a\r\nb\r\r\nc\rd")
             == ["a", "b\r", "c\rd"]
+            and report._split_lines_deterministic("a\nb\r") == ["a", "b"]
             and len(built["findings"]) == 2,
             json.dumps(built["errors"]["badCitations"]),
         )
@@ -5002,9 +5220,11 @@ def main() -> int:
     test_left_out_files_exit_2_in_every_combination()
     test_report_failures_exit_2()
     test_a_closed_stderr_exits_2()
+    test_report_output_failures_exit_2()
     test_citation_fallback_is_a_warning_in_every_output()
     test_prior_findings_close_only_when_their_code_is_gone()
     test_a_class_ruling_doesnt_close_a_prior_finding_whose_code_remains()
+    test_disk_reads_start_at_the_work_tree_top()
     test_prior_code_check_windows_and_budget()
     test_prior_code_is_read_at_the_reviewed_tree()
     test_lens_rubric_and_provenance_rules()

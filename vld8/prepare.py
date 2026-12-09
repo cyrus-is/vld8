@@ -1073,7 +1073,8 @@ def _render_output_contract(lens: str, tree_id: str) -> list[str]:
         f'- `treeId`: `"{tree_id}"`',
         "- `findings`: an array. Each finding has:",
         "  - `file`: a repo-relative path; `lineStart` and `lineEnd`: 1-based, "
-        "inclusive; only LF ends a line, and a CR just before it isn't part of it;",
+        "inclusive; only LF ends a line, and a line's one trailing CR isn't part "
+        "of it;",
         "  - `quote`: the text of those lines, copied verbatim from the reviewed tree;",
         f'  - `lens`: `"{lens}"`; `checkId`: an applicable check ID above, or a '
         "short identifier of your own: up to 128 letters, digits and `._:/-`, "

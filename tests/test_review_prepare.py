@@ -3394,7 +3394,7 @@ def test_fast_tier_status_agrees_with_report() -> None:
             and f"- {report.FILE_CAP_REASON}\n" in deep_prompt
             and "- 1 file(s) not assessed (file-cap)\n" in deep_prompt
             and "capped at" not in deep_prompt
-            and "only LF ends a line, and a CR just before it isn't part of it"
+            and "only LF ends a line, and a line's one trailing CR isn't part of it"
             in deep_prompt,
             json.dumps(cap_doc["unruled"]),
         )
@@ -3574,15 +3574,18 @@ def test_prepare_output_failures_exit_2() -> None:
         )
         base = _git(repo, "rev-parse", "HEAD")
         _commit_files(repo, {"t\tab.py": "t = 1\n", "b.py": "b = 1\n"})
-        closed_err = subprocess.Popen(
-            [
+
+        def diff_run(
+            run_id: str, tier: str, close: str = "", redirect: str = ""
+        ) -> tuple[int, bytes, bytes]:
+            argv = [
                 sys.executable,
                 "-m",
                 "vld8",
                 "review",
                 "prepare",
                 "--tier",
-                "fast",
+                tier,
                 "--repo",
                 str(repo),
                 "--diff",
@@ -3590,24 +3593,47 @@ def test_prepare_output_failures_exit_2() -> None:
                 "--state-dir",
                 str(state_dir),
                 "--run-id",
-                "closed-err",
-            ],
-            cwd=ROOT,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        assert closed_err.stdout is not None and closed_err.stderr is not None
-        closed_err.stderr.close()
-        err_out = closed_err.stdout.read()
-        closed_err.stdout.close()
-        err_rc = closed_err.wait()
+                run_id,
+            ]
+            if redirect:
+                argv = ["sh", "-c", f'exec "$@" {redirect}', "sh", *argv]
+            proc = subprocess.Popen(
+                argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            if close:
+                proc.stderr.close()
+            out = proc.stdout.read()
+            err = b"" if close else proc.stderr.read()
+            proc.stdout.close()
+            if not close:
+                proc.stderr.close()
+            return proc.wait(), out, err
+
+        # The deep tier exits 0 here, with WARNING lines on stderr, so only the
+        # closed stderr can make it exit 2.
+        deep_ok = diff_run("deep-ok", "deep")
+        deep_closed = diff_run("deep-closed", "deep", close="stderr")
+        fast_closed = diff_run("fast-closed", "fast", close="stderr")
+        no_err = diff_run("no-err", "deep", redirect="2>&-")
+        no_out = diff_run("no-out", "deep", redirect="1>&-")
         check(
             "a closed stderr exits 2, the summary still written",
-            err_rc == 2
-            and json.loads(err_out.decode("utf-8"))["notAssessed"][0]["kind"]
+            deep_ok[0] == 0
+            and deep_ok[2].startswith(b"WARNING: ")
+            and deep_closed[0] == 2
+            and fast_closed[0] == 2
+            and json.loads(deep_closed[1].decode("utf-8"))["notAssessed"][0]["kind"]
             == "unsafe-path",
-            f"{err_rc} {err_out[-300:]!r}",
+            repr([deep_ok[0], deep_closed, fast_closed[0]]),
+        )
+        check(
+            "with no stderr, stdout holds the summary alone; with no stdout, exit 2",
+            no_err[0] == 0
+            and json.loads(no_err[1].decode("utf-8"))["exitCode"] == 0
+            and no_out[0] == 2
+            and no_out[2] == b"ERROR: cannot write the summary: stdout is closed\n",
+            repr([no_err[0], no_err[1][-200:], no_out]),
         )
 
         class ClosedPipe(io.StringIO):

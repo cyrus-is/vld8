@@ -605,9 +605,10 @@ def load_prepare_file(
 def _split_lines_deterministic(text: str) -> list[str]:
     """Split text into lines numbered as git, grep and editors number them.
 
-    A line ends at LF only, and a CR just before it is dropped, so a CRLF
-    file reads like an LF one. A lone CR, a form feed or a Unicode line
-    separator stays inside its line.
+    Lines split at LF only, and a line's one trailing CR isn't part of it,
+    the last line's included when no LF follows it, so a CRLF file reads like
+    an LF one. Any other CR, a form feed or a Unicode line separator stays
+    inside its line.
     """
     if not text:
         return []
@@ -772,6 +773,18 @@ def _work_tree_top(repo_root: Path) -> Path:
     if not top:
         raise checks.ChecksError("git rev-parse --show-toplevel printed nothing")
     return Path(top)
+
+
+def _disk_root(repo_root: Path) -> Path:
+    """Where repo-relative paths start on disk: the working tree's top level.
+
+    A ``--repo`` in a subdirectory, as ``.`` is when run from one, still reads
+    cited paths from the top. Outside any working tree, ``repo_root`` itself.
+    """
+    try:
+        return _work_tree_top(repo_root)
+    except checks.ChecksError:
+        return repo_root
 
 
 class _RepoFileCache:
@@ -1008,9 +1021,10 @@ class _RepoFileCache:
         The directories, with every directory above them, are looked up and
         read as tree objects, then the blobs' sizes and contents are read, each
         step in one ``git cat-file`` call (contents in runs of at most
-        MAX_CACHE_BYTES). A file is "missing" only when the tree shows nothing
-        there; a directory, symlink or submodule at its path, or above it, or a
-        tree object this clone lacks, is an error.
+        MAX_CACHE_BYTES). A file is "missing" when the tree holds no regular
+        file at its path: nothing, a directory or a submodule there. A symlink
+        there, a symlink or submodule above it, or a tree object this clone
+        lacks is an error: the file may be there, out of reach.
         """
         done: set[str] = set()
 
@@ -1055,11 +1069,22 @@ class _RepoFileCache:
                 mode, oid = listings.get(d, {}).get(name.encode("utf-8"), (b"", ""))
                 if mode in (b"100644", b"100755"):
                     blobs[rel] = oid
-                elif mode:
+                elif mode == b"120000":
                     fail(
                         rel,
-                        f"cited path is not a regular file in the reviewed tree: {rel}",
+                        "cited path is a symlink in the reviewed tree; cite the "
+                        f"file it points to: {rel}",
                     )
+                elif mode:
+                    self._remember(
+                        rel,
+                        "missing",
+                        None,
+                        "cited path is a directory or submodule in the reviewed "
+                        f"tree: {rel}",
+                        0,
+                    )
+                    done.add(rel)
                 else:
                     self._remember(
                         rel,
@@ -2288,9 +2313,9 @@ def _citation_reader(
     if not isinstance(tree_id, str) or not checks._GIT_OID_RE.match(tree_id):
         warnings.append(
             "--prepare names no git tree; citations were checked against the "
-            "files on disk under --repo"
+            "files on disk under --repo's working tree"
         )
-        return _RepoFileCache(repo_root, fallback=True)
+        return _RepoFileCache(_disk_root(repo_root), fallback=True)
     try:
         if _tree_in_repo(repo_root, tree_id):
             return _RepoFileCache(repo_root, tree_id=tree_id)
@@ -2487,7 +2512,7 @@ def build_report(
                 f"--repo is not an existing directory: {findings._safe_label(repo_str)}"
             )
         elif prepare_doc is None:
-            file_cache = _RepoFileCache(resolved_repo)
+            file_cache = _RepoFileCache(_disk_root(resolved_repo))
             repo_valid = True
         else:
             file_cache = _citation_reader(
@@ -3193,7 +3218,13 @@ def render_report(report: dict[str, Any], fmt: str) -> str:
 
 
 def _print_line(stream: Any, line: str) -> None:
-    """Print a line, escaping what the stream's encoding can't hold."""
+    """Print a line, escaping what the stream's encoding can't hold.
+
+    A None stream, as Python gives for a closed stderr, takes nothing: print
+    would write to stdout instead.
+    """
+    if stream is None:
+        return
     try:
         print(line, file=stream)
     except UnicodeEncodeError:
@@ -3210,7 +3241,13 @@ def _print_error(stream: Any, line: str) -> None:
 
 
 def _write_output(stream: Any, text: str) -> None:
-    """Write the rendered report to ``stream`` as UTF-8, whatever its encoding."""
+    """Write the rendered report to ``stream`` as UTF-8, whatever its encoding.
+
+    Raises OSError when it can't, including for a None stream, as Python gives
+    for a closed stdout.
+    """
+    if stream is None:
+        raise OSError(errno.EBADF, "stdout is closed")
     buffer = getattr(stream, "buffer", None)
     if buffer is not None:
         stream.flush()
@@ -3290,6 +3327,7 @@ def run_report(
         _silence(err_stream)
         return 2
     except Exception as exc:  # noqa: BLE001 - exit 1 means blocking findings
+        _silence(out_stream)
         _print_error(
             err_stream,
             f"ERROR: internal error ({type(exc).__name__}): "
@@ -3336,7 +3374,19 @@ def _run_report(
             )
             return 2
     else:
-        _write_output(out_stream, rendered)
+        try:
+            _write_output(out_stream, rendered)
+        except BrokenPipeError:
+            raise
+        except OSError as exc:
+            # Python flushes stdout again at exit; don't let that fail too.
+            _silence(out_stream)
+            _print_error(
+                err_stream,
+                "ERROR: cannot write the report: "
+                f"{checks.safe_error_text(exc.strerror or str(exc))}",
+            )
+            return 2
 
     for line in _not_assessed_lines(report):
         _print_line(err_stream, f"INCOMPLETE: {_sanitize_text(line)}")

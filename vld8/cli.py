@@ -872,7 +872,18 @@ def main(argv: list[str] | None = None) -> int:
     if code is not None:
         return code
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        # argparse has written usage or help; if a reader went away, keep its
+        # exit status rather than a failed exit-time flush's 120.
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None:
+                    stream.flush()
+            except OSError:
+                report._silence(stream)
+        raise
     # One command reads each repository's git config once.
     with checks.git_config_cache():
         return args.func(args)
