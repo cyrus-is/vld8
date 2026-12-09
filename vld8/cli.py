@@ -11,6 +11,7 @@ Reachable two ways, both running the same shared core:
 
 import argparse
 import json
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -263,8 +264,8 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             "If no servicemap.json exists, create one with a headless `claude -p` "
             "crawl that runs vld8's own map skill, with the repo's project "
             "settings, skills and commands turned off. A crawl still running "
-            f"after {servicemap.CRAWL_TIMEOUT_HOURS} hours is stopped, and no map "
-            "is used."
+            f"after {servicemap.CRAWL_TIMEOUT_HOURS} hours, or one under a vld8 "
+            "that gets SIGTERM, is stopped, and no map is used."
         ),
     )
     sm.add_argument(
@@ -297,8 +298,8 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             "its module graph exactly. They run code from the repo, so pass it "
             "only for a repo you trust. Without it the crawl reads the build "
             "manifests as text and those tools are denied. make, Gradle, Maven, "
-            "Bazel, MSBuild and the go subcommands that run code are denied "
-            "either way."
+            "Bazel, MSBuild, the go subcommands that run code, and the go flags "
+            "that name a program to run are denied either way."
         ),
     )
     p.add_argument(
@@ -346,6 +347,10 @@ def _cmd_install(args: argparse.Namespace) -> int:
     except (FileNotFoundError, NotADirectoryError, RuntimeError, ValueError) as exc:
         print(f"\nERROR: {exc}", file=sys.stderr)
         return 1
+    except servicemap.CrawlTerminated as exc:
+        print(f"\nERROR: {exc}", file=sys.stderr)
+        # The status a shell reports for a process SIGTERM ended.
+        return 128 + signal.SIGTERM
 
     print("\n" + "─" * 60)
     if result.installed:
