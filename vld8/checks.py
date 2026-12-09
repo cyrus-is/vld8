@@ -8,6 +8,7 @@ partitioning.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import functools
 import itertools
@@ -17,13 +18,15 @@ import re
 import shlex
 import stat
 import subprocess
+import threading
+import time
 import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import IO, Any
 
 import yaml
 
@@ -253,6 +256,134 @@ def _as_bytes(data: bytes | str | None) -> bytes:
     return data.encode("utf-8", "surrogateescape")
 
 
+_PIPE_READ_CHUNK = 64 * 1024
+
+
+def _read_pipe_capped(
+    pipe: IO[bytes], cap: int, out: bytearray, *, stop_at_cap: bool
+) -> None:
+    """Read ``pipe`` to EOF into ``out``, keeping at most ``cap + 1`` bytes.
+
+    With ``stop_at_cap`` the read ends once ``out`` passes ``cap``. Without it
+    the rest is read and dropped, so a command that writes more isn't left
+    blocked on a full pipe. The pipe is closed either way.
+    """
+    with pipe:
+        while chunk := pipe.read1(_PIPE_READ_CHUNK):
+            if len(out) <= cap:
+                out += chunk[: cap + 1 - len(out)]
+            if stop_at_cap and len(out) > cap:
+                return
+
+
+def _write_stdin(pipe: IO[bytes], data: bytes) -> None:
+    try:
+        pipe.write(data)
+    except OSError:
+        pass  # The command exited without reading all of it.
+    finally:
+        with contextlib.suppress(OSError):
+            pipe.close()
+
+
+def _run_bounded(
+    argv: list[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None,
+    stdin: bytes | None,
+    timeout: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ``argv``, holding at most ``max + 1`` bytes of each output stream.
+
+    Output is read as it arrives. Once stdout passes its cap the command is
+    killed and the call returns, so a command that prints without end costs
+    neither memory nor the whole timeout; stderr past its cap is read and
+    dropped. Raises what Popen raises, RuntimeError when a reader thread can't
+    start, and TimeoutExpired when the command or its output outlasts
+    ``timeout``. Whatever is raised, the command is killed and reaped first. A
+    pipe a lingering child still holds open is left to its thread, which
+    closes it when that child is done.
+    """
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    out, err = bytearray(), bytearray()
+    # (pipe, thread) pairs; a thread that never started holds its pipe open.
+    jobs: list[tuple[IO[bytes], threading.Thread]] = []
+
+    def left() -> float:
+        return max(deadline - time.monotonic(), 0.0)
+
+    try:
+        jobs.append(
+            (
+                proc.stdout,
+                threading.Thread(
+                    target=_read_pipe_capped,
+                    args=(proc.stdout, max_stdout_bytes, out),
+                    kwargs={"stop_at_cap": True},
+                    daemon=True,
+                ),
+            )
+        )
+        jobs.append(
+            (
+                proc.stderr,
+                threading.Thread(
+                    target=_read_pipe_capped,
+                    args=(proc.stderr, max_stderr_bytes, err),
+                    kwargs={"stop_at_cap": False},
+                    daemon=True,
+                ),
+            )
+        )
+        if stdin is not None:
+            assert proc.stdin is not None
+            jobs.append(
+                (
+                    proc.stdin,
+                    threading.Thread(
+                        target=_write_stdin, args=(proc.stdin, stdin), daemon=True
+                    ),
+                )
+            )
+        for _, thread in jobs:
+            thread.start()
+        reader = jobs[0][1]
+        reader.join(left())
+        if len(out) > max_stdout_bytes:
+            # Over the cap: the result is an error whatever else is written,
+            # so nothing waits for the other streams.
+            proc.kill()
+            returncode = proc.wait()
+        else:
+            for _, thread in jobs[1:]:
+                thread.join(left())
+            if any(thread.is_alive() for _, thread in jobs):
+                raise subprocess.TimeoutExpired(argv, timeout)
+            returncode = proc.wait(left())
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        for pipe, thread in jobs:
+            if not thread.is_alive():
+                with contextlib.suppress(OSError):
+                    pipe.close()
+    return subprocess.CompletedProcess(argv, returncode, bytes(out), bytes(err))
+
+
 def _run_command(
     argv: list[str],
     *,
@@ -267,7 +398,9 @@ def _run_command(
 
     ``stdin`` is written to the command's standard input; without it the
     command reads an empty one, so a config file naming /dev/stdin can't stall
-    it. git and ssh ask for credentials on the terminal, not on stdin.
+    it. git asks for credentials on the terminal, not on stdin; git_command()
+    turns git's terminal prompts off, while ssh's and an askpass program's
+    still apply.
     """
     if (
         not isinstance(argv, list)
@@ -279,26 +412,28 @@ def _run_command(
         raise ChecksError("command arguments must not contain NUL bytes")
     cmd_name = safe_error_text(argv[0])
     try:
-        proc = subprocess.run(
+        proc = _run_bounded(
             argv,
-            cwd=str(cwd),
+            cwd=cwd,
             env=env,
-            **(
-                {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
-            ),
-            capture_output=True,
+            stdin=stdin,
             timeout=timeout,
-            check=False,
+            max_stdout_bytes=max_stdout_bytes,
+            max_stderr_bytes=max_stderr_bytes,
         )
     except FileNotFoundError as exc:
         raise ChecksError(f"required command not found: {cmd_name}") from exc
     except subprocess.TimeoutExpired as exc:
         raise ChecksError(f"{cmd_name} timed out after {timeout:.0f}s") from exc
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        # RuntimeError: a reader thread couldn't start.
         raise ChecksError(f"{cmd_name} failed: {safe_error_text(exc)}") from exc
 
     stdout = _as_bytes(proc.stdout)
     stderr = _as_bytes(proc.stderr)
+    # Checked first: a command killed for its output exits with a signal.
+    if len(stdout) > max_stdout_bytes:
+        raise ChecksError(f"{cmd_name} output exceeds max {max_stdout_bytes} bytes")
     if proc.returncode != 0:
         err_slice = stderr[:max_stderr_bytes].decode("utf-8", "replace").strip()
         detail = safe_error_text(err_slice, max_len=240) if err_slice else ""
@@ -306,11 +441,6 @@ def _run_command(
         if detail:
             msg = f"{msg}: {detail}"
         raise ChecksError(msg)
-    if len(stdout) > max_stdout_bytes:
-        raise ChecksError(
-            f"{cmd_name} output ({len(stdout)} bytes) exceeds "
-            f"max {max_stdout_bytes} bytes"
-        )
     return stdout
 
 
@@ -651,6 +781,10 @@ def git_command(
     git_env["GIT_ALLOW_PROTOCOL"] = ":".join(allowed)
     # vld8's own checkouts leave LFS files as pointers and download nothing.
     git_env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    # A credential prompt would wait out the command's timeout: fail at once.
+    # GCM_INTERACTIVE does the same for Git Credential Manager's dialogs.
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    git_env["GCM_INTERACTIVE"] = "never"
     # Every command, since any that reads an object may start a fetch for it.
     scan = _scan_git_config(repo, git_env)
     if scan.names_uploadpack:
