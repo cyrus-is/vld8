@@ -127,8 +127,8 @@ def _map_citations(
     """
     if not isinstance(data, dict):
         raise ValueError("the map is not a JSON object")
-    parsed = validator._parse_schema_version(data.get("schema_version", ""))
-    is_v1_1_plus = parsed is not None and (parsed[0], parsed[1]) >= (1, 1)
+    version = validator._rules_version(data.get("schema_version", ""))
+    is_v1_1_plus = version is not None and version[:2] >= (1, 1)
     current = validator.resolve_repo_name(
         data,
         is_v1_1_plus,
@@ -152,7 +152,7 @@ def _map_citations(
                 continue
             # A stale component keeps its evidence as it was, so the drift
             # --check-evidence reports in it stays visible.
-            if key == "components" and item.get("stale"):
+            if key == "components" and item.get("stale") is True:
                 continue
             evidence = item["evidence"]
             if not isinstance(evidence, list):
@@ -173,6 +173,9 @@ def _map_citations(
                 if entry["repo"] != current:
                     continue
                 rel = entry.get("file")
+                if isinstance(rel, str):
+                    # A leading "./" names the same path, as the validator reads it.
+                    rel = validator.LEADING_DOT_SLASH_RE.sub("", rel)
                 try:
                     checks.validate_repo_relative_path(rel)
                 except checks.ChecksError as exc:
@@ -226,6 +229,7 @@ def _cited_lines(validator, root: Path, rel: str) -> list[str]:
         "escape": "the file leads outside the repository",
         "gitdir": "the file is in a .git directory",
         "nonregular": "the file is not a regular file",
+        "swapped": "the file changed while being read",
         "oversized": "the file is larger than "
         f"{validator.MAX_EVIDENCE_FILE_BYTES} bytes, the most "
         "`vld8 map validate --check-evidence` reads",

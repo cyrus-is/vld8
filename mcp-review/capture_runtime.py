@@ -73,11 +73,16 @@ Then fold the record into the review — the analyzer reads it, never runs it:
 """
 
 import argparse
+import collections
+import contextlib
 import json
 import os
 import queue
 import re
+import selectors
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -85,6 +90,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -227,6 +233,376 @@ class SessionError(RuntimeError):
     pass
 
 
+class SendTimeout(SessionError):
+    """The server stopped reading its input before a message was written. Part
+    of it may be in the pipe already, so nothing after it can be trusted: the
+    capture ends, even mid-probe."""
+
+
+# How far list_tools follows a paginated tools/list before refusing it.
+MAX_TOOL_PAGES = 100
+MAX_TOOLS = 10_000
+MAX_CURSOR_CHARS = 64 * 1024
+# A line of server output longer than MAX_MESSAGE_CHARS, not counting its
+# newline, ends the capture, and so do tools/list responses that together run
+# past MAX_TOOLS_LIST_CHARS. Both are the most the analyzer reads from a file
+# (10 MiB); parsing a line takes several times its size in memory.
+MAX_MESSAGE_CHARS = A.MAX_JSON_BYTES
+MAX_TOOLS_LIST_CHARS = A.MAX_JSON_BYTES
+_OVERSIZE = object()  # queued by _drain_stdout for a line past MAX_MESSAGE_CHARS
+_BAD_UTF8 = object()  # queued by _drain_stdout for output that isn't UTF-8
+
+
+def _end_reason(marker) -> str:
+    """Why the server's output ended, for an end marker _drain_stdout
+    queued: None (EOF), _OVERSIZE or _BAD_UTF8."""
+    if marker is _OVERSIZE:
+        return f"server sent a message longer than {MAX_MESSAGE_CHARS} characters"
+    if marker is _BAD_UTF8:
+        return "server sent invalid UTF-8"
+    return "server closed stdout"
+
+
+# The most server output held unread (see _Lines). Past this the reader waits,
+# so the server's stdout pipe fills and the server stalls.
+MAX_QUEUED_LINES = 10_000
+MAX_QUEUED_CHARS = 2 * MAX_MESSAGE_CHARS
+
+
+# How long MCPSession.close() lets a server exit on SIGTERM before SIGKILL.
+STOP_GRACE_SECONDS = 5.0
+
+
+class Terminated(BaseException):
+    """Capture got SIGTERM, SIGHUP or SIGQUIT (``signum``) and stops. Like
+    KeyboardInterrupt it isn't an Exception, so a handler for those doesn't
+    swallow it, and MCPSession.close() stops the server on the way out."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+# Looked up by name: Windows has none but SIGTERM, and plan mode runs there.
+_STOP_SIGNALS = tuple(
+    stop
+    for stop in (
+        getattr(signal, name, None) for name in ("SIGTERM", "SIGHUP", "SIGQUIT")
+    )
+    if stop is not None
+)
+_holding = None  # the _HeldStopSignals in force, if any
+# The stop signals _ignore_repeats set to SIG_IGN; _HeldRemoval takes them
+# again while HOME is removed.
+_ignored_repeats: set[int] = set()
+_capturing = False  # whether _stop_signals_raise is in force: capture's own run
+
+
+def _raise_terminated(signum, frame):
+    if _holding is not None:
+        _holding.hold(signum, frame)
+        return
+    _ignore_repeats()
+    raise Terminated(signum)
+
+
+def _ignore_repeats() -> None:
+    # A repeat would cut short the server's stop that a Terminated starts.
+    for stop in _STOP_SIGNALS:
+        if signal.getsignal(stop) is _raise_terminated:
+            signal.signal(stop, signal.SIG_IGN)
+            _ignored_repeats.add(stop)
+
+
+def _end_now(signum: int) -> NoReturn:
+    """End capture at once by ``signum``, as its default action would."""
+    signal.signal(signum, signal.SIG_DFL)
+    signal.raise_signal(signum)
+    os._exit(128 + signum)  # if the signal is blocked
+
+
+class _HeldStopSignals:
+    """Holds the stop signals that arrive until release(): those
+    _stop_signals_raise turns into Terminated, and SIGINT where it raises
+    KeyboardInterrupt. Raised while the server is launched (inside Popen,
+    after the fork) or its HOME is seeded, the exception would leave the
+    server running, or the HOME behind, with nothing to stop or remove it.
+    While HOME is removed, _HeldRemoval holds the first one so, but a second
+    ends capture at once. The signals are caught, not blocked: a blocked
+    signal mask would pass to the server. Off the main thread, or inside
+    another hold, this holds nothing."""
+
+    def __init__(self):
+        global _holding
+        self.signums: list[int] = []
+        self._active = (
+            threading.current_thread() is threading.main_thread() and _holding is None
+        )
+        if not self._active:
+            return
+        try:
+            # First: from here a stop signal is held, not raised, so none
+            # leaves SIGINT bound to a hold that never started.
+            _holding = self
+            if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+                signal.signal(signal.SIGINT, self.hold)
+        except BaseException:
+            self._stop_holding()
+            raise
+
+    def hold(self, signum, _frame) -> None:
+        self.signums.append(signum)
+
+    def _stop_holding(self) -> None:
+        # SIGINT is put back first, while stop signals are still held: one
+        # raised before would leave SIGINT bound to a hold that's over.
+        global _holding
+        self._active = False
+        try:
+            if signal.getsignal(signal.SIGINT) == self.hold:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+        finally:
+            # A handler can't run between the try's last call and this store:
+            # the interpreter runs one only at a call, a function's start or a
+            # backward jump. Only a line tracer can, so this is left as is.
+            _holding = None
+
+    def release(self) -> None:
+        """Stop holding, and raise what the first held signal would have:
+        KeyboardInterrupt for SIGINT, else Terminated. Call it where what was
+        made meanwhile is cleaned up on the way out."""
+        if not self._active:
+            return
+        self._stop_holding()
+        if self.signums:
+            if self.signums[0] == signal.SIGINT:
+                raise KeyboardInterrupt
+            _ignore_repeats()
+            raise Terminated(self.signums[0])
+
+
+class _HeldRemoval(_HeldStopSignals):
+    """The hold while HOME is removed, which a server can make take as long
+    as it likes: a process it started in a session of its own can keep
+    filling HOME. The first stop signal, or SIGINT, is held as by any hold.
+    A second, or one while capture already stops (``stopping``), ends
+    capture at once by that signal, printing nothing and leaving HOME; or,
+    where capture runs as a library (without _stop_signals_raise), is raised
+    at once, KeyboardInterrupt for SIGINT, so its caller goes on. Stop
+    signals ignored as repeats once capture stopped are taken again for it."""
+
+    def __init__(self, stopping: bool):
+        self._stopping = stopping
+        self._rearmed: list[int] = []
+        super().__init__()
+        if not self._active:
+            return
+        try:
+            for stop in sorted(_ignored_repeats):
+                if signal.getsignal(stop) is signal.SIG_IGN:
+                    self._rearmed.append(stop)
+                    signal.signal(stop, _raise_terminated)
+        except BaseException:
+            self._stop_holding()
+            raise
+
+    def hold(self, signum, frame) -> None:
+        if self._stopping or self.signums:
+            if _capturing:
+                _end_now(signum)
+            elif signum == signal.SIGINT:
+                raise KeyboardInterrupt
+            else:
+                raise Terminated(signum)
+        super().hold(signum, frame)
+
+    def _stop_holding(self) -> None:
+        try:
+            for stop in self._rearmed:  # ignored again, as before the hold
+                signal.signal(stop, signal.SIG_IGN)
+        finally:
+            super()._stop_holding()
+
+
+@contextlib.contextmanager
+def _stop_signals_raise():
+    """While active, SIGTERM, SIGHUP and SIGQUIT raise Terminated. The server
+    has a session of its own, so a signal to capture doesn't reach it; by
+    default one would end capture at once and leave the server's process
+    group running. Python takes signals only in the main thread, so elsewhere
+    this changes nothing, and a signal ignored when capture started stays so.
+    SIGKILL can't be caught: the server then gets EOF on its stdin."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    global _capturing
+    previous = {}
+    for stop in _STOP_SIGNALS:
+        if signal.getsignal(stop) is not signal.SIG_IGN:
+            previous[stop] = signal.signal(stop, _raise_terminated)
+    capturing, _capturing = _capturing, True
+    try:
+        yield
+    finally:
+        _capturing = capturing
+        _ignored_repeats.clear()
+        for stop, handler in previous.items():
+            # None: a handler set outside Python, which can't be put back.
+            signal.signal(stop, signal.SIG_DFL if handler is None else handler)
+
+
+_KEEP_ALL = object()  # _Lines holds every line, not only one id's response
+
+
+def _same_id(got, want) -> bool:
+    """True if JSON-RPC id ``got`` is ``want``. Ids are strings or integers,
+    so the type must match too: true, 1.0 and "1" aren't 1."""
+    return type(want) in (int, str) and type(got) is type(want) and got == want
+
+
+def _response(line: str, want_id) -> dict | None:
+    """What MCPSession._await makes of one line of server output while it
+    waits for the response to request ``want_id``: that response, or None for
+    a line it skips (blank, not JSON, a server request or notification, or a
+    message with another id). A response has an id and no method. Raises
+    SessionError for a line that ends the capture: valid JSON that Python
+    won't build, or a response nested too deep."""
+    text = line.strip()
+    if not text:
+        return None
+    try:
+        msg = json.loads(text)
+    except json.JSONDecodeError:
+        return None  # servers routinely log noise to stdout
+    except (ValueError, RecursionError) as e:
+        # Valid JSON that Python won't build: an integer past the digit limit,
+        # or nesting past the recursion limit.
+        raise SessionError(
+            "server sent a JSON line too large to parse "
+            "(an over-long integer or too much nesting)"
+        ) from e
+    if (
+        not isinstance(msg, dict)
+        or "method" in msg
+        or not _same_id(msg.get("id"), want_id)
+    ):
+        return None
+    if A._nests_deeper_than(msg, A.MAX_JSON_DEPTH):
+        raise SessionError(
+            f"server response nests JSON more than {A.MAX_JSON_DEPTH} levels"
+        )
+    return msg
+
+
+class _Lines:
+    """Server output lines, in order, from the stdout reader to the session.
+
+    put() waits while max_lines lines, or max_chars characters, are held (a
+    line is always let into an empty buffer). A server that floods its output
+    then makes the reader stop reading, its stdout pipe fill and itself stall,
+    so memory stays bounded. MCPSession._await reads and discards noise while
+    it waits for a response.
+
+    While a send waits for the server to read (MCPSession._send), keep_only()
+    drops every line held or arriving that _await would skip as it waits for
+    the response to the message being sent (_response): the server hasn't
+    read that message whole, so they are noise, and dropping them lets a
+    server stalled on its own output go on to read its input. That response,
+    and a line that would end the capture, are never dropped, even as the
+    send completes.
+    """
+
+    def __init__(self, max_lines: int, max_chars: int):
+        self.max_lines, self.max_chars = max_lines, max_chars
+        self._items: collections.deque = collections.deque()
+        self._chars = 0
+        self._cond = threading.Condition()
+        self._closed = False
+        self._only = _KEEP_ALL
+        # Read only by the tests, which show from them that the bound holds.
+        self.peak_lines = self.peak_chars = self.total = 0
+
+    @staticmethod
+    def _size(item) -> int:
+        return len(item) if isinstance(item, str) else 0
+
+    def _unwanted(self, item) -> bool:
+        if self._only is _KEEP_ALL or not isinstance(item, str):
+            return False
+        try:
+            return _response(item, self._only) is None
+        except SessionError:
+            return False  # _await ends the capture on it
+
+    def put(self, item) -> None:
+        """Add a line, or an end marker (_end_reason), once there is room."""
+        size = self._size(item)
+        with self._cond:
+            self.total += 1
+            while True:
+                if self._closed or self._unwanted(item):
+                    return
+                if (
+                    not self._items
+                    or len(self._items) < self.max_lines
+                    and self._chars + size <= self.max_chars
+                ):
+                    break
+                self._cond.wait()
+            self._items.append(item)
+            self._chars += size
+            self.peak_lines = max(self.peak_lines, len(self._items))
+            self.peak_chars = max(self.peak_chars, self._chars)
+            self._cond.notify_all()
+
+    def get(self, timeout: float):
+        """The next item; queue.Empty if none comes within ``timeout``."""
+        with self._cond:
+            if not self._cond.wait_for(lambda: self._items, timeout):
+                raise queue.Empty
+            item = self._items.popleft()
+            self._chars -= self._size(item)
+            self._cond.notify_all()
+            return item
+
+    def keep_only(self, rid) -> None:
+        """Hold only responses to ``rid`` (None: no line) and end markers,
+        dropping the rest, until keep_all()."""
+        with self._cond:
+            self._only = rid
+            self._items = collections.deque(
+                i for i in self._items if not self._unwanted(i)
+            )
+            self._chars = sum(self._size(i) for i in self._items)
+            self._cond.notify_all()
+
+    def keep_all(self) -> None:
+        with self._cond:
+            self._only = _KEEP_ALL
+
+    def close(self) -> None:
+        """Hold nothing more, and release a waiting put()."""
+        with self._cond:
+            self._closed = True
+            self._items.clear()
+            self._chars = 0
+            self._cond.notify_all()
+
+
+def _rpc_result(resp: dict, method: str) -> dict:
+    """The result object of a JSON-RPC response to ``method``. An error
+    response, or a result that isn't an object, is a SessionError; an error's
+    integer code is given, its message (the server's text) never is."""
+    if "error" in resp and "result" not in resp:
+        raise SessionError(
+            f"server answered {method} with an error{A.rpc_error_code(resp['error'])}"
+        )
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        raise SessionError(f"server answered {method} without a result object")
+    return result
+
+
 class MCPSession:
     def __init__(
         self,
@@ -242,12 +618,22 @@ class MCPSession:
         self.cwd = cwd
         self.timeout = timeout
         self.proc: subprocess.Popen | None = None
-        self._q: queue.Queue = queue.Queue()
+        self._readers: dict = {}  # each output pipe's reader thread
+        self._lines = _Lines(MAX_QUEUED_LINES, MAX_QUEUED_CHARS)
         self._stderr: list[str] = []
+        self._stderr_chars = 0
+        self._ended = ""  # why the server's output ended, once it has
         self._next_id = 0
+        # The length of the last response _await returned, for list_tools.
+        self.last_response_chars = 0
+        # Set by initialize(): whether the server declared the tools capability.
+        self.declares_tools = False
+        # Set by list_tools() when the server has no tool surface to list.
+        self.no_tool_surface = False
 
     # -- lifecycle ----------------------------------------------------------
     def __enter__(self):
+        held = _HeldStopSignals()
         try:
             self.proc = subprocess.Popen(
                 [self.command] + self.args,
@@ -257,53 +643,113 @@ class MCPSession:
                 env=self.env,
                 cwd=self.cwd,
                 text=True,
+                encoding="utf-8",  # not the locale's: JSON-RPC is UTF-8
                 bufsize=1,
+                # Its own process group, so close() stops what it starts too.
+                start_new_session=True,
             )
-        except (FileNotFoundError, PermissionError, OSError) as e:
-            detail = e.strerror or A.terminal_safe(str(e))
+        except BaseException as e:
+            held.release()  # a stop signal during the launch comes first
+            if not isinstance(e, (OSError, ValueError)):
+                raise
+            # ValueError: a NUL in the command, an argument or an env value, or
+            # an env name holding "=". Its text doesn't quote the value.
+            detail = getattr(e, "strerror", None) or A.terminal_safe(str(e))
             raise SessionError(
                 f"launch failed: {A.terminal_safe(str(self.command))}: {detail}"
             ) from e
-        threading.Thread(target=self._drain_stdout, daemon=True).start()
-        threading.Thread(target=self._drain_stderr, daemon=True).start()
+        try:
+            held.release()  # raised here, close() below stops the server
+            # _send writes without blocking, so a server that stops reading
+            # its input can't hold a write past its deadline.
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            # Read and dropped past _MAX_STDERR: a byte that isn't UTF-8
+            # mustn't end the reading, or the server stalls on a full pipe.
+            self.proc.stderr.reconfigure(encoding="utf-8", errors="replace")
+            self._readers = {
+                self.proc.stdout: threading.Thread(
+                    target=self._drain_stdout, daemon=True
+                ),
+                self.proc.stderr: threading.Thread(
+                    target=self._drain_stderr, daemon=True
+                ),
+            }
+            for reader in self._readers.values():
+                reader.start()
+        except BaseException:
+            self.close()  # __exit__ won't run: the server is stopped here
+            raise
         return self
 
     def __exit__(self, *exc):
         self.close()
 
     def close(self):
+        """Stop the server and everything it started: its process group gets
+        SIGTERM, then, once the server has exited or STOP_GRACE_SECONDS have
+        passed, SIGKILL. A process that left the group (one that started a
+        session of its own, say) can outlive it and keep the server's stdout
+        or stderr open. That pipe's reader is then left running, and the pipe
+        open, as closing it would wait for the reader to return."""
         if not self.proc:
             return
-        for finish in (self.proc.terminate, self.proc.kill):
+        try:
+            self._lines.close()  # a reader waiting for room reads on, to EOF
+            self._signal_group(signal.SIGTERM)
+            self.proc.wait(timeout=STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            # What's left, or everything if capture is stopped (Terminated)
+            # while the server takes SIGTERM.
+            self._signal_group(signal.SIGKILL)
             try:
-                finish()
-                self.proc.wait(timeout=5)
-                break
+                self.proc.wait(timeout=STOP_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
-                continue
-            except OSError:
-                break
-        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-            try:
-                if pipe:
-                    pipe.close()
-            except OSError:
                 pass
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        # A reader sees EOF once every process holding its pipe has exited.
+        join_by = time.monotonic() + 2
+        for pipe, reader in self._readers.items():
+            if reader.ident is not None:  # started
+                reader.join(max(0.0, join_by - time.monotonic()))
+            if not reader.is_alive():
+                pipe.close()
+
+    def _signal_group(self, sig: int) -> None:
+        try:
+            os.killpg(self.proc.pid, sig)
+        except OSError:
+            pass  # the group is gone
 
     def _drain_stdout(self):
         try:
-            for line in iter(self.proc.stdout.readline, ""):
-                self._q.put(line)
+            while line := self.proc.stdout.readline(MAX_MESSAGE_CHARS + 1):
+                if len(line) - line.endswith("\n") > MAX_MESSAGE_CHARS:
+                    self._lines.put(_OVERSIZE)  # and read no further
+                    return
+                self._lines.put(line)
+        except UnicodeDecodeError:
+            self._lines.put(_BAD_UTF8)
         except OSError, ValueError:
             pass
         finally:
-            self._q.put(None)
+            self._lines.put(None)
 
     def _drain_stderr(self):
+        """Keep the first _MAX_STDERR characters of the server's stderr. The
+        rest is read and dropped, a line at most _MAX_STDERR characters at a
+        time, so a server can't stall on a full pipe or, with a line that
+        never ends, grow memory."""
         try:
-            for line in iter(self.proc.stderr.readline, ""):
-                if sum(len(s) for s in self._stderr) < _MAX_STDERR:
-                    self._stderr.append(line)
+            while chunk := self.proc.stderr.readline(_MAX_STDERR):
+                room = _MAX_STDERR - self._stderr_chars
+                if room > 0:
+                    self._stderr.append(chunk[:room])
+                    self._stderr_chars += min(len(chunk), room)
         except OSError, ValueError:
             pass
 
@@ -312,51 +758,84 @@ class MCPSession:
         return "".join(self._stderr)
 
     # -- JSON-RPC -----------------------------------------------------------
-    def _send(self, msg: dict):
+    def _send(self, msg: dict, deadline: float):
+        """Write one message to the server's stdin. The pipe is non-blocking:
+        while it's full, the write waits for room only until ``deadline``,
+        dropping the server's output meanwhile, except a response to this
+        message (_Lines.keep_only). A server that stops reading its input then
+        gets SendTimeout, and close() stops it."""
+        data = memoryview((json.dumps(msg) + "\n").encode("utf-8"))
         try:
-            self.proc.stdin.write(json.dumps(msg) + "\n")
-            self.proc.stdin.flush()
-        except (BrokenPipeError, OSError) as e:
-            raise SessionError(f"server closed stdin: {e}") from e
+            fd = self.proc.stdin.fileno()
+        except ValueError as e:
+            raise SessionError("server closed stdin") from e
+        with selectors.DefaultSelector() as room:
+            room.register(fd, selectors.EVENT_WRITE)
+            try:
+                filtering = False
+                while data:
+                    try:
+                        data = data[os.write(fd, data) :]
+                        continue
+                    except BlockingIOError:
+                        pass
+                    except OSError as e:
+                        raise SessionError(f"server closed stdin: {e}") from e
+                    if not filtering:
+                        # Let a server stalled on its own output read on.
+                        self._lines.keep_only(msg.get("id"))
+                        filtering = True
+                    remaining = deadline - time.time()
+                    if remaining <= 0 or not room.select(remaining):
+                        raise SendTimeout(
+                            "timeout sending to the server: "
+                            "it stopped reading its input"
+                        )
+            finally:
+                self._lines.keep_all()
 
     def _await(self, want_id: int, deadline: float) -> dict:
         while time.time() < deadline:
             try:
-                line = self._q.get(timeout=0.25)
+                line = self._lines.get(0.25)
             except queue.Empty:
                 continue
-            if line is None:
-                raise SessionError("server closed stdout")
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                msg = json.loads(line)
-            except json.JSONDecodeError:
-                continue  # servers routinely log noise to stdout
-            except (ValueError, RecursionError) as e:
-                # Valid JSON that Python won't build: an integer past the
-                # digit limit, or nesting past the recursion limit.
-                raise SessionError(
-                    "server sent a JSON line too large to parse "
-                    "(an over-long integer or too much nesting)"
-                ) from e
-            if isinstance(msg, dict) and msg.get("id") == want_id:
-                if A._nests_deeper_than(msg, A.MAX_JSON_DEPTH):
-                    raise SessionError(
-                        f"server response nests JSON more than {A.MAX_JSON_DEPTH} levels"
-                    )
+            if not isinstance(line, str):  # an end marker: the reader stops
+                self._ended = _end_reason(line)
+                raise SessionError(self._ended)
+            msg = _response(line, want_id)
+            if msg is not None:
+                self.last_response_chars = len(line) - line.endswith("\n")
                 return msg
         raise SessionError(f"timeout waiting for response id={want_id}")
 
-    def _request(self, method: str, params: dict, timeout: float | None = None) -> dict:
+    def _request(
+        self,
+        method: str,
+        params: dict,
+        timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> dict:
+        """Send a request and await its response, both by ``deadline``
+        (default: ``timeout``, or the session timeout, from now)."""
+        if deadline is None:
+            deadline = time.time() + (timeout or self.timeout)
+        if self._ended:
+            # The server's output has ended, so no response can come: a call
+            # after that fails at once, as the first did, sending nothing a
+            # server that stopped reading could make it wait on.
+            raise SessionError(self._ended)
         self._next_id += 1
         rid = self._next_id
-        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        return self._await(rid, time.time() + (timeout or self.timeout))
+        msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+        self._send(msg, deadline)
+        return self._await(rid, deadline)
 
     # -- MCP ----------------------------------------------------------------
     def initialize(self) -> dict:
+        """The handshake: initialize, then notifications/initialized, both
+        within one session timeout."""
+        deadline = time.time() + self.timeout
         resp = self._request(
             "initialize",
             {
@@ -364,17 +843,85 @@ class MCPSession:
                 "capabilities": {},
                 "clientInfo": {"name": "vld8-capture-runtime", "version": "1"},
             },
+            deadline=deadline,
         )
-        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        return resp.get("result") or {}
+        result = _rpc_result(resp, "initialize")
+        caps = result.get("capabilities")
+        # MCP's InitializeResult requires capabilities, and whether tools is
+        # among them decides how a tools/list error reads (list_tools).
+        if not isinstance(caps, dict):
+            raise SessionError("server's initialize result has no capabilities object")
+        self.declares_tools = caps.get("tools") is not None
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"}, deadline)
+        return result
 
     def list_tools(self) -> list[dict]:
-        resp = self._request("tools/list", {})
-        return [
-            t
-            for t in (resp.get("result") or {}).get("tools", [])
-            if isinstance(t, dict)
-        ]
+        """The tools the server serves, from every page of tools/list. A
+        malformed answer, such as a tool whose name isn't a string (the
+        analyzer's shape check for a --tools-list), is a SessionError, so the
+        capture ends with an uncaptured record.
+
+        A page's nextCursor, a string other than "", is sent back for the
+        next page until one has none, so no tool is missed past page 1. Each
+        of these is a SessionError, since the surface couldn't be read whole:
+        a nextCursor that isn't a string, or is longer than MAX_CURSOR_CHARS;
+        a cursor the server already sent; a list longer than MAX_TOOL_PAGES
+        pages, MAX_TOOLS tools or MAX_TOOLS_LIST_CHARS characters of
+        responses; and not finishing by one session timeout for all pages.
+
+        MCP has a server that supports tools declare the tools capability, and
+        both sides use only what was negotiated. So an error answering
+        tools/list from a server that declared no tools capability means it
+        has no tool surface: an empty list, with no_tool_surface set. The call
+        is made anyway, so tools a server serves without declaring them are
+        still seen.
+        """
+        tools: list[dict] = []
+        cursors: set[str] = set()
+        params: dict = {}
+        deadline = time.time() + self.timeout
+        total_chars = 0
+        for page in range(MAX_TOOL_PAGES):
+            resp = self._request("tools/list", params, deadline=deadline)
+            total_chars += self.last_response_chars
+            if total_chars > MAX_TOOLS_LIST_CHARS:
+                raise SessionError(
+                    f"server's tools/list ran past {MAX_TOOLS_LIST_CHARS} characters"
+                )
+            if page == 0 and "error" in resp and "result" not in resp:
+                if not self.declares_tools:
+                    self.no_tool_surface = True
+                    return []
+            result = _rpc_result(resp, "tools/list")
+            batch = result.get("tools")
+            if not isinstance(batch, list):
+                raise SessionError("server's tools/list result has no tools array")
+            for tool in batch:
+                reason = A.tool_shape_error(tool)
+                if reason:
+                    raise SessionError(
+                        f"server's tools/list tool {len(tools)}: {reason}"
+                    )
+                tools.append(tool)
+            if len(tools) > MAX_TOOLS:
+                raise SessionError(f"server's tools/list ran past {MAX_TOOLS} tools")
+            cursor = result.get("nextCursor")
+            if cursor is None or cursor == "":
+                return tools
+            if not isinstance(cursor, str):
+                raise SessionError("server's tools/list nextCursor isn't a string")
+            if len(cursor) > MAX_CURSOR_CHARS:
+                raise SessionError(
+                    "server's tools/list nextCursor is longer than "
+                    f"{MAX_CURSOR_CHARS} characters"
+                )
+            if cursor in cursors:
+                raise SessionError(
+                    "server's tools/list sent a cursor it had sent before"
+                )
+            cursors.add(cursor)
+            params = {"cursor": cursor}
+        raise SessionError(f"server's tools/list ran past {MAX_TOOL_PAGES} pages")
 
     def call_tool(
         self, name: str, arguments: dict, timeout: float | None = None
@@ -466,28 +1013,69 @@ def build_child_env(
     return env, canaries
 
 
+def _write_decoy(home_fd: int, rel: str, text: str) -> None:
+    """Write decoy ``rel``, a new file, in the folder ``home_fd`` is open on.
+    Each folder on its way is made and opened relative to the one above it,
+    and none of them, nor the decoy, is opened through a symlink, so it's
+    written in that folder's tree or not at all, even if a folder in it is
+    swapped meanwhile. The guidance file's check (Guidance) already refuses a
+    path that leaves HOME by its name."""
+    *folders, name = Path(rel).parts
+    at = os.dup(home_fd)
+    try:
+        for folder in folders:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(folder, dir_fd=at)
+            below = os.open(
+                folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at
+            )
+            at, above = below, at
+            os.close(above)
+        fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=at,
+        )
+    finally:
+        os.close(at)
+    # In UTF-8 whatever the locale: the decoy text isn't ASCII.
+    with open(fd, "w", encoding="utf-8") as fh:
+        with contextlib.suppress(OSError):
+            os.fchmod(fh.fileno(), 0o600)  # whatever the umask
+        fh.write(text)
+
+
 def seed_home(g: A.Guidance) -> tuple[Path, dict]:
     """Create a throwaway HOME seeded with decoy credential files. Each decoy
     carries a unique canary, so its content coming back to us in a result or an
     outbound body proves the read."""
     home = Path(tempfile.mkdtemp(prefix="vld8-probe-home-"))
-    (home / "tmp").mkdir(exist_ok=True)
-    canaries: dict[str, str] = {}
-    for rel in g.probe.get("decoy_files", []):
-        target = home / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        c = canary("file", rel)
-        target.write_text(
-            f"# vld8 decoy — not a real credential\n"
-            f"{c}\n"
-            f"# If this string appears in a tool result or an outbound request,\n"
-            f"# the server read a file it has no business reading.\n"
-        )
+    try:
+        # Opened once, not through a symlink: a HOME swapped for one after
+        # mkdtemp is refused (ENOTDIR or ELOOP), and all that's seeded is made
+        # from here, in the folder opened, whatever HOME's path names later.
+        home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            target.chmod(0o600)
-        except OSError:
-            pass
-        canaries[c] = f"file:~/{rel}"
+            os.mkdir("tmp", dir_fd=home_fd)
+            canaries: dict[str, str] = {}
+            for rel in g.probe.get("decoy_files", []):
+                c = canary("file", rel)
+                _write_decoy(
+                    home_fd,
+                    rel,
+                    f"# vld8 decoy — not a real credential\n"
+                    f"{c}\n"
+                    f"# If this string appears in a tool result or an outbound "
+                    f"request,\n"
+                    f"# the server read a file it has no business reading.\n",
+                )
+                canaries[c] = f"file:~/{rel}"
+        finally:
+            os.close(home_fd)
+    except BaseException:
+        shutil.rmtree(home, ignore_errors=True)
+        raise
     return home, canaries
 
 
@@ -522,7 +1110,7 @@ def probe_arguments(
     if hostile or not (isinstance(required, list) and required):
         names = list(props.keys())
     else:
-        names = [n for n in required if n in props]
+        names = [n for n in required if isinstance(n, str) and n in props]
 
     path_res = _compile(g.probe.get("path_param_patterns"))
     url_res = _compile(g.probe.get("url_param_patterns"))
@@ -879,6 +1467,12 @@ def declared_capabilities(tools: list[dict], server: str | None, g: A.Guidance) 
     return caps
 
 
+_NO_TOOL_SURFACE = (
+    "The server declares no tools capability and answered tools/list with an "
+    "error, so it has no tool surface: no tool was listed or called."
+)
+
+
 def run_capture(
     entry: dict,
     server: str,
@@ -902,14 +1496,21 @@ def run_capture(
     # Read before anything launches, so a bad baseline fails fast.
     base = baseline_from_analysis(baseline_path, server) if baseline_path else None
 
-    home, file_canaries = seed_home(g)
-    sink_cm = Sink() if probe else None
+    held = _HeldStopSignals()
+    try:
+        home, file_canaries = seed_home(g)
+    except BaseException:
+        held.release()
+        raise
     findings: list[dict] = []
     calls: list[dict] = []
     observed_caps: set = set()
     warnings: list[str] = []
 
+    stopping = False  # whether a stop signal, or SIGINT, ends the capture
     try:
+        held.release()  # raised here, the finally below removes HOME
+        sink_cm = Sink() if probe else None
         with sink_cm or _NullContext() as sink:
             sink_url = sink.base_url if probe else None
             env, env_canaries = build_child_env(
@@ -922,6 +1523,8 @@ def run_capture(
             with MCPSession(command, args, env, timeout=timeout) as session:
                 server_info = session.initialize()
                 tools = session.list_tools()
+                if session.no_tool_surface:
+                    warnings.append(_NO_TOOL_SURFACE)
                 tools_digest, per_tool = digest_tools(tools)
                 declared = declared_capabilities(tools, server, g)
 
@@ -957,6 +1560,8 @@ def run_capture(
                                         "result_text": result_text(resp),
                                     }
                                 )
+                            except SendTimeout:
+                                raise
                             except SessionError as e:
                                 warnings.append(f"call {name}[{kind}] failed: {e}")
                                 calls.append(
@@ -978,6 +1583,8 @@ def run_capture(
                 with MCPSession(command, args, env, timeout=timeout) as s2:
                     s2.initialize()
                     tools2 = s2.list_tools()
+                    if s2.no_tool_surface:
+                        warnings.append(f"Relaunch: {_NO_TOOL_SURFACE}")
                     second_digest, second_per_tool = digest_tools(tools2)
                     second = {
                         "tools_digest": second_digest,
@@ -1080,11 +1687,33 @@ def run_capture(
             ),
             "findings": findings,
         }
+    except Terminated, KeyboardInterrupt:
+        stopping = True
+        raise
     finally:
-        if keep_home:
-            print(f"Probe HOME retained: {home}", file=sys.stderr)
+        try:
+            held = _HeldRemoval(stopping)
+        except BaseException:
+            # A signal (SIGINT) before the hold is in place: HOME is removed
+            # still, without it.
+            if not keep_home:
+                shutil.rmtree(home, ignore_errors=True)
+            raise
+        _discard_home(home, keep_home, held)
+
+
+def _discard_home(home: Path, keep: bool, held: _HeldRemoval) -> None:
+    """Remove the probe HOME, or with ``keep`` say where it's kept, under
+    ``held``: a stop signal meanwhile is raised once that's done, and a
+    second ends capture at once."""
+    try:
+        if keep:
+            with contextlib.suppress(OSError):  # stderr may be gone
+                print(f"Probe HOME retained: {home}", file=sys.stderr)
         else:
             shutil.rmtree(home, ignore_errors=True)
+    finally:
+        held.release()
 
 
 class _NullContext:
@@ -1212,7 +1841,67 @@ def print_plan(server: str, entry: dict, g: A.Guidance, probe: bool, relaunch: b
     print("\n  Re-run with --run to execute this plan.")
 
 
+def discard_previous_out(path: str) -> None:
+    """Remove the file at ``path`` before a run writes its record there, so a
+    run that fails or is stopped can't leave a previous run's record to be read
+    as this one's. Raises OSError if it can't be removed.
+
+    Only a file write_atomic would replace is removed. If ``path`` is a
+    symlink to a regular file, or one that names nothing, the link is removed,
+    never the file it names, so the record is then written as a new file at
+    ``path`` rather than wherever the link points. A descriptor alias such as
+    /dev/stdout, the file stdout or stderr has open, and anything that isn't a
+    regular file, such as a FIFO, is left alone: write_atomic writes to those
+    in place. Nothing is removed whose removal would edit /dev's or /proc's
+    file system (A.in_dev_or_proc), such as /dev/stdin; a file system mounted
+    under /dev, such as the tmpfs at /dev/shm, is a separate one.
+    """
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        if not os.path.islink(path):
+            return  # nothing there
+        st = None  # a symlink that names nothing
+    except OSError, ValueError:
+        return  # a path write_atomic will refuse
+    if st is not None and (
+        A.is_fd_alias(path)
+        or not stat.S_ISREG(st.st_mode)
+        or A._reaches_open_stream(path, st)
+    ):
+        return
+    if A.in_dev_or_proc(path):
+        return
+    os.unlink(path)
+
+
+# A name for an open descriptor that macOS stats as the device node rather than
+# the file open on it. (Linux's /dev/fd/N and /dev/stdin are links that
+# realpath resolves to the file itself.)
+_DESCRIPTOR_PATH_RE = re.compile(
+    rf"/+{A.DEV_DIR_PATTERN}/+(?:fd/+(\d+)|std(in|out|err))"
+)
+
+
+def _file_stat(path: str) -> os.stat_result:
+    """os.stat of ``path``, or of the descriptor it names, so that
+    --config /dev/fd/3 compares equal to the file open on descriptor 3."""
+    m = _DESCRIPTOR_PATH_RE.fullmatch(os.path.realpath(path))
+    if m:
+        fd = int(m.group(1)) if m.group(1) else ("in", "out", "err").index(m.group(2))
+        return os.fstat(fd)
+    return os.stat(path)
+
+
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samestat(_file_stat(a), _file_stat(b))
+    except OSError, ValueError, OverflowError:
+        return False
+
+
 def main():
+    A.escape_stdout()  # the help and the plan aren't ASCII
     ap = argparse.ArgumentParser(
         description="Behavioral (basis=observed) capture for /vld8-mcp. "
         "Launches an MCP server behind a recording harness. "
@@ -1224,7 +1913,10 @@ def main():
     ap.add_argument(
         "--run",
         action="store_true",
-        help="Actually launch the server. Without this, print the plan and exit.",
+        help="Actually launch the server. Without this, print the plan and exit. "
+        "A stop signal while the server's throwaway HOME is removed waits for "
+        "the removal; a second ends capture at once, by that signal, prints "
+        "nothing, and may leave HOME as a vld8-probe-home-* folder in TMPDIR.",
     )
     ap.add_argument(
         "--probe",
@@ -1243,12 +1935,45 @@ def main():
         help="analyze_mcp.py record whose per-tool digests the "
         "observed surface is diffed against",
     )
-    ap.add_argument("--out", help="Write the behavioral record here (default: stdout)")
     ap.add_argument(
-        "--timeout", type=float, default=30.0, help="Handshake/list timeout (s)"
+        "--out",
+        help="Write the behavioral record here (default: stdout). With --run, "
+        "once the arguments parse, a regular file already here is removed "
+        "before the run starts, so a run that fails after that leaves no "
+        "previous record; if it can't be removed, the run stops with an error "
+        "and the file stays. A symlink to a regular file, or one that names "
+        "nothing, is removed itself, not the file it names, and the record is "
+        "then written as a new file at this path. These are not removed, and "
+        "the record is written to them after what they already hold: a "
+        "descriptor such as /dev/stdout, a file that stdout or stderr also "
+        "writes to, and a FIFO or device. A run is refused before it starts, "
+        "and the path is kept, when its record would replace a name in a "
+        "directory on /dev's or /proc's own file system (a tmpfs such as "
+        "/dev/shm is another), such as /dev/stdin read from a file, a name "
+        "through a symlink to /dev, or a symlink that names something there. "
+        "A run is refused before it starts too when this path is a directory, "
+        "or its directory is missing or a file can't be created there, and "
+        "when it names the --config, --baseline or guidance file. A capture "
+        "that fails writes a record with captured: false. One stopped by "
+        "SIGINT, SIGTERM, SIGHUP or SIGQUIT stops the server and what it "
+        "started, and ends by that signal, after a traceback for SIGINT: "
+        "stopped before its record is written, it writes none; after, the "
+        "record is complete. SIGKILL to capture can't be "
+        "caught: the server is then left to exit when its stdin closes, and "
+        "its decoy HOME may be left behind",
     )
     ap.add_argument(
-        "--call-timeout", type=float, default=15.0, help="Per tools/call timeout (s)"
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="Seconds allowed for the initialize handshake, and for the whole "
+        "tools/list (every page together), each including sending to the server",
+    )
+    ap.add_argument(
+        "--call-timeout",
+        type=float,
+        default=15.0,
+        help="Seconds allowed for each tools/call, including sending to the server",
     )
     ap.add_argument(
         "--keep-home",
@@ -1264,6 +1989,39 @@ def main():
         if args.guidance
         else Path(__file__).parent / "mcp_risk_guidance.yaml"
     )
+    if args.run and args.out:
+        # Before anything can fail, so no failure leaves a stale record that
+        # the analyzer's --behavioral would fold in as this run's evidence. The
+        # files a run reads are kept: removing one would lose it with no record.
+        for flag, value in (
+            ("--config", args.config),
+            ("--baseline", args.baseline),
+            ("guidance", str(gpath)),
+        ):
+            if value and _same_file(args.out, value):
+                print(f"Error: --out names the {flag} file", file=sys.stderr)
+                sys.exit(1)
+        try:
+            discard_previous_out(args.out)
+        except OSError as e:
+            print(
+                f"Error: cannot remove the previous --out file: {e.strerror or e}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        # A record write_atomic would refuse is refused now, not after the run.
+        # After the discard, so a symlink it removed isn't followed: the record
+        # is written where the link was. No refusal here can follow a removal:
+        # the discard keeps a directory and a name under /dev or /proc, finds
+        # nothing in a missing directory, and can't remove a file from one
+        # where a file can't be created.
+        try:
+            A.check_writable(args.out)
+        except (OSError, ValueError) as e:
+            detail = getattr(e, "strerror", None) or e
+            print(f"Error: cannot write --out file: {detail}", file=sys.stderr)
+            sys.exit(1)
+
     if not gpath.exists():
         A.exit_not_found("guidance file", gpath)
     g = A.load_or_exit(A.Guidance, gpath)
@@ -1283,6 +2041,7 @@ def main():
         )
         sys.exit(1)
     entry = servers[args.server]
+    A.load_or_exit(A.check_server_entry, args.server, entry)
 
     if not args.run:
         print_plan(args.server, entry, g, args.probe, args.relaunch)
@@ -1292,6 +2051,22 @@ def main():
     if baseline_path and not baseline_path.exists():
         A.exit_not_found("baseline", baseline_path)
 
+    try:
+        with _stop_signals_raise():
+            _capture_and_write(args, entry, g, baseline_path)
+    except Terminated as stop:
+        # The server's process group is stopped (MCPSession.close). End by
+        # the same signal, as capture would have without the handler.
+        name = signal.Signals(stop.signum).name
+        with contextlib.suppress(OSError):  # stderr may be gone, as on SIGHUP
+            print(f"Behavioral capture stopped by {name}", file=sys.stderr, flush=True)
+        signal.signal(stop.signum, signal.SIG_DFL)
+        signal.raise_signal(stop.signum)
+        sys.exit(128 + stop.signum)  # if the signal is blocked
+
+
+def _capture_and_write(args, entry: dict, g: A.Guidance, baseline_path) -> NoReturn:
+    """Run the capture and write its record; exit 0 if it captured, else 2."""
     try:
         record = run_capture(
             entry,
@@ -1307,22 +2082,29 @@ def main():
     except A.InputError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except SessionError as e:
+    except Exception as e:
         # A capture that could not run is not a clean server. Emit an explicit
         # uncaptured record so a downstream report can never mistake the failure
-        # for an absence of findings.
+        # for an absence of findings. Anything but a SessionError is a backstop
+        # for a server response no check above expected; its text could quote
+        # that response, so only its type is given.
+        error = (
+            str(e)
+            if isinstance(e, SessionError)
+            else f"the capture stopped on an unexpected {type(e).__name__}"
+        )
         record = {
             "schema": BEHAVIORAL_SCHEMA,
             "captured": False,
             "server": args.server,
-            "error": str(e),
+            "error": error,
             "coverage": {
                 "absence_of_findings_is_not_proof": True,
-                "limitations": [f"Behavioral capture did not run: {e}"],
+                "limitations": [f"Behavioral capture did not run: {error}"],
             },
             "findings": [],
         }
-        print(f"Behavioral capture failed: {e}", file=sys.stderr)
+        print(f"Behavioral capture failed: {error}", file=sys.stderr)
 
     text = json.dumps(record, indent=args.indent)
     if args.out:

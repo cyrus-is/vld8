@@ -1,0 +1,285 @@
+{
+  "schema_version": "1.1.0",
+  "generated_at": "1970-01-02T00:00:00Z",
+  "repositories": [
+    {
+      "name": "example-shop",
+      "url": "https://example.invalid/acme/example-shop",
+      "default_branch": "main",
+      "monorepo": true,
+      "description": "Storefront, API and order worker",
+      "last_crawled": "1970-01-02T00:00:00Z"
+    }
+  ],
+  "components": [
+    {
+      "id": "svc-api",
+      "name": "api",
+      "type": "service",
+      "source_repo": "example-shop",
+      "path": "./services/api",
+      "description": "Order and catalog API",
+      "language": "typescript",
+      "framework": "express",
+      "platform": "aws-ecs",
+      "runtime": "node:20-alpine",
+      "confidence": 0.95,
+      "discovery_method": "Dockerfile with ENTRYPOINT + ECS task definition",
+      "last_crawled": "1970-01-02T00:00:00Z",
+      "stub": false,
+      "tags": ["core"],
+      "endpoints": [
+        {
+          "method": "GET",
+          "path": "/health",
+          "public": true,
+          "confidence": 0.9,
+          "authentication": {"mechanism": "none"},
+          "authorization": {"type": "none"}
+        },
+        {
+          "method": "POST",
+          "path": "/api/v1/orders",
+          "public": true,
+          "confidence": 0.85,
+          "authentication": {"mechanism": "jwt"},
+          "authorization": {"type": "scope"}
+        }
+      ],
+      "env_vars": [
+        {"name": "DATABASE_URL", "secret": true},
+        {"name": "ORDERS_QUEUE_URL", "secret": false}
+      ],
+      "observability": {"logging": "pino", "metrics": "cloudwatch"}
+    },
+    {
+      "id": "app-storefront",
+      "name": "storefront",
+      "type": "app",
+      "source_repo": "example-shop",
+      "path": "./apps/storefront/",
+      "language": "typescript",
+      "framework": "nextjs",
+      "platform": "vercel",
+      "confidence": 0.9,
+      "discovery_method": "next.config.js and package.json scripts",
+      "last_crawled": "1970-01-02T00:00:00Z",
+      "stub": false,
+      "endpoints": []
+    },
+    {
+      "id": "svc-order-worker",
+      "name": "order-worker",
+      "type": "service",
+      "source_repo": "example-shop",
+      "path": "./services/worker",
+      "language": "python",
+      "confidence": 0.8,
+      "discovery_method": "Procfile worker entry",
+      "last_crawled": "1970-01-02T00:00:00Z",
+      "stub": false
+    },
+    {
+      "id": "lib-shared",
+      "name": "shared",
+      "type": "library",
+      "source_repo": "example-shop",
+      "path": "packages/shared",
+      "language": "typescript",
+      "confidence": 0.9,
+      "discovery_method": "workspace package imported by api and storefront",
+      "last_crawled": "1970-01-02T00:00:00Z",
+      "stub": false
+    },
+    {
+      "id": "infra-terraform",
+      "name": "terraform",
+      "type": "infrastructure",
+      "source_repo": "example-shop",
+      "path": "./infra/terraform",
+      "iac_tool": "terraform",
+      "provider": "aws",
+      "resources": ["aws_ecs_service", "aws_sqs_queue", "aws_db_instance"],
+      "confidence": 0.85,
+      "discovery_method": "*.tf files",
+      "last_crawled": "1970-01-02T00:00:00Z",
+      "stub": false
+    },
+    {
+      "id": "pipeline-ci",
+      "name": "ci",
+      "type": "pipeline",
+      "source_repo": "example-shop",
+      "path": "./.github/workflows",
+      "confidence": 0.9,
+      "discovery_method": "GitHub Actions workflow files",
+      "last_crawled": "1970-01-02T00:00:00Z",
+      "stub": false
+    },
+    {
+      "id": "datastore-orders-db",
+      "name": "orders-db",
+      "type": "datastore",
+      "source_repo": "example-shop",
+      "path": "./infra/terraform",
+      "engine": "postgresql",
+      "shared": true,
+      "consumers": ["svc-api", "svc-order-worker"],
+      "confidence": 0.85,
+      "discovery_method": "DATABASE_URL traced to aws_db_instance",
+      "last_crawled": "1970-01-02T00:00:00Z",
+      "stub": false
+    },
+    {
+      "id": "datastore-orders-queue",
+      "name": "orders-queue",
+      "type": "datastore",
+      "source_repo": "example-shop",
+      "path": "./infra/terraform",
+      "engine": "sqs",
+      "shared": false,
+      "consumers": ["svc-order-worker"],
+      "confidence": 0.8,
+      "discovery_method": "ORDERS_QUEUE_URL traced to aws_sqs_queue",
+      "last_crawled": "1970-01-02T00:00:00Z",
+      "stub": false
+    },
+    {
+      "id": "ext-payments",
+      "name": "payments",
+      "type": "external",
+      "source_repo": "example-shop",
+      "vendor": "example-payments",
+      "category": "payments",
+      "consumers": ["svc-api"],
+      "confidence": 0.8,
+      "discovery_method": "payments SDK client in services/api/src/pay.ts",
+      "last_crawled": "1970-01-02T00:00:00Z",
+      "stub": false
+    },
+    {
+      "id": "svc-notifications",
+      "name": "notifications",
+      "type": "service",
+      "source_repo": null,
+      "path": null,
+      "confidence": 0.1,
+      "discovery_method": "NOTIFICATIONS_URL env var in services/api",
+      "last_crawled": "1970-01-02T00:00:00Z",
+      "stub": true,
+      "stub_reason": "Referenced by URL but not found in this repository"
+    }
+  ],
+  "connections": [
+    {
+      "id": "conn-storefront-to-api",
+      "source": "app-storefront",
+      "target": "svc-api",
+      "type": "http",
+      "async": false,
+      "protocol_details": {"base_url_env": "NEXT_PUBLIC_API_URL"},
+      "confidence": 0.9,
+      "discovery_method": "fetch calls in apps/storefront/lib/api.ts"
+    },
+    {
+      "id": "conn-api-to-orders-db",
+      "source": "svc-api",
+      "target": "datastore-orders-db",
+      "type": "database",
+      "async": false,
+      "confidence": 0.9,
+      "discovery_method": "pg client on DATABASE_URL"
+    },
+    {
+      "id": "conn-api-to-orders-queue",
+      "source": "svc-api",
+      "target": "datastore-orders-queue",
+      "type": "queue",
+      "async": true,
+      "confidence": 0.85,
+      "discovery_method": "SQS SendMessage on ORDERS_QUEUE_URL"
+    },
+    {
+      "id": "conn-worker-to-orders-queue",
+      "source": "svc-order-worker",
+      "target": "datastore-orders-queue",
+      "type": "queue",
+      "async": true,
+      "confidence": 0.85,
+      "discovery_method": "SQS ReceiveMessage loop"
+    },
+    {
+      "id": "conn-api-to-orders-db",
+      "source": "svc-order-worker",
+      "target": "datastore-orders-db",
+      "type": "database",
+      "async": false,
+      "confidence": 0.8,
+      "discovery_method": "SQLAlchemy engine on DATABASE_URL"
+    },
+    {
+      "id": "conn-api-to-payments",
+      "source": "svc-api",
+      "target": "ext-payments",
+      "type": "http",
+      "async": false,
+      "confidence": 0.8,
+      "discovery_method": "payments SDK client"
+    },
+    {
+      "id": "conn-api-to-notifications",
+      "source": "svc-api",
+      "target": "svc-notifications",
+      "type": "http",
+      "async": true,
+      "confidence": 0.3,
+      "discovery_method": "NOTIFICATIONS_URL env var"
+    },
+    {
+      "id": "conn-api-to-shared",
+      "source": "svc-api",
+      "target": "lib-shared",
+      "type": "library",
+      "async": false,
+      "confidence": 0.9,
+      "discovery_method": "workspace import"
+    },
+    {
+      "id": "conn-terraform-to-api",
+      "source": "infra-terraform",
+      "target": "svc-api",
+      "type": "infrastructure",
+      "async": false,
+      "confidence": 0.8,
+      "discovery_method": "aws_ecs_service runs the api image"
+    }
+  ],
+  "metadata": {
+    "total_components": 10,
+    "total_connections": 9,
+    "total_stubs": 1,
+    "component_counts": {
+      "service": 3,
+      "app": 1,
+      "library": 1,
+      "infrastructure": 1,
+      "pipeline": 1,
+      "datastore": 2,
+      "external": 1
+    },
+    "low_confidence_components": ["svc-notifications"],
+    "shared_datastores": ["datastore-orders-db"],
+    "unauthenticated_public_endpoints": [
+      {"component": "svc-api", "endpoint": "GET /health"}
+    ],
+    "unmonitored_services": ["app-storefront", "svc-order-worker"],
+    "repo_staleness": [
+      {
+        "repo": "example-shop",
+        "last_crawled": "1970-01-02T00:00:00Z",
+        "components": 9,
+        "age_days": 0
+      }
+    ]
+  }
+}
