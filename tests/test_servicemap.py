@@ -3072,6 +3072,17 @@ def test_credential_warnings() -> None:
             "sk" + "_live_" + "A1b2C3d4E5f6G7h8",
             "rk" + "_test_" + "Z9y8X7w6V5",
         ),
+        "SendGrid API key": (
+            "SG."
+            + "Zq9Xw8Vu7Ts6Rp5Ab1Cd2E"
+            + "."
+            + "Fg3Hi4Jk5Lm6No7Pq8Rs9Tu0Vw1Xy2Za3Bc4De5Fg6H",
+        ),
+        "Google OAuth access token": (
+            "ya"
+            + "29."
+            + "a0AfH6SMBx3jK9Lm2NpQ7rS4tUvW8xYz1A2bC3dE4fG5hI6jK7lM8nO9pQ0",
+        ),
     }
     sk_sample = shape_samples["secret key"][1]
     hex32 = "0123456789abcdef" * 2
@@ -3079,13 +3090,8 @@ def test_credential_warnings() -> None:
     uuid = "123e4567-" + "e89b-12d3-a456-426614174000"
     b64_slash = "Ab3/dEf7" + "+gH9iJ0kL1mN2oP3"
     django_key = "django-insecure-" + "k3x(9+z#m2v!q@p8r$w7t%y6u^i5o&e4w3q2"
-    sendgrid = (
-        "SG."
-        + "Zq9Xw8Vu7Ts6Rp5Ab1Cd2E"
-        + "."
-        + "Fg3Hi4Jk5Lm6No7Pq8Rs9Tu0Vw1Xy2Za3Bc4De5Fg6H"
-    )
-    google = "ya29." + "a0AfH6SMBx3jK9Lm2NpQ7rS4tUvW8xYz1A2bC3dE4fG5hI6jK7lM8nO9pQ0"
+    sendgrid = shape_samples["SendGrid API key"][0]
+    google = shape_samples["Google OAuth access token"][0]
     aws_secret = "wJalr" + "XUtnFEMI/K7MDENG/bPxRfiCY" + "EXAMPLEKEY"
     azure_key = "Zm9y" + "dGVzdHMgb25seQ" * 6 + "=="
     sas_key = "c2Fz" + "S2V5Rm9yVGVzdHM" * 2 + "="
@@ -3148,7 +3154,8 @@ def test_credential_warnings() -> None:
         ("secret setting", f"SECRET_KEY = '{django_key}'"),
         ("secret setting", f"SENDGRID_API_KEY={sendgrid}"),
         ("secret setting", f"access_token: {google}"),
-        ("bearer token", f"Authorization: Bearer {google}"),
+        # Not in a setting, a token's own shape names it.
+        ("Google OAuth access token", f"Authorization: Bearer {google}"),
         ("private key", "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----"),
         ("bearer token", f"Authorization: Bearer {hex32}"),
         # Azure's connection-string keys, a key behind a word that is no
@@ -3441,7 +3448,7 @@ def test_credential_warnings() -> None:
 
     runs = ("-eyJ", "_eyJ", ".eyJ", "sk-", "-sk-a")
     runs += ("-keyJ", "-k-eyJ", "%41eyJ", "-ksk-", "%20sk-a")
-    runs += ("rk_test_", "-rk_live_", "glpat-")
+    runs += ("rk_test_", "-rk_live_", "glpat-", "SG.", "ya29.")
     check(
         "the token patterns run in linear time, in both copies",
         all(
@@ -3515,7 +3522,7 @@ def test_credential_warnings() -> None:
             "WARN: components[0].config.client_secret looks like a credential "
             f"(secret field); {SM.CREDENTIAL_ADVICE}",
             "WARN: components[0].config.access_token looks like a credential "
-            f"(secret field); {SM.CREDENTIAL_ADVICE}",
+            f"(Google OAuth access token); {SM.CREDENTIAL_ADVICE}",
         ],
     )
 

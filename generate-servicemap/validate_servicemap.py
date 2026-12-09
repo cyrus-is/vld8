@@ -2134,6 +2134,8 @@ TOKEN_SHAPES: tuple[tuple[str, str], ...] = (
     ("JSON Web Token", TOKEN_GUARD + r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."),
     ("GitLab token", r"glpat-[0-9A-Za-z_\-]{20,}"),
     ("Stripe secret key", PREFIX_GUARD + r"[rs]k_(?:live|test)_[0-9A-Za-z]{10,}"),
+    ("SendGrid API key", r"SG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}"),
+    ("Google OAuth access token", r"ya29\.[0-9A-Za-z_\-]{20,}"),
 )
 TOKEN_PATTERNS = tuple(
     (
