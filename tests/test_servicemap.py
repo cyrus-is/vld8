@@ -4169,12 +4169,14 @@ def test_map_hash() -> None:
         and "Use `--repo-name` only when the name is nothing but letters, digits, "
         "`.`, `_` and `-`; otherwise stop and tell the user."
         in phase3
-        and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it "
-        "reports, except drift in a stale component's evidence (see Phase 3) and a "
-        'break of a 1.2 rule that step 2 of "When an existing servicemap.json is '
-        "found\" leaves in another repository's entries, rather than shipping a map "
-        "that only mostly conforms. No valid `sha256` on an entry `vld8 map hash` "
-        "leaves alone is fixed by deleting that entry, as Phase 3 says."
+        and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Never ship a "
+        "map that `vld8 map validate` fails: fix every error it reports. Fix its "
+        "warnings too, except drift in a stale component's evidence (see Phase 3) "
+        'and a break of a 1.2 rule that step 2 of "When an existing servicemap.json '
+        "is found\" leaves in another repository's entries or in this repository's "
+        "stale entries, which step 2 keeps a warning by keeping the map below 1.2. "
+        "No valid `sha256` on an entry `vld8 map hash` leaves alone is fixed by "
+        "deleting that entry, as Phase 3 says."
         in flat_skill
         and "Not updated, not marked stale, not removed, except that an `evidence[]` "
         "entry with no valid `sha256` is deleted and reported, as Phase 3 says."
@@ -4195,6 +4197,21 @@ def test_map_hash() -> None:
         'to `"1.2.0"` if no break of a 1.2 rule is left. If one is, keep the '
         "version the map declared"
         in flat_skill
+        and "and report it: another repository's entry needs a re-crawl of that "
+        "repository, and one of this repository's stale entries needs the user to "
+        "remove it, since a crawl never removes a stale component."
+        in flat_skill
+        and "While the map stays below 1.2, it can't hold the connection types 1.2 "
+        "added: leave out every `process`, `ipc` and `file` connection this crawl "
+        'finds, and list each in your report until the map can declare `"1.2.0"`.'
+        in flat_skill
+        and 'Schema 1.2 added these three types. While step 2 of "When an existing '
+        'servicemap.json is found" keeps the map below 1.2, leave them out of the '
+        "map and list them in your report."
+        in flat_skill
+        and "write a `/./` or `//` inside it as `/` (`infra/./lambda` and "
+        "`infra//lambda` become `infra/lambda`)"
+        in flat_skill
         and "The one other change is step 2's mechanical fixes of a break of a 1.2 "
         "rule."
         in flat_skill
@@ -4202,9 +4219,14 @@ def test_map_hash() -> None:
         and 'It also makes the mechanical fixes of a break of a 1.2 rule that "When '
         'an existing servicemap.json is found" lists, and no others.'
         in flat_skill
-        and "- **Breaks of a 1.2 rule left in other repositories' entries**: each "
-        "repository, the rule, and that it needs a re-crawl"
+        and "- **Breaks of a 1.2 rule left in the map**: each rule, and where: another "
+        "repository's entries, naming the repository, which needs a re-crawl; or this "
+        "repository's stale entries, naming each, which the user needs to remove."
         in flat_skill
+        and "- **Connections left out below schema 1.2**: each `process`, `ipc` or "
+        "`file` connection this crawl found while the map stays below 1.2"
+        in flat_skill
+        and "rather than shipping a map that only mostly conforms" not in flat_skill
         and "- **Evidence entries deleted for having no valid `sha256`**: each one's "
         "position, file and range, and for another repository's entry, that the "
         "repository needs a re-crawl (see Phase 3)."
