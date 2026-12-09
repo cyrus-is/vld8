@@ -376,10 +376,13 @@ source, which is Pass 3's job). Pass-1 config findings are deterministic facts a
 The bundled `validate_findings.py` (`vld8 mcp validate`) runs this pass programmatically — `--run` shells to
 `claude -p` with no tools and no MCP servers, or `--emit-prompt` to drive your own agent — and applies the
 triage back onto the analysis as a `validation` block with an auditable `validated_out` list. `--run` starts
-a `claude` found outside the current repository, from an empty directory, with none of the repository's
-project settings, hooks, `CLAUDE.md` or commands; it needs a `claude` CLI that has `--tools`,
-`--setting-sources`, `--disable-slash-commands` and `--strict-mcp-config`. In an interactive review, do the
-same reasoning inline.
+a `claude` found in PATH's absolute directories outside the checkout that holds the current directory, even
+when that checkout is your home directory: install `claude` outside it, or link it from a PATH directory
+outside it. Outside any checkout, the current directory and what's below it are left out, unless the current
+directory is your home directory or holds it, and the current directory itself is never searched. `claude`
+runs from an empty directory, with none of the repository's project settings, hooks, `CLAUDE.md` or
+commands; it needs a `claude` CLI that has `--tools`, `--setting-sources`, `--disable-slash-commands` and
+`--strict-mcp-config`. In an interactive review, do the same reasoning inline.
 
 ## Pass 5 — Behavioral capture (opt-in, `basis: observed`) — RUNS THE SERVER
 

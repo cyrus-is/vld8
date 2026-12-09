@@ -281,24 +281,27 @@ def _is_dot_git(holder: Path, name: str) -> bool:
 def _excluded_root(here: Path | None) -> Path | None:
     """The directory whose PATH entries the sweep's claude can't come from.
 
-    The checkout that holds ``here``, as vld8 finds programs, or ``here``
-    itself when none does. None when ``here`` is the home directory, or holds
-    it and is in no checkout: otherwise every tool installed under the home
-    directory, claude's own installer's included, would be left out. Empty
+    The checkout that holds ``here``, as vld8 finds programs, even when that
+    checkout is the home directory or holds it. When no checkout holds
+    ``here``: None when ``here`` is the home directory or holds it, since
+    otherwise every tool installed under the home directory, claude's own
+    installer's included, would be left out; ``here`` itself otherwise. Empty
     and relative entries, and ``here`` itself, are always left out (see
     :func:`run_claude`).
     """
     if here is None:
         return None
     root = _checkout_root(here)
+    if root is not None:
+        return root
     try:
         home = Path(os.path.realpath(Path.home(), strict=os.path.ALLOW_MISSING))
         at_home = os.path.samefile(home, here)
     except OSError, RuntimeError:
-        return root or here
-    if at_home or (root is None and home.is_relative_to(here)):
+        return here
+    if at_home or home.is_relative_to(here):
         return None
-    return root or here
+    return here
 
 
 def _names_dir(entry: str, directory: Path) -> bool:
@@ -307,6 +310,33 @@ def _names_dir(entry: str, directory: Path) -> bool:
         return os.path.samefile(entry, directory)
     except OSError:
         return False
+
+
+def _without_dir(search: str, here: Path | None) -> str:
+    """``search`` without its empty entries, nor any that name ``here``."""
+    if here is None:
+        return search
+    return os.pathsep.join(
+        d for d in search.split(os.pathsep) if d and not _names_dir(d, here)
+    )
+
+
+def _claude_missing(here: Path | None, excluded: Path | None) -> str:
+    """Why no claude was found, naming the checkout when it is the reason."""
+    if excluded is None:
+        where = " other than the current directory" if here is not None else ""
+        return "cannot run claude: not found in PATH's absolute directories" + where
+    shown = terminal_safe(str(excluded), 300)
+    if here is not None and excluded == _checkout_root(here):
+        if shutil.which("claude", path=_without_dir(_search_path(), here)):
+            return (
+                f"cannot run claude: found only inside {shown}, the checkout that"
+                " holds the current directory; install claude outside it, or"
+                " link it from a PATH directory outside it"
+            )
+    return (
+        f"cannot run claude: not found in PATH's absolute directories outside {shown}"
+    )
 
 
 # How the sweep runs claude, as vld8's map crawl does (vld8/servicemap.py):
@@ -329,11 +359,13 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
     prompt-injection vector, so the model runs with no tools and no MCP servers:
     the sweep only reads the prompt and answers. The current directory is the
     repository whose MCP config is under review, so ``claude`` is found in
-    PATH's absolute entries outside the checkout that holds it, and runs from
-    a new, empty directory, with that PATH and no PYTHONPATH, under
-    :data:`CLAUDE_OPTIONS`. The prompt goes in on stdin, because Linux caps a
-    single argument at 128 KiB, and ``--model=`` keeps the model name from
-    being read as a flag. Errors never print raw model output.
+    PATH's absolute entries outside the checkout that holds it, even when that
+    checkout is the home directory, and never in the current directory itself
+    (see :func:`_excluded_root`). It runs from a new, empty directory, with
+    that PATH and no PYTHONPATH, under :data:`CLAUDE_OPTIONS`. The prompt goes
+    in on stdin, because Linux caps a single argument at 128 KiB, and
+    ``--model=`` keeps the model name from being read as a flag. Errors never
+    print raw model output.
     """
     if not MODEL_NAME_RE.match(model):
         raise ModelError("invalid model name")
@@ -342,20 +374,10 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
     except OSError:
         here = None
     excluded = _excluded_root(here)
-    search = _search_path(excluded)
-    if here is not None:
-        search = os.pathsep.join(
-            d for d in search.split(os.pathsep) if d and not _names_dir(d, here)
-        )
+    search = _without_dir(_search_path(excluded), here)
     claude = shutil.which("claude", path=search)
     if claude is None:
-        if excluded is not None:
-            where = f" outside {terminal_safe(str(excluded), 300)}"
-        else:
-            where = " other than the current directory" if here is not None else ""
-        raise ModelError(
-            "cannot run claude: not found in PATH's absolute directories" + where
-        )
+        raise ModelError(_claude_missing(here, excluded))
     cmd = [claude, *CLAUDE_OPTIONS, "--tools", "", f"--model={model}"]
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     env["PATH"] = search

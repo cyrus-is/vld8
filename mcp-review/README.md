@@ -239,7 +239,8 @@ contain only placeholders — no live-looking secrets are committed.
 - Python 3.14+
 - `pyyaml>=6.0`
 - [Claude Code](https://claude.ai/code) to run the `/vld8-mcp` skill
-- For `validate_findings.py --run`: a `claude` CLI that supports `--tools` and `--strict-mcp-config`
+- For `validate_findings.py --run`: a `claude` CLI that supports `--tools` and `--strict-mcp-config`, in a
+  PATH directory outside the checkout you run it from, even when that checkout is your home directory
 
 ## Status
 
