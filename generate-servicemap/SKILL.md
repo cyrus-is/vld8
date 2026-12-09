@@ -511,8 +511,34 @@ For each connection:
 - `auth_required`: what auth the connection uses
 - `confidence`: how certain you are this connection exists
 - `evidence[]`: `{ "repo", "file", "lines": [start, end], "sha256" }` pointing at the source lines
-  supporting the edge (also attach `evidence[]` on components). Compute `sha256` as SHA-256 over
-  `"\n".join(lines[start-1:end]).encode("utf-8")` after `.splitlines()`.
+  supporting the edge (also attach `evidence[]` on components). Write each entry with your file
+  tools and leave `sha256` out: vld8 computes it, exactly as `vld8 map validate --check-evidence`
+  checks it. Once Phase 4 has written the map, and before you validate it, run
+  `vld8 map hash --repo '<repository root>' --map '<location>'` from the directory this skill
+  started in, where `<location>` is what `vld8 map check-path` printed. It prints
+  `<sha256>  <entry>  <file>:<start>-<end>` for each of this repository's evidence entries that
+  has no valid `sha256` yet, where `<entry>` is the entry's position, such as
+  `components[2].evidence[0]`; copy each hash into that entry's `sha256` with your file tools, at
+  that location. It leaves alone an entry that already has a valid `sha256`, and all of a stale
+  component's evidence. If it refuses an entry, it prints one `ERROR:` line naming it and no
+  hashes: fix that entry or leave it out, then run it again. If it can't tell which of the map's
+  repositories this is, add `--repo-name '<name>'` with this repository's name from
+  `repositories[]`, and pass the same `--repo-name` when you validate the map. Use `--repo-name`
+  only when the name is nothing but letters, digits, `.`, `_` and `-`; otherwise stop and tell
+  the user. The command reads the cited files itself, so no file name the map cites ever goes
+  into a shell command. Never compute a hash yourself, and never put a file name into a shell
+  command to hash it (`shasum`, `sha256sum`, `openssl`, a Python one-liner).
+
+  A component this crawl found isn't stale: drop its `stale` and `stale_since` before you run
+  `vld8 map hash`. When you correct an entry on a component or connection this crawl found, such
+  as one the validator reports as changed or moved, fix its `file` or `lines`, delete its
+  `sha256`, and run `vld8 map hash` again. An entry's `repo` field decides whose evidence it is.
+  Leave the evidence of a stale component, and every entry whose `repo` is another repository,
+  exactly as it is, `sha256` included, even when `--check-evidence` reports it missing, changed or
+  moved: that report is how its drift stays visible. The one exception is such an entry with no
+  valid `sha256`, which `vld8 map hash` can't supply: it has no baseline to keep, so delete it and
+  say so in your report, adding, for another repository's entry, that the repository needs a
+  re-crawl.
 
 **Never put findings or security observations in the map.** Do not write vulnerabilities,
 missing-auth findings, CVE/CWE callouts, or severity tags into `notes` or `description` fields in
@@ -552,7 +578,8 @@ the crawler **adds to it** — it never deletes components from other repos.
 
 ### Core Principle: Never Delete Unless Explicitly Asked
 
-Running the crawler against repo B does not touch repo A's components. Components are never
+Running the crawler against repo B does not touch repo A's components, except to delete an
+`evidence[]` entry with no valid `sha256`, as Phase 3 says. Components are never
 removed from the map automatically. They can only be:
 - **Updated** (re-crawled from their source repo)
 - **Marked stale** (not found in their own source repo during a re-crawl)
@@ -575,12 +602,14 @@ removed from the map automatically. They can only be:
      added. Components previously from this repo but not found in this crawl get marked
      `"stale": true` with `"stale_since": "<timestamp>"`. They are NOT removed.
    - **Components from other repos**: left completely untouched. Not updated, not marked stale,
-     not removed. They belong to their source repo's crawl cycle.
+     not removed, except that an `evidence[]` entry with no valid `sha256` is deleted and
+     reported, as Phase 3 says. They belong to their source repo's crawl cycle.
    - **Manual overrides**: any field with `"manual_override": true` is preserved, not overwritten.
    - **Stub resolution**: if a component discovered in this crawl matches a stub (by ID or name),
      the stub is replaced with the full entry and `source_repo` is set to this repo.
    - **Connections**: connections where the `source` belongs to the current repo are rebuilt from
-     the crawl. Connections where the `source` belongs to another repo are preserved. Cross-repo
+     the crawl. Connections where the `source` belongs to another repo are preserved, apart from
+     that same deletion of an `evidence[]` entry with no valid `sha256`. Cross-repo
      connections (source in one repo, target in another) are rebuilt if the source repo is being
      crawled.
 6. Update `last_crawled` on all components from this repo.
@@ -634,7 +663,8 @@ before writing the file.
 
 **Every component:** `id`, `name`, `type`, `confidence`, `discovery_method`, `last_crawled`,
 `stub`, and `source_repo` (required in `1.1+`; `null` allowed only for unresolved stubs).
-Non-stub components also need `path`, except `external` ones.
+Non-stub components also need `path`, except `external` ones, and the validator rejects a
+`path` that isn't in the form `vld8 checks` requires (see "For each component discovered").
 
 **`type` must be one of:** `service`, `app`, `library`, `infrastructure`, `pipeline`,
 `datastore`, `external`.
@@ -654,7 +684,8 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 - `ipc` requires `channel` (`unix_socket`/`stdio`/`pipe`/`signal`) and `channel_auth`.
 - `file` requires `path_expr` and `mode` (`read`/`write`/`read_write`/`append`/`lock`/`watch`).
 - `http` allows optional `via` (`gh`, `git`, `docker`, etc.); `infrastructure` allows optional `mounts`.
-- Both components and connections accept `evidence[]` (`repo`, `file`, `lines: [start, end]`, `sha256`).
+- Both components and connections accept `evidence[]` (`repo`, `file`, `lines: [start, end]`, `sha256`),
+  with each `sha256` from `vld8 map hash` (see Phase 3).
 
 **`metadata` requires:** `total_components`, `total_connections`, `total_stubs`,
 `component_counts`, `low_confidence_components`, `shared_datastores`,
@@ -662,7 +693,7 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 
 Run `vld8 map validate '<location>' --check-evidence --repo '<repository root>'` when you are done,
 where `<location>` is what `vld8 map check-path` printed and the repository root is the one Before
-You Start found. Fix what it reports rather than shipping a map that only mostly conforms. Keep security/code findings out of `servicemap.json`
+You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it reports, except drift in a stale component's evidence (see Phase 3), rather than shipping a map that only mostly conforms. No valid `sha256` on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, as Phase 3 says. Keep security/code findings out of `servicemap.json`
 and list them separately in your final report.
 
 ## Output
@@ -683,6 +714,8 @@ After writing the file, report to the user:
 - **Left out of the map**: every path ending in `/` that `vld8 map links` printed, other than a
   `node_modules` one. Nothing beneath them was read, so their components and connections are
   missing.
+- **Evidence entries deleted for having no valid `sha256`**: each one's position, file and range,
+  and for another repository's entry, that the repository needs a re-crawl (see Phase 3).
 
 ## Context Management
 

@@ -8,6 +8,7 @@ Dependency-free (no pytest, no network, no sleeps): run from the repo root with
 
 import contextlib
 import hashlib
+import io
 import itertools
 import json
 import os
@@ -26,7 +27,15 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from vld8 import checks, findings, packet, prepare, report, trust  # noqa: E402
+from vld8 import (  # noqa: E402
+    checks,
+    findings,
+    packet,
+    paths,
+    prepare,
+    report,
+    trust,
+)
 
 _results: list[tuple[str, bool]] = []
 
@@ -544,7 +553,9 @@ def test_component_deep_fast_tier_and_security_lens() -> None:
                                 {
                                     "ruleId": "py.subproc",
                                     "level": "warning",
-                                    "message": {"text": "Check argv handling"},
+                                    "message": {
+                                        "text": "Check argv handling, pattern \\d+"
+                                    },
                                 }
                             ],
                         }
@@ -571,6 +582,9 @@ def test_component_deep_fast_tier_and_security_lens() -> None:
             "deep security prompt includes both platforms, SARIF, and neutral wording",
             "node_modules/ignored/bad.js" not in sec_prompt
             and "py.subproc" in sec_prompt
+            # Escaped once when loaded, then for Markdown: not a third time.
+            and "pattern \\\\\\\\d+" in sec_prompt
+            and "pattern \\\\\\\\\\" not in sec_prompt
             and "Universal Security Verification Areas" in sec_prompt
             and "attacker" not in universal_slice.lower()
             and "exploit" not in universal_slice.lower()
@@ -905,6 +919,77 @@ def test_single_ref_diff_names_the_working_tree() -> None:
             "prompt explains that a single-ref diff includes uncommitted changes",
             f"{RENDERED_DIFF} {base_oid} {dirty.tree_id} --" in prompt
             and "uncommitted changes to tracked files" in prompt,
+        )
+
+
+def test_working_tree_review_reads_the_saved_tree() -> None:
+    """With `ident`, the working tree's line differs from the stored blob."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-ident-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        base_oid = _commit_files(
+            repo, {".gitattributes": "*.py ident\n", "app.py": "ID = '$Id$'\n"}
+        )
+        (repo / "app.py").write_text("ID = '$Id$'\nDEBUG = True\n", encoding="utf-8")
+        _git(repo, "add", "app.py")
+        _git(repo, "commit", "-qm", "debug")
+        (repo / "app.py").unlink()
+        _git(repo, "checkout", "--", "app.py")
+        on_disk = (repo / "app.py").read_text(encoding="utf-8").splitlines()[0]
+        res = prepare.prepare_review(
+            repo=repo, diff_range=base_oid, state_dir=root / "state", run_id="ident"
+        )
+        prompt = (res.prompt_path or Path()).read_text(encoding="utf-8")
+
+        def run(quote: str) -> int:
+            finding = {
+                "file": "app.py",
+                "lineStart": 1,
+                "lineEnd": 1,
+                "quote": quote,
+                "lens": "code",
+                "checkId": "ident-line",
+                "claim": "Claim.",
+                "evidence": "Evidence.",
+                "severity": "ISSUE",
+                "basis": "written rule",
+                "blocking": True,
+                "source": "model",
+                "fingerprint": findings.compute_fingerprint("ident-line", quote),
+            }
+            model = root / "model.json"
+            model.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": "1.0",
+                        "lens": "code",
+                        "treeId": res.tree_id,
+                        "findings": [finding],
+                        "dismissals": [],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return report.run_report(
+                findings_path=model,
+                prepare_path=res.prepare_path,
+                repo_path=repo,
+                fmt="json",
+                stdout=io.StringIO(),
+                stderr=io.StringIO(),
+            )
+
+        check(
+            "a working-tree review's prompt says to read files at the saved tree",
+            f"show {res.tree_id}:<path>" in prompt
+            and "not from the working tree" in prompt
+            and on_disk.startswith("ID = '$Id: "),
+            on_disk,
+        )
+        check(
+            "report checks the stored line, not the one ident expanded on disk",
+            run("ID = '$Id$'") == 1 and run(on_disk) == 2,
         )
 
 
@@ -1308,6 +1393,142 @@ def test_config_service_map_and_component_branches() -> None:
         )
 
 
+def test_unsafe_paths_are_counted_not_fatal() -> None:
+    """#168: a name vld8 won't print is left out and counted as unruled."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-unsafe-") as tmp:
+        root = Path(tmp)
+        state_dir = root / "state"
+        repo = root / "repo"
+        _init_git_repo(repo)
+        base = _commit_files(
+            repo,
+            {
+                "src/a.py": "A = 1\n",
+                "gone\tname.py": "g = 1\n",
+                "vendor/a\tb.py": "v = 1\n",
+                "odd/x\ty.py": "o = 1\n",
+                paths.SERVICEMAP_FILE: json.dumps(
+                    {
+                        "components": [
+                            {"id": "everything", "path": "."},
+                            {"id": "odd", "path": "odd"},
+                        ]
+                    }
+                ),
+            },
+        )
+        (repo / "gone\tname.py").unlink()
+        _commit_files(
+            repo,
+            {"src/a.py": "A = 2\n", "tab\there.py": "t = 1\n", "back\\slash.py": "b\n"},
+        )
+
+        res = prepare.prepare_review(
+            repo=repo, diff_range=f"{base}..HEAD", state_dir=state_dir, run_id="u-d"
+        )
+        diff = res.prepare_doc
+        unsafe = [u for u in diff["unruled"] if u["kind"] == "unsafe-path"]
+        check(
+            "a diff with unsafe names is prepared, and they are counted as unruled",
+            diff["coverage"]["scopedPaths"] == ["src/a.py"]
+            and diff["coverage"]["sizing"]["unsafePathCount"] == 3
+            and diff["coverage"]["sizing"]["additions"] == 3
+            and len(unsafe) == 1
+            and unsafe[0]["omittedCount"] == 3
+            and diff["partial"] is True
+            and any("left out 3 path(s)" in w for w in diff["coverage"]["warnings"]),
+            json.dumps(diff["unruled"]),
+        )
+        check(
+            "an unsafe deleted name is never marked deleted",
+            prepare._deleted_paths(repo, f"{base}..HEAD", env=trust._scrubbed_git_env())
+            == set(),
+        )
+        check(
+            "the prompt's size line counts the files left out",
+            res.prompt_markdown is not None
+            and "4 files (3 with unsafe names) total (1 scoped)" in res.prompt_markdown,
+        )
+        risks = prepare._build_risk_list(
+            lens="code",
+            mode="diff",
+            routing={"blocks": [], "unmatchedPaths": []},
+            sizing={
+                **diff["coverage"]["sizing"],
+                "partitionRecommended": True,
+                "tier": "large",
+                "strategy": "partition",
+            },
+            trusted=True,
+            scoped_paths=["src/a.py"],
+        )
+        check(
+            "the large-change note counts the files left out",
+            any(
+                r["kind"] == "large-change"
+                and "(4 files (3 with unsafe names), 1 commits)" in r["note"]
+                for r in risks
+            ),
+            json.dumps(risks),
+        )
+        deep = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=state_dir, run_id="u-deep"
+        ).prepare_doc
+        check(
+            "deep mode counts unsafe tracked names, and vendored ones as vendored",
+            deep["coverage"]["scopedPaths"] == [paths.SERVICEMAP_FILE, "src/a.py"]
+            and deep["coverage"]["sizing"]["unsafePathCount"] == 3
+            and deep["coverage"]["skippedVendoredFiles"] == 1,
+            json.dumps(deep["coverage"]["sizing"]),
+        )
+        comp = prepare.prepare_review(
+            repo=repo, component="everything", state_dir=state_dir, run_id="u-comp"
+        ).prepare_doc
+        check(
+            "a component whose path is '.' scopes the whole tree",
+            comp["coverage"]["scopedPaths"] == [paths.SERVICEMAP_FILE, "src/a.py"]
+            and comp["coverage"]["sizing"]["unsafePathCount"] == 3,
+            json.dumps(comp["coverage"]["scopedPaths"]),
+        )
+        _expect_error(
+            "a component whose files all have unsafe names says so",
+            prepare.prepare_review,
+            repo=repo,
+            component="odd",
+            state_dir=state_dir,
+            needle="no tracked files with a name vld8 will print (1 have unsafe names)",
+        )
+
+
+def test_format_characters_in_tracked_paths() -> None:
+    """--deep lists names with a ZWNJ or VS16, and counts a bidi control."""
+    zwnj = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.py"
+    vs16 = "notes \u2764\ufe0f.md"
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-format-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n", zwnj: "Z = 1\n", vs16: "n\n"})
+        deep = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=root / "state", run_id="fmt"
+        ).prepare_doc
+        check(
+            "--deep lists names with a ZWNJ or VS16",
+            deep["coverage"]["scopedPaths"] == sorted(["a.py", zwnj, vs16]),
+            json.dumps(deep["coverage"]["scopedPaths"]),
+        )
+        _commit_files(repo, {"a\u202eyp.exe": "x\n"})
+        deep = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=root / "state", run_id="fmt-bidi"
+        ).prepare_doc
+        check(
+            "--deep counts a tracked name with a bidi control as unsafe",
+            deep["coverage"]["scopedPaths"] == sorted(["a.py", zwnj, vs16])
+            and deep["coverage"]["sizing"]["unsafePathCount"] == 1,
+            json.dumps(deep["coverage"]["sizing"]),
+        )
+
+
 def test_pr_mode_reads_objects_and_fetches_base() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-prep-pr2-") as tmp:
         root = Path(tmp)
@@ -1347,6 +1568,8 @@ def test_pr_mode_reads_objects_and_fetches_base() -> None:
 
         orig_run = checks._run_command
         gh_calls: list[list[str]] = []
+        fetch_head_reads: list[list[str]] = []
+        git_commands: list[list[str]] = []
         foreign_fetch_head: dict[str, str | None] = {"oid": pr_oid}
 
         def fake(argv: list[str], **kwargs: Any) -> bytes:
@@ -1368,18 +1591,14 @@ def test_pr_mode_reads_objects_and_fetches_base() -> None:
             if argv[:1] == ["gh"]:
                 gh_calls.append(list(argv))
                 raise checks.ChecksError("no network in tests")
+            git_commands.append(list(argv))
             if "FETCH_HEAD" in argv and foreign_fetch_head["oid"]:
-                # A concurrent fetch of the PR head owns FETCH_HEAD now.
+                # A concurrent fetch in the same repo owns FETCH_HEAD now.
+                fetch_head_reads.append(list(argv))
                 return f"{foreign_fetch_head['oid']}\n".encode("ascii")
             return orig_run(argv, **kwargs)
 
-        with (
-            mock.patch("vld8.checks._run_command", side_effect=fake),
-            mock.patch(
-                "vld8.trust.checkout_pr_worktree",
-                side_effect=AssertionError("prepare must not check out the PR"),
-            ),
-        ):
+        with mock.patch("vld8.checks._run_command", side_effect=fake):
             res = prepare.prepare_review(
                 repo=clone_repo, pr_number=7, state_dir=state_dir, run_id="pr-a"
             )
@@ -1402,6 +1621,16 @@ def test_pr_mode_reads_objects_and_fetches_base() -> None:
             res.prepare_doc["coverage"]["baseRef"] != pr_oid
             and _git(clone_repo, "for-each-ref", "refs/vld8") == "",
             res.prepare_doc["coverage"]["baseRef"],
+        )
+        check(
+            "PR mode reads neither the head nor the base from FETCH_HEAD",
+            fetch_head_reads == []
+            and all(
+                "--no-write-fetch-head" in argv
+                for argv in git_commands
+                if "fetch" in argv
+            ),
+            json.dumps(fetch_head_reads),
         )
         check(
             "PR mode diffs against the remote's base, not a stale local one",
@@ -1447,7 +1676,7 @@ def test_pr_mode_reads_objects_and_fetches_base() -> None:
         _git(clone_repo, "tag", "origin/main", pr_oid)
 
         def no_base_fetch(argv: list[str], **kwargs: Any) -> bytes:
-            if "--refmap=" in argv:
+            if any(arg.startswith("+refs/heads/") for arg in argv):
                 raise checks.ChecksError("offline")
             return fake(argv, **kwargs)
 
@@ -1512,19 +1741,15 @@ def test_pr_mode_reads_objects_and_fetches_base() -> None:
         )
         prompt = (res.prompt_path or Path()).read_text(encoding="utf-8")
         check(
-            "PR prompt says where to read files and which checkout report needs",
+            "PR prompt says where to read files, and report needs no checkout",
             "was fetched into this repository" in prompt
-            and f"worktree add --detach <dir> {pr_oid}" in prompt
-            and "This tree is untrusted" in prompt
-            and "GIT_LFS_SKIP_SMUDGE=1 git --no-pager --no-replace-objects "
-            "-c core.fsmonitor=false -c core.hooksPath=/dev/null worktree add "
-            f"--detach <dir> {pr_oid}"
-            in prompt
-            and "outside this repository" in prompt,
+            and "this repository as `--repo`" in prompt
+            and "no checkout is needed" in prompt
+            and "worktree add" not in prompt,
         )
 
 
-def test_report_verifies_quotes_from_a_checkout_of_the_target() -> None:
+def test_report_verifies_quotes_at_the_reviewed_tree() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-prep-e2e-") as tmp:
         root = Path(tmp)
         repo = root / "repo"
@@ -1570,11 +1795,16 @@ def test_report_verifies_quotes_from_a_checkout_of_the_target() -> None:
             ),
             encoding="utf-8",
         )
-        import io
-
-        wrong = report.run_report(
+        at_tree = report.run_report(
             findings_path=model,
             prepare_path=res.prepare_path,
+            repo_path=repo,
+            fmt="json",
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        on_disk = report.run_report(
+            findings_path=model,
             repo_path=repo,
             fmt="json",
             stdout=io.StringIO(),
@@ -1602,12 +1832,18 @@ def test_report_verifies_quotes_from_a_checkout_of_the_target() -> None:
         )
         _git(repo, "worktree", "remove", "--force", str(target))
         check(
-            "report rejects a correct quote checked against the wrong checkout",
-            wrong == 2,
-            str(wrong),
+            "with --prepare, report reads the quote at the reviewed tree, "
+            "whatever is checked out",
+            at_tree == 1,
+            str(at_tree),
         )
         check(
-            "report accepts it against a checkout of the target, as the prompt says",
+            "without --prepare, report checks the files on disk, an older version",
+            on_disk == 2,
+            str(on_disk),
+        )
+        check(
+            "report accepts it against a checkout of the target too",
             right == 1,
             str(right),
         )
@@ -1615,8 +1851,7 @@ def test_report_verifies_quotes_from_a_checkout_of_the_target() -> None:
         check(
             "two-ref prompt says to read files at the target",
             f"Read files as of the target `{feat_oid}`" in prompt
-            and f"worktree add --detach <dir> {feat_oid}" in prompt
-            and "GIT_LFS_SKIP_SMUDGE" not in prompt,
+            and "worktree add" not in prompt,
         )
 
 
@@ -1934,6 +2169,150 @@ def test_symlinked_repo_prefix_keeps_external_checks() -> None:
             ),
         )
 
+        # A .. after an in-repo symlink leaves by the link's target (#172).
+        far = root / "far" / "a" / "b"
+        far.mkdir(parents=True)
+        (root / "map.json").write_text('{"components": []}', encoding="utf-8")
+        (root / "spec.md").write_text("Spec.\n", encoding="utf-8")
+        (real_repo / "lnk2").symlink_to(far, target_is_directory=True)
+        through_link = via_link / "lnk2" / ".." / ".." / ".."
+        _expect_error(
+            "an untrusted --service-map with .. after an in-repo symlink is refused",
+            prepare.prepare_review,
+            repo=via_link,
+            deep=True,
+            untrusted=True,
+            service_map_path=through_link / "map.json",
+            state_dir=state_dir,
+            needle="outside",
+        )
+        _expect_error(
+            "an untrusted --spec with .. after an in-repo symlink is refused",
+            prepare.prepare_review,
+            repo=via_link,
+            diff_range=f"{base_oid}..HEAD",
+            untrusted=True,
+            spec_path=through_link / "spec.md",
+            state_dir=state_dir,
+            needle="outside",
+        )
+        _expect_error(
+            "a trusted --spec that an in-repo symlink takes out of the repo is refused",
+            prepare.prepare_review,
+            repo=via_link,
+            diff_range=f"{base_oid}..HEAD",
+            spec_path=through_link / "spec.md",
+            state_dir=state_dir,
+            needle="escapes repository root",
+        )
+
+        # An outside link whose target is a symlink the repo holds.
+        (real_repo / "configs").symlink_to(outside, target_is_directory=True)
+        out_links = root / "out-links"
+        out_links.mkdir()
+        (out_links / "lnk").symlink_to(real_repo / "configs", target_is_directory=True)
+        (out_links / "rel").symlink_to(
+            os.path.relpath(real_repo / "configs", out_links), target_is_directory=True
+        )
+        for name in ("lnk", "rel"):
+            _expect_error(
+                f"an untrusted --service-map through {name}, a link to an in-repo "
+                "link, is refused",
+                prepare.prepare_review,
+                repo=via_link,
+                deep=True,
+                untrusted=True,
+                service_map_path=out_links / name / "map.json",
+                state_dir=state_dir,
+                needle="outside",
+            )
+
+        # --state-dir and --config through the symlinked prefix and an in-repo link.
+        (outside / "cfg.toml").write_text("[prepare]\n", encoding="utf-8")
+        _expect_error(
+            "--state-dir through an aliased repo prefix and an in-repo link is refused",
+            prepare.prepare_review,
+            repo=via_link,
+            deep=True,
+            state_dir=via_link / "lnk" / "state",
+            needle="outside",
+        )
+        _expect_error(
+            "--config through an aliased repo prefix and an in-repo link is refused",
+            prepare.prepare_review,
+            repo=via_link,
+            deep=True,
+            config_path=via_link / "lnk" / "cfg.toml",
+            state_dir=state_dir,
+            needle="outside",
+        )
+        in_git = prepare.prepare_review(
+            repo=via_link,
+            deep=True,
+            state_dir=via_link / ".git" / "vld8-alt",
+            run_id="git-state",
+        )
+        check(
+            "--state-dir in the git common dir is accepted",
+            in_git.run_dir.is_relative_to((real_repo / ".git" / "vld8-alt").resolve()),
+        )
+        (real_repo / "map.json").write_text('{"components": []}', encoding="utf-8")
+        in_repo_map = prepare.prepare_review(
+            repo=via_link,
+            deep=True,
+            service_map_path=via_link / "map.json",
+            state_dir=state_dir,
+            run_id="repo-map",
+        )
+        check(
+            "a trusted in-repo --service-map through a symlinked prefix reads as repo",
+            in_repo_map.prepare_doc["coverage"]["serviceMap"]["source"] == "repo",
+        )
+
+
+def test_state_dir_in_a_worktree_nested_in_a_bare_repo() -> None:
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-bare-") as tmp:
+        root = Path(tmp)
+        src = root / "src"
+        _init_git_repo(src)
+        _commit_files(src, {"src/a.py": "A = 1\n"})
+        bare = root / "repo.git"
+        _git(root, "clone", "-q", "--bare", str(src), str(bare))
+        main = bare / "main"
+        _git(bare, "worktree", "add", "-q", str(main), "main")
+        _expect_error(
+            "--state-dir in a worktree nested in a bare repo's directory is refused",
+            prepare.prepare_review,
+            repo=main,
+            deep=True,
+            state_dir=main / "state",
+            needle="outside",
+        )
+        check(
+            "the refused run leaves the nested worktree clean",
+            _git(main, "status", "--porcelain") == "",
+        )
+        runs_bare = root / "runs.git"
+        _git(root, "clone", "-q", "--bare", str(src), str(runs_bare))
+        runs_wt = runs_bare / "vld8" / "runs"
+        runs_wt.parent.mkdir(parents=True)
+        _git(runs_bare, "worktree", "add", "-q", "--detach", str(runs_wt), "main")
+        _expect_error(
+            "the default state dir is refused when the worktree is its runs dir",
+            prepare.prepare_review,
+            repo=runs_wt,
+            deep=True,
+            needle="pass --state-dir",
+        )
+        ext = prepare.prepare_review(
+            repo=runs_wt, deep=True, state_dir=root / "ext-state", run_id="ext"
+        )
+        check(
+            "the runs-dir worktree stays clean, and an external --state-dir works",
+            _git(runs_wt, "status", "--porcelain") == ""
+            and ext.run_dir.is_relative_to((root / "ext-state").resolve()),
+        )
+
 
 def _attempt(fn: Any, *args: Any, **kwargs: Any) -> Any:
     """fn's result, or the error vld8 raised instead."""
@@ -2158,8 +2537,10 @@ def _check_hostile_repo(root: Path, cmd: Any, ran: Any) -> None:
     )
     fetched = trust._try_fetch_pr_ref(repo, "origin", 5, pr_oid)
     check(
-        "the PR head fetch runs no uploadpack, alternate-refs command or hook",
-        (labels := ran()) == [] and fetched == (True, None),
+        "the PR head fetch and its temp ref's update-ref -d run nothing from config",
+        (labels := ran()) == []
+        and fetched == (True, None)
+        and _git(repo, "for-each-ref", "refs/vld8") == "",
         json.dumps([labels, fetched]),
     )
     base = attempt(prepare._fetch_pr_base, repo, "origin", "main", env=env, warnings=[])
@@ -2170,31 +2551,27 @@ def _check_hostile_repo(root: Path, cmd: Any, ran: Any) -> None:
         and _git(repo, "for-each-ref", "refs/vld8") == "",
         json.dumps([labels, str(base)[:200]]),
     )
-    meta = trust.PRMetadata(
-        number=5,
-        title="t",
-        body="",
-        url="https://github.com/org/repo/pull/5",
-        author_login="alice",
-        author_is_bot=False,
-        head_ref_name="pr",
-        head_ref_oid=pr_oid,
-        base_ref_name="main",
-        is_cross_repository=False,
-        trusted=True,
-        untrusted_reasons=(),
-    )
 
     def check_out() -> tuple[bool, str]:
-        with trust.checkout_pr_worktree(repo, meta) as wt:
+        # vld8 checks out nothing itself; this is how a caller of
+        # checks.git_command would, and what the git_command guards are for.
+        wt = root / "wt"
+        added = False
+        try:
+            trust._run_git(repo, "worktree", "add", "--detach", str(wt), pr_oid)
+            added = True
+            if trust._run_git(wt, "submodule", "status").strip():
+                trust._run_git(wt, "submodule", "update", "--init", "--recursive")
             return (
-                wt.available
-                and wt.tree_id == pr_tree
-                and wt.path is not None
-                and (wt.path / "a.txt").read_text(encoding="utf-8") == "A\nA2\nPR\n"
-                and wt.submodules_initialized
-                and (wt.path / "sm" / "s.txt").read_text(encoding="utf-8") == "S\n"
-            ), wt.reason or ""
+                trust.compute_tree_id(wt, pr_oid) == pr_tree
+                and (wt / "a.txt").read_text(encoding="utf-8") == "A\nA2\nPR\n"
+                and (wt / "sm" / "s.txt").read_text(encoding="utf-8") == "S\n"
+            ), ""
+        except trust.TrustError as exc:
+            return False, str(exc)
+        finally:
+            if added:
+                trust._run_git_quietly(repo, "worktree", "remove", "--force", str(wt))
 
     checked_out = attempt(check_out)
     check(
@@ -2432,8 +2809,7 @@ def _check_partial_clone(root: Path, cmd: Any, ran: Any) -> None:
         json.dumps([str(routed)[:200], str(sized)[:200]]),
     )
 
-    # A checkout of a partial clone fetches what it lacks, with the repo's own
-    # uploadpack, transports and helpers, so the prompt gives no command.
+    # The prompt gives no checkout command, and its commands fetch nothing.
     two_ref = _attempt(
         prepare.prepare_review,
         repo=plain,
@@ -2447,10 +2823,8 @@ def _check_partial_clone(root: Path, cmd: Any, ran: Any) -> None:
         else str(two_ref)
     )
     check(
-        "a partial clone's prompt warns instead of giving a checkout command",
-        "worktree add" not in prompt
-        and "fetch commands" in prompt
-        and "GIT_ALLOW_PROTOCOL= git --no-pager" in prompt,
+        "a partial clone's prompt gives no checkout and fetches nothing",
+        "worktree add" not in prompt and "GIT_ALLOW_PROTOCOL= git --no-pager" in prompt,
         prompt[-400:],
     )
 
@@ -2613,23 +2987,6 @@ def test_partial_clone_fetches_missing_objects_safely() -> None:
         _check_partial_clone(root, cmd, ran)
 
 
-def _pr_meta(number: int, head_oid: str) -> trust.PRMetadata:
-    return trust.PRMetadata(
-        number=number,
-        title="t",
-        body="",
-        url=f"https://github.com/org/repo/pull/{number}",
-        author_login="alice",
-        author_is_bot=False,
-        head_ref_name="pr",
-        head_ref_oid=head_oid,
-        base_ref_name="main",
-        is_cross_repository=False,
-        trusted=True,
-        untrusted_reasons=(),
-    )
-
-
 _GLOBAL_LFS_FILTER = (
     '[filter "lfs"]\n\tclean = git-lfs clean -- %f\n'
     "\tsmudge = git-lfs smudge -- %f\n\tprocess = git-lfs filter-process\n"
@@ -2696,10 +3053,16 @@ def _check_git_lfs(root: Path, cmd: Any, ran: Any) -> None:
     )
 
     def check_out() -> str:
-        with trust.checkout_pr_worktree(repo, _pr_meta(5, pr_oid)) as wt:
-            if wt.path is None:
-                return f"no worktree: {wt.reason}"
-            return (wt.path / "a.bin").read_text(encoding="utf-8")
+        # As a caller of checks.git_command would check the PR out.
+        fetched = trust._try_fetch_pr_ref(repo, "origin", 5, pr_oid)
+        if not fetched[0]:
+            return f"no fetch: {fetched[1]}"
+        wt = root / "wt"
+        trust._run_git(repo, "worktree", "add", "--detach", str(wt), pr_oid)
+        try:
+            return (wt / "a.bin").read_text(encoding="utf-8")
+        finally:
+            trust._run_git_quietly(repo, "worktree", "remove", "--force", str(wt))
 
     checked_out = _attempt(check_out)
     check(
@@ -2724,7 +3087,6 @@ def _run_rendered(
     prompt: str,
     repo: Path,
     command: str,
-    checkout_dir: Path | None = None,
     *,
     tty: bool = False,
 ) -> subprocess.CompletedProcess[str]:
@@ -2735,11 +3097,8 @@ def _run_rendered(
     line = next(
         text
         for text in prompt.splitlines()
-        if command in text
-        and text.startswith(("git ", "GIT_LFS_SKIP_SMUDGE=", "GIT_ALLOW_PROTOCOL="))
+        if command in text and text.startswith(("git ", "GIT_ALLOW_PROTOCOL="))
     )
-    if checkout_dir is not None:
-        line = line.replace("<dir>", str(checkout_dir))
     words = shlex.split(line)
     env = dict(os.environ)
     while not words[0].startswith("git") or "=" in words[0]:
@@ -2860,35 +3219,6 @@ def _check_rendered_commands(root: Path, cmd: Any, ran: Any) -> None:
         (labels := ran()) == [] and range_on_tty.returncode == 0,
         json.dumps([labels, range_on_tty.stdout[-200:]]),
     )
-    checkout_dir = root / "checkout"
-    added = _run_rendered(prompt, repo, "worktree add", checkout_dir)
-    removed = _run_rendered(prompt, repo, "worktree remove", checkout_dir, tty=True)
-    check(
-        "the prompt's worktree add and remove switch off the repo's hooks and filters",
-        (labels := ran()) == []
-        and "-c hook.vh.enabled=false" in prompt
-        and "-c filter.vx.smudge=" in prompt
-        and added.returncode == 0
-        and removed.returncode == 0
-        and not checkout_dir.exists(),
-        json.dumps([labels, added.stderr[-200:], removed.stderr[-200:]]),
-    )
-
-    _git(repo, "config", "filter.a=b.smudge", cmd("ab-smudge"))
-    unsafe = prepare.prepare_review(
-        repo=repo,
-        diff_range=f"{base_oid}..{target_oid}",
-        state_dir=state,
-        run_id="unsafe",
-    )
-    prompt = (unsafe.prompt_path or Path()).read_text(encoding="utf-8")
-    check(
-        "a name -c can't carry gets a warning instead of a checkout command",
-        (labels := ran()) == []
-        and "worktree add" not in prompt
-        and "can't switch off in a shell command" in prompt,
-        json.dumps(labels),
-    )
 
 
 def test_rendered_commands_run_nothing_the_repos_config_names() -> None:
@@ -3008,19 +3338,23 @@ def main() -> int:
     test_component_deep_fast_tier_and_security_lens()
     test_cli_exit_codes_and_error_validation()
     test_single_ref_diff_names_the_working_tree()
+    test_working_tree_review_reads_the_saved_tree()
     test_risk_list_matches_scoped_paths()
     test_change_type_scrutiny_matches_generator()
     test_scope_section_partitions_and_output_contract()
     test_skipped_context_marks_partial()
     test_run_dir_reuse_and_internal_errors()
     test_config_service_map_and_component_branches()
+    test_unsafe_paths_are_counted_not_fatal()
+    test_format_characters_in_tracked_paths()
     test_pr_mode_reads_objects_and_fetches_base()
-    test_report_verifies_quotes_from_a_checkout_of_the_target()
+    test_report_verifies_quotes_at_the_reviewed_tree()
     test_working_tree_id_branches_and_contract_constants()
     test_rendered_commands_use_commit_ids_only()
     test_subdirectory_repo_and_run_dir_cleanup()
     test_shallow_clone_without_merge_base_fails()
     test_symlinked_repo_prefix_keeps_external_checks()
+    test_state_dir_in_a_worktree_nested_in_a_bare_repo()
     test_git_ignores_the_repos_own_config()
     test_partial_clone_fetches_missing_objects_safely()
     test_git_lfs_runs_nothing_the_repos_config_names()

@@ -16,7 +16,16 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import __version__, checks, installer, paths, prepare, report, servicemap
+from . import (
+    __version__,
+    checks,
+    evidence,
+    installer,
+    paths,
+    prepare,
+    report,
+    servicemap,
+)
 
 
 def _run_script(script: Path, args: list[str]) -> int:
@@ -67,6 +76,8 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         help="Service-map helpers (used by /vld8-map and /vld8-setup).",
         description=(
             "`validate PATH` checks a service map; `schema` prints the schema's path; "
+            "`hash --repo DIR --map PATH` prints hashes for this repo's evidence with "
+            "no valid sha256, outside stale components; "
             "`skill` prints the path of vld8's own /vld8-map skill; `check-path PATH` "
             "checks where a map path leads; `links --repo DIR` lists the symlinks "
             "in a repository."
@@ -78,6 +89,41 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
         "args", nargs=argparse.REMAINDER, help="Arguments for the validator."
     )
     v.set_defaults(func=lambda a: _run_script(paths.SERVICEMAP_VALIDATOR, a.args))
+    h = actions.add_parser(
+        "hash",
+        help="Print the sha256 of each evidence[] citation a map makes in this "
+        "repository that has no valid sha256 yet, outside stale components, as "
+        "`validate --check-evidence` recomputes it (used by /vld8-map).",
+        description=(
+            "For each evidence[] entry of the map at --map that belongs to this "
+            "repository and has no valid sha256 yet (64 lowercase hex digits), "
+            "print its sha256, its position (such as components[2].evidence[0]) "
+            "and its FILE:START-END, separated by two spaces. Entries with a valid "
+            "sha256, and all of a stale component's, are left alone, and the map "
+            "isn't written. Files are relative to --repo, and a symlink is "
+            "followed only within it, outside .git. It refuses the first malformed "
+            "entry still to hash, else the one that takes the hashed lines past "
+            "the budget, else the first whose file or range is refused, with one "
+            "ERROR line naming it, and exits 1."
+        ),
+    )
+    h.add_argument(
+        "--repo", required=True, help="The root of the repository the map cites."
+    )
+    h.add_argument(
+        "--map",
+        required=True,
+        metavar="PATH",
+        help="The service map, held to the rule `check-path` applies.",
+    )
+    h.add_argument(
+        "--repo-name",
+        metavar="NAME",
+        default=None,
+        help="This repository's name in the map, when it can't be told from the "
+        "checkout (as for `validate --check-evidence`).",
+    )
+    h.set_defaults(func=_cmd_map_hash)
     s = actions.add_parser("schema", help="Print the path of the service-map schema.")
     s.set_defaults(func=lambda a: _print_asset("schema", paths.SERVICEMAP_SCHEMA))
     k = actions.add_parser(
@@ -169,7 +215,7 @@ def _cmd_links(args: argparse.Namespace) -> int:
 
 def _cmd_check_path(args: argparse.Namespace) -> int:
     try:
-        where, redirected = servicemap.check_map_path(args.path, Path(args.repo))
+        where, redirected = servicemap.check_map_path(args.path, args.repo)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
@@ -193,6 +239,17 @@ def _cmd_check_path(args: argparse.Namespace) -> int:
             "note: this path is outside the repository, and a symlink sends it here "
             "rather than where it was given; confirm it with the user"
         )
+    return 0
+
+
+def _cmd_map_hash(args: argparse.Namespace) -> int:
+    try:
+        hashed = evidence.hash_map_evidence(args.repo, args.map, args.repo_name)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    for line in hashed:
+        print(line)
     return 0
 
 
@@ -466,7 +523,11 @@ def _add_checks_parser(sub: argparse._SubParsersAction) -> None:
         "--repo",
         default=".",
         metavar="PATH",
-        help="Repository root directory (default: current directory).",
+        help=(
+            "Repository directory (default: current directory). With --diff, "
+            "any directory in the working tree; its top level is used and "
+            "named. --changed paths are relative to PATH as given."
+        ),
     )
     p.set_defaults(func=_cmd_checks)
 
@@ -554,7 +615,10 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "--state-dir",
         default=None,
         metavar="PATH",
-        help="External state directory (default: <git-common-dir>/vld8).",
+        help=(
+            "State directory, outside the working tree or in its git common dir "
+            "(default: <git-common-dir>/vld8)."
+        ),
     )
     prep.add_argument(
         "--run-id",
@@ -643,7 +707,10 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "--repo",
         default=".",
         metavar="PATH",
-        help="Repository root directory (default: current directory).",
+        help=(
+            "Any directory in the repository's working tree; its top level is "
+            "used (default: current directory)."
+        ),
     )
     size_p.add_argument(
         "--service-map",
@@ -658,34 +725,41 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "report",
         help="Verify, merge, and render a review report.",
         description=(
-            "Check candidate accounting, verify citations against --repo, "
-            "enforce rubric form, merge code and model findings, and render "
-            "md, json, or sarif."
+            "Check candidate accounting, verify citations against the reviewed "
+            "tree in --repo, enforce rubric form, merge code and model findings, "
+            "and render md, json, or sarif."
         ),
     )
     rep.add_argument(
         "--findings",
         metavar="PATH",
         default=None,
-        help="Model findings JSON file (Findings Contract v1).",
+        help="Model findings JSON file (Findings Contract v1); not a symlink.",
     )
     rep.add_argument(
         "--prepare",
         metavar="PATH",
         default=None,
-        help="Optional prepare.json file from `vld8 review prepare`.",
+        help="Optional prepare.json file from `vld8 review prepare`; not a symlink.",
     )
     rep.add_argument(
         "--prior",
         metavar="PATH",
         default=None,
-        help="Optional prior findings JSON file for re-review dispositions.",
+        help=(
+            "Optional prior findings JSON file for re-review dispositions; "
+            "not a symlink."
+        ),
     )
     rep.add_argument(
         "--repo",
         metavar="PATH",
         default=".",
-        help="Repository root for citation checks (default: current directory).",
+        help=(
+            "Repository for citation checks (default: current directory). With "
+            "--prepare, cited files are read from its git objects at the reviewed "
+            "tree; without it, or if the repository lacks that tree, from disk."
+        ),
     )
     rep.add_argument(
         "--format",
@@ -697,7 +771,11 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "--out",
         metavar="FILE",
         default=None,
-        help="Write rendered report atomically to FILE instead of stdout.",
+        help=(
+            "Write rendered report atomically to FILE instead of stdout. FILE "
+            "must not be a symlink or a directory, or contain control "
+            "characters; an existing FILE keeps its mode."
+        ),
     )
     rep.set_defaults(func=_cmd_review_report)
 

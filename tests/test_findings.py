@@ -177,11 +177,12 @@ def test_schema_and_parity() -> None:
         and defs["repoRelativePath"]["maxLength"] == findings.MAX_PATH_LENGTH
         and defs["identifier"]["maxLength"] == findings.MAX_IDENTIFIER_LENGTH
         and defs["treeId"]["maxLength"] == findings.MAX_IDENTIFIER_LENGTH
-        and defs["finding"]["properties"]["quote"]["$ref"] == "#/$defs/nonBlankLongText"
+        and defs["quoteText"]["maxLength"] == findings.MAX_LONG_TEXT_LENGTH
+        and defs["finding"]["properties"]["quote"]["$ref"] == "#/$defs/quoteText"
         and defs["finding"]["properties"]["evidence"]["$ref"]
         == "#/$defs/nonBlankLongText"
         and defs["siteRef"]["properties"]["quote"]["anyOf"][1]["$ref"]
-        == "#/$defs/nonBlankLongText",
+        == "#/$defs/quoteText",
     )
 
     root_all_of = schema["allOf"]
@@ -289,11 +290,55 @@ def test_schema_and_parity() -> None:
         ("a\u2028b.py", False),
         ("a\ud800b.py", False),
         ("a\udfffb.py", False),
+        ("caf\u00e9/\u4e16\u754c.py", True),
+        ("smile\U0001f600.py", True),
+        ("a\u202eyp.exe", False),
+        ("a\u2066b.py", False),
+        ("a\u200eb.py", False),
+        ("a\u061cb.py", False),
+        ("a\U000e0041b.py", False),
+        ("a\U000e007fb.py", False),
+        ("a\u2029b.py", False),
+        # Real names keep joiners, variation selectors and other format
+        # characters: an emoji, a Persian word with a ZWNJ.
+        ("notes \u2764\ufe0f.md", True),
+        ("\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.txt", True),
+        ("a\u200bb.py", True),
+        ("a\u200db.py", True),
+        ("a\u00adb.py", True),
+        ("a\ufeffb.py", True),
+        ("a\U000e0100b.py", True),
+        ("a\U0001d173b.py", True),
     ]:
         errs: list[str] = []
         py_ok = findings._validate_repo_relative_path(sample, "p", errs)
         re_ok = path_re.match(sample) is not None
         check(f"path parity ({sample!r})", py_ok == expected and re_ok == expected)
+
+    # Across every code point, the schema's path pattern and the validator
+    # refuse the same characters: controls, surrogates, bidi controls and tag
+    # characters, besides "/" and "\\".
+    path_mismatch = []
+    for cp in range(0x110000):
+        ch = chr(cp)
+        refused = (
+            findings._has_control_char(ch)
+            or findings._has_surrogate(ch)
+            or findings.is_refused_path_char(ch)
+            or ch in "/\\"
+        )
+        re_ok = path_re.match("ab" + ch) is not None
+        if re_ok == refused or re_ok != findings._validate_repo_relative_path(
+            "ab" + ch, "p", []
+        ):
+            path_mismatch.append(cp)
+    check("path pattern and validator agree on every code point", not path_mismatch)
+    bidi_errs: list[str] = []
+    findings._validate_repo_relative_path("src/a\u202eb.py", "p", bidi_errs)
+    check(
+        "path validator names bidi controls and tag characters",
+        len(bidi_errs) == 1 and "bidi controls and tag characters" in bidi_errs[0],
+    )
 
     for sample, expected in [
         ("py-sec-01", True),
@@ -386,6 +431,15 @@ def test_schema_and_parity() -> None:
         ("a\n\ud800", False),
         ("\ud800", False),
         ("a\udfff", False),
+        ("tab\tand\r\nCRLF", True),
+        ("a\x7fb", False),
+        ("a\x80b", False),
+        ("a\x85b", False),
+        ("\x85leading NEL", False),
+        ("a\x9fb", False),
+        ("a\u2028b", False),
+        ("\u2029", False),
+        ("a\n\u2029", False),
     ]:
         short_errs: list[str] = []
         long_errs: list[str] = []
@@ -402,6 +456,22 @@ def test_schema_and_parity() -> None:
             and re_short_ok == expected
             and re_long_ok == expected,
         )
+    quote_re = re.compile(defs["quoteText"]["pattern"])
+    verbatim = "x = '\x7f\x85\u2028'\n\x9b"
+    check(
+        "a quote keeps DEL, C1 controls and U+2028, as the cited line holds them",
+        findings.validate_finding(_minimal_finding(quote=verbatim)) == []
+        and quote_re.match(verbatim) is not None
+        and not long_text_re.match(verbatim)
+        and quote_re.match("  \n ") is None
+        and quote_re.match("a\x00b") is None,
+    )
+    text_errs = findings.validate_finding(_minimal_finding(claim="fine\x9b31m"))
+    check(
+        "a C1 control in a claim names the rule",
+        len(text_errs) == 1
+        and text_errs[0].startswith("finding.claim: DEL, C1 control characters"),
+    )
 
 
 def test_valid_documents() -> None:
@@ -1500,6 +1570,55 @@ def test_file_loading() -> None:
             and "\udfff" not in safe_out
             and "\u2028" not in safe_out
             and "\u2029" not in safe_out,
+        )
+
+        # Every other invisible character is escaped too: zero-width and word
+        # joiners, the BOM, the soft hyphen, variation selectors and tags.
+        invisible = {
+            "\u200b": "\\u200b",
+            "\u200d": "\\u200d",
+            "\u2060": "\\u2060",
+            "\u2064": "\\u2064",
+            "\ufeff": "\\ufeff",
+            "\u00ad": "\\xad",
+            "\ufe0f": "\\ufe0f",
+            "\U000e0041": "\\U000e0041",
+            "\U0001d173": "\\U0001d173",
+        }
+        for ch, tag in invisible.items():
+            check(
+                f"_safe_label escapes U+{ord(ch):04X}",
+                findings._safe_label(f"a{ch}b") == f"a{tag}b"
+                and findings._safe_label(f"a{ch}b", escape_backslash=False)
+                == f"a{tag}b",
+            )
+        every_hidden = "".join(
+            chr(cp) for lo, hi in findings.IGNORABLE_RANGES for cp in (lo, hi)
+        ) + "".join(
+            chr(cp)
+            for cp in (0x0600, 0x06DD, 0x110BD, 0x13430, 0xFFF9, 0xE0001, 0xE007F)
+        )
+        hidden_out = findings._safe_label(every_hidden, max_len=4096)
+        check(
+            "_safe_label leaves no hidden character unescaped",
+            all(findings.is_hidden_char(ch) for ch in every_hidden)
+            and not any(findings.is_hidden_char(ch) for ch in hidden_out),
+        )
+        check(
+            "_safe_label keeps visible non-ASCII text",
+            findings._safe_label("caf\u00e9 \u4e16\u754c \U0001f600")
+            == "caf\u00e9 \u4e16\u754c \U0001f600",
+        )
+        # DCS, SOS, PM and APC strings and two-character escapes are stripped,
+        # as report.py strips them.
+        check(
+            "_safe_label strips DCS, SOS, PM, APC and two-character escapes",
+            findings._safe_label("a\x1bPq#0;2\x1b\\b") == "a b"
+            and findings._safe_label("a\x1bXsos\x1b\\b") == "a b"
+            and findings._safe_label("a\x1b^pm\x1b\\b") == "a b"
+            and findings._safe_label("a\x1b_Gf=1\x1b\\b") == "a b"
+            and findings._safe_label("a\x1bMb\x1b7c") == "a b\\x1b7c"
+            and findings._safe_label("a\x1bPno terminator") == "a no terminator",
         )
 
         surrogate_key_file = root / "surrogate_key.json"
