@@ -29,8 +29,11 @@ Usage:
   python validate_findings.py --analysis analysis.json --emit-prompt
 
   # 2. run the agentic sweep directly. Needs a `claude` CLI on PATH that has
-  #    --tools and --strict-mcp-config: the model runs with no tools and no
-  #    MCP servers, because the prompt carries the reviewed server's text.
+  #    --tools, --setting-sources, --disable-slash-commands and
+  #    --strict-mcp-config: the model runs with no tools and no
+  #    MCP servers, because the prompt carries the reviewed server's text, and
+  #    with none of the current repository's project settings, hooks,
+  #    CLAUDE.md or commands.
   python validate_findings.py --analysis analysis.json --run --model haiku --out validated.json
 
   # 3. apply a triage produced elsewhere
@@ -39,7 +42,9 @@ Usage:
 
 import argparse
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -205,27 +210,101 @@ def _read_capped(stream, limit: int, sink: list[bytes]) -> None:
         pass
 
 
+# Copies of vld8/checks.py's _inside and _search_path, since this script runs
+# on its own; a test holds them equal.
+def _inside(entry: str, root: Path) -> bool:
+    """True if the directory ``entry`` lies inside ``root``, or can't be resolved."""
+    try:
+        resolved = Path(os.path.realpath(entry, strict=os.path.ALLOW_MISSING))
+    except OSError:
+        return True
+    if resolved.is_relative_to(root):
+        return True
+    # A spelling of the root in another case, on a case-insensitive filesystem.
+    try:
+        root_st = os.stat(root)
+    except OSError:
+        return False
+    for parent in (resolved, *resolved.parents):
+        try:
+            st = os.stat(parent)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (root_st.st_dev, root_st.st_ino):
+            return True
+    return False
+
+
+def _search_path(target: Path | None = None) -> str:
+    """PATH without its empty or relative entries, nor any inside ``target``."""
+    entries = [d for d in os.get_exec_path() if os.path.isabs(d)]
+    if target is not None:
+        root = target.resolve()
+        entries = [d for d in entries if not _inside(d, root)]
+    return os.pathsep.join(entries)
+
+
+# How the sweep runs claude, as vld8's map crawl does (vld8/servicemap.py):
+# project and local settings aren't loaded, so the repository can add no hooks
+# or permissions, nor CLAUDE.md; no skill or slash command can be invoked; and
+# only MCP servers named on the command line (none) start.
+CLAUDE_OPTIONS = (
+    "-p",
+    "--setting-sources",
+    "user",
+    "--disable-slash-commands",
+    "--strict-mcp-config",
+)
+
+
 def run_claude(prompt: str, model: str = "haiku") -> dict:
     """Run ``claude -p`` on ``prompt`` and parse the JSON object in its reply.
 
     The prompt carries tool descriptions written by the server under review, a
     prompt-injection vector, so the model runs with no tools and no MCP servers:
-    the sweep only reads the prompt and answers. The prompt goes in on stdin,
-    because Linux caps a single argument at 128 KiB, and ``--model=`` keeps the
-    model name from being read as a flag. Errors never print raw model output.
+    the sweep only reads the prompt and answers. The current directory is the
+    repository whose MCP config is under review, so ``claude`` is found in
+    PATH's absolute entries outside it and runs from a new, empty directory,
+    with that PATH and no PYTHONPATH, under :data:`CLAUDE_OPTIONS`. The prompt
+    goes in on stdin, because Linux caps a single argument at 128 KiB, and
+    ``--model=`` keeps the model name from being read as a flag. Errors never
+    print raw model output.
     """
     if not MODEL_NAME_RE.match(model):
         raise ModelError("invalid model name")
-    cmd = ["claude", "-p", "--strict-mcp-config", "--tools", "", f"--model={model}"]
+    try:
+        here: Path | None = Path.cwd()
+    except OSError:
+        here = None
+    search = _search_path(here)
+    claude = shutil.which("claude", path=search)
+    if claude is None:
+        raise ModelError(
+            "cannot run claude: not found in PATH's absolute directories outside "
+            "the current directory"
+        )
+    cmd = [claude, *CLAUDE_OPTIONS, "--tools", "", f"--model={model}"]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PATH"] = search
     limit = MAX_MODEL_OUTPUT_BYTES
     out: list[bytes] = []
     err: list[bytes] = []
-    with tempfile.TemporaryFile() as stdin:
+    with (
+        tempfile.TemporaryDirectory(
+            prefix="vld8-validate-", ignore_cleanup_errors=True
+        ) as cwd,
+        tempfile.TemporaryFile() as stdin,
+    ):
         stdin.write(prompt.encode("utf-8"))
         stdin.seek(0)
         try:
             proc = subprocess.Popen(
-                cmd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+                cmd,
+                stdin=stdin,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=cwd,
+                env=env,
             )
         except OSError as exc:
             raise ModelError(f"cannot run claude: {exc.strerror or exc}") from exc

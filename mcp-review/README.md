@@ -21,7 +21,7 @@ is `generate-servicemap`: a static skill plus a runtime Python helper.
 |---|---|
 | `analyze_mcp.py` | **Deterministic half.** Parses config + `tools/list`, flags known patterns reproducibly, tags candidate capabilities and data categories (each with the matched-token *evidence* and a *confidence*), scans descriptions for tool-poisoning, emits confidence-gated toxic combinations, and computes stable digests. Produces *evidence, never verdicts*. |
 | `fetch_source.py` | **Safe-acquisition half of Pass 3.** Resolves + downloads source via registry HTTP APIs (or a commit-pinned GitHub tarball), verifies integrity, and extracts with a path-sanitizing extractor. Never invokes npm/pip/git; never executes fetched code. Emits a manifest with `source_artifact_match`. |
-| `validate_findings.py` | **Optional agentic false-positive sweep (Pass 4).** Extracts every candidate finding with its evidence, builds a triage prompt, and applies the result back onto the analysis — suppress-only, auditable. Judgment is agentic (`--run` shells to `claude -p`, with no tools and no MCP servers); the extract/prompt/apply scaffolding is pure and tested. A separate entrypoint, so the analyzer's offline guarantee is untouched. |
+| `validate_findings.py` | **Optional agentic false-positive sweep (Pass 4).** Extracts every candidate finding with its evidence, builds a triage prompt, and applies the result back onto the analysis — suppress-only, auditable. Judgment is agentic (`--run` shells to `claude -p` from an empty directory, with no tools, no MCP servers and none of the current repository's project settings); the extract/prompt/apply scaffolding is pure and tested. A separate entrypoint, so the analyzer's offline guarantee is untouched. |
 | `capture_runtime.py` | **Optional behavioral capture (Pass 5) — the only piece that RUNS a server.** Launches it behind the stdio handshake and records the surface it actually serves (manifest drift vs. the reviewed baseline), plus, with `--probe`, what each tool call does: canary-seeded credentials, a throwaway `HOME` full of decoy credential files, and a local sink that records egress without forwarding it. Produces `basis: "observed"` findings. Gated behind `--run`; `analyze_mcp.py` never imports it. |
 | `SKILL.md` | **Judgment half.** Reads the analyzer's JSON, reviews source when available, reasons about risk and chains, runs the Pass-4 self-review, assigns the verdict. Copied to `.claude/commands/vld8-mcp.md`. |
 | `mcp_risk_guidance.yaml` | Tunable catalog: config-smell definitions, sensitive-env-key patterns, package-runner/shell lists, the dangerous-capability taxonomy, the data-sensitivity taxonomy, and the tool-poisoning / hidden-instruction patterns. |
@@ -128,8 +128,8 @@ and never part of the default review.
    findings. The deterministic layer is recall-oriented; this pass re-examines each candidate against its
    own evidence and the tool's purpose and marks clear mismatches (`token` in "token limit", `query` on a
    web-search param) — **suppress-only and auditable** (each removal carries a reason), never able to
-   escalate. Run it via `validate_findings.py` (`--run` shells to `claude -p` with no tools and no MCP
-   servers; `--emit-prompt` to drive your own) or do the same reasoning inline as Pass 4 of the skill.
+   escalate. Run it via `validate_findings.py` (`--run` shells to `claude -p` with no tools, no MCP
+   servers and no project settings; `--emit-prompt` to drive your own) or do the same reasoning inline as Pass 4 of the skill.
 5. **Behavioral capture (optional, opt-in — RUNS the server)** — the `basis: "observed"` layer, and the only
    pass that answers *what does it actually do?* rather than *what does it claim?* `capture_runtime.py`
    launches the server behind the stdio handshake and:

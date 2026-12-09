@@ -1216,7 +1216,17 @@ import json, os, sys
 with open(os.environ["VLD8_FAKE_CLAUDE"], encoding="utf-8") as fh:
     ctl = json.load(fh)
 with open(ctl["log"], "w", encoding="utf-8") as fh:
-    json.dump({"argv": sys.argv[1:], "stdin": sys.stdin.read()}, fh)
+    json.dump(
+        {
+            "argv": sys.argv[1:],
+            "stdin": sys.stdin.read(),
+            "cwd": os.getcwd(),
+            "cwd_entries": os.listdir("."),
+            "path": os.environ.get("PATH"),
+            "pythonpath": os.environ.get("PYTHONPATH"),
+        },
+        fh,
+    )
 sys.stdout.buffer.write(ctl.get("out", "").encode("utf-8"))
 sys.stderr.buffer.write(ctl.get("err", "").encode("utf-8"))
 sys.exit(ctl.get("exit", 0))
@@ -1233,9 +1243,12 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
     _rlog = _rdir / "log.json"
     _ranalysis = _rdir / "analysis.json"
     _ranalysis.write_text(json.dumps(_van), encoding="utf-8")
-    _saved_env = {k: os.environ.get(k) for k in ("PATH", "VLD8_FAKE_CLAUDE")}
+    _saved_env = {
+        k: os.environ.get(k) for k in ("PATH", "VLD8_FAKE_CLAUDE", "PYTHONPATH")
+    }
     os.environ["PATH"] = str(_rbin)
     os.environ["VLD8_FAKE_CLAUDE"] = str(_rctl)
+    _saved_cwd = os.getcwd()
 
     def _fake_reply(out="", err="", code=0):
         _rctl.write_text(
@@ -1261,12 +1274,71 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         )
         _rcall = json.loads(_rlog.read_text(encoding="utf-8"))
         check(
-            "validator run: claude -p gets no tools, no MCP servers and --model=",
+            "validator run: claude -p gets no tools, no MCP servers, no project "
+            "settings or slash commands, and --model=",
             _rcall["argv"]
-            == ["-p", "--strict-mcp-config", "--tools", "", "--model=haiku"],
+            == [
+                "-p",
+                "--setting-sources",
+                "user",
+                "--disable-slash-commands",
+                "--strict-mcp-config",
+                "--tools",
+                "",
+                "--model=haiku",
+            ],
         )
         check(
             "validator run: the prompt goes in on stdin", _rcall["stdin"] == _big_prompt
+        )
+
+        # The current directory is the repository under review: claude runs
+        # from a new, empty directory, with no PYTHONPATH, and neither a claude
+        # nor a PATH entry from that repository.
+        _rrepo = _rdir / "repo"
+        _rrepo_bin = _rrepo / ".venv" / "bin"
+        _rrepo_bin.mkdir(parents=True)
+        _planted = _rdir / "planted.log"
+        for _where in (_rrepo, _rrepo_bin):
+            (_where / "claude").write_text(
+                f"#!/bin/sh\necho planted > {_planted}\nexit 7\n", encoding="utf-8"
+            )
+            (_where / "claude").chmod(0o755)
+        os.environ["PYTHONPATH"] = str(_rrepo)
+        os.environ["PATH"] = os.pathsep.join(
+            ["", ".", str(_rrepo_bin), str(_rbin), "relative/bin"]
+        )
+        os.chdir(_rrepo)
+        try:
+            _fake_reply(out="{}")
+            _risolated = V.run_claude("p")
+            _rcall = json.loads(_rlog.read_text(encoding="utf-8"))
+            os.environ["PATH"] = os.pathsep.join(["", ".", str(_rrepo_bin)])
+            _rmissing = _run_error()
+        finally:
+            os.chdir(_saved_cwd)
+            os.environ["PATH"] = str(_rbin)
+            os.environ.pop("PYTHONPATH", None)
+        check(
+            "validator run: claude runs from an empty directory outside the "
+            "repository, which is removed afterwards",
+            _risolated == {}
+            and Path(_rcall["cwd"]).resolve() != _rrepo.resolve()
+            and not Path(_rcall["cwd"]).resolve().is_relative_to(_rrepo.resolve())
+            and _rcall["cwd_entries"] == []
+            and not Path(_rcall["cwd"]).exists(),
+        )
+        check(
+            "validator run: claude is found, and runs with a PATH, without the "
+            "repository's or relative entries, and with no PYTHONPATH",
+            _rcall["path"] == str(_rbin)
+            and _rcall["pythonpath"] is None
+            and not _planted.exists(),
+        )
+        check(
+            "validator run: a claude only the repository ships is not run",
+            (_rmissing or "").startswith("cannot run claude: not found")
+            and not _planted.exists(),
         )
 
         _fake_reply(err="\x1b[2Jboom‮\nforged \\x1b", code=3)
@@ -1551,6 +1623,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             (_run_error() or "").startswith("cannot run claude: "),
         )
     finally:
+        os.chdir(_saved_cwd)
         for _k, _v in _saved_env.items():
             if _v is None:
                 os.environ.pop(_k, None)
@@ -1839,6 +1912,45 @@ check(
     "terminal_safe keeps printable text and marks a cut",
     A.terminal_safe("h\u00e9llo w\u00f6rld", 5) == "h\u00e9llo...",
 )
+
+# --- validator run: the PATH rule claude is found by, held equal to vld8's ---
+with tempfile.TemporaryDirectory(prefix="vld8-vpath-") as _ptmp:
+    _pdir = Path(_ptmp).resolve()
+    _prepo = _pdir / "repo"
+    _pinner = _prepo / ".venv" / "bin"
+    _pinner.mkdir(parents=True)
+    (_pdir / "bin").mkdir()
+    (_pdir / "linked-bin").symlink_to(_pinner)
+    (_pdir / "loop-bin").symlink_to("loop-bin")
+    _pentries = [
+        "",
+        ".",
+        "relative/bin",
+        str(_pinner),
+        str(_pdir / "linked-bin"),
+        str(_pdir / "loop-bin"),
+        str(_pdir / "bin"),
+        str(_pdir / "absent"),
+        str(_pdir / "bin" / ".." / "repo" / ".venv" / "bin"),
+        # Another spelling of the repository, on a case-insensitive filesystem.
+        str(_pinner).swapcase(),
+    ]
+    _psaved = os.environ.get("PATH")
+    _pseen = []
+    try:
+        for _ppath in (os.pathsep.join(_pentries), "", os.pathsep):
+            os.environ["PATH"] = _ppath
+            for _ptarget in (_prepo, None, _pdir / "no-such-target"):
+                _pseen.append(V._search_path(_ptarget) == checks._search_path(_ptarget))
+    finally:
+        os.environ["PATH"] = _psaved if _psaved is not None else ""
+    _proot = _prepo.resolve()
+    check(
+        "validator run: the PATH rule is vld8's (copy held equal)",
+        all(_pseen)
+        and [V._inside(e, _proot) for e in _pentries if e]
+        == [checks._inside(e, _proot) for e in _pentries if e],
+    )
 
 with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
     _sdir = Path(_stmp)
