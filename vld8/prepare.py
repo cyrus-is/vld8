@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import secrets
 import shlex
 import shutil
@@ -649,16 +650,18 @@ def _load_prepare_service_map(
     """
     if service_map_path is not None:
         try:
+            raw_sm = trust._validate_path_string(service_map_path, label="service map")
+            sm_cand = Path(raw_sm)
+            # Refused by name, escaped, as `review size` refuses a link.
+            if os.path.islink(sm_cand):
+                raise checks.ChecksError(
+                    "service map must not be a symlink: "
+                    f"{checks.safe_error_text(sm_cand.name or raw_sm)}"
+                )
             if not trusted:
                 sm_cand, _ = trust._validate_external_path(
-                    service_map_path, resolved_repo, label="service map"
+                    sm_cand, resolved_repo, label="service map"
                 )
-            else:
-                raw_sm = trust._validate_path_string(
-                    service_map_path, label="service map"
-                )
-                sm_cand = Path(raw_sm)
-                trust._reject_symlink(sm_cand, label="service map")
             raw_bytes = checks._read_explicit_regular_file(
                 sm_cand, max_bytes=checks.MAX_SERVICEMAP_BYTES, label="service map"
             )
@@ -713,6 +716,15 @@ def _resolve_component_prefixes(
                 exact_matches.append(comp)
             elif lower_target in (cid.strip().casefold(), cname.strip().casefold()):
                 ci_matches.append(comp)
+        left_out = service_map.left_out_components
+        why = left_out.get(clean_name) or next(
+            (
+                reason
+                for key, reason in sorted(left_out.items())
+                if key.casefold() == clean_name.casefold()
+            ),
+            None,
+        )
         chosen: dict[str, Any] | None = None
         if len(exact_matches) == 1:
             chosen = exact_matches[0]
@@ -735,20 +747,13 @@ def _resolve_component_prefixes(
                 raise PrepareError(str(exc)) from exc
             prefixes = sorted({prefix for prefix, _ in pairs})
             if not prefixes:
+                # Why, when vld8 left out every path the component names.
                 raise PrepareError(
                     f"service map component has no repo paths: "
                     f"{checks.safe_error_text(clean_name)}"
+                    + ("" if why is None else f"; {why}")
                 )
             return prefixes, "service-map"
-        left_out = service_map.left_out_components
-        why = left_out.get(clean_name) or next(
-            (
-                reason
-                for key, reason in sorted(left_out.items())
-                if key.casefold() == clean_name.casefold()
-            ),
-            None,
-        )
         if why is not None:
             raise PrepareError(
                 f"component {checks.safe_error_text(clean_name)} is in the service "

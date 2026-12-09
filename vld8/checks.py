@@ -2405,6 +2405,30 @@ def _read_git_tree_regular_file(
     entry = _git_tree_entry(repo_root, tree_ref, rel_path, env=env)
     if entry is None:
         return None
+    return _regular_blob(
+        repo_root,
+        entry,
+        rel_path,
+        max_bytes=max_bytes,
+        raise_on_oversized=raise_on_oversized,
+        env=env,
+    )
+
+
+def _regular_blob(
+    repo_root: Path,
+    entry: list[str],
+    rel_path: str,
+    *,
+    max_bytes: int,
+    raise_on_oversized: bool = False,
+    env: dict[str, str] | None = None,
+) -> bytes | None:
+    """The blob ``rel_path``'s tree ``entry`` names (:func:`_git_tree_entry`).
+
+    None unless it is a regular file of at most ``max_bytes``; with
+    ``raise_on_oversized``, OversizedFileError for a larger one.
+    """
     mode, obj_type, oid, size_str = entry
     if (
         mode not in ("100644", "100755")
@@ -2945,8 +2969,9 @@ def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
 def _gh_pr_stats(
     repo_root: Path,
     pr_number: int,
-) -> tuple[int, int, int, int, list[_FileStat], int]:
-    """The PR's totals, its listed files, and how many files were left out.
+) -> tuple[int, int, int, int, list[_FileStat], int, object]:
+    """The PR's totals, its listed files, how many files were left out, and
+    the base commit gh names (``baseRefOid``, unchecked; None without one).
 
     A file whose name _is_safe_repo_path refuses isn't listed but is counted.
     """
@@ -2963,7 +2988,7 @@ def _gh_pr_stats(
             "view",
             pr_str,
             "--json",
-            "changedFiles,additions,deletions,commits",
+            "changedFiles,additions,deletions,commits,baseRefOid",
         ],
         cwd=repo_root,
         env=gh_env,
@@ -3040,6 +3065,7 @@ def _gh_pr_stats(
         commits,
         entries,
         unsafe,
+        view_data.get("baseRefOid"),
     )
 
 
@@ -3101,18 +3127,15 @@ def parse_service_map(raw: bytes, label: str, warnings: list[str]) -> dict[str, 
     warning, as `vld8 map validate` warns.
     """
     # What strict JSON refuses: the first one found, and how 2.0.1 read it.
+    # The key isn't named: it could be a credential, and the text goes into
+    # prepare.json, the prompt and size's output. `vld8 map validate` names it.
     problems: list[tuple[str, str]] = []
 
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
         obj: dict[str, Any] = {}
         for key, value in items:
             if key in obj and not problems:
-                problems.append(
-                    (
-                        f"duplicate JSON key {findings._safe_label(key)}",
-                        "the key's last value",
-                    )
-                )
+                problems.append(("duplicate JSON key", "the key's last value"))
             obj[key] = value
         return obj
 
@@ -3202,12 +3225,12 @@ def _component_path_problem(cleaned: str) -> str | None:
 def _map_repo_name(
     data: dict[str, Any], repo_root: Path
 ) -> tuple[list[str], str | None]:
-    """The repositories a map of several names, and which of them this checkout is.
+    """The repositories a map declares, and which of them this checkout is.
 
-    Named as `vld8 map hash` and `--check-evidence` name it: by the origin
-    remote, then the directory's name, then the map's only repository; None
-    when none of those tells. ``([], None)`` for a map of one repository, whose
-    components are all this checkout's.
+    Only for a map of schema 1.1 or later that declares several: this
+    checkout is named as `vld8 map hash` and `--check-evidence` name it, by
+    the origin remote, then the directory's name, and is None when neither
+    tells. ``([], None)`` for any other map, whose components are all used.
     """
     repos = data.get("repositories")
     if not isinstance(repos, list) or len(repos) < 2:
@@ -3254,7 +3277,8 @@ def usable_service_map(
     - a component whose label (component_label_problem) vld8 won't use;
     - a path vld8 won't take as repo-relative, from its component.
     Stubs and external components hold no code here and are used as before.
-    The second value maps each left-out component's id and name to why.
+    The second value maps each left-out component's id and name to why, and
+    a component's whose every path vld8 left out to the first one's reason.
     """
     components = data.get("components", [])
     declared, current = _map_repo_name(data, repo_root)
@@ -3293,22 +3317,23 @@ def usable_service_map(
             note(f"{label}: ignored components[{idx}]: {why}")
             continue
         clean = dict(comp)
-        dropped = False
+        dropped: list[str] = []
         for key, raw in _component_paths(comp):
             reason = _component_path_problem(_clean_component_path(raw))
             if reason is None:
                 continue
-            note(
-                f"{label}: ignored components[{idx}].{key} "
-                f"{safe_error_text(raw, max_len=64)}: {reason}"
-            )
-            dropped = True
+            dropped.append(f"{key} {safe_error_text(raw, max_len=64)}: {reason}")
+            note(f"{label}: ignored components[{idx}].{dropped[-1]}")
             if key.startswith("paths["):
                 clean["paths"] = [
                     p for p in clean["paths"] if not (isinstance(p, str) and p == raw)
                 ]
             else:
                 del clean[key]
+        if dropped and not any(
+            _clean_component_path(p) for _, p in _component_paths(clean)
+        ):
+            _name_left_out(left_out, comp, f"vld8 ignored its {dropped[0]}")
         kept.append(clean if dropped else comp)
 
     if len(declared) > 1 and current is None:
@@ -3354,22 +3379,22 @@ def read_service_map_at(
     ChecksError for one over MAX_SERVICEMAP_BYTES or a git failure.
     """
     rel = paths.SERVICEMAP_FILE
-    raw = _read_git_tree_regular_file(
-        repo_root,
-        ref,
-        rel,
-        max_bytes=MAX_SERVICEMAP_BYTES,
-        raise_on_oversized=True,
-        env=env,
-    )
-    if raw is not None:
-        return raw, None
     entry = _git_tree_entry(repo_root, ref, rel, env=env)
     if entry is None:
         return None, None
     if entry[0] == "120000":
         return None, "is a symlink, and vld8 reads no service map through one"
-    return None, "is not a regular file"
+    raw = _regular_blob(
+        repo_root,
+        entry,
+        rel,
+        max_bytes=MAX_SERVICEMAP_BYTES,
+        raise_on_oversized=True,
+        env=env,
+    )
+    if raw is None:
+        return None, "is not a regular file"
+    return raw, None
 
 
 def service_map_at_ref(
@@ -3433,29 +3458,14 @@ def _load_named_service_map(
     )
 
 
-def _gh_pr_base_commit(
-    repo_root: Path, pr_number: int, *, warnings: list[str]
-) -> str | None:
+def _pr_base_commit(repo_root: Path, oid: object, *, warnings: list[str]) -> str | None:
     """The commit a PR's base branch is at, if this clone has it; else a warning.
 
-    `review prepare --pr` fetches the base branch and reads the service map
-    there. `review size` fetches nothing, so it reads the map at the commit gh
-    names for the base, when the clone already has it.
+    ``oid`` is the ``baseRefOid`` gh named (_gh_pr_stats). `review prepare
+    --pr` fetches the base branch and reads the service map there. `review
+    size` fetches nothing, so it reads the map at that commit, when the clone
+    already has it.
     """
-    try:
-        raw = _run_command(
-            ["gh", "pr", "view", str(pr_number), "--json", "baseRefOid"],
-            cwd=repo_root,
-            env=_scrubbed_git_env(),
-        )
-        data = _loads_strict(raw.decode("utf-8"))
-    except (ChecksError, ValueError, RecursionError) as exc:
-        warnings.append(
-            "can't tell the PR's base commit, so no service map was read from it: "
-            f"{safe_error_text(exc)}"
-        )
-        return None
-    oid = data.get("baseRefOid") if isinstance(data, dict) else None
     if not isinstance(oid, str) or not _GIT_OID_RE.match(oid):
         warnings.append(
             "gh named no base commit for the PR, so no service map was read from "
@@ -3660,8 +3670,8 @@ def size_review(
         mode = "pr"
         validate_pr_number(pr_number)
         target = str(pr_number)
-        files, additions, deletions, commits, entries, unsafe_paths = _gh_pr_stats(
-            repo_root, pr_number
+        files, additions, deletions, commits, entries, unsafe_paths, base_oid = (
+            _gh_pr_stats(repo_root, pr_number)
         )
         listed_files = len(entries)
         files_truncated = files > listed_files + unsafe_paths
@@ -3669,7 +3679,7 @@ def size_review(
         base_ref = (
             None
             if sm is not None
-            else _gh_pr_base_commit(repo_root, pr_number, warnings=warnings)
+            else _pr_base_commit(repo_root, base_oid, warnings=warnings)
         )
 
     if sm is None:

@@ -2484,6 +2484,23 @@ def check_validator_accepted_maps() -> None:
                 "key winning; run `vld8 map validate` on it\n"
                 and "  0 reviewable components" in out.getvalue(),
             )
+        # NaN or Infinity loads too, with the same warning, whatever the schema.
+        nan_path = base / "nan.json"
+        nan_path.write_text(
+            json.dumps(base_map)[:-1] + ', "x": NaN, "y": -Infinity}', encoding="utf-8"
+        )
+        out = io.StringIO()
+        status, err = run_main(
+            mods["peer"], str(repo), "-s", str(nan_path), "-n", stdout=out
+        )
+        check(
+            "peer: a map holding NaN or Infinity loads, with a warning",
+            status == 0
+            and err
+            == "Warning: the service map repeats a key in an object, or holds "
+            "NaN or Infinity, which it reads as 2.0.1 did, the last value of a "
+            "key winning; run `vld8 map validate` on it\n",
+        )
         rendered = repo / "security-endpoints-strings.md"
         check(
             "security: endpoints listed as strings are rendered, not dropped",

@@ -716,8 +716,11 @@ still validates. What 2.0.1 refused, or failed on, stays an error at every versi
 ### How vld8 reads a map
 
 Every vld8 command that reads a map (`vld8 review size`, `vld8 review prepare`, `vld8 install`,
-`vld8 map check-path` and the review-skill generators) holds it to one policy, so a map `vld8 map
-validate` accepts is read the same way by each:
+`vld8 map check-path` and the review-skill generators) holds it to the symlink rule below, and
+each that parses it to the size rule. `review size` and `review prepare` hold it to all of them, so a map `vld8 map validate`
+accepts is read the same way by both. The generators read a duplicate key or `NaN` as 2.0.1 did,
+with a warning, whatever the schema, and use every component, whatever its label or
+`source_repo`.
 
 - **Size:** at most 50 MiB, nested at most 256 levels deep, as `vld8 map validate` requires.
 - **Symlinks:** the repository's own `servicemap.json` is never read through a symlink, wherever it

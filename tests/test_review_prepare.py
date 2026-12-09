@@ -1399,6 +1399,7 @@ def test_service_map_policy_in_prepare() -> None:
                                 "name": "lib",
                                 "paths": ["../x", "lib"],
                             },
+                            {"id": "svc-api", "name": "API", "path": "../api"},
                         ],
                     }
                 ),
@@ -1410,7 +1411,10 @@ def test_service_map_policy_in_prepare() -> None:
             "servicemap.json: ignored components[2]: its name has a control character",
             "servicemap.json: ignored components[3].paths[0] ../x: path must not "
             "contain empty, '.', or '..' segments",
+            "servicemap.json: ignored components[4].path ../api: path must not "
+            "contain empty, '.', or '..' segments",
         ]
+        n_map = len(map_warnings)
         _expect_error(
             "--component naming another repository's component says so",
             prepare.prepare_review,
@@ -1429,6 +1433,29 @@ def test_service_map_policy_in_prepare() -> None:
             needle="component svc-bad is in the service map, but vld8 ignored it: "
             "its name has a control character",
         )
+        _expect_error(
+            "--component naming a component vld8 took no path of says why",
+            prepare.prepare_review,
+            repo=repo,
+            component="API",
+            state_dir=state_dir,
+            needle="service map component has no repo paths: API; vld8 ignored its "
+            "path ../api: path must not contain empty, '.', or '..' segments",
+        )
+        # A --service-map that is a link is refused by its name.
+        (root / "real.json").write_text('{"components": []}', encoding="utf-8")
+        (root / "link.json").symlink_to(root / "real.json")
+        for untrusted in (False, True):
+            _expect_error(
+                f"a --service-map link is refused by name (untrusted={untrusted})",
+                prepare.prepare_review,
+                repo=repo,
+                deep=True,
+                service_map_path=root / "link.json",
+                untrusted=untrusted,
+                state_dir=state_dir,
+                needle="service map must not be a symlink: link.json",
+            )
         out, err = io.StringIO(), io.StringIO()
         with (
             mock.patch.object(checks, "MAX_CONTENT_FILE_BYTES", 8),
@@ -1462,8 +1489,8 @@ def test_service_map_policy_in_prepare() -> None:
                 "- " + w.replace("[", "\\[").replace("]", "\\]") + "\n" in prompt
                 for w in map_warnings
             )
-            and summary["warnings"][:3] == map_warnings
-            and err.getvalue().splitlines()[:3]
+            and summary["warnings"][:n_map] == map_warnings
+            and err.getvalue().splitlines()[:n_map]
             == [f"WARNING: {w}" for w in map_warnings]
             and doc["coverage"]["serviceMap"]["source"] == "base-ref",
             err.getvalue(),
@@ -1479,9 +1506,9 @@ def test_service_map_policy_in_prepare() -> None:
                 "omittedCount": len(oversized),
             }
             in doc["unruled"]
-            and summary["warnings"][3:]
+            and summary["warnings"][n_map:]
             == [prepare.CONTENT_OVERSIZED_REASON, count_line]
-            and err.getvalue().splitlines()[3:]
+            and err.getvalue().splitlines()[n_map:]
             == [
                 f"WARNING: {prepare.CONTENT_OVERSIZED_REASON}",
                 f"WARNING: {count_line}",

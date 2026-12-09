@@ -2714,6 +2714,12 @@ def test_map_rules_match_vld8_readers() -> None:
         and data["b"] != data["b"]
         and problems == ["non-standard constant NaN", "duplicate key 'a'"],
     )
+    token = "gh" + "p_" + "A1b2C3d4" * 4
+    _, token_problems = SM.parse_map_text(f'{{"{token}": 1, "{token}": 2}}')
+    check(
+        "map validate withholds a duplicate key that looks like a credential",
+        token_problems == [f"duplicate key '{SM.CREDENTIAL_WITHHELD}'"],
+    )
     with tempfile.TemporaryDirectory(prefix="vld8-sm-json-") as tmp:
         results = {}
         for version in ("1.2.0", "1.1.0"):

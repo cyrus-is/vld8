@@ -361,7 +361,7 @@ def parse_map_text(text: str) -> tuple[object, list[str]]:
         obj: dict = {}
         for key, value in items:
             if key in obj and not any(p.startswith("duplicate") for p in problems):
-                problems.append(f"duplicate key '{_clip(key)}'")
+                problems.append(f"duplicate key '{_shown(key)}'")
             obj[key] = value
         return obj
 

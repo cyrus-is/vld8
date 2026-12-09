@@ -1679,12 +1679,64 @@ def test_toplevel_and_pinned_refs() -> None:
             "is read",
             dup_res["warnings"]
             == [
-                "dup.json has a duplicate JSON key components, which schema 1.2 "
-                "refuses; as it declares an older schema, it is read as 2.0.1 read "
-                "it, with the key's last value"
+                "dup.json has a duplicate JSON key, which schema 1.2 refuses; as it "
+                "declares an older schema, it is read as 2.0.1 read it, with the "
+                "key's last value"
             ]
             and {p["name"] for p in dup_res["partitions"]} == {"app", "other"},
         )
+        # The key isn't named: it may be a credential, and the text goes into
+        # prepare.json, the prompt and size's output.
+        token = "gh" + "p_" + "A1b2C3d4" * 4
+        for version in ("1.2.0", "1.1.0"):
+            dup_map.write_text(
+                f'{{"schema_version": "{version}", "components": [], '
+                f'"{token}": 1, "{token}": 2}}',
+                encoding="utf-8",
+            )
+            try:
+                token_res = checks.size_review(
+                    diff_range="HEAD~1..HEAD", repo=repo, service_map=dup_map
+                )
+                token_text = json.dumps(token_res["warnings"])
+            except checks.ChecksError as exc:
+                token_text = str(exc)
+            check(
+                f"a duplicate key is never named, so a credential isn't ({version})",
+                "duplicate JSON key" in token_text
+                and "A1b2C3d4" not in token_text
+                and (version == "1.1.0") == token_text.startswith("["),
+            )
+        # NaN or Infinity is refused from schema 1.2, and read as a number, with
+        # a warning, below it.
+        for version in ("1.2.0", "1.1.0"):
+            dup_map.write_text(
+                f'{{"schema_version": "{version}", "components": [], "x": NaN, '
+                '"y": -Infinity}',
+                encoding="utf-8",
+            )
+            try:
+                nan_res = checks.size_review(
+                    diff_range="HEAD~1..HEAD", repo=repo, service_map=dup_map
+                )
+                nan_text = json.dumps(nan_res["warnings"])
+            except checks.ChecksError as exc:
+                nan_text = str(exc)
+            expected = (
+                "invalid JSON in dup.json: non-standard JSON constant NaN"
+                if version == "1.2.0"
+                else json.dumps(
+                    [
+                        "dup.json has a non-standard JSON constant NaN, which schema "
+                        "1.2 refuses; as it declares an older schema, it is read as "
+                        "2.0.1 read it, with NaN as a number"
+                    ]
+                )
+            )
+            check(
+                f"NaN is refused from schema 1.2, and a warning below ({version})",
+                nan_text == expected,
+            )
         _expect_error(
             "a NUL byte in an explicit file path is a ChecksError",
             checks._read_explicit_regular_file,
@@ -2353,6 +2405,7 @@ def test_size_pr_mocked_gh() -> None:
         real_run = checks._run_bounded
         gh_envs: list[dict[str, str] | None] = []
         gh_programs: set[str] = set()
+        gh_view_fields: list[str] = []
 
         def make_gh_mock(
             view_obj: object,
@@ -2360,8 +2413,6 @@ def test_size_pr_mocked_gh() -> None:
             rc_view: int = 0,
             rc_files: int = 0,
             view_bytes: bytes | None = None,
-            base_obj: object = None,
-            rc_base: int = 0,
         ):
             def fake_run(argv, **kwargs):
                 if os.path.basename(argv[0]) == "git":
@@ -2369,14 +2420,8 @@ def test_size_pr_mocked_gh() -> None:
                 gh_envs.append(kwargs.get("env"))
                 gh_programs.add(argv[0])
                 argv = ["gh", *argv[1:]]
-                if argv[:3] == ["gh", "pr", "view"] and argv[-1] == "baseRefOid":
-                    return subprocess.CompletedProcess(
-                        argv,
-                        rc_base,
-                        json.dumps(base_obj).encode("utf-8"),
-                        b"base err\n" if rc_base else b"",
-                    )
                 if argv[:3] == ["gh", "pr", "view"]:
+                    gh_view_fields.append(argv[-1])
                     return subprocess.CompletedProcess(
                         argv,
                         rc_view,
@@ -2425,9 +2470,13 @@ def test_size_pr_mocked_gh() -> None:
             res = checks.size_review(pr_number=123, repo=repo)
         check(
             "gh runs without the caller's GIT_DIR, which would aim its git elsewhere",
-            len(gh_envs) == 3
+            len(gh_envs) == 2
             and all(env is not None and "GIT_DIR" not in env for env in gh_envs)
             and gh_programs == {str(fake_gh)},
+        )
+        check(
+            "one gh pr view call names the PR's totals and its base commit",
+            gh_view_fields == ["changedFiles,additions,deletions,commits,baseRefOid"],
         )
 
         check(
@@ -2489,18 +2538,17 @@ def test_size_pr_mocked_gh() -> None:
         ).stdout.strip()
         view = {"changedFiles": 3, "additions": 170, "deletions": 7, "commits": 1}
         cases = {
-            "known": ({"baseRefOid": base_oid}, 0),
-            "unknown": ({"baseRefOid": "f" * 40}, 0),
-            "not an oid": ({"baseRefOid": "main"}, 0),
-            "gh fails": (None, 1),
+            "known": base_oid,
+            "unknown": "f" * 40,
+            "not an oid": "main",
         }
         pr_maps = {}
-        for name, (base_obj, rc_base) in cases.items():
+        for name, base_value in cases.items():
             gh_envs.clear()
             with mock.patch(
                 "vld8.checks._run_bounded",
                 side_effect=make_gh_mock(
-                    view, page1 + page2, base_obj=base_obj, rc_base=rc_base
+                    {**view, "baseRefOid": base_value}, page1 + page2
                 ),
             ):
                 pr_maps[name] = checks.size_review(pr_number=7, repo=repo)
@@ -2522,9 +2570,6 @@ def test_size_pr_mocked_gh() -> None:
             ]
             and pr_maps["not an oid"]["warnings"]
             == pr_maps["known"]["warnings"] + res["warnings"]
-            and pr_maps["gh fails"]["warnings"][0].startswith(
-                "can't tell the PR's base commit, so no service map was read from it: "
-            )
             and all(
                 r["serviceMap"]["source"] == "none"
                 and "api" not in {p["name"] for p in r["partitions"]}
@@ -2544,7 +2589,7 @@ def test_size_pr_mocked_gh() -> None:
         ):
             named_res = checks.size_review(pr_number=7, repo=repo, service_map=named_sm)
         check(
-            "a named --service-map is used for a PR, and gh isn't asked for the base",
+            "a named --service-map is used for a PR",
             len(gh_envs) == 2
             and named_res["serviceMap"]
             == {"source": "external", "ref": None, "path": "named.json"}

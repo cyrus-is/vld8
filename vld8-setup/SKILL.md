@@ -92,8 +92,8 @@ Unless `--no-servicemap` was passed:
 - If `servicemap.json` at the target root is a symlink (`test -L '<target>/servicemap.json'`, true even
   when the link names nothing), stop and tell the user, with or without `--force`. Never crawl: the crawl
   would write to the file the link names, wherever that is. Never reuse it either: no vld8 command reads
-  a repo's own map through a link, and step 3 would hand the installer the file it names, wherever that
-  is. They can replace the link with a regular file, or re-run with `--no-servicemap`.
+  a repo's own map through a link, and the installer refuses it. They can replace the link with a
+  regular file, or re-run with `--no-servicemap`.
 - If `servicemap.json` already exists at the target root and the user did not pass `--force`, reuse it.
 - Otherwise **perform the service-map crawl yourself**: the four-phase deep crawl
   (discovery → deep dive → trace connections → assemble) writing `servicemap.json` to the target root.
@@ -151,7 +151,8 @@ themselves, for example into their dotfiles. Re-run with `--follow-claude-link` 
 it; never pass that flag on your own initiative.
 
 If you reused an existing map in step 2 rather than crawling, leave out `--service-map`: the
-installer then finds the map at the root itself and checks where it leads.
+installer then finds the map at the root itself, and uses it only as a regular file, never through
+a symlink.
 
 If `--no-servicemap` was requested, pass `--no-service-map` instead of `--service-map`
 so the installer ignores any existing `servicemap.json` and runs the generators with
