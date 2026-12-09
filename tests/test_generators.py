@@ -1008,14 +1008,21 @@ def check_generator_git_hardening() -> None:
 
         # Variables the caller exported must not point git at another repo, or
         # turn the untracked listing's :(exclude) pathspecs into literal names.
+        # Older git (2.31 among them) fails most commands while
+        # GIT_INTERNAL_SUPER_PREFIX is set, and the ignored file would then
+        # show up in the walk; it is dropped on any git.
         decoy = make_repo(base, "decoy", {"decoy.py": "print(1)\n"})
         target = make_repo(base, "target", {"main.go": "package main\n"})
         (target / "new.py").write_text("print(2)\n")
+        (target / ".git" / "info").mkdir(exist_ok=True)
+        (target / ".git" / "info" / "exclude").write_text("*.tmp\n")
+        (target / "x.tmp").write_text("scratch\n")
         saved = dict(os.environ)
         os.environ.update(
             GIT_DIR=str(decoy / ".git"),
             GIT_WORK_TREE=str(decoy),
             GIT_INDEX_FILE=str(decoy / ".git" / "index"),
+            GIT_INTERNAL_SUPER_PREFIX="elsewhere/",
             GIT_LITERAL_PATHSPECS="1",
         )
         try:
@@ -1023,13 +1030,18 @@ def check_generator_git_hardening() -> None:
                 g: set(load_generator(path).RepoAnalyzer(str(target)).relative_paths())
                 for g, path in GENERATORS.items()
             }
+            passed = {
+                g: load_generator(path)._git_env() for g, path in GENERATORS.items()
+            }
         finally:
             os.environ.clear()
             os.environ.update(saved)
         for g, rels in indexed.items():
             check(
-                f"{g}: GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and GIT_LITERAL_PATHSPECS don't change the index",
-                rels == {"main.go", "new.py"},
+                f"{g}: GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_INTERNAL_SUPER_PREFIX "
+                "and GIT_LITERAL_PATHSPECS don't change the index",
+                rels == {"main.go", "new.py"}
+                and "GIT_INTERNAL_SUPER_PREFIX" not in passed[g],
             )
 
         # The index cap counts files kept, not paths git lists: skipped
