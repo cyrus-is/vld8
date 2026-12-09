@@ -669,9 +669,10 @@ Components are never removed from the map automatically. They can only be:
 6. Update `last_crawled` on all components from this repo.
 7. Update the repo's entry in `repositories[]` (add it if this is the first crawl for this repo).
 8. Recompute `metadata.repo_staleness` for all repos.
-9. If no break of a 1.2 rule is left in the map, set `schema_version` to `"1.2.0"`. A break can be
-   left only where step 2 allows mechanical fixes alone: in another repository's entries, or in
-   this repository's stale ones.
+9. If no break of a 1.2 rule is left in the map, set `schema_version` to `"1.2.0"`, unless the map
+   already declared a later version: keep that one, since a crawl never lowers a map's version. A
+   break can be left only where step 2 allows mechanical fixes alone: in another repository's
+   entries, or in this repository's stale ones.
    - If the map already declared `"1.2.0"` or later, each such break is an error, and the map
      would fail `vld8 map validate`. Stop and tell the user which entries hold one, rather than
      write the map.
@@ -680,7 +681,9 @@ Components are never removed from the map automatically. They can only be:
      guessing a value step 2 forbids.
    - If you stop only once the map is written, as when `vld8 map validate` reports such an error,
      write back the map exactly as step 1 read it, so the crawl leaves it as it found it, and
-     tell the user what you found.
+     tell the user what you found. Before you write it, run the same `vld8 map check-path`
+     command again, as Phase 4 step 7 does; if it refuses now, or prints another location, don't
+     write: stop and tell the user, as in Before You Start.
    - Otherwise keep the version the map declared (`"1.1.0"` for a map migrated from 1.0), so the
      validator reports each break as a warning, and report it: another repository's entry needs a
      re-crawl of that repository, and one of this repository's stale entries needs the user to

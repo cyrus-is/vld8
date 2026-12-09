@@ -2660,11 +2660,15 @@ def test_component_paths_match_vld8_checks() -> None:
             and f" {reason}; " in errs[0],
         )
     # A leading "./" names the same path, which 2.0.1's crawls wrote: it is
-    # dropped before the check, however many times it repeats.
+    # dropped before the check, however many times it repeats. Every trailing
+    # "/" is stripped, and a path that strips to nothing is skipped.
     good = [
         "services/api",
         "services/api/",
+        "services/api//",
         "  services/api  ",
+        "/",
+        "   ",
         "a" * 1024,
         ".",
         "./",
@@ -4907,8 +4911,10 @@ def test_map_hash() -> None:
         < flat_skill.index("9. If no break of a 1.2 rule is left in the map")
         < flat_skill.index("### Staleness reporting")
         and "9. If no break of a 1.2 rule is left in the map, set `schema_version` to "
-        '`"1.2.0"`. A break can be left only where step 2 allows mechanical fixes '
-        "alone: in another repository's entries, or in this repository's stale ones."
+        '`"1.2.0"`, unless the map already declared a later version: keep that one, '
+        "since a crawl never lowers a map's version. A break can be left only where "
+        "step 2 allows mechanical fixes alone: in another repository's entries, or in "
+        "this repository's stale ones."
         in flat_skill
         and '- If the map already declared `"1.2.0"` or later, each such break is an '
         "error, and the map would fail `vld8 map validate`. Stop and tell the user "
@@ -4923,7 +4929,10 @@ def test_map_hash() -> None:
         in flat_skill
         and "- If you stop only once the map is written, as when `vld8 map validate` "
         "reports such an error, write back the map exactly as step 1 read it, so the "
-        "crawl leaves it as it found it, and tell the user what you found."
+        "crawl leaves it as it found it, and tell the user what you found. Before you "
+        "write it, run the same `vld8 map check-path` command again, as Phase 4 step 7 "
+        "does; if it refuses now, or prints another location, don't write: stop and "
+        "tell the user, as in Before You Start."
         in flat_skill
         and "and report it: another repository's entry needs a re-crawl of that "
         "repository, and one of this repository's stale entries needs the user to "
