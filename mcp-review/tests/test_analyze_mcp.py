@@ -1431,6 +1431,21 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             and _rreal.read_text(encoding="utf-8").endswith("}\n")
             and stat.S_IMODE(_rreal.stat().st_mode) == 0o640,
         )
+        # A symlink that names nothing is replaced itself, not followed: a
+        # planted link can't send the output where it points.
+        _rnowhere = _rdir / "nowhere.json"
+        _rdangling = _rdir / "dangling.json"
+        _rdangling.symlink_to(_rnowhere)
+        _vcode, _vout, _verr = _vmain(
+            "--analysis", str(_ranalysis), "--run", "--out", str(_rdangling)
+        )
+        check(
+            "validator CLI: --out at a symlink that names nothing replaces the link",
+            _vcode == 0
+            and not _rdangling.is_symlink()
+            and "validation" in json.loads(_rdangling.read_text(encoding="utf-8"))
+            and not _rnowhere.exists(),
+        )
         # A trailing separator names a directory: refused, nothing created.
         _vcode, _vout, _verr = _vmain(
             "--analysis",
@@ -2463,15 +2478,77 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         "write_atomic refuses /dev/stdin, by any directory, and keeps the file",
         _wrefused == [_wnot_replaced, "old\n"] * 2,
     )
+    # A symlink that names something under /dev is kept, and the write refused.
+    _wdev_link = _sdir / "dev-link.json"
+    _wdev_link.symlink_to("/dev/vld8-absent")
+    try:
+        A.write_atomic(str(_wdev_link), "x\n")
+        _wdev_result = "written"
+    except OSError as e:
+        _wdev_result = e.strerror
     check(
-        "in_dev_or_proc: a name under /dev or /proc, or in a directory there",
-        A.in_dev_or_proc("/dev")
+        "write_atomic refuses a symlink that names nothing in /dev, and keeps it",
+        _wdev_result == A.DEV_OR_PROC_REFUSAL
+        and _wdev_link.is_symlink()
+        and A.refuses_to_replace(str(_wdev_link))
+        and not A.refuses_to_replace("/dev/null")  # a device is written to
+        and not A.refuses_to_replace(str(_sdir / "x.json"))
+        and not A.refuses_to_replace(f"{_sdir}\0"),
+    )
+    _darwin = sys.platform == "darwin"
+    check(
+        "in_dev_or_proc: a name in a directory on /dev's or /proc's file system",
+        A.in_dev_or_proc("/dev/null")
         and A.in_dev_or_proc("//dev/null")
-        and A.in_dev_or_proc("/proc/self/environ")
         and A.in_dev_or_proc(str(_wdev / "absent"))
+        and A.in_dev_or_proc("/proc/self/environ") == os.path.isdir("/proc")
+        # macOS's /DEV is /dev; elsewhere it names nothing.
+        and A.in_dev_or_proc("/DEV/null") == _darwin
+        and not A.in_dev_or_proc("/dev")  # its name is in /
         and not A.in_dev_or_proc(str(_sdir / "dev" / "x.json"))
         and not A.in_dev_or_proc("/devices/x.json"),
     )
+    # Where /dev isn't a mount of its own, its directory is compared by path.
+    _saved_mounts = A._special_mounts
+    A._special_mounts = lambda: [("/dev", None)]
+    try:
+        _wshared = (
+            A.in_dev_or_proc("/dev/null"),
+            A.in_dev_or_proc(str(_sdir / "x.json")),
+        )
+    finally:
+        A._special_mounts = _saved_mounts
+    check(
+        "in_dev_or_proc: a /dev that shares the root's device is matched by path",
+        _wshared == (True, False),
+    )
+    check(
+        "is_fd_alias ignores case only on macOS, where /DEV/STDOUT is /dev/stdout",
+        A.is_fd_alias("/DEV/STDOUT") == _darwin
+        and A.is_fd_alias("/Dev/Fd/1") == _darwin
+        and A.is_fd_alias("/dev/stdout"),
+    )
+    # A file system mounted under /dev, such as Linux's tmpfs at /dev/shm, is
+    # its own device: a file there, or through a link to it, is written.
+    _shm = Path("/dev/shm")
+    if (
+        _shm.is_dir()
+        and os.access(_shm, os.W_OK)
+        and _shm.stat().st_dev != Path("/dev").stat().st_dev
+    ):
+        _shm_file = _shm / f"vld8-test-{os.getpid()}.json"
+        _shm_link = _sdir / "shm"
+        _shm_link.symlink_to(_shm)
+        try:
+            A.write_atomic(str(_shm_file), "first\n")
+            A.write_atomic(str(_shm_link / _shm_file.name), "second\n")
+            _shm_text = _shm_file.read_text(encoding="utf-8")
+        finally:
+            _shm_file.unlink(missing_ok=True)
+        check(
+            "write_atomic writes under /dev/shm, a tmpfs of its own",
+            _shm_text == "second\n" and not A.in_dev_or_proc(str(_shm_file)),
+        )
     check(
         "is_fd_alias matches a thread's descriptor under /proc",
         A.is_fd_alias("/proc/self/task/123/fd/1")

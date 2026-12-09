@@ -289,12 +289,17 @@ def exit_not_found(what: str, path) -> NoReturn:
 # --out files. validate_findings.py and capture_runtime.py write through this.
 # ---------------------------------------------------------------------------
 
+# macOS file systems are case-insensitive by default, so there /DEV/STDOUT
+# names /dev/stdout, and a path is matched without regard to case.
+PATH_CASE_FLAGS = re.IGNORECASE if sys.platform == "darwin" else 0
+
 # Paths that name an already-open descriptor other than stdin, matched on the
 # absolute path. stdin is left out: appending to the file it reads would
 # corrupt the input, so a name for it is written like any other path.
 _FD_ALIAS_RE = re.compile(
     r"/dev/(?:std(?:out|err)|fd/[1-9]\d*)"
-    r"|/proc/(?:self|thread-self|\d+)/(?:task/\d+/)?fd/[1-9]\d*"
+    r"|/proc/(?:self|thread-self|\d+)/(?:task/\d+/)?fd/[1-9]\d*",
+    PATH_CASE_FLAGS,
 )
 
 
@@ -322,41 +327,101 @@ def _reaches_open_stream(path: str, st: os.stat_result) -> bool:
     return False
 
 
-_DEV_OR_PROC_RE = re.compile(r"/+(?:dev|proc)(?:/|$)")
+def _special_mounts() -> list[tuple[str, int | None]]:
+    """(path, device) for /dev and /proc, where each exists. The device is
+    None where it isn't a mount of its own but shares the root's."""
+    mounts = []
+    root = os.stat("/").st_dev
+    for special in ("/dev", "/proc"):
+        try:
+            device = os.stat(special).st_dev
+        except OSError:
+            continue
+        mounts.append((special, None if device == root else device))
+    return mounts
+
+
+def _on_dev_or_proc(directory: str) -> bool:
+    """True if ``directory`` (a resolved path) is on the file system mounted at
+    /dev or /proc, such as devfs, devtmpfs or procfs, compared by device. If
+    /dev or /proc isn't a mount of its own, its directory and what's under it
+    are compared by path instead."""
+    try:
+        here = os.stat(directory).st_dev
+    except OSError, ValueError:
+        return False  # the write or removal will fail on its own
+    for special, device in _special_mounts():
+        if device is None:
+            if directory == special or directory.startswith(special + "/"):
+                return True
+        elif here == device:
+            return True
+    return False
 
 
 def in_dev_or_proc(path: str) -> bool:
-    """True if ``path``, the file it resolves to, or the directory its name is
-    in (after symlinks) is under /dev or /proc, where a file is a device's or
-    a process's name, never one to replace or remove: /dev/stdin read from a
-    regular file stats as that file, and so does dir/stdin with dir a symlink
-    to /dev."""
+    """True if writing or removing ``path`` would edit a directory on /dev's
+    or /proc's file system, where a name is a device's or a process's, never a
+    file to replace or remove. Two directories are checked: the one the name
+    is in after symlinks, which removing it edits, and the one the file it
+    resolves to is in, which replacing that file edits. So /dev/stdin read
+    from a regular file counts, though it stats as that file, and so does
+    dir/stdin with dir a symlink to /dev. A file system mounted under /dev,
+    such as the tmpfs at /dev/shm, is a separate device and doesn't count."""
     absolute = os.path.abspath(path)
-    names = (
-        absolute,
-        os.path.realpath(path),
-        os.path.realpath(os.path.dirname(absolute)),
+    return _on_dev_or_proc(
+        os.path.realpath(os.path.dirname(absolute))
+    ) or _on_dev_or_proc(os.path.dirname(os.path.realpath(path)))
+
+
+DEV_OR_PROC_REFUSAL = "a file under /dev or /proc isn't replaced"
+
+
+def _written_in_place(path: str, st: os.stat_result | None) -> bool:
+    """True if write_atomic writes to ``path`` where it is, by appending,
+    rather than replacing it (see write_atomic)."""
+    return is_fd_alias(path) or (
+        st is not None
+        and (not stat.S_ISREG(st.st_mode) or _reaches_open_stream(path, st))
     )
-    return any(_DEV_OR_PROC_RE.match(name) for name in names)
+
+
+def refuses_to_replace(path: str) -> bool:
+    """True if write_atomic would refuse ``path`` with DEV_OR_PROC_REFUSAL, so
+    a caller can refuse it before doing work whose output would be lost."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        st = None
+    except OSError, ValueError:
+        return False  # write_atomic will raise that error instead
+    return not _written_in_place(path, st) and in_dev_or_proc(path)
 
 
 def write_atomic(path: str, text: str) -> None:
     """Write ``text`` to ``path`` as UTF-8. Raises OSError or ValueError.
 
     A regular file, or a new one, is written to a temp file beside it and
-    renamed into place, so a reader never sees a half-written file. A symlink
-    is followed to the file it names, and an existing file keeps its mode.
+    renamed into place, so a reader never sees a half-written file, and an
+    existing file keeps its mode. A symlink to an existing file is followed
+    to it. A symlink that names nothing is replaced itself by the new file,
+    not followed to create the file it names, so a link planted at the path
+    can't send the output somewhere else.
+
     A descriptor alias other than stdin (/dev/stdout and the like), the file
     stdout or stderr has open, whatever name reaches it (a symlink to
-    /dev/stdout, say),
-    and anything else that exists but isn't a regular file, such as a FIFO,
-    is written to directly. A path that names a directory, or a new file whose
-    directory is missing, is refused, as open() would refuse it. So is any
-    other path under /dev or /proc (in_dev_or_proc), such as /dev/stdin read
-    from a regular file: that is a descriptor's name, not a file to replace.
+    /dev/stdout, say), and anything else that exists but isn't a regular
+    file, such as a FIFO or a device, is written to directly. A path that
+    names a directory, or a new file whose directory is missing, is refused,
+    as open() would refuse it. So is any other path whose write would edit
+    /dev or /proc (in_dev_or_proc), such as /dev/stdin read from a regular
+    file: that is a descriptor's name, not a file to replace.
 
-    One case is still replaced: on Linux, a symlink to /dev/fd/N, for N of 3 or
-    more, whose descriptor is a regular file.
+    On Linux, realpath follows a descriptor's name (/dev/stdin, /dev/fd/N,
+    /proc/self/fd/N) to the file open on it. So a symlink elsewhere to one,
+    whose descriptor is a regular file other than stdout's or stderr's, has
+    that file replaced. For stdin's file that loses nothing, as with
+    `--out x < x`; for descriptor 3 and up it is the file that name leads to.
     """
     if os.path.basename(path) in ("", ".", ".."):
         raise IsADirectoryError(errno.EISDIR, "path names a directory")
@@ -366,10 +431,7 @@ def write_atomic(path: str, text: str) -> None:
         st = None
     # /dev/stdout redirected to a file stats as that regular file, but renaming
     # over it would detach the redirect, so a descriptor alias is written to.
-    if is_fd_alias(path) or (
-        st is not None
-        and (not stat.S_ISREG(st.st_mode) or _reaches_open_stream(path, st))
-    ):
+    if _written_in_place(path, st):
         # Append rather than truncate: on Linux, /dev/stdout reopens the file
         # a `>>` redirect points at. For a device or FIFO it's the same write.
         with open(path, "a", encoding="utf-8") as fh:
@@ -379,8 +441,11 @@ def write_atomic(path: str, text: str) -> None:
     if st is None and not os.path.isdir(os.path.dirname(path) or "."):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
     if in_dev_or_proc(path):
-        raise PermissionError(errno.EPERM, "a file under /dev or /proc isn't replaced")
-    target = Path(os.path.realpath(path))
+        raise PermissionError(errno.EPERM, DEV_OR_PROC_REFUSAL)
+    if st is None and os.path.islink(path):
+        target = Path(os.path.abspath(path))  # a link that names nothing
+    else:
+        target = Path(os.path.realpath(path))
     # A short temp name, so a long target name can't push it past NAME_MAX.
     tmp = target.with_name(f".vld8-{os.urandom(8).hex()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)

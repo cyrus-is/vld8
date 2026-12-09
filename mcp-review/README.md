@@ -183,10 +183,12 @@ and never part of the default review.
    a regular file, or one that names nothing, is removed itself, not the file it names, and the record
    is then written as a new file at that path. A file that can't be removed stops the run and stays.
    These aren't removed, and the record is written to them after what they already hold: a descriptor
-   such as `/dev/stdout`, a file that stdout or stderr also writes to, and a FIFO or device. Nor is any
-   other file under `/dev` or `/proc` (or in a directory a symlink leads there), such as `/dev/stdin`
-   read from a file: the record isn't written there either, and the run ends with an error. A run whose
-   `--out` names its `--config`, `--baseline` or guidance file is refused.
+   such as `/dev/stdout`, a file that stdout or stderr also writes to, and a FIFO or device. A run is
+   refused before it starts when its record would have to replace a name in a directory on `/dev`'s or
+   `/proc`'s own file system, such as `/dev/stdin` read from a file, a name through a symlink to `/dev`,
+   or a symlink that names something there. A file system mounted under `/dev`, such as the tmpfs at
+   `/dev/shm`, is written like any other. A run whose `--out` names its `--config`, `--baseline` or
+   guidance file is refused too.
 
 Two cross-cutting evidence layers feed the verdict:
 

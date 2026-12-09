@@ -1510,6 +1510,7 @@ with tempfile.TemporaryDirectory() as td:
                 "import sys; sys.path.insert(0, sys.argv[1]); "
                 "import capture_runtime as C; C.discard_previous_out('/dev/stdin'); "
                 "C.discard_previous_out('//dev/../dev/stdin'); "
+                "C.discard_previous_out('/DEV/stdin'); "  # macOS: /dev/stdin
                 "C.discard_previous_out(sys.argv[2] + '/stdin')",
                 str(ROOT),
                 str(dev_dir),
@@ -1525,7 +1526,10 @@ with tempfile.TemporaryDirectory() as td:
         and proc.stderr == ""
         and analysis.read_text(encoding="utf-8") == '{"tools": []}',
     )
-    # The record isn't written over it either: the run ends with an error.
+    # The record isn't written over it either: the run is refused before the
+    # server is launched (a launch would fail, and say so), so no record is lost.
+    _unlaunchable = {"s": {"command": str(Path(td) / "no-such-server")}}
+    cfg.write_text(json.dumps({"mcpServers": _unlaunchable}), encoding="utf-8")
     code, err = by_descriptor(
         "--out",
         analysis,
@@ -1536,13 +1540,11 @@ with tempfile.TemporaryDirectory() as td:
         "--run",
         stdin_path=analysis,
     )
+    _refused_out = f"Error: cannot write --out file: {A.DEV_OR_PROC_REFUSAL}\n"
     check(
-        "--out: a run never writes its record over /dev/stdin's file",
+        "--out: /dev/stdin's file is refused before the run",
         code == 1
-        and err.endswith(
-            "Error: cannot write --out file: "
-            "a file under /dev or /proc isn't replaced\n"
-        )
+        and err == _refused_out
         and analysis.read_text(encoding="utf-8") == '{"tools": []}',
     )
 
@@ -1574,6 +1576,21 @@ with tempfile.TemporaryDirectory() as td:
         and json.loads(dangling.read_text(encoding="utf-8"))["tools_observed"] == ["a"]
         and not nowhere.exists(),
     )
+    # But one that names something in /dev or /proc is kept, and refused
+    # before the run, as is a new file through a link to /dev.
+    for label, out_path in (
+        ("a symlink that names nothing in /dev", Path(td) / "dev-dangling.json"),
+        ("a name through a link to /dev", dev_dir / "vld8-absent.json"),
+    ):
+        if label.startswith("a symlink"):
+            out_path.symlink_to("/dev/vld8-absent")
+        code, err = cli(_unlaunchable, "--server", "s", "--run", "--out", str(out_path))
+        check(
+            f"--out: {label} is refused before the run",
+            code == 1
+            and err == _refused_out
+            and (out_path.is_symlink() or not out_path.exists()),
+        )
 
     # When --out is the file stdout appends to, the record is appended there
     # (write_atomic), so the file is kept rather than removed.

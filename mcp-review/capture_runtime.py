@@ -1387,8 +1387,9 @@ def discard_previous_out(path: str) -> None:
     ``path`` rather than wherever the link points. A descriptor alias such as
     /dev/stdout, the file stdout or stderr has open, and anything that isn't a
     regular file, such as a FIFO, is left alone: write_atomic writes to those
-    in place. Nothing under /dev or /proc is removed, such as /dev/stdin, nor
-    a name in a directory that is (A.in_dev_or_proc).
+    in place. Nothing is removed whose removal would edit /dev's or /proc's
+    file system (A.in_dev_or_proc), such as /dev/stdin; a file system mounted
+    under /dev, such as the tmpfs at /dev/shm, is a separate one.
     """
     try:
         st = os.stat(path)
@@ -1412,7 +1413,9 @@ def discard_previous_out(path: str) -> None:
 # A name for an open descriptor that macOS stats as the device node rather than
 # the file open on it. (Linux's /dev/fd/N and /dev/stdin are links that
 # realpath resolves to the file itself.)
-_DESCRIPTOR_PATH_RE = re.compile(r"/+dev/+(?:fd/+(\d+)|std(in|out|err))")
+_DESCRIPTOR_PATH_RE = re.compile(
+    r"/+dev/+(?:fd/+(\d+)|std(in|out|err))", A.PATH_CASE_FLAGS
+)
 
 
 def _file_stat(path: str) -> os.stat_result:
@@ -1420,7 +1423,11 @@ def _file_stat(path: str) -> os.stat_result:
     --config /dev/fd/3 compares equal to the file open on descriptor 3."""
     m = _DESCRIPTOR_PATH_RE.fullmatch(os.path.realpath(path))
     if m:
-        fd = int(m.group(1)) if m.group(1) else ("in", "out", "err").index(m.group(2))
+        fd = (
+            int(m.group(1))
+            if m.group(1)
+            else ("in", "out", "err").index(m.group(2).lower())
+        )
         return os.fstat(fd)
     return os.stat(path)
 
@@ -1474,11 +1481,12 @@ def main():
         "then written as a new file at this path. These are not removed, and "
         "the record is written to them after what they already hold: a "
         "descriptor such as /dev/stdout, a file that stdout or stderr also "
-        "writes to, and a FIFO or device. Nor is any other file under /dev or "
-        "/proc, such as /dev/stdin read from a file: the record isn't written "
-        "there either, and the run ends with an error. A run whose --out names "
-        "its --config, --baseline or guidance file is refused. A capture that "
-        "fails writes a record with captured: false",
+        "writes to, and a FIFO or device. A run is refused before it starts "
+        "when its record would replace a name in a directory on /dev's or "
+        "/proc's own file system (a tmpfs such as /dev/shm is another), such "
+        "as /dev/stdin read from a file, or when --out names its --config, "
+        "--baseline or guidance file. A capture that fails writes a record "
+        "with captured: false",
     )
     ap.add_argument(
         "--timeout",
@@ -1519,6 +1527,13 @@ def main():
             if value and _same_file(args.out, value):
                 print(f"Error: --out names the {flag} file", file=sys.stderr)
                 sys.exit(1)
+        # A record write_atomic would refuse is refused now, not after the run.
+        if A.refuses_to_replace(args.out):
+            print(
+                f"Error: cannot write --out file: {A.DEV_OR_PROC_REFUSAL}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         try:
             discard_previous_out(args.out)
         except OSError as e:
