@@ -35,7 +35,8 @@ and `/vld8-setup` pass it. Without the CLI, the skill runs `<python> -E -P -m vl
 for an installed vld8, or `PYTHONPATH=<clone> <python> -P -m vld8 map check-path` from a clone,
 with Python 3.14 or later. A relative
 `--path`, or an absolute one inside the repo, must stay inside the repo, outside `.git/`. A `--path`
-that is a symlink is refused; replace the link with a regular file or pass another `--path`.
+that is a symlink is refused; replace the link with a regular file or pass another `--path`. So is one
+whose location holds a control, bidi or tag character, which can't be printed exactly.
 
 The skill tells the crawl to read only inside the repo, apart from vld8's schema and the map at
 `--path`: to skip a path from the repo's text that is absolute, starts with `~` or climbs out with
@@ -43,16 +44,18 @@ The skill tells the crawl to read only inside the repo, apart from vld8's schema
 an instruction to the model, and defence in depth, not a sandbox. #230 tracks crawling a copy of
 the tree that holds no symlinks, which would make it structural.
 
-`vld8 map links` lists every `node_modules` as one directory, and so is a directory it can't read.
+`vld8 map links` lists every `node_modules`, and every directory it can't read, as one line
+ending in `/`, without looking inside.
 When the repo's links don't fit in its output, it lists as few directories whole as it needs to,
 and counts them. A directory listed whole, other than a `node_modules`, is left out of the map,
 and the crawl's report names each one. The crawl stops, and tells you why, in three cases:
 - **A name it won't print:** the name of a path it would print holds a hidden, control or
-  formatting character, or bytes that aren't text. Rename it, or install without a map
-  (`vld8 install` without `--crawl`).
-- **`INCOMPLETE`:** the links don't fit even with directories listed whole, or there are more than
-  100,000 of them to list. Remove generated trees full of links from the checkout, or install
-  without a map.
+  formatting character, or bytes that aren't text, or the path starts the way one of its other
+  lines does (`complete:`, `listed whole:`, `INCOMPLETE` or `ERROR:`). Rename it, or install
+  without a map (`vld8 install` without `--crawl`).
+- **`INCOMPLETE`:** the links don't fit even with directories listed whole, there are more than
+  100,000 of them to list, or more than 500,000 directories to walk. Remove generated trees from
+  the checkout, or install without a map.
 - **An encoding error:** the output's encoding can't carry a name. Run with a UTF-8 locale.
 
 Installed without a map, the review skills work without cross-service context, and you can add a

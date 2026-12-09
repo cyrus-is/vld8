@@ -133,6 +133,16 @@ _IGNORABLE_RANGES = (
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
+# What a component path may not hold beyond controls and surrogates: bidi
+# controls and tag characters. vld8.findings.PATH_REFUSED_RANGES, which this
+# standalone script can't import; tests/test_servicemap.py holds them equal.
+_PATH_REFUSED_RANGES = (
+    (0x061C, 0x061C),
+    (0x200E, 0x200F),
+    (0x202A, 0x202E),
+    (0x2066, 0x2069),
+    (0xE0000, 0xE007F),
+)
 FINDING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("CVE reference", re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE)),
     ("CWE reference", re.compile(r"\bCWE-\d+\b", re.IGNORECASE)),
@@ -257,6 +267,10 @@ def _repo_path_error(path: str) -> str | None:
         return "has a control character"
     if any(0xD800 <= ord(ch) <= 0xDFFF for ch in path):
         return "has an unpaired UTF-16 surrogate"
+    if not path.isascii() and any(
+        lo <= ord(ch) <= hi for ch in path for lo, hi in _PATH_REFUSED_RANGES
+    ):
+        return "has a bidi control or tag character"
     if "\\" in path:
         return "has a backslash"
     if path.startswith("/") or path.endswith("/"):

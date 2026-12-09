@@ -202,8 +202,10 @@ def load_or_exit(load, *args, **kwargs):
 
 
 # ---------------------------------------------------------------------------
-# Terminal-safe text. A path, server name or model reply that these scripts
-# repeat in a message goes through terminal_safe first.
+# Terminal-safe text. Untrusted text these scripts print to the terminal (a
+# path, a server name, command or argument, a registry value, a model reply)
+# goes through terminal_safe first. JSON output needs no escaping: json.dumps
+# writes ASCII only.
 # ---------------------------------------------------------------------------
 
 # Characters that hide text or change how it reads: controls, format
@@ -213,7 +215,7 @@ def load_or_exit(load, *args, **kwargs):
 # and Hangul fillers. These two are vld8's checks.HIDDEN_CATEGORIES and
 # checks.IGNORABLE_RANGES, which these standalone scripts can't import;
 # tests/test_analyze_mcp.py holds them equal.
-_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 _IGNORABLE_RANGES = (
     (0x00AD, 0x00AD),
     (0x034F, 0x034F),
@@ -239,7 +241,7 @@ MAX_SHOWN_CHARS = 300
 
 def _is_hidden(ch: str) -> bool:
     code = ord(ch)
-    return unicodedata.category(ch) in _HIDDEN_CATEGORIES or any(
+    return unicodedata.category(ch) in _ESCAPED_CATEGORIES or any(
         lo <= code <= hi for lo, hi in _IGNORABLE_RANGES
     )
 
@@ -262,6 +264,21 @@ def terminal_safe(text: str, limit: int = MAX_SHOWN_CHARS) -> str:
     return "".join(out) + ("..." if len(text) > limit else "")
 
 
+def terminal_safe_list(items, sep: str = ", ", each: int = 64, total: int = 1000):
+    """Each item through terminal_safe, cut to ``each`` characters, joined by
+    ``sep``, and the list cut with "(and N more)" once it passes ``total``."""
+    items = list(items)
+    shown: list[str] = []
+    size = 0
+    for item in items:
+        if size > total:
+            shown.append(f"(and {len(items) - len(shown)} more)")
+            break
+        shown.append(terminal_safe(str(item), each))
+        size += len(shown[-1]) + len(sep)
+    return sep.join(shown)
+
+
 def exit_not_found(what: str, path) -> NoReturn:
     """Exit 1 with a one-line ``Error:`` naming the missing ``path``."""
     print(f"Error: {what} not found: {terminal_safe(str(path))}", file=sys.stderr)
@@ -272,16 +289,18 @@ def exit_not_found(what: str, path) -> NoReturn:
 # --out files. validate_findings.py and capture_runtime.py write through this.
 # ---------------------------------------------------------------------------
 
-# Paths that name an already-open descriptor, matched on the absolute path.
+# Paths that name an already-open descriptor other than stdin, matched on the
+# absolute path. stdin is left out: appending to the file it reads would
+# corrupt the input, so a name for it is written like any other path.
 _FD_ALIAS_RE = re.compile(
-    r"/dev/(?:std(?:in|out|err)|fd/\d+)"
-    r"|/proc/(?:self|thread-self|\d+)/(?:task/\d+/)?fd/\d+"
+    r"/dev/(?:std(?:out|err)|fd/[1-9]\d*)"
+    r"|/proc/(?:self|thread-self|\d+)/(?:task/\d+/)?fd/[1-9]\d*"
 )
 
 
 def is_fd_alias(path: str) -> bool:
-    """True if ``path`` names an open descriptor, such as /dev/stdout,
-    /dev/fd/1 or /proc/self/fd/1. ``//dev/stdout`` counts too."""
+    """True if ``path`` names an open descriptor other than stdin, such as
+    /dev/stdout, /dev/fd/1 or /proc/self/fd/1. ``//dev/stdout`` counts too."""
     normal = "/" + os.path.abspath(path).lstrip("/")
     return _FD_ALIAS_RE.fullmatch(normal) is not None
 
@@ -289,11 +308,12 @@ def is_fd_alias(path: str) -> bool:
 def _reaches_open_stream(path: str, st: os.stat_result) -> bool:
     """True if ``path`` reaches an open descriptor by another name: through a
     symlink to one (realpath stops at macOS's /dev/fd/N, which isn't a link),
-    or as the file stdin, stdout or stderr has open (Linux's /proc/self/fd/N
-    stats as that file, and so does the file's own name)."""
+    or as the file stdout or stderr has open (Linux's /proc/self/fd/N stats as
+    that file, and so does the file's own name). Not stdin: replacing the file
+    it reads loses nothing, and appending to it would corrupt the input."""
     if is_fd_alias(os.path.realpath(path)):
         return True
-    for fd in (0, 1, 2):
+    for fd in (1, 2):
         try:
             if os.path.samestat(st, os.fstat(fd)):
                 return True
@@ -308,11 +328,15 @@ def write_atomic(path: str, text: str) -> None:
     A regular file, or a new one, is written to a temp file beside it and
     renamed into place, so a reader never sees a half-written file. A symlink
     is followed to the file it names, and an existing file keeps its mode.
-    A descriptor alias (/dev/stdout and the like), the file stdin, stdout or
-    stderr has open, whatever name reaches it (a symlink to /dev/stdout, say),
+    A descriptor alias other than stdin (/dev/stdout and the like), the file
+    stdout or stderr has open, whatever name reaches it (a symlink to
+    /dev/stdout, say),
     and anything else that exists but isn't a regular file, such as a FIFO,
     is written to directly. A path that names a directory, or a new file whose
     directory is missing, is refused, as open() would refuse it.
+
+    One case is still replaced: on Linux, a symlink to /dev/fd/N, for N of 3 or
+    more, whose descriptor is a regular file.
     """
     if os.path.basename(path) in ("", ".", ".."):
         raise IsADirectoryError(errno.EISDIR, "path names a directory")
@@ -512,23 +536,39 @@ BASIS_RANK = {"declared": 0, "implemented": 1, "observed": 2}
 # ---------------------------------------------------------------------------
 
 
-class _AnchorRefused(yaml.YAMLError):
-    def __init__(self, mark):
+class _Refused(yaml.YAMLError):
+    """A YAML form the guidance loader refuses; ``what`` completes the error."""
+
+    def __init__(self, mark, what: str):
         super().__init__()
         self.problem_mark = mark
+        self.what = what
 
 
 class _NoAnchorSafeLoader(yaml.SafeLoader):
     """SafeLoader that refuses anchors and aliases. Each alias is one shared
     object, so a few hundred bytes of nested aliases make a structure whose
-    every path the depth check would walk. The bundled guidance uses none."""
+    every path the depth check would walk. The bundled guidance uses none.
+
+    It refuses YAML 1.1's base-60 integers (``1:30:00``) too: PyYAML builds
+    one in time quadratic in its length, so a long one runs for minutes."""
 
     def compose_node(self, parent, index):
         event = self.peek_event()
         # An AliasEvent carries the anchor it refers to; a node event, its own.
         if getattr(event, "anchor", None) is not None:
-            raise _AnchorRefused(event.start_mark)
+            raise _Refused(event.start_mark, "uses a YAML anchor or alias")
         return super().compose_node(parent, index)
+
+    def construct_yaml_int(self, node):
+        if ":" in self.construct_scalar(node):
+            raise _Refused(node.start_mark, "has a base-60 integer")
+        return super().construct_yaml_int(node)
+
+
+_NoAnchorSafeLoader.add_constructor(
+    "tag:yaml.org,2002:int", _NoAnchorSafeLoader.construct_yaml_int
+)
 
 
 def load_guidance_yaml(path) -> dict:
@@ -544,10 +584,8 @@ def load_guidance_yaml(path) -> dict:
     except yaml.YAMLError as exc:
         mark = getattr(exc, "problem_mark", None)
         where = f" at line {mark.line + 1} column {mark.column + 1}" if mark else ""
-        if isinstance(exc, _AnchorRefused):
-            raise InputError(
-                f"guidance file uses a YAML anchor or alias{where}"
-            ) from exc
+        if isinstance(exc, _Refused):
+            raise InputError(f"guidance file {exc.what}{where}") from exc
         raise InputError(f"guidance file is not valid YAML{where}") from exc
     except RecursionError as exc:
         raise InputError(too_deep) from exc
@@ -566,52 +604,123 @@ def load_guidance_yaml(path) -> dict:
     return data
 
 
+# Guidance shape checks. Each raises an InputError that names where in the file
+# the bad value is, so a hand-edited guidance file fails with one line. A
+# missing or empty (null) section, entry or field reads as absent.
+
+
+def _g_mapping(value, where: str) -> dict:
+    """A mapping with string keys, without its null values."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(isinstance(k, str) for k in value):
+        raise InputError(f"guidance file: {where} must be a mapping with string keys")
+    return {k: v for k, v in value.items() if v is not None}
+
+
+def _g_strings(value, where: str) -> list[str]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+        raise InputError(f"guidance file: {where} must be a list of strings")
+    return value
+
+
+def _g_regex(pattern: str, where: str) -> re.Pattern:
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        # re's message can quote the pattern, so it's escaped and clipped.
+        at = "" if exc.pos is None else f" at position {exc.pos}"
+        reason = terminal_safe(exc.msg, 100) + at
+    except OverflowError, RecursionError:
+        # a{4294967296}, or a few hundred nested groups.
+        reason = "too large or nested too deeply"
+    raise InputError(f"guidance file: {where} is not a valid regex ({reason})")
+
+
+def _g_regexes(value, where: str) -> list[re.Pattern]:
+    return [
+        _g_regex(pattern, f"{where}[{i}]")
+        for i, pattern in enumerate(_g_strings(value, where))
+    ]
+
+
+def _g_spec(value, where: str) -> tuple[dict, list[re.Pattern]]:
+    """A catalog entry, and its compiled patterns. Its ``patterns`` are
+    regexes, and its other fields strings."""
+    spec = _g_mapping(value, where)
+    for key, field_value in spec.items():
+        if key != "patterns" and not isinstance(field_value, str):
+            raise InputError(
+                f"guidance file: {where}.{terminal_safe(key, 64)} must be a string"
+            )
+    return spec, _g_regexes(spec.get("patterns"), f"{where}.patterns")
+
+
+def _g_catalog(value, where: str) -> tuple[dict, dict[str, list[re.Pattern]]]:
+    """A section of catalog entries, each as _g_spec returns it, and each
+    entry's compiled patterns."""
+    section, regexes = {}, {}
+    for key, entry in _g_mapping(value, where).items():
+        section[key], regexes[key] = _g_spec(entry, f"{where}.{terminal_safe(key, 64)}")
+    return section, regexes
+
+
 class Guidance:
     def __init__(self, path: Path):
-        self.data = load_guidance_yaml(path)
-        self.smells = self.data.get("config_smells", {})
-        lists = self.data.get("lists", {})
-        self.shell_binaries = set(s.lower() for s in lists.get("shell_binaries", []))
-        self.package_runners = set(s.lower() for s in lists.get("package_runners", []))
-        self.auto_accept_flags = set(lists.get("runner_auto_accept_flags", []))
-        self.placeholder_markers = [
-            m.lower() for m in lists.get("placeholder_markers", [])
-        ]
-        self.broad_fs_paths = lists.get("broad_fs_paths", [])
-        self.sensitive_key_res = [
-            re.compile(p, re.IGNORECASE)
-            for p in self.data.get("sensitive_env_key_patterns", [])
-        ]
-        self.capabilities = self.data.get("dangerous_capabilities", {})
-        self._cap_res = {
-            cap: [re.compile(p, re.IGNORECASE) for p in spec.get("patterns", [])]
-            for cap, spec in self.capabilities.items()
-        }
-        self.data_sensitivity = self.data.get("data_sensitivity", {})
-        self._data_res = {
-            cat: [re.compile(p, re.IGNORECASE) for p in spec.get("patterns", [])]
-            for cat, spec in self.data_sensitivity.items()
-        }
-        self.tool_injection = self.data.get("tool_injection", {})
-        self._injection_res = [
-            re.compile(p, re.IGNORECASE)
-            for p in self.tool_injection.get("patterns", [])
-        ]
+        self.data = data = load_guidance_yaml(path)
+        self.smells, _ = _g_catalog(data.get("config_smells"), "config_smells")
+        lists = _g_mapping(data.get("lists"), "lists")
+
+        def names(key: str) -> list[str]:
+            return _g_strings(lists.get(key), f"lists.{key}")
+
+        self.shell_binaries = {s.lower() for s in names("shell_binaries")}
+        self.package_runners = {s.lower() for s in names("package_runners")}
+        self.auto_accept_flags = set(names("runner_auto_accept_flags"))
+        self.placeholder_markers = [m.lower() for m in names("placeholder_markers")]
+        self.broad_fs_paths = names("broad_fs_paths")
+        self.sensitive_key_res = _g_regexes(
+            data.get("sensitive_env_key_patterns"), "sensitive_env_key_patterns"
+        )
+        self.capabilities, self._cap_res = _g_catalog(
+            data.get("dangerous_capabilities"), "dangerous_capabilities"
+        )
+        self.data_sensitivity, self._data_res = _g_catalog(
+            data.get("data_sensitivity"), "data_sensitivity"
+        )
+        self.tool_injection, self._injection_res = _g_spec(
+            data.get("tool_injection"), "tool_injection"
+        )
         # Behavioral (basis="observed") catalog + probe config. Loaded here so
         # capture_runtime.py can drive detection from the same tunable file; this
         # module only reads the catalog to re-render an ingested capture.
-        self.behavioral_findings = self.data.get("behavioral_findings", {})
-        self.probe = self.data.get("behavioral_probe", {})
-        sig = self.data.get("tool_schema_signals", {})
-        self._power_param_res = [
-            re.compile(p, re.IGNORECASE) for p in sig.get("power_params", [])
-        ]
-        self._destructive_flag_res = [
-            re.compile(p, re.IGNORECASE) for p in sig.get("destructive_flags", [])
-        ]
-        self._arbitrary_arg_names = set(
-            n.lower() for n in sig.get("arbitrary_arg_names", [])
+        self.behavioral_findings, _ = _g_catalog(
+            data.get("behavioral_findings"), "behavioral_findings"
         )
+        self.probe = _g_mapping(data.get("behavioral_probe"), "behavioral_probe")
+        _g_strings(self.probe.get("decoy_files"), "behavioral_probe.decoy_files")
+        for key in ("path_param_patterns", "url_param_patterns"):
+            _g_regexes(self.probe.get(key), f"behavioral_probe.{key}")
+        if not isinstance(self.probe.get("benign_string", ""), str):
+            raise InputError(
+                "guidance file: behavioral_probe.benign_string must be a string"
+            )
+        sig = _g_mapping(data.get("tool_schema_signals"), "tool_schema_signals")
+        self._power_param_res = _g_regexes(
+            sig.get("power_params"), "tool_schema_signals.power_params"
+        )
+        self._destructive_flag_res = _g_regexes(
+            sig.get("destructive_flags"), "tool_schema_signals.destructive_flags"
+        )
+        self._arbitrary_arg_names = {
+            n.lower()
+            for n in _g_strings(
+                sig.get("arbitrary_arg_names"),
+                "tool_schema_signals.arbitrary_arg_names",
+            )
+        }
 
     def smell(self, code, detail, evidence=None):
         spec = self.smells.get(code, {})
@@ -1925,6 +2034,10 @@ def approval_drift(servers: list[dict], tools: list[dict], allow: dict) -> list[
 BEHAVIORAL_SCHEMA = "mcp-review/behavioral@1"
 
 
+def _str_or_none(value) -> bool:
+    return value is None or isinstance(value, str)
+
+
 def load_behavioral(path: Path | None) -> dict:
     """Load a capture_runtime.py record. Returns the inert block when absent."""
     if not path:
@@ -1940,31 +2053,54 @@ def load_behavioral(path: Path | None) -> dict:
         raise ValueError(
             f"unsupported behavioral schema {shown} (expected '{BEHAVIORAL_SCHEMA}')"
         )
+    observed = data.get("observed_capabilities")
+    observed = [] if observed is None else observed
+    if not isinstance(observed, list) or not all(isinstance(c, str) for c in observed):
+        raise ValueError("observed_capabilities must be a list of strings")
+    findings = data.get("findings")
+    findings = [] if findings is None else findings
+    if not isinstance(findings, list) or not all(
+        isinstance(f, dict) and _str_or_none(f.get("severity")) for f in findings
+    ):
+        raise ValueError("findings must be a list of objects with a string severity")
     block = {
         "captured": bool(data.get("captured")),
         "mechanism": data.get("mechanism"),
         "server": data.get("server"),
         "session_digest": data.get("session_digest"),
         "tools_observed": data.get("tools_observed", []),
-        "observed_capabilities": sorted(data.get("observed_capabilities", []) or []),
+        "observed_capabilities": sorted(observed),
         "drift": data.get("drift"),
         "side_effects": data.get("side_effects"),
         "coverage": data.get("coverage"),
-        "findings": data.get("findings", []),
+        "findings": findings,
     }
     # A behavioral finding that lost its basis on the way through would silently
     # rank as declared in the verdict layer. Stamp it rather than trust the file.
-    for f in block["findings"]:
-        if isinstance(f, dict):
-            f.setdefault("basis", "observed")
+    for f in findings:
+        f.setdefault("basis", "observed")
     return block
 
 
 def load_suppressions(path: Path | None) -> list[dict]:
+    """The suppressions in ``path``: a JSON array, or an object holding one as
+    "suppressions". Each is an object whose scope, code and digest are strings
+    or null: anything else could never match a finding."""
     if not path or not path.exists():
         return []
     data = load_json_file(path, "--suppressions", require_object=False)
-    return data.get("suppressions", data) if isinstance(data, dict) else data
+    entries = data.get("suppressions", []) if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        raise InputError("--suppressions file must hold a JSON array of suppressions")
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, dict) or not all(
+            _str_or_none(entry.get(key)) for key in ("scope", "code", "digest")
+        ):
+            raise InputError(
+                f"--suppressions entry {i} must be an object whose scope, code "
+                "and digest are strings"
+            )
+    return entries
 
 
 def reconcile(servers: list[dict], tools: list[dict], suppressions: list[dict]) -> dict:
@@ -2124,9 +2260,8 @@ def main():
         behavioral.get("findings", []) if behavioral.get("captured") else []
     )
     for f in behavioral_findings:
-        sev_counts[f.get("severity", "MEDIUM")] = (
-            sev_counts.get(f.get("severity", "MEDIUM"), 0) + 1
-        )
+        severity = f.get("severity") or "MEDIUM"
+        sev_counts[severity] = sev_counts.get(severity, 0) + 1
 
     # Tool-poisoning / hidden-instruction findings — one per tool with signals.
     inj_sev = g.tool_injection.get("severity", "HIGH")

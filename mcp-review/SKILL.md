@@ -82,7 +82,12 @@ If several exist, ask the user which to review rather than guessing.
      Python;
    - or, from a clone of the vld8 repo outside the current repository,
      `'<python>' -E '<clone>/mcp-review/analyze_mcp.py' --help`, never a copy inside the current
-     repository.
+     repository. From a clone, each command below runs its own script that way, with the same
+     arguments:
+     - `vld8 mcp analyze` as `'<python>' -E '<clone>/mcp-review/analyze_mcp.py'`;
+     - `vld8 mcp fetch` as `'<python>' -E '<clone>/mcp-review/fetch_source.py'`;
+     - `vld8 mcp validate` as `'<python>' -E '<clone>/mcp-review/validate_findings.py'`;
+     - `vld8 mcp capture` as `'<python>' -E '<clone>/mcp-review/capture_runtime.py'`.
 
    `<python>` is Python 3.14 or later, which vld8 needs. Take the path `command -v python3.14`,
    or else `command -v python3`, prints, and check it before you run it: it must be absolute, and

@@ -34,6 +34,12 @@ def _exc_text(exc: BaseException) -> str:
     return checks.safe_error_text(str(exc), escape_backslash=False)
 
 
+def _shown(path: Path) -> str:
+    """A path for an error message, escaped for the terminal: a repo's name
+    can hold a control character."""
+    return checks.safe_error_text(str(path))
+
+
 def _default_log(msg: str = "") -> None:
     # Flush so our logs stay interleaved in order with subprocess (generator) output.
     print(msg, flush=True)
@@ -134,7 +140,7 @@ def _refuse_claude_dirs(target: Path, follow_link: bool) -> None:
     """Raise ValueError when :func:`_claude_dir_problem` finds a problem."""
     problem = _claude_dir_problem(target, follow_link=follow_link)
     if problem is not None:
-        raise ValueError(f"not installing into {target}: {problem}")
+        raise ValueError(f"not installing into {_shown(target)}: {problem}")
 
 
 def _claude_dir_dests(target: Path) -> tuple[Path, Path] | None:
@@ -147,6 +153,59 @@ def _claude_dir_dests(target: Path) -> tuple[Path, Path] | None:
         return checks.resolve_links(claude), checks.resolve_links(claude / "commands")
     except OSError:
         return None
+
+
+# How many entries the check of .claude/commands around a crawl records.
+MAX_COMMANDS_ENTRIES = 10_000
+
+
+def _commands_listing(commands: Path) -> dict[str, tuple] | None:
+    """What ``commands`` holds, to tell whether a crawl changed it.
+
+    Each entry under it, by its path relative to it, maps to its type, size,
+    modification time and inode, as ``lstat`` gives them: links aren't
+    followed. Empty when there is no such directory; None when there are more
+    than :data:`MAX_COMMANDS_ENTRIES`.
+    """
+    listing: dict[str, tuple] = {}
+    pending = [""]
+    while pending:
+        rel = pending.pop()
+        try:
+            with os.scandir(commands / rel if rel else commands) as scan:
+                entries = list(scan)
+        except OSError:
+            # Keyed apart from the directory's own entry, which a name can't be.
+            if rel:
+                listing[f"{rel}/"] = ("unreadable",)
+            continue
+        for entry in entries:
+            name = f"{rel}/{entry.name}" if rel else entry.name
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                listing[name] = ("gone",)
+                continue
+            listing[name] = (
+                stat.S_IFMT(st.st_mode),
+                st.st_size,
+                st.st_mtime_ns,
+                st.st_ino,
+            )
+            if stat.S_ISDIR(st.st_mode):
+                pending.append(name)
+            if len(listing) > MAX_COMMANDS_ENTRIES:
+                return None
+    return listing
+
+
+def _listing_changes(before: dict[str, tuple], after: dict[str, tuple]) -> list[str]:
+    """The entries added, removed or changed between two listings, sorted."""
+    return sorted(
+        name
+        for name in before.keys() | after.keys()
+        if before.get(name) != after.get(name)
+    )
 
 
 def _command_file_mode(dest: Path) -> int | None:
@@ -459,7 +518,7 @@ def install(
         the repo, such as into the user's dotfiles. Without it such a link is
         refused, since a cloned repo can bring one. A link into ``.git/`` is
         refused either way, and so is a ``crawl`` that changes where either
-        leads.
+        leads, or what ``.claude/commands`` holds.
     run_build_tools
         Let the ``crawl`` run the repo's build tools, which run code from the
         repo, to read its module graph. Only with ``crawl``; without it the
@@ -467,7 +526,7 @@ def install(
     """
     target = Path(target).resolve()
     if not target.is_dir():
-        raise NotADirectoryError(f"target repo is not a directory: {target}")
+        raise NotADirectoryError(f"target repo is not a directory: {_shown(target)}")
 
     missing = paths.missing_assets()
     if missing:
@@ -487,6 +546,16 @@ def install(
     # before anything is written.
     _refuse_claude_dirs(target, follow_claude_link)
     claude_dests = _claude_dir_dests(target)
+    # A crawl may write under .claude/commands, which can lead to the user's
+    # own directory. Its file tools are denied there, but a shell command
+    # isn't, so what the directory holds is recorded, to compare after.
+    commands_dir = claude_dests[1] if claude_dests else _commands_dir(target)
+    commands_before = _commands_listing(commands_dir) if crawl else {}
+    if commands_before is None:
+        raise ValueError(
+            f"not installing into {_shown(target)}: .claude/commands holds more "
+            f"than {MAX_COMMANDS_ENTRIES} entries, too many to check after a crawl"
+        )
 
     result = InstallResult(target=target, previews=sorted(set(previews)))
     cmd_dir = _commands_dir(target)
@@ -511,9 +580,25 @@ def install(
         # check above. Any change is refused, --follow-claude-link or not: the
         # user approved the link they made, not one the crawl made.
         raise ValueError(
-            f"not installing into {target}: .claude or .claude/commands changed "
+            f"not installing into {_shown(target)}: .claude or .claude/commands "
+            "changed "
             "during the crawl; check what changed there, then re-run"
         )
+    if sm.method == "crawl":
+        commands_after = _commands_listing(commands_dir)
+        changed = (
+            ["(too many entries to compare)"]
+            if commands_after is None
+            else _listing_changes(commands_before, commands_after)
+        )
+        if changed:
+            shown = ", ".join(checks.safe_error_text(name) for name in changed[:5])
+            more = f" and {len(changed) - 5} more" if len(changed) > 5 else ""
+            raise ValueError(
+                f"not installing into {_shown(target)}: the crawl added, removed or "
+                f"changed {shown}{more} in .claude/commands; check what changed "
+                "there, then re-run"
+            )
 
     # 2. Copy the static skills.
     log("Copying static skills…")

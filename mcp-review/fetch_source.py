@@ -44,6 +44,7 @@ Usage:
 import argparse
 import base64
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -60,7 +61,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from analyze_mcp import load_json_file, terminal_safe  # noqa: E402
+from analyze_mcp import load_json_file, parse_json, terminal_safe  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Caps — a fetched artifact is untrusted input; bound it before it bounds you.
@@ -164,7 +165,9 @@ def parse_github_spec(spec: str) -> tuple[str, str, str]:
     s = re.sub(r"\.git$", "", s).strip("/")
     parts = s.split("/")
     if len(parts) < 2 or not parts[0] or not parts[1]:
-        raise ValueError(f"cannot parse owner/repo from github spec: {spec!r}")
+        raise ValueError(
+            f"cannot parse owner/repo from github spec: '{terminal_safe(str(spec))}'"
+        )
     return parts[0], parts[1], ref
 
 
@@ -245,22 +248,34 @@ def plan_github(owner: str, repo: str, ref: str) -> dict:
 
 def http_get(url: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> bytes:
     """GET with a size cap and timeout. Reads in chunks and aborts if the body
-    exceeds max_bytes, so a hostile Content-Length can't blow up memory."""
-    req = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    exceeds max_bytes, so a hostile Content-Length can't blow up memory.
+
+    A failure is a ValueError whose text is escaped: an HTTP error's text is
+    the server's reason phrase, and a redirect's carries its Location."""
     buf = io.BytesIO()
-    with urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            buf.write(chunk)
-            if buf.tell() > max_bytes:
-                raise ValueError(f"download exceeded {max_bytes} bytes: {url}")
+    try:
+        req = Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+        with urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            while buf.tell() <= max_bytes:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                buf.write(chunk)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        # HTTPError and URLError are OSErrors; a bad URL is a ValueError.
+        raise ValueError(
+            f"cannot download {terminal_safe(url)}: {terminal_safe(str(exc), 300)}"
+        ) from exc
+    if buf.tell() > max_bytes:
+        raise ValueError(f"download exceeded {max_bytes} bytes: {terminal_safe(url)}")
     return buf.getvalue()
 
 
 def http_get_json(url: str) -> dict:
-    return json.loads(http_get(url, max_bytes=32 * 1024 * 1024).decode("utf-8"))
+    """GET a registry's JSON object. It gets the depth cap and one-line errors
+    of every mcp-review input (parse_json), which raise ValueError."""
+    raw = http_get(url, max_bytes=32 * 1024 * 1024)
+    return parse_json(raw.decode("utf-8"), "registry response")
 
 
 def verify_npm_integrity(data: bytes, integrity: str):
@@ -302,7 +317,8 @@ def resolve_npm(spec: str) -> dict:
         resolved = dist_tags.get("latest")
     if not resolved or resolved not in versions:
         raise ValueError(
-            f"could not resolve npm version for {spec!r} (resolved={resolved})"
+            f"could not resolve npm version for '{terminal_safe(spec)}' "
+            f"(resolved={terminal_safe(str(resolved))})"
         )
     dist = versions[resolved].get("dist", {})
     return {
@@ -329,14 +345,18 @@ def resolve_pypi(spec: str) -> dict:
         # pinned string while reviewing different bytes.
         files = releases.get(resolved)
         if not files:
-            raise ValueError(f"version {ver} not found on PyPI for {name}")
+            raise ValueError(
+                f"version {terminal_safe(ver)} not found on PyPI for "
+                f"{terminal_safe(name)}"
+            )
     else:
         resolved = meta.get("info", {}).get("version")
         files = releases.get(resolved) or meta.get("urls", []) or []
     sdist = next((f for f in files if f.get("packagetype") == "sdist"), None)
     if sdist is None:
         raise ValueError(
-            f"no source distribution (sdist) published for {name} {resolved}"
+            f"no source distribution (sdist) published for {terminal_safe(name)} "
+            f"{terminal_safe(str(resolved))}"
         )
     url = sdist.get("url", "")
     return {
@@ -623,7 +643,10 @@ def fetch_and_extract(resolved: dict, dest: Path) -> dict:
         integrity_verified = hashlib.sha1(data).hexdigest() == shasum
     if integrity_verified is False:
         # A digest mismatch means the bytes are not what the registry published.
-        raise ValueError(f"integrity check FAILED for {url} (registry digest mismatch)")
+        raise ValueError(
+            f"integrity check FAILED for {terminal_safe(str(url))} "
+            "(registry digest mismatch)"
+        )
 
     extraction = safe_extract(data, dest, resolved.get("archive_kind", "tar"))
     match = compute_match(resolved, extraction, integrity_verified)
@@ -661,21 +684,38 @@ def from_analysis(analysis_path: Path, server_name: str) -> tuple[str, dict]:
     Uses the server's provenance.source_type + spec and its launch command to
     distinguish npm (npx/bunx/pnpm/yarn) from pypi (uvx/pipx/pip)."""
     data = load_json_file(analysis_path, "--analysis")
+    servers = data.get("servers")
     server = next(
-        (s for s in data.get("servers", []) if s.get("name") == server_name), None
+        (
+            s
+            for s in (servers if isinstance(servers, list) else [])
+            if isinstance(s, dict) and s.get("name") == server_name
+        ),
+        None,
     )
     if server is None:
         raise ValueError(
             f"server '{terminal_safe(server_name)}' not found in "
             f"{terminal_safe(str(analysis_path))}"
         )
-    prov = server.get("provenance", {})
+    prov = server.get("provenance")
+    prov = prov if isinstance(prov, dict) else {}
     stype, spec = prov.get("source_type"), prov.get("spec")
+    if any(v is not None and not isinstance(v, str) for v in (stype, spec)):
+        raise ValueError(
+            f"server '{terminal_safe(server_name)}': provenance source_type and "
+            "spec must be strings"
+        )
+    if stype in ("github", "registry") and spec is None:
+        raise ValueError(
+            f"server '{terminal_safe(server_name)}': provenance spec must be a string"
+        )
     if stype == "github":
         owner, repo, ref = parse_github_spec(spec)
         return "github", plan_github(owner, repo, ref)
     if stype == "registry":
-        cmd = os.path.basename((server.get("command") or "").lower())
+        command = server.get("command")
+        cmd = os.path.basename(command.lower() if isinstance(command, str) else "")
         if cmd in ("uvx", "uv", "pipx", "pip", "pip3", "python", "python3"):
             return "pypi", plan_pypi(spec)
         return "npm", plan_npm(spec)  # npx/bunx/pnpm/yarn (default registry runner)
@@ -702,7 +742,7 @@ def plan_to_resolved(plan: dict) -> dict:
         return resolve_pypi(plan["requested"])
     if eco == "github":
         return resolve_github(plan["_owner"], plan["_repo"], plan["_ref"])
-    raise ValueError(f"nothing fetchable for ecosystem {eco!r}")
+    raise ValueError(f"nothing fetchable for ecosystem '{terminal_safe(str(eco))}'")
 
 
 # ---------------------------------------------------------------------------
@@ -719,7 +759,8 @@ def safe_cleanup(path: str) -> dict:
     p = Path(path)
     if not p.name.startswith("mcp-review-src-"):
         raise ValueError(
-            f"refusing to delete {path!r}: not a fetch_source temp dir (its name "
+            f"refusing to delete '{terminal_safe(path)}': not a fetch_source temp "
+            "dir (its name "
             "must start with 'mcp-review-src-'). If you passed your own --dest, "
             "remove it yourself."
         )

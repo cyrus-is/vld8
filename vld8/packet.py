@@ -9,7 +9,6 @@ only the Python standard library plus :mod:`vld8.checks`, :mod:`vld8.findings`,
 
 import hashlib
 import json
-import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -170,10 +169,7 @@ def _decode_and_sanitize_text(raw: bytes) -> tuple[str, str]:
 
 def _append_warning(warnings: list[str], msg: str) -> None:
     if len(warnings) < MAX_WARNINGS:
-        clean = report._sanitize_text(msg, allow_newlines=False)
-        if len(clean) > 512:
-            clean = clean[:509] + "..."
-        warnings.append(clean)
+        warnings.append(report._sanitize_text(msg, allow_newlines=False, max_len=512))
 
 
 def _record_skip(
@@ -362,7 +358,10 @@ def collect_rules_files(
                         max_stdout_bytes=file_cap,
                     )
                 except trust.TrustError as exc:
-                    _append_warning(warnings, f"skipped rules file {rel_path}: {exc}")
+                    _append_warning(
+                        warnings,
+                        f"skipped rules file {checks.safe_error_text(rel_path)}: {exc}",
+                    )
                     _record_skip(
                         skipped, kind="rules", reason="unreadable", path=rel_path
                     )
@@ -391,7 +390,10 @@ def collect_rules_files(
                     raise_on_oversized=True,
                 )
             except checks.ChecksError as exc:
-                _append_warning(warnings, f"skipped rules file {rel_path}: {exc}")
+                _append_warning(
+                    warnings,
+                    f"skipped rules file {checks.safe_error_text(rel_path)}: {exc}",
+                )
                 _record_skip(
                     skipped, kind="rules", reason=_skip_reason(exc), path=rel_path
                 )
@@ -469,7 +471,6 @@ def is_design_doc_path(rel_path: str) -> bool:
 
 def _read_spec_source(
     resolved_repo: Path,
-    raw_repo_root: str | Path,
     spec_path: str | Path,
     *,
     trusted: bool,
@@ -487,24 +488,15 @@ def _read_spec_source(
     except trust.TrustError as exc:
         raise PacketError(str(exc)) from exc
 
-    abs_spec = Path(os.path.abspath(spec_candidate))
-    abs_repo = Path(os.path.abspath(raw_repo_root))
-    in_repo = (
-        resolved_spec.is_relative_to(resolved_repo)
-        or abs_spec.is_relative_to(resolved_repo)
-        or abs_spec.is_relative_to(abs_repo)
-        or trust._path_reaches_repo(spec_candidate, resolved_repo)
-    )
-
-    if in_repo:
+    if trust._path_reaches_repo(spec_candidate, resolved_repo):
         if not trusted:
             raise PacketError(
                 "spec file must reside outside the reviewed repository for "
                 "untrusted PRs"
             )
-        if not resolved_spec.is_relative_to(resolved_repo):
+        rel_spec = trust._repo_relative_path(resolved_spec, resolved_repo)
+        if rel_spec is None:
             raise PacketError("spec file escapes repository root")
-        rel_spec = resolved_spec.relative_to(resolved_repo).as_posix()
         try:
             clean_rel = checks.validate_repo_relative_path(rel_spec)
         except checks.ChecksError as exc:
@@ -646,7 +638,6 @@ def collect_intent_sources(
     if spec_path is not None:
         spec_entry = _read_spec_source(
             resolved_repo,
-            repo_root,
             spec_path,
             trusted=effective_trusted,
             file_cap=file_cap,
@@ -715,7 +706,10 @@ def collect_intent_sources(
                     env=trust._scrubbed_git_env(),
                 )
             except checks.ChecksError as exc:
-                _append_warning(warnings, f"skipped design doc {rel_path}: {exc}")
+                _append_warning(
+                    warnings,
+                    f"skipped design doc {checks.safe_error_text(rel_path)}: {exc}",
+                )
                 _record_skip(
                     skipped,
                     kind="design-doc",
@@ -732,7 +726,10 @@ def collect_intent_sources(
                     raise_on_oversized=True,
                 )
             except checks.ChecksError as exc:
-                _append_warning(warnings, f"skipped design doc {rel_path}: {exc}")
+                _append_warning(
+                    warnings,
+                    f"skipped design doc {checks.safe_error_text(rel_path)}: {exc}",
+                )
                 _record_skip(
                     skipped,
                     kind="design-doc",
