@@ -521,7 +521,7 @@ This phase is where the map becomes genuinely valuable. Using the data from Phas
    - **File (`type: "file"`):** Record shared control files or directories used as channels with
      `path_expr` and `mode` (`read`, `write`, `read_write`, `append`, `lock`, `watch`).
 
-   Schema 1.2 added these three types. While step 2 of "When an existing servicemap.json is
+   Schema 1.2 added these three types. While step 9 of "When an existing servicemap.json is
    found" keeps the map below 1.2, leave them out of the map and list them in your report.
 3. **Service-to-data-store**: Match database connection configs to Terraform/IaC resources that
    provision those stores. Flag shared databases (multiple services connecting to the same store).
@@ -633,8 +633,9 @@ Components are never removed from the map automatically. They can only be:
    mechanical fixes:
    - in a `path`, `root_path` or `paths[]` entry, drop a leading `./`, write each `\` as `/`, write
      a `/./` or `//` inside it as `/` (`infra/./lambda` and `infra//lambda` become
-     `infra/lambda`), and collapse a `..` segment with the one before it (`infra/../lambda` becomes
-     `lambda`); a `..` with nothing before it to collapse stays;
+     `infra/lambda`), drop a trailing `/.` (`services/api/.` becomes `services/api`), and collapse
+     a `..` segment with the one before it (`infra/../lambda` becomes `lambda`); a `..` with
+     nothing before it to collapse stays;
    - give a repeated connection `id` a suffix that makes it unique (`-2`, `-3`);
    - write `{}` or `""` as `[]` where the schema asks for a list;
    - complete a date-only timestamp that ends in `Z` with a time (`2026-03-14Z` becomes
@@ -642,14 +643,8 @@ Components are never removed from the map automatically. They can only be:
    - recompute `metadata.repo_staleness` (step 8).
 
    Don't guess any other value in an entry this crawl didn't find: leave it as it is, and keep
-   every `manual_override` field. Then set `schema_version` to `"1.2.0"` if no break of a 1.2 rule
-   is left. If one is, keep the version the map declared (`"1.1.0"` for a map migrated from 1.0),
-   so the validator still reports it as a warning, and report it: another repository's entry needs
-   a re-crawl of that repository, and one of this repository's stale entries needs the user to
-   remove it, since a crawl never removes a stale component. While the map stays below 1.2, it
-   can't hold the connection types 1.2 added: leave out every `process`, `ipc` and `file`
-   connection this crawl finds, and list each in your report until the map can declare
-   `"1.2.0"`.
+   every `manual_override` field. Step 9 sets `schema_version`, once the merge has marked this
+   repository's stale entries.
 3. Identify the current repo (from git remote or working directory name).
 4. Crawl the current repo as normal (all four phases).
 5. Merge strategy:
@@ -672,6 +667,19 @@ Components are never removed from the map automatically. They can only be:
 6. Update `last_crawled` on all components from this repo.
 7. Update the repo's entry in `repositories[]` (add it if this is the first crawl for this repo).
 8. Recompute `metadata.repo_staleness` for all repos.
+9. If no break of a 1.2 rule is left in the map, set `schema_version` to `"1.2.0"`. A break can be
+   left only where step 2 allows mechanical fixes alone: in another repository's entries, or in
+   this repository's stale ones.
+   - If the map already declared `"1.2.0"`, each such break is an error, and the map would fail
+     `vld8 map validate`. Stop and tell the user which entries hold one, rather than write the
+     map.
+   - Otherwise keep the version the map declared (`"1.1.0"` for a map migrated from 1.0), so the
+     validator reports each break as a warning, and report it: another repository's entry needs a
+     re-crawl of that repository, and one of this repository's stale entries needs the user to
+     remove it, since a crawl never removes a stale component. While the map stays below 1.2, it
+     can't hold the connection types 1.2 added: take every `process`, `ipc` and `file` connection
+     this crawl found out of the map, and list each in your report until the map can declare
+     `"1.2.0"`.
 
 ### Staleness reporting
 
@@ -751,7 +759,7 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 
 Run `vld8 map validate '<location>' --check-evidence --repo '<repository root>'` when you are done,
 where `<location>` is what `vld8 map check-path` printed and the repository root is the one Before
-You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Never ship a map that `vld8 map validate` fails: fix every error it reports. Fix its warnings too, except drift in a stale component's evidence (see Phase 3) and a break of a 1.2 rule that step 2 of "When an existing servicemap.json is found" leaves in another repository's entries or in this repository's stale entries, which step 2 keeps a warning by keeping the map below 1.2. No valid `sha256` on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, as Phase 3 says. Keep security/code findings out of `servicemap.json`
+You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Never ship a map that `vld8 map validate` fails: fix every error it reports, or, where step 9 of "When an existing servicemap.json is found" says to, stop and tell the user. Fix its warnings in the entries this crawl found; leave the rest as step 2 says, and report them. A stale component's evidence stays as it is, drift included (see Phase 3). No valid `sha256` on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, as Phase 3 says. Keep security/code findings out of `servicemap.json`
 and list them separately in your final report.
 
 ## Output

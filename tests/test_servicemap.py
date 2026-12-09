@@ -4444,14 +4444,14 @@ def test_map_hash() -> None:
         "`.`, `_` and `-`; otherwise stop and tell the user."
         in phase3
         and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Never ship a "
-        "map that `vld8 map validate` fails: fix every error it reports. Fix its "
-        "warnings too, except drift in a stale component's evidence (see Phase 3) "
-        'and a break of a 1.2 rule that step 2 of "When an existing servicemap.json '
-        "is found\" leaves in another repository's entries or in this repository's "
-        "stale entries, which step 2 keeps a warning by keeping the map below 1.2. "
-        "No valid `sha256` on an entry `vld8 map hash` leaves alone is fixed by "
-        "deleting that entry, as Phase 3 says."
+        "map that `vld8 map validate` fails: fix every error it reports, or, where "
+        'step 9 of "When an existing servicemap.json is found" says to, stop and '
+        "tell the user. Fix its warnings in the entries this crawl found; leave the "
+        "rest as step 2 says, and report them. A stale component's evidence stays as "
+        "it is, drift included (see Phase 3). No valid `sha256` on an entry `vld8 "
+        "map hash` leaves alone is fixed by deleting that entry, as Phase 3 says."
         in flat_skill
+        and "Fix its warnings too" not in flat_skill
         and "Not updated, not marked stale, not removed, except that an `evidence[]` "
         "entry with no valid `sha256` is deleted and reported, as Phase 3 says."
         in flat_skill
@@ -4467,25 +4467,40 @@ def test_map_hash() -> None:
         "repository's that the crawl marks stale) make only these mechanical fixes:"
         in flat_skill
         and "Don't guess any other value in an entry this crawl didn't find: leave it "
-        "as it is, and keep every `manual_override` field. Then set `schema_version` "
-        'to `"1.2.0"` if no break of a 1.2 rule is left. If one is, keep the '
-        "version the map declared"
+        "as it is, and keep every `manual_override` field. Step 9 sets "
+        "`schema_version`, once the merge has marked this repository's stale entries."
+        in flat_skill
+        # The version is set after the merge, which is when a break left in this
+        # repository's stale entries is known.
+        and flat_skill.index("8. Recompute `metadata.repo_staleness` for all repos.")
+        < flat_skill.index("9. If no break of a 1.2 rule is left in the map")
+        < flat_skill.index("### Staleness reporting")
+        and "9. If no break of a 1.2 rule is left in the map, set `schema_version` to "
+        '`"1.2.0"`. A break can be left only where step 2 allows mechanical fixes '
+        "alone: in another repository's entries, or in this repository's stale ones."
+        in flat_skill
+        and '- If the map already declared `"1.2.0"`, each such break is an error, and '
+        "the map would fail `vld8 map validate`. Stop and tell the user which entries "
+        "hold one, rather than write the map."
         in flat_skill
         and "and report it: another repository's entry needs a re-crawl of that "
         "repository, and one of this repository's stale entries needs the user to "
         "remove it, since a crawl never removes a stale component."
         in flat_skill
         and "While the map stays below 1.2, it can't hold the connection types 1.2 "
-        "added: leave out every `process`, `ipc` and `file` connection this crawl "
-        'finds, and list each in your report until the map can declare `"1.2.0"`.'
+        "added: take every `process`, `ipc` and `file` connection this crawl found "
+        "out of the map, and list each in your report until the map can declare "
+        '`"1.2.0"`.'
         in flat_skill
-        and 'Schema 1.2 added these three types. While step 2 of "When an existing '
+        and 'Schema 1.2 added these three types. While step 9 of "When an existing '
         'servicemap.json is found" keeps the map below 1.2, leave them out of the '
         "map and list them in your report."
         in flat_skill
         and "write a `/./` or `//` inside it as `/` (`infra/./lambda` and "
-        "`infra//lambda` become `infra/lambda`)"
+        "`infra//lambda` become `infra/lambda`), drop a trailing `/.` "
+        "(`services/api/.` becomes `services/api`)"
         in flat_skill
+        and "Then set `schema_version`" not in flat_skill
         and "The one other change is step 2's mechanical fixes of a break of a 1.2 "
         "rule."
         in flat_skill

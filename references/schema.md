@@ -533,7 +533,7 @@ Links any component or connection to exact source lines so `vld8 map validate --
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `repo` | string | yes | Repository name matching `repositories[].name`. Citations to other repos are reported as unverifiable when validating one checkout. |
-| `file` | string | yes | Path relative to repo root, in the form a component `path` takes: no leading `/`, no backslash or drive prefix, no `.`, `..` or empty segment, no control, bidi or tag character, at most 1024 characters. A leading `./` names the same path and is dropped. |
+| `file` | string | yes | Path relative to repo root, with forward slashes: no leading or trailing `/`, no backslash or drive prefix, no `.`, `..` or empty segment, no control, bidi or tag character, at most 1024 characters. A leading `./` names the same path and is dropped. Nothing else is trimmed, unlike a component `path`: a space at either end is part of the file name, and a trailing `/` is refused. |
 | `lines` | `[int, int]` | yes | 1-based inclusive `[start, end]` line range (`1 <= start <= end`). Lines are numbered as git, `grep -n` and `cat -n` number them: a line ends at `\n` only, so a lone `\r`, a form feed or U+2028 stays inside its line. |
 | `sha256` | string | yes | 64-char lowercase hex SHA-256 of `"\n".join(lines[start-1:end]).encode("utf-8")`, where `lines` is the file decoded with `.decode("utf-8", errors="replace")`, split on `"\n"` only, with a `"\r"` at the end of each line dropped and no empty line after a final `"\n"`. `vld8 map hash` computes it; a crawl never hashes by hand. |
 
@@ -686,8 +686,8 @@ still validates. What 2.0.1 refused, or failed on, stays an error at every versi
   and so does a `process`, `ipc` or `file` type, which 1.2 added: declare 1.2.0 to use one.
 - **Components:** `type` is from the list; `endpoints`, when present on a service or app, is an
   array; an endpoint's `authentication.mechanism` and `authorization.type`, when present, are
-  strings. Below 1.2, an empty, null, `false` or `0` `type` is a warning, unless the map mixes a
-  string `type` with a null, `false` or `0` one, which 2.0.1's report failed to sort; an empty
+  strings. Below 1.2, an empty, null, `false` or `0` `type` is a warning, unless the map mixes two
+  of a string, a null, and a `false` or `0` `type`, which 2.0.1's report failed to sort; an empty
   object or string as `endpoints`, and a mechanism or authorization type that is a number, boolean
   or empty, are warnings. A `type` not in the list, and any other `endpoints` that isn't an array,
   stay errors, as does a `source_repo` that names no repository.
