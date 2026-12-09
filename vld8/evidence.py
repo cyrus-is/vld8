@@ -152,7 +152,7 @@ def _map_citations(
                 continue
             # A stale component keeps its evidence as it was, so the drift
             # --check-evidence reports in it stays visible.
-            if key == "components" and item.get("stale"):
+            if key == "components" and item.get("stale") is True:
                 continue
             evidence = item["evidence"]
             if not isinstance(evidence, list):

@@ -108,6 +108,12 @@ token such as a GitHub, GitLab, AWS or Stripe key. The warning names the field a
 credential, never the value, and no other message repeats a value that looks like one. The map
 should name a secret by where it is read from, such as `DATABASE_URL`.
 
+To keep false alarms down, some credentials go unflagged: a password of letters only, written as
+`password: word` with more words after it, reads as prose (`password: hashed with bcrypt`); a
+placeholder word as a URL's password (`postgres://u:changeme@h`) reads as a placeholder; and a
+secret, token or key setting counts only when its value looks like a generated key, not a
+secret-store reference (`arn:aws:…`, `projects/…/secrets/…`) or dashed words.
+
 A map that declares a schema version below 1.2 is held to the rules 1.2 added only as warnings, so
 a map that validated with an older vld8 still validates; see "Schema 1.2 rules" in the schema.
 `--strict` turns changed, missing or unreadable citations into errors, except in a stale

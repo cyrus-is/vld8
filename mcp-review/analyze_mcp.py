@@ -420,8 +420,11 @@ _SENSITIVE_FLAG_RE = re.compile(
 # option (`-k`) or a percent-escape (`%20`, `%3D`). That keeps the search linear
 # in the length of the text. generate-servicemap/validate_servicemap.py keeps a
 # copy (TOKEN_GUARD, TOKEN_SHAPES), and tests/test_servicemap.py checks that the
-# two agree. GitLab's `glpat-` and Stripe's `sk_live_` shapes come last.
+# two agree. GitLab's `glpat-` and Stripe's `sk_live_` shapes come last; the
+# Stripe shape starts only where _PREFIX_GUARD allows (not after a letter, digit
+# or `_`), so `network_test_integration` doesn't hold one.
 _TOKEN_GUARD = r"(?:(?<![\w-])|(?<=(?<![\w-])-[A-Za-z])|(?<=%[0-9A-Fa-f]{2}))"
+_PREFIX_GUARD = r"(?:(?<!\w)|(?<=(?<![\w-])-[A-Za-z])|(?<=%[0-9A-Fa-f]{2}))"
 _SECRET_VALUE_RE = re.compile(
     r"(gh[opusr]_|github_pat_|xox[baprs]-|"
     + _TOKEN_GUARD
@@ -429,7 +432,9 @@ _SECRET_VALUE_RE = re.compile(
     r"|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{10,}|"
     + _TOKEN_GUARD
     + r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."
-    r"|glpat-[0-9A-Za-z_\-]{20,}|[rs]k_(?:live|test)_[0-9A-Za-z]{10,})"
+    r"|glpat-[0-9A-Za-z_\-]{20,}|"
+    + _PREFIX_GUARD
+    + r"[rs]k_(?:live|test)_[0-9A-Za-z]{10,})"
 )
 _SENSITIVE_QUERY_RE = re.compile(
     r"token|secret|password|api[_-]?key|access[_-]?key|auth|bearer|sig|signature|key",

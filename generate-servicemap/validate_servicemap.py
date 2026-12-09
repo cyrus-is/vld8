@@ -16,7 +16,6 @@ import bisect
 import errno
 import hashlib
 import json
-import math
 import os
 import re
 import reprlib
@@ -289,7 +288,10 @@ def _falsy_scalar(value: object) -> bool:
     return _hashable(value) and not value
 
 
-# A leading "./", which names the same path; maps from 2.0.1's crawls have it.
+# A leading "./" (or "././"), which names the same path; maps from 2.0.1's
+# crawls have it. Not "./" alone, nor the "./" of ".//x", whose empty segment
+# is still refused. A copy of vld8/checks.py's _LEADING_DOT_SLASH_RE, which
+# tests/test_servicemap.py holds equal.
 LEADING_DOT_SLASH_RE = re.compile(r"\A(?:\./)+(?=[^/])")
 
 
@@ -328,7 +330,7 @@ def hash_lines(lines: list[str]) -> str:
 
 
 def split_lines(text: str) -> list[str]:
-    """``text``'s lines, numbered as git, grep and editors number them.
+    """``text``'s lines, numbered as git, ``grep -n`` and ``cat -n`` number them.
 
     A line ends at "\\n" only, and a "\\r" at its end is dropped, so a CRLF
     file has the lines of its LF copy. A lone "\\r", a form feed, U+2028 and
@@ -420,7 +422,9 @@ def check_iso_timestamp(value: object, field_name: str) -> bool:
 def _validate_confidence(value: object, context: str) -> str | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return f"confidence in {context} must be a number, got {type(value).__name__}"
-    if not math.isfinite(value) or value < 0.0 or value > 1.0:
+    # A chained comparison is exact for an int of any size, where a float
+    # conversion would overflow, and false for NaN and infinities.
+    if not 0.0 <= value <= 1.0:
         return f"confidence in {context} must be 0.0–1.0, got {_clip(value)}"
     return None
 
@@ -522,6 +526,9 @@ class _Validator:
         # them, for the references it accepted.
         self.legacy_ids: set[object] = set()
         self.legacy_repos: set[object] = set()
+        # Whether 2.0.1's report could sort the map's component types: it
+        # failed on a null type beside a named one.
+        self.legacy_types_sort = True
 
     def error(self, msg: str) -> None:
         if len(self.errors) >= MAX_MESSAGES:
@@ -641,9 +648,10 @@ class _Validator:
     def check_component_paths(self, comp: dict, ctx: str) -> None:
         """Refuse each path vld8 checks would refuse, as it reads them: the
         string ``path``, ``root_path`` and ``paths[]`` entries, each stripped of
-        surrounding whitespace and trailing '/', with "" and "." skipped. A
-        leading "./" names the same path, so it is dropped first. 2.0.1's
-        validator didn't check paths, so below schema 1.2 these are warnings."""
+        surrounding whitespace and trailing '/', then of a leading "./", which
+        names the same path (LEADING_DOT_SLASH_RE, vld8 checks' own rule), with
+        "" and "." skipped. 2.0.1's validator didn't check paths, so below
+        schema 1.2 these are warnings."""
         found: list[tuple[str, str]] = []
         for key in ("path", "root_path"):
             if isinstance(comp.get(key), str):
@@ -779,7 +787,7 @@ class _Validator:
                 comp_type,
                 VALID_COMPONENT_TYPES,
                 f"{ctx} type",
-                ok_in_2_0_1=_falsy_scalar(comp_type),
+                ok_in_2_0_1=_falsy_scalar(comp_type) and self.legacy_types_sort,
             )
 
         if (
@@ -904,7 +912,7 @@ class _Validator:
                 comp["evidence"],
                 ctx,
                 known_repos=known_repos,
-                stale=bool(comp.get("stale")),
+                stale=comp.get("stale") is True,
             )
 
     def validate_connection(
@@ -1195,6 +1203,16 @@ class _Validator:
         ):
             known_repos = {data["repository"]["name"]}
 
+        if isinstance(data.get("components"), list):
+            try:
+                sorted(
+                    Counter(
+                        c.get("type") for c in data["components"] if isinstance(c, dict)
+                    ).items()
+                )
+            except TypeError:
+                self.legacy_types_sort = False
+
         if "generated_at" in data:
             self.check_iso_timestamp(data["generated_at"], "generated_at")
 
@@ -1215,10 +1233,11 @@ class _Validator:
                     if "name" not in repo:
                         self.error(f"{rctx}.name is required")
                     elif not _is_non_empty_str(name):
-                        # 2.0.1 took any name it could look up in a set.
+                        # 2.0.1 took an empty name; its report failed to list
+                        # one that wasn't a string.
                         self.refuse(
                             f"{rctx}.name must be a non-empty string",
-                            ok_in_2_0_1=_hashable(name),
+                            ok_in_2_0_1=isinstance(name, str),
                         )
                     else:
                         if name in seen_names:
@@ -1387,13 +1406,17 @@ def _evidence_target(
     return "ok", resolved, (st.st_dev, st.st_ino)
 
 
-def _read_evidence_file(path: Path) -> tuple[str, bytes | None]:
+def _read_evidence_file(
+    path: Path, identity: tuple[int, int]
+) -> tuple[str, bytes | None]:
     """("ok", the bytes) of the file _evidence_target found, or (status, None).
 
     The open and the descriptor are checked too, in case the file was swapped
     after the stat. O_NONBLOCK keeps a FIFO from blocking the open, O_NOFOLLOW
     refuses a symlink at the last component ("escape"), and fstat sees the
-    file that is read ("nonregular"). A file over MAX_EVIDENCE_FILE_BYTES is
+    file that is read: one that isn't a regular file is "nonregular", and one
+    that isn't the file ``identity`` (st_dev, st_ino) names, swapped in since
+    the stat, "unreadable". A file over MAX_EVIDENCE_FILE_BYTES is
     "oversized"; one gone is "missing"; any other failure "unreadable".
     """
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -1404,8 +1427,11 @@ def _read_evidence_file(path: Path) -> tuple[str, bytes | None]:
     except OSError as exc:
         return ("escape" if exc.errno == errno.ELOOP else "unreadable"), None
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
             return "nonregular", None
+        if (st.st_dev, st.st_ino) != identity:
+            return "unreadable", None
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             raw = fh.read(MAX_EVIDENCE_FILE_BYTES + 1)
@@ -1432,10 +1458,10 @@ def _safe_read_evidence_lines(
     """
     if rel_posix in cache:
         return cache[rel_posix]
-    status, path, _ = _evidence_target(repo_root, rel_posix)
+    status, path, identity = _evidence_target(repo_root, rel_posix)
     raw = None
-    if path is not None:
-        status, raw = _read_evidence_file(path)
+    if path is not None and identity is not None:
+        status, raw = _read_evidence_file(path, identity)
     res = (
         (status, split_lines(raw.decode("utf-8", errors="replace")))
         if raw is not None
@@ -1451,8 +1477,7 @@ def _find_moved_range(
     end: int,
     target_sha: str,
     *,
-    rel_file: str = "",
-    move_cache: dict[tuple[str, int], dict[str, list[int]]] | None = None,
+    move_cache: dict[int, dict[str, list[int]]] | None = None,
     move_budget: list[int] | None = None,
     wanted: set[str] | None = None,
 ) -> tuple[tuple[int, int] | None, str | None]:
@@ -1460,8 +1485,9 @@ def _find_moved_range(
 
     ((start, end), None) when one is found; (None, reason) when the scan is
     skipped for a limit; else (None, None). The index of window digests is
-    kept in ``move_cache`` by (``rel_file``, span); given ``wanted``, the
-    digests every lookup of that key will ask for, it holds only those.
+    kept in ``move_cache`` by span, so the cache serves one file's ``lines``;
+    given ``wanted``, the digests every lookup of that span will ask for, it
+    holds only those.
     """
     span = end - start + 1
     if span <= 0 or span > len(lines):
@@ -1479,9 +1505,8 @@ def _find_moved_range(
             None,
             f"move scan skipped (exceeds {MAX_MOVE_SCAN_WORK} line-window budget)",
         )
-    index_key = (rel_file, span)
-    if move_cache is not None and index_key in move_cache:
-        digest_index = move_cache[index_key]
+    if move_cache is not None and span in move_cache:
+        digest_index = move_cache[span]
     else:
         work = windows * span
         if move_budget is not None and move_budget[0] + work > MAX_TOTAL_MOVE_SCAN_WORK:
@@ -1498,7 +1523,7 @@ def _find_moved_range(
         if move_budget is not None:
             move_budget[0] += work
         if move_cache is not None:
-            move_cache[index_key] = digest_index
+            move_cache[span] = digest_index
     matches = digest_index.get(target_sha)
     if not matches:
         return None, None
@@ -1611,7 +1636,7 @@ def _check_file_evidence(
     for i in to_scan:
         start, end = entries[i]["lines"]
         wanted.setdefault(end - start + 1, set()).add(entries[i]["sha256"])
-    move_cache: dict[tuple[str, int], dict[str, list[int]]] = {}
+    move_cache: dict[int, dict[str, list[int]]] = {}
     for i in to_scan:
         start, end = entries[i]["lines"]
         moved, skip_reason = _find_moved_range(
@@ -1710,10 +1735,10 @@ def _run_evidence_checks(
 
     exact_budget = [0]
     move_budget = [0]
-    for indices in by_file.values():
+    for identity, indices in by_file.items():
         path = targets[refs[indices[0]][1]["file"]][1]
         assert path is not None
-        status, raw = _read_evidence_file(path)
+        status, raw = _read_evidence_file(path, identity)
         if raw is None:
             for i in indices:
                 outcomes[i] = (status, None)
@@ -1764,21 +1789,42 @@ URL_PASSWORD_RE = re.compile(
     r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://[^\s/?#@:]*:([^\s/?#@]+)@"
     r"(?![a-z0-9]+:[0-9A-Fa-f]{32,})"
 )
-# The names a secret setting or field ends in: a password's, or a secret's,
-# token's or key's (`client_secret`, `auth_token`, `aws_secret_access_key`).
-SECRET_NAME = (
-    r"(?:password|passwd|pwd|secret|token|(?:api|access|secret|private)[_-]?key)"
-)
-SECRET_SETTING_RE = re.compile(
-    r"(?<![\w-])(?P<name>(?:[\w-]*[_-])?" + SECRET_NAME + r")[\"']?\s*"
-    r"(?P<sep>=>|=(?!=)|:(?!:))\s*"
-    r"(?:\"(?P<dq>[^\"\n]*)\"|'(?P<sq>[^'\n]*)'|(?P<bare>[^\s;&,'\"}]+))",
-    re.IGNORECASE,
-)
+# The names a setting or field ends in when it holds a password, and when it
+# holds a secret, token or key (`client_secret`, `auth_token`,
+# `aws_secret_access_key`).
+PASSWORD_NAME = r"(?:password|passwd|pwd)"
+SECRET_NAME = r"(?:secret|token|(?:api|access|secret|private)[_-]?key)"
+
+
+def _setting_re(name: str) -> re.Pattern[str]:
+    """A setting whose name ends in ``name``, and its value."""
+    return re.compile(
+        r"(?<![\w-])(?P<name>(?:[\w-]*[_-])?" + name + r")[\"']?\s*"
+        r"(?P<sep>=>|=(?!=)|:(?!:))\s*"
+        r"(?:\"(?P<dq>[^\"\n]*)\"|'(?P<sq>[^'\n]*)'|(?P<bare>[^\s;&,'\"}]+))",
+        re.IGNORECASE,
+    )
+
+
+# Each is searched on its own, so a secret setting passed over, as a value
+# that names no secret is, can't hide a password setting inside its value
+# (`token: "a password=…"`).
+PASSWORD_SETTING_RE = _setting_re(PASSWORD_NAME)
+SECRET_SETTING_RE = _setting_re(SECRET_NAME)
 # A setting or map field whose own name ends in one of these holds a password.
-PASSWORD_KEY_RE = re.compile(r"(?:password|passwd|pwd)\Z", re.IGNORECASE)
+PASSWORD_KEY_RE = re.compile(PASSWORD_NAME + r"\Z", re.IGNORECASE)
 # A map field whose own name ends in one of these holds a secret.
 SECRET_KEY_RE = re.compile(SECRET_NAME + r"\Z", re.IGNORECASE)
+# What makes a secret's value look like a generated key (_looks_like_key): a
+# run of 16 or more letters and digits (`+` and `=` too, as base64 has) with
+# both in it, or, where a `/` splits it, a base64 run of 32 or more with upper
+# and lower case and a digit. A value that starts with a scheme or ARN
+# (`arn:aws:…`, `vault:…`) names a secret store, and a path or dashed words
+# (`projects/1/secrets/db/versions/latest`, `rotated-every-30-days`) don't hold
+# such a run.
+KEY_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
+KEY_RUN_RE = re.compile(r"[A-Za-z0-9+=]{16,}")
+KEY_BASE64_RE = re.compile(r"[A-Za-z0-9+/]{32,}={0,2}")
 # One word of prose after `name:`, with more to follow, as in "password: hashed
 # with bcrypt" or "pwd: current working directory": a description, not a value.
 PROSE_WORD_RE = re.compile(r"[A-Za-z]+")
@@ -1811,8 +1857,9 @@ PREFIX_GUARD = r"(?:(?<!\w)|(?<=(?<![\w-])-[A-Za-z])|(?<=%[0-9A-Fa-f]{2}))"
 # Live-token shapes: the ones mcp-review/analyze_mcp.py's _SECRET_VALUE_RE
 # masks, split by kind. The scripts run standalone, so each keeps its own copy,
 # and tests/test_servicemap.py checks that the two agree. The `sk-` and JWT
-# shapes carry the guard themselves, as mcp-review needs it for them too. Here
-# every shape gets a guard, so the `sk-` in `svc-task-runner` isn't one. An
+# shapes carry TOKEN_GUARD themselves, and the Stripe shape PREFIX_GUARD, as
+# mcp-review needs them too (`network_test_integration` holds `rk_test_…`).
+# Here every shape gets a guard, so the `sk-` in `svc-task-runner` isn't one. An
 # `sk-` key may have dashed parts (`sk-proj-…`), and ends in a run of 20 or
 # more characters, which a kebab-case name such as `sk-prod-database` doesn't
 # have.
@@ -1824,14 +1871,15 @@ TOKEN_SHAPES: tuple[tuple[str, str], ...] = (
     ("Google API key", r"AIza[0-9A-Za-z_\-]{10,}"),
     ("JSON Web Token", TOKEN_GUARD + r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."),
     ("GitLab token", r"glpat-[0-9A-Za-z_\-]{20,}"),
-    ("Stripe secret key", r"[rs]k_(?:live|test)_[0-9A-Za-z]{10,}"),
+    ("Stripe secret key", PREFIX_GUARD + r"[rs]k_(?:live|test)_[0-9A-Za-z]{10,}"),
 )
 TOKEN_PATTERNS = tuple(
     (
         kind,
         re.compile(
-            f"{TOKEN_GUARD if shape.startswith(TOKEN_GUARD) else PREFIX_GUARD}"
-            f"(?:{shape})"
+            shape
+            if shape.startswith((TOKEN_GUARD, PREFIX_GUARD))
+            else f"{PREFIX_GUARD}(?:{shape})"
         ),
     )
     for kind, shape in TOKEN_SHAPES
@@ -1871,9 +1919,25 @@ def _url_password_names_no_secret(value: str) -> bool:
 
 
 def _looks_like_key(value: str) -> bool:
-    """True for a value long and mixed enough to be a generated secret: 12 or
-    more characters with a digit, as an API key, token or client secret has."""
-    return len(value) >= 12 and any(ch.isdigit() for ch in value)
+    """True if a word of ``value`` looks like a generated API key, token or
+    client secret, as KEY_SCHEME_RE, KEY_RUN_RE and KEY_BASE64_RE describe."""
+    for word in value.split():
+        if KEY_SCHEME_RE.match(word):
+            continue
+        if (
+            KEY_BASE64_RE.fullmatch(word)
+            and any(ch.isupper() for ch in word)
+            and any(ch.islower() for ch in word)
+            and any(ch.isdigit() for ch in word)
+        ):
+            return True
+        if "/" in word:
+            continue
+        for run in KEY_RUN_RE.finditer(word):
+            text = run[0]
+            if any(ch.isdigit() for ch in text) and any(ch.isalpha() for ch in text):
+                return True
+    return False
 
 
 def credential_kind(text: str) -> str | None:
@@ -1882,28 +1946,30 @@ def credential_kind(text: str) -> str | None:
         not _url_password_names_no_secret(m[1]) for m in URL_PASSWORD_RE.finditer(text)
     ):
         return "URL with a password"
-    for m in SECRET_SETTING_RE.finditer(text):
-        value = next(v for v in (m["dq"], m["sq"], m["bare"]) if v is not None)
-        if _names_no_secret(value):
-            continue
-        if (
-            m["sep"] == ":"
-            and m["bare"] is not None
-            and PROSE_WORD_RE.fullmatch(value)
-            and PROSE_NEXT_RE.match(text, m.end())
-        ):
-            continue
-        if PASSWORD_KEY_RE.search(m["name"]):
-            return "password setting"
-        if _looks_like_key(value):
-            return "secret setting"
+    for kind, pattern in (
+        ("password setting", PASSWORD_SETTING_RE),
+        ("secret setting", SECRET_SETTING_RE),
+    ):
+        for m in pattern.finditer(text):
+            value = next(v for v in (m["dq"], m["sq"], m["bare"]) if v is not None)
+            if _names_no_secret(value):
+                continue
+            if (
+                m["sep"] == ":"
+                and m["bare"] is not None
+                and PROSE_WORD_RE.fullmatch(value)
+                and PROSE_NEXT_RE.match(text, m.end())
+            ):
+                continue
+            if pattern is PASSWORD_SETTING_RE or _looks_like_key(value):
+                return kind
     if PRIVATE_KEY_RE.search(text):
         return "private key"
     for kind, pattern in TOKEN_PATTERNS:
         if pattern.search(text):
             return kind
     for m in BEARER_RE.finditer(text):
-        if len(m[1]) >= 16 and _looks_like_key(m[1]) and not _names_no_secret(m[1]):
+        if _looks_like_key(m[1]) and not _names_no_secret(m[1]):
             return "bearer token"
     return None
 

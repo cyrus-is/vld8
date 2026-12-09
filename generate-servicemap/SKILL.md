@@ -606,8 +606,9 @@ the crawler **adds to it** — it never deletes components from other repos.
 ### Core Principle: Never Delete Unless Explicitly Asked
 
 Running the crawler against repo B does not touch repo A's components, except to delete an
-`evidence[]` entry with no valid `sha256`, as Phase 3 says. Components are never
-removed from the map automatically. They can only be:
+`evidence[]` entry with no valid `sha256`, as Phase 3 says. It also puts a value the 1.2 rules
+refuse in the form they ask for (see "When an existing servicemap.json is found"). Components are
+never removed from the map automatically. They can only be:
 - **Updated** (re-crawled from their source repo)
 - **Marked stale** (not found in their own source repo during a re-crawl)
 - **Explicitly deleted** by the user (e.g., `/vld8-map --remove-repo my-old-repo`)
@@ -616,14 +617,16 @@ removed from the map automatically. They can only be:
 
 1. Read and parse the existing map.
 2. Check `schema_version` compatibility. If the major version differs, warn the user and offer to
-   regenerate from scratch. If `repository` (singular, 1.0 format) exists, migrate to
-   `repositories[]` array format and set `schema_version` to `"1.2.0"`. The validator picks the
-   required fields by `schema_version`, so a migrated map left at `1.0.x` fails it. Then fill what
-   1.1 made required: `last_crawled` on the migrated repository entry (the old map's
-   `generated_at`) and `source_repo` on the carried-over components (that repository's name;
-   `null` for stubs). The validator reports the rules 1.2 added (the schema's "Schema 1.2 rules",
-   such as the `path` form) as warnings in a map below 1.2 and as errors from 1.2.0, so a
-   carried-over value it only warned about before must be fixed once the map is at `"1.2.0"`.
+   regenerate from scratch. Otherwise set `schema_version` to `"1.2.0"` on the map you write,
+   whatever minor version it declared. If `repository` (singular, 1.0 format) exists, migrate to
+   `repositories[]` array format. The validator picks the required fields by `schema_version`, so
+   a migrated map left at `1.0.x` fails it. Then fill what 1.1 made required: `last_crawled` on
+   the migrated repository entry (the old map's `generated_at`) and `source_repo` on the
+   carried-over components (that repository's name; `null` for stubs). The validator reports the
+   rules 1.2 added (the schema's "Schema 1.2 rules", such as the `path` form or a repeated
+   connection `id`) as warnings in a map below 1.2 and as errors from 1.2.0, so a carried-over
+   value it only warned about before is now an error: fix each one it reports, in other repos'
+   entries too (step 5).
 3. Identify the current repo (from git remote or working directory name).
 4. Crawl the current repo as normal (all four phases).
 5. Merge strategy:
@@ -632,13 +635,15 @@ removed from the map automatically. They can only be:
      `"stale": true` with `"stale_since": "<timestamp>"`. They are NOT removed.
    - **Components from other repos**: left completely untouched. Not updated, not marked stale,
      not removed, except that an `evidence[]` entry with no valid `sha256` is deleted and
-     reported, as Phase 3 says. They belong to their source repo's crawl cycle.
+     reported, as Phase 3 says. They belong to their source repo's crawl cycle. The one other
+     change is step 2's: a value the 1.2 rules refuse is put in the form they ask for.
    - **Manual overrides**: any field with `"manual_override": true` is preserved, not overwritten.
    - **Stub resolution**: if a component discovered in this crawl matches a stub (by ID or name),
      the stub is replaced with the full entry and `source_repo` is set to this repo.
    - **Connections**: connections where the `source` belongs to the current repo are rebuilt from
      the crawl. Connections where the `source` belongs to another repo are preserved, apart from
-     that same deletion of an `evidence[]` entry with no valid `sha256`. Cross-repo
+     that same deletion of an `evidence[]` entry with no valid `sha256`. Step 2's fix of a value
+     the 1.2 rules refuse applies to them too. Cross-repo
      connections (source in one repo, target in another) are rebuilt if the source repo is being
      crawled.
 6. Update `last_crawled` on all components from this repo.
