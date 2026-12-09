@@ -34,6 +34,7 @@ import subprocess
 import sys
 import sysconfig
 import threading
+import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,24 +51,42 @@ class ServiceMapResult:
     note: str  # human-readable explanation for the install summary
 
 
-def _search_path() -> str:
-    """PATH without its empty or relative entries.
+def _inside(entry: str, root: Path) -> bool:
+    """True if the directory ``entry`` lies inside ``root``, or can't be resolved."""
+    try:
+        resolved = checks.resolve_links(Path(entry))
+    except OSError:
+        return True
+    return checks.repo_relative(resolved, root) is not None
 
-    Such an entry names a directory relative to wherever a lookup runs. The
-    crawl runs in the target, so through one, a ``claude``, ``go`` or other
-    tool the repo ships would run in place of the real one.
+
+def _search_path(target: Path | None = None) -> str:
+    """PATH without its empty or relative entries, nor any inside ``target``.
+
+    A relative entry names a directory relative to wherever a lookup runs,
+    and the crawl runs in the target. An absolute one inside the target, as a
+    project's virtualenv or direnv can add, is the target's too. Through
+    either, a ``claude``, ``go`` or other tool the repo ships would run in
+    place of the real one.
     """
-    return os.pathsep.join(d for d in os.get_exec_path() if os.path.isabs(d))
+    entries = [d for d in os.get_exec_path() if os.path.isabs(d)]
+    if target is not None:
+        root = target.resolve()
+        entries = [d for d in entries if not _inside(d, root)]
+    return os.pathsep.join(entries)
 
 
-def _claude_path() -> str | None:
-    """The ``claude`` CLI's absolute path, from PATH's absolute entries."""
-    return shutil.which("claude", path=_search_path())
+def _claude_path(target: Path | None = None) -> str | None:
+    """The ``claude`` CLI's absolute path, from :func:`_search_path`."""
+    return shutil.which("claude", path=_search_path(target))
 
 
-def claude_available() -> bool:
-    """True if the ``claude`` CLI is on PATH (needed for a headless crawl)."""
-    return _claude_path() is not None
+def claude_available(target: Path | None = None) -> bool:
+    """True if the ``claude`` CLI is on PATH (needed for a headless crawl).
+
+    With ``target``, a ``claude`` inside it doesn't count.
+    """
+    return _claude_path(target) is not None
 
 
 def _existing_map(target: Path) -> Path | None:
@@ -83,7 +102,7 @@ def _existing_map(target: Path) -> Path | None:
     if not os.path.lexists(candidate):
         return None
     root = target.resolve()
-    label = f"{SERVICEMAP_FILE} in {root}"
+    label = f"{SERVICEMAP_FILE} in {checks.safe_error_text(str(root))}"
     # A missing file resolves without raising; a loop or a chain that can't be
     # followed raises.
     try:
@@ -148,12 +167,11 @@ def acquire(
     # Caller supplied a map explicitly (e.g. the /vld8-setup skill).
     if service_map is not None:
         resolved = service_map if service_map.is_absolute() else (target / service_map)
+        shown = checks.safe_error_text(str(resolved))
         if not resolved.is_file():
-            raise FileNotFoundError(
-                f"--service-map points at a missing file: {resolved}"
-            )
+            raise FileNotFoundError(f"--service-map points at a missing file: {shown}")
         return ServiceMapResult(
-            resolved, "reuse", f"using supplied service map ({resolved})"
+            resolved, "reuse", f"using supplied service map ({shown})"
         )
 
     # An existing map at the repo root is reused before considering a crawl.
@@ -177,12 +195,13 @@ def acquire(
     candidate = target / SERVICEMAP_FILE
     if os.path.islink(candidate):
         raise ValueError(
-            f"{SERVICEMAP_FILE} in {target.resolve()} is a symlink to "
+            f"{SERVICEMAP_FILE} in {checks.safe_error_text(str(target.resolve()))} "
+            "is a symlink to "
             f"{checks.safe_error_text(str(candidate.resolve()))}, which doesn't "
             "exist, and --crawl would write the map there; remove the link, or "
             "pass --no-service-map instead of --crawl"
         )
-    if not claude_available():
+    if not claude_available(target):
         raise RuntimeError(
             "--crawl needs the `claude` CLI on PATH, which was not found. "
             "Install Claude Code, omit --crawl to skip the map, or pass --service-map."
@@ -274,6 +293,27 @@ NEVER_RUN_COMMANDS = (
 # `-extar`, which go in `-ldflags`. Each is denied anywhere in a command, so
 # with one dash or two, joined with `=` or not, in GOFLAGS, and after `env`.
 NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
+# Programs that run a command handed to them as text, which would carry any
+# command above past its rule: the shells' `-c`, `eval`, `exec`, and `find`'s
+# `-exec`, `-execdir`, `-ok` and `-okdir`. Claude Code already looks past
+# `env`, `command`, `nice`, `nohup`, `timeout`, `time` and `xargs` to the
+# command they run; `env` is denied too, in case a version doesn't. The skill
+# runs none of these.
+COMMAND_RUNNERS = (
+    "env",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "fish",
+    "eval",
+    "exec",
+    "find *-exec",
+    "find *-ok",
+)
 RUN_BUILD_TOOLS_ARG = "--run-build-tools"
 
 # A deep crawl of a large repo can take an hour or more. One still running
@@ -285,25 +325,33 @@ def _deny_rule(cmd: str) -> str:
     """The rule that denies the crawl ``cmd``, with or without arguments.
 
     ``:*`` matches whole words, so ``go -C:*`` misses ``go -C=dir``: a
-    command ending in ``=`` takes a plain wildcard instead. A flag, starting
-    with ``-``, is denied wherever it appears in a command.
+    command ending in ``=``, or holding a ``*`` already, takes a plain
+    wildcard instead. A flag, starting with ``-``, is denied wherever it
+    appears in a command.
     """
     if cmd.startswith("-"):
         return f"Bash(*{cmd}*)"
-    return f"Bash({cmd}*)" if cmd.endswith("=") else f"Bash({cmd}:*)"
+    if cmd.endswith("=") or "*" in cmd:
+        return f"Bash({cmd}*)"
+    return f"Bash({cmd}:*)"
 
 
-def _crawl_argv(claude: str, run_build_tools: bool) -> list[str]:
+def _crawl_argv(
+    claude: str, run_build_tools: bool, *, deny_go: bool = False
+) -> list[str]:
     """The command line for a crawl, with ``claude`` the CLI's path.
 
     The skill's ``vld8 map`` commands are allowed, so the crawl needs no user
     rule naming this vld8's path for them. The rule goes in as JSON settings:
     on the command line, ``--allowedTools`` ends a rule at its first ``)``,
-    which a path can hold.
+    which a path can hold. ``deny_go`` denies ``go`` itself, for a ``go`` on
+    PATH that can't be trusted (see :func:`_crawl_go`).
     """
-    denied = NEVER_RUN_COMMANDS + NEVER_RUN_FLAGS
+    denied = NEVER_RUN_COMMANDS + NEVER_RUN_FLAGS + COMMAND_RUNNERS
     if not run_build_tools:
         denied = BUILD_TOOL_COMMANDS + denied
+    if deny_go:
+        denied += ("go",)
     allow = {"permissions": {"allow": [f"Bash({_vld8_command()} map:*)"]}}
     return [
         claude,
@@ -332,12 +380,18 @@ def _crawl_args(run_build_tools: bool, target: Path | None = None) -> str:
 # previews the rest.
 MAX_LISTED_CHARS = 20_000
 # How many paths `vld8 map links` gathers before it gives up and says the list
-# is incomplete, which bounds its memory and time on a tree full of links.
+# is incomplete, which bounds its memory on a tree full of links.
 MAX_GATHERED_LINKS = 100_000
+# How many directories it walks before it gives up the same way, which bounds
+# its time and memory on a tree with very many directories and few links.
+MAX_WALKED_DIRECTORIES = 500_000
 # Directories listed whole and not walked: a package manager fills them with
 # links (pnpm spreads them over thousands of directories, a few in each), and a
 # map of the repository needs nothing beneath them.
 COLLAPSED_DIRECTORIES = frozenset({"node_modules"})
+# How `vld8 map links` starts the lines that aren't paths. A path that starts
+# the same way could pass for one, so it is refused.
+LINKS_TRAILERS = ("complete:", "listed whole:", "INCOMPLETE", "ERROR:")
 
 
 class Links(NamedTuple):
@@ -345,8 +399,8 @@ class Links(NamedTuple):
 
     ``lines`` are the paths to print, ``complete`` whether they are all of
     them. ``collapsed`` counts the directories listed whole so the lines fit,
-    and ``unlisted`` the ones that couldn't be read. ``reason`` says why a
-    list isn't complete: "budget" or "limit".
+    and ``unlisted`` the printed ones that couldn't be read. ``reason`` says
+    why a list isn't complete: "budget", "limit" or "directories".
     """
 
     lines: list[str]
@@ -357,11 +411,18 @@ class Links(NamedTuple):
 
 
 def _shown_name(text: str) -> str:
-    """``text`` for an error message, with every hidden character escaped."""
+    """``text`` for an error message, with every hidden character escaped.
+
+    So is a backslash followed by ``x``, ``u`` or ``U``, so each of those
+    sequences in the result is an escape, never the name's own text.
+    """
     out = []
-    for ch in text:
+    for i, ch in enumerate(text):
         code = ord(ch)
-        if not checks.is_hidden_char(ch):
+        if not (
+            checks.is_hidden_char(ch)
+            or (ch == "\\" and text[i + 1 : i + 2] in ("x", "u", "U"))
+        ):
             out.append(ch)
         elif code <= 0xFF:
             out.append(f"\\x{code:02x}")
@@ -385,8 +446,10 @@ def _collapse(found: dict[tuple[str, ...], bool], budget: int) -> tuple[set, boo
 
     ``found`` maps each path to whether it is a directory, listed whole. Only
     a directory every line beneath which is a direct child can be collapsed,
-    so a directory goes before any that holds it, and of those, the one that
-    saves the most characters goes first. The root is never collapsed.
+    so a directory goes before any that holds it. Of those, the one that saves
+    the most characters goes first, until one alone would cover what is left
+    over: then the one that saves least while still covering it goes last, so
+    no more is hidden than the budget needs. The root is never collapsed.
     """
 
     def width(parts, is_dir) -> int:
@@ -411,6 +474,12 @@ def _collapse(found: dict[tuple[str, ...], bool], budget: int) -> tuple[set, boo
     # Every collapse saves at least a character: a line's last name is longer
     # than the "/" that replaces it.
     while total > budget and heap:
+        over = total - budget
+        if -heap[0][0] >= over:
+            saving, d = min((-neg, d) for neg, d in heap if -neg >= over)
+            collapsed.add(d)
+            total -= saving
+            break
         negative_saving, d = heapq.heappop(heap)
         collapsed.add(d)
         total += negative_saving
@@ -422,8 +491,41 @@ def _collapse(found: dict[tuple[str, ...], bool], budget: int) -> tuple[set, boo
     return collapsed, total <= budget
 
 
+def _check_printable(line: str, shown_repo: str, plain: set[str]) -> None:
+    """ValueError if ``line``, a path to print, can't be printed as it is.
+
+    One of its names may hold a hidden character (see :func:`_hidden_name`),
+    or the line may start the way a line that isn't a path does. ``plain``
+    holds the names already checked.
+    """
+    if line.startswith(LINKS_TRAILERS):
+        raise ValueError(
+            f"{_shown_name(line)} in {shown_repo} starts the way a line of this "
+            "list that isn't a path does, so it can't be listed unambiguously; "
+            f"rename it, or {INSTALL_WITHOUT_MAP}"
+        )
+    for name in line.rstrip("/").split("/"):
+        if name in plain:
+            continue
+        if _hidden_name(name):
+            raise ValueError(
+                f"{_shown_name(line)} in {shown_repo} has a name with a hidden, "
+                "control or formatting character, or bytes that aren't text, so "
+                f"it can't be listed as plain text; rename it, or {INSTALL_WITHOUT_MAP}"
+            )
+        plain.add(name)
+
+
+# What `vld8 map links`' errors suggest when the crawl can't go on.
+INSTALL_WITHOUT_MAP = "install without a map (`vld8 install` without --crawl)"
+
+
 def list_links(
-    repo: Path, *, budget: int = MAX_LISTED_CHARS, limit: int = MAX_GATHERED_LINKS
+    repo: Path,
+    *,
+    budget: int = MAX_LISTED_CHARS,
+    limit: int = MAX_GATHERED_LINKS,
+    max_dirs: int = MAX_WALKED_DIRECTORIES,
 ) -> Links:
     """The symlinks under ``repo``, as lines that fit in ``budget``.
 
@@ -434,13 +536,14 @@ def list_links(
     one below the root that can't be listed, or one listed whole so the lines,
     each with its newline, fit in ``budget`` characters (see :func:`_collapse`).
     Nothing else is skipped but ``repo``'s own ``.git``. When the lines can't
-    be made to fit, or more than ``limit`` paths are gathered, the result
-    holds no lines and isn't complete.
+    be made to fit, more than ``limit`` paths are gathered, or more than
+    ``max_dirs`` directories walked, the result holds no lines and isn't
+    complete.
 
-    ValueError when ``repo`` isn't a directory or can't be listed, or a path
-    to print has a name that :func:`_hidden_name` refuses: the lines are
-    printed as they are, and such a name could pass for another path or hide
-    text from the reader.
+    ValueError when ``repo`` isn't a directory or can't be listed, or a line
+    to print can't be printed as it is (see :func:`_check_printable`): the
+    lines are printed as they are, and such a name could pass for another
+    path or hide text from the reader. Only the lines printed are checked.
     """
     shown = checks.safe_error_text(str(repo))
     try:
@@ -448,31 +551,21 @@ def list_links(
     except OSError as exc:
         raise ValueError(
             f"cannot resolve the repository {shown}: "
-            f"{checks.safe_error_text(exc.strerror or exc)}"
+            f"{checks.safe_error_text(exc.strerror or exc)}; {INSTALL_WITHOUT_MAP}"
         ) from None
     if not root.is_dir():
-        raise ValueError(f"the repository {shown} is not a directory")
+        raise ValueError(
+            f"the repository {shown} is not a directory; {INSTALL_WITHOUT_MAP}"
+        )
     found: dict[tuple[str, ...], bool] = {}  # path -> a directory listed whole
-    unlisted = 0
-    plain: set[str] = set()
-
-    def add(parts: tuple[str, ...], is_dir: bool) -> None:
-        for name in parts:
-            if name in plain:
-                continue
-            if _hidden_name(name):
-                raise ValueError(
-                    f"{_shown_name('/'.join(parts))} in {shown} has a "
-                    "name with a hidden, control or formatting character, or bytes "
-                    "that aren't text, so it can't be listed as plain text; rename "
-                    "it, or install without a map (`vld8 install` without --crawl)"
-                )
-            plain.add(name)
-        found[parts] = is_dir
-
+    unreadable: set[tuple[str, ...]] = set()
+    walked = 0
     pending = [root]
     while pending:
         here = pending.pop()
+        walked += 1
+        if walked > max_dirs:
+            return Links([], False, reason="directories")
         try:
             with os.scandir(here) as scan:
                 entries = sorted(scan, key=lambda entry: entry.name)
@@ -485,17 +578,21 @@ def list_links(
             if here == root:
                 raise ValueError(
                     f"cannot list the repository {shown}: "
-                    f"{checks.safe_error_text(exc.strerror or exc)}"
+                    f"{checks.safe_error_text(exc.strerror or exc)}; "
+                    f"{INSTALL_WITHOUT_MAP}"
                 ) from None
-            add(here.relative_to(root).parts, True)
-            unlisted += 1
+            parts = here.relative_to(root).parts
+            found[parts] = True
+            unreadable.add(parts)
+            if len(found) > limit:
+                return Links([], False, reason="limit")
             continue
         subdirs = []
         for entry, is_link, is_dir in kinds:
             if is_link:
-                add(Path(entry.path).relative_to(root).parts, False)
+                found[Path(entry.path).relative_to(root).parts] = False
             elif is_dir and entry.name in COLLAPSED_DIRECTORIES:
-                add(Path(entry.path).relative_to(root).parts, True)
+                found[Path(entry.path).relative_to(root).parts] = True
             elif is_dir:
                 subdirs.append(Path(entry.path))
             if len(found) > limit:
@@ -505,6 +602,7 @@ def list_links(
     if not fits:
         return Links([], False, reason="budget")
     lines = set()
+    unlisted = 0
     for parts, is_dir in found.items():
         top = next(
             (
@@ -518,12 +616,49 @@ def list_links(
             lines.add("/".join(top) + "/")
         else:
             lines.add("/".join(parts) + ("/" if is_dir else ""))
+            unlisted += parts in unreadable
+    plain: set[str] = set()
+    for line in sorted(lines):
+        _check_printable(line, shown, plain)
     shown_collapsed = sum(
         1
         for d in collapsed
         if not any(d[:depth] in collapsed for depth in range(1, len(d)))
     )
     return Links(sorted(lines), True, shown_collapsed, unlisted)
+
+
+# The characters a path printed for use may not hold, beyond controls and
+# surrogates (bytes that aren't text): bidi controls, which reorder how it
+# reads, and tag characters, which hide text. Joiners, variation selectors,
+# soft hyphens, zero-width spaces and byte-order marks are allowed, since real
+# names use them, such as a Persian ZWNJ or an emoji's VS16.
+BIDI_CONTROLS = frozenset(
+    {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
+)
+TAG_CHARACTERS = range(0xE0000, 0xE0080)
+
+
+def unprintable_path(text: str, encoding: str) -> str | None:
+    """``text``, escaped for an error, when it can't be printed as a path; else None.
+
+    A path printed for a reader to use is printed exactly, so one is refused
+    when it holds a control, a surrogate, a bidi control or a tag character
+    (see :data:`BIDI_CONTROLS`), or when ``encoding`` can't carry it.
+    """
+    try:
+        text.encode(encoding)
+    except UnicodeEncodeError:
+        return _shown_name(text)
+    for ch in text:
+        code = ord(ch)
+        if (
+            unicodedata.category(ch) in ("Cc", "Cs")
+            or code in BIDI_CONTROLS
+            or code in TAG_CHARACTERS
+        ):
+            return _shown_name(text)
+    return None
 
 
 def _names_root(typed: Path, root: Path) -> bool:
@@ -696,15 +831,64 @@ def _crawl_prompt(run_build_tools: bool = False, target: Path | None = None) -> 
 CRAWL_STOP_GRACE_SECONDS = 30
 
 
-def _crawl_env() -> dict[str, str]:
-    """The crawl's environment: PATH without relative entries, and no PYTHONPATH.
+def _crawl_env(target: Path | None = None, go_dir: str | None = None) -> dict:
+    """The crawl's environment: :func:`_search_path`, and no PYTHONPATH.
 
-    A shell profile can add PYTHONPATH back, so the vld8 commands don't rest on
-    this: an installed vld8 runs with ``-E``, and a clone sets its own.
+    ``go_dir``, the real ``go``'s directory (see :func:`_crawl_go`), goes
+    first in PATH, ahead of any version manager's shim. A shell profile can
+    add PYTHONPATH back, so the vld8 commands don't rest on this: an installed
+    vld8 runs with ``-E``, and a clone sets its own.
     """
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
-    env["PATH"] = _search_path()
+    search = _search_path(target)
+    env["PATH"] = os.pathsep.join(filter(None, (go_dir, search)))
     return env
+
+
+# How long vld8 waits for `go env GOROOT` before it treats go as untrusted.
+GO_LOOKUP_TIMEOUT_SECONDS = 60
+
+
+def _crawl_go(target: Path) -> tuple[str | None, bool]:
+    """The directory of the ``go`` the crawl runs, and whether to deny ``go``.
+
+    The ``go`` on the crawl's PATH may be a version manager's shim, which
+    picks its Go from files in the current directory, the target. So it is
+    asked from ``/`` where its Go lives, and that Go's ``bin`` directory goes
+    first in the crawl's PATH. A ``go`` that won't say, or names one inside
+    the target or one that isn't there, is denied, and the skill reads the
+    Go modules as text. No ``go`` at all needs neither.
+    """
+    search = _search_path(target)
+    go = shutil.which("go", path=search)
+    if go is None:
+        return None, False
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env.update(PATH=search, GOTOOLCHAIN="local")
+    try:
+        proc = subprocess.run(
+            [go, "env", "GOROOT"],
+            cwd="/",
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=GO_LOOKUP_TIMEOUT_SECONDS,
+        )
+    except OSError, subprocess.TimeoutExpired:
+        return None, True
+    goroot = proc.stdout.strip()
+    if proc.returncode != 0 or not os.path.isabs(goroot):
+        return None, True
+    real = Path(goroot) / "bin" / "go"
+    if (
+        not real.is_file()
+        or not os.access(real, os.X_OK)
+        or _inside(str(real), target.resolve())
+    ):
+        return None, True
+    return str(real.parent), False
 
 
 class CrawlTerminated(BaseException):
@@ -771,7 +955,7 @@ def _run_crawl(argv: list[str], *, input: bytes, cwd: str, env, timeout) -> int:
 
 
 def _drop_left_map(out: Path) -> str:
-    """Remove what a stopped crawl left at ``out``; say what happened.
+    """Remove what a stopped or failed crawl left at ``out``; say what happened.
 
     Nothing was there before the crawl, so whatever is there now is the
     crawl's. Unlinking removes a symlink itself, never the file it names.
@@ -781,10 +965,12 @@ def _drop_left_map(out: Path) -> str:
     try:
         os.unlink(out)
     except OSError as exc:
+        # vld8 install refuses a directory there, but would reuse a file.
+        why = "" if os.path.isdir(out) else ", since vld8 install would reuse it"
         return (
-            f"; it left {out}, which couldn't be removed "
-            f"({checks.safe_error_text(exc.strerror or exc)}): delete it before you "
-            "re-run, since vld8 install would reuse it"
+            f"; it left {checks.safe_error_text(str(out))}, which couldn't be "
+            f"removed ({checks.safe_error_text(exc.strerror or exc)}): delete it "
+            f"before you re-run{why}"
         )
     return f"; the {SERVICEMAP_FILE} it left was removed"
 
@@ -793,18 +979,19 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     """Run vld8's servicemap skill headlessly with ``claude -p`` in ``target``.
 
     No slash command is used, and the target's project settings, skills and
-    commands aren't loaded (see :data:`CRAWL_OPTIONS`). :data:`NEVER_RUN_COMMANDS`
-    and :data:`NEVER_RUN_FLAGS` are denied, and so are :data:`BUILD_TOOL_COMMANDS`
-    unless ``run_build_tools`` is set. ``claude`` and the tools the crawl runs
-    are looked up in PATH's absolute entries only, and PYTHONPATH is dropped. A
-    crawl still running after :data:`CRAWL_TIMEOUT_HOURS`, one the user
-    interrupts, or one whose vld8 gets SIGTERM, is stopped (see
-    :func:`_run_crawl`), and any map it left is removed, not used; SIGTERM
-    raises :class:`CrawlTerminated`. The map a finished crawl leaves is held
-    to :func:`_existing_map`'s rule.
+    commands aren't loaded (see :data:`CRAWL_OPTIONS`). :data:`NEVER_RUN_COMMANDS`,
+    :data:`NEVER_RUN_FLAGS` and :data:`COMMAND_RUNNERS` are denied, and so are
+    :data:`BUILD_TOOL_COMMANDS` unless ``run_build_tools`` is set. ``claude``
+    and the tools the crawl runs are looked up in :func:`_search_path`, with
+    the real ``go`` first (see :func:`_crawl_go`), and PYTHONPATH is dropped.
+    A crawl still running after :data:`CRAWL_TIMEOUT_HOURS`, one the user
+    interrupts, one whose vld8 gets SIGTERM, or one that exits non-zero, is
+    stopped (see :func:`_run_crawl`) or failed, and any map it left is
+    removed, not used; SIGTERM raises :class:`CrawlTerminated`. The map a
+    finished crawl leaves is held to :func:`_existing_map`'s rule.
     """
     out = target / SERVICEMAP_FILE
-    claude = _claude_path()
+    claude = _claude_path(target)
     if claude is None:
         raise RuntimeError(
             "--crawl needs the `claude` CLI on PATH, which was not found."
@@ -824,23 +1011,43 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
                 "crawl's own vld8 commands; map the repo with /vld8-setup in Claude "
                 "Code instead"
             )
-    argv = _crawl_argv(claude, run_build_tools)
+    go_dir, deny_go = _crawl_go(target)
+    argv = _crawl_argv(claude, run_build_tools, deny_go=deny_go)
+    if go_dir is not None:
+        go_note = f", and its go as {shlex.quote(os.path.join(go_dir, 'go'))}"
+    elif deny_go:
+        go_note = (
+            ", with go denied, since the go on PATH didn't say where its Go is "
+            "from outside the repo"
+        )
+    else:
+        go_note = ""
     log(
-        f"  running headless crawl: {shlex.join(argv)} with vld8's map skill "
-        f"({_crawl_args(run_build_tools, target)}), whose vld8 commands run as "
-        f"{_vld8_command()} (this can take a while, and stops after "
-        f"{CRAWL_TIMEOUT_HOURS} hours)…"
+        checks.safe_error_text(
+            f"  running headless crawl: {shlex.join(argv)} with vld8's map skill "
+            f"({_crawl_args(run_build_tools, target)}), whose vld8 commands run as "
+            f"{_vld8_command()}{go_note} (this can take a while, and stops after "
+            f"{CRAWL_TIMEOUT_HOURS} hours)…",
+            max_len=1 << 16,
+            escape_backslash=False,
+        )
     )
     try:
         status = _run_crawl(
             argv,
             input=_crawl_prompt(run_build_tools, target).encode("utf-8"),
             cwd=str(target),
-            env=_crawl_env(),
+            env=_crawl_env(target, go_dir),
             timeout=CRAWL_TIMEOUT_HOURS * 3600,
         )
     except KeyboardInterrupt:
-        _drop_left_map(out)
+        # The interrupt goes on, but what happened to the map is said first.
+        print(
+            "`claude -p` crawl was interrupted, and no map was used"
+            f"{_drop_left_map(out)}.",
+            file=sys.stderr,
+            flush=True,
+        )
         raise
     except CrawlTerminated:
         raise CrawlTerminated(
@@ -853,13 +1060,19 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
             f"without finishing, and no map was used{_drop_left_map(out)}."
         ) from None
     if status != 0:
-        raise RuntimeError(f"`claude -p` crawl failed (exit {status}).")
+        # A crawl that failed, or that something else ended, may have left a
+        # map it never finished.
+        raise RuntimeError(
+            f"`claude -p` crawl failed (exit {status}), and no map was used"
+            f"{_drop_left_map(out)}."
+        )
 
     produced = _existing_map(target)
     if produced is None:
         raise RuntimeError(
-            f"crawl finished but {out} was not produced. Run `vld8 install` "
-            "without --crawl to install /vld8-map, run /vld8-map in Claude Code, "
-            "then re-run with --service-map servicemap.json --force."
+            f"crawl finished but {checks.safe_error_text(str(out))} was not "
+            "produced. Run `vld8 install` without --crawl to install /vld8-map, run "
+            "/vld8-map in Claude Code, then re-run with --service-map "
+            "servicemap.json --force."
         )
     return produced
