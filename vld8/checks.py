@@ -2038,8 +2038,12 @@ _REF_LOOKUP_RULES = (
 )
 # Where a revision's ref name ends: ~N, ^N, ^{type} or @{...}.
 _REV_SUFFIX_RE = re.compile(r"[~^]|@\{")
-_FULL_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
-_SHORT_OID_RE = re.compile(r"[0-9a-fA-F]{4,63}")
+_HEX_RE = re.compile(r"[0-9a-fA-F]+")
+# git describe output, <tag>-<n>-g<abbreviated id>: with no ref of that name,
+# git reads the hex digits after the last "-g" as an object id
+# (object-name.c, get_describe_name).
+_DESCRIBE_RE = re.compile(r".+-g([0-9a-fA-F]+)", re.DOTALL)
+_OBJECT_ID_LENGTHS = {"sha1": 40, "sha256": 64}
 
 
 def resolve_commit(
@@ -2053,12 +2057,13 @@ def resolve_commit(
 
     A name more than one ref answers to is refused, such as ``main`` when
     there is both a branch and a tag of that name, where git would take the
-    tag with no more than a warning. A name that is also the start of an
-    object id counts too. A full
-    ref name (``refs/heads/main``), ``HEAD`` and a full object id are never
-    ambiguous, and a full ref name must exist as written. The ref found is
-    then given to git in full, so a ref made meanwhile can't take its place.
-    ``label`` says what ``ref`` is for in errors, such as ``baseRef``.
+    tag with no more than a warning. So is a name that is also an abbreviated
+    object id, or one in ``git describe`` form, and a name no ref has exactly
+    for which git still finds one, as a case-insensitive file system lets it.
+    A full ref name (``refs/heads/main``), ``HEAD`` and a full object id are
+    never ambiguous, and a full ref name must exist as written. The ref found
+    is then given to git in full, so a ref made meanwhile can't take its
+    place. ``label`` says what ``ref`` is for in errors, such as ``baseRef``.
     """
     _validate_diff_range(ref)
     shown = safe_error_text(ref)
@@ -2072,16 +2077,28 @@ def resolve_commit(
         )
     match = _REV_SUFFIX_RE.search(ref)
     name, suffix = (ref[: match.start()], ref[match.start() :]) if match else (ref, "")
-    shown_name = safe_error_text(name)
     # @{upstream} and @{push} need the branch's short name, so a form with
     # @{...} is given to git as written, once its name is known to be unique.
     as_written = "@{" in suffix
     qualified, ref_name = ref, None
+    # The object id git can read the name as, when no ref has it.
+    abbrev = name if _HEX_RE.fullmatch(name) else None
+    if abbrev is None and (described := _DESCRIBE_RE.fullmatch(name)):
+        abbrev = described.group(1)
+    # A full object id is as long as the repository's hash makes it.
+    id_length = (
+        _object_id_length(repo_root, env, what)
+        if abbrev is not None and len(abbrev) >= 40
+        else 40
+    )
+    if abbrev is not None and not 4 <= len(abbrev) <= id_length:
+        abbrev = None
+    check_unnamed = False
     if name in ("", "@", "HEAD"):
         # git reads HEAD from the git directory before any ref named HEAD.
         if name and not as_written:
             ref_name = f"HEAD{suffix}"
-    elif _FULL_OID_RE.fullmatch(name):
+    elif abbrev == name and len(name) == id_length:
         # git reads a full object id as one, whatever refs share its name.
         pass
     elif name.startswith("refs/"):
@@ -2092,47 +2109,94 @@ def resolve_commit(
             )
         ref_name = None if as_written else ref
     else:
+        candidates = [rule.format(name) for rule in _REF_LOOKUP_RULES]
         found = _existing_refs(
-            repo_root,
-            [rule.format(name) for rule in _REF_LOOKUP_RULES],
-            env=env,
-            what=what,
+            repo_root, candidates, env=env, what=what, ignore_case=True
         )
-        names = [safe_error_text(full) for full, _ in found]
-        if len(found) == 1:
-            full, target = found[0]
+        exact = [(full, target) for full, target in found if full in candidates]
+        if not exact and found:
+            listed = _or_list([safe_error_text(full) for full, _ in found])
+            raise ChecksError(
+                f"{what} is ambiguous: no ref has exactly that name, but on a "
+                f"case-insensitive file system git can take {listed} for it; "
+                "name the ref you mean in full, as it is spelled, such as "
+                "refs/heads/<branch>, refs/tags/<tag> or a full commit id"
+            )
+        names = [safe_error_text(full) for full, _ in exact]
+        if len(exact) == 1:
+            full, target = exact[0]
             if (
-                _SHORT_OID_RE.fullmatch(name)
+                abbrev is not None
                 and _resolve_git(
                     repo_root,
-                    ("rev-parse", f"--disambiguate={name.lower()}"),
+                    ("rev-parse", f"--disambiguate={abbrev.lower()}"),
                     env,
                     what,
                 ).strip()
             ):
-                names.append("an abbreviated object id")
-            elif _resolve_git(
-                repo_root, ("rev-parse", "--symbolic-full-name", name), env, what
-            ).strip() != (target or full):
-                # git's own lookup ends elsewhere, at a file of that name in
-                # the git directory, which it reads before refs/.
-                names.append(f"{shown_name} in the git directory")
+                names.append(
+                    "an abbreviated object id"
+                    if abbrev == name
+                    else "an object id in git describe form"
+                )
+            elif _symbolic_full_name(repo_root, name, env, what) != (target or full):
+                # git's own lookup ends elsewhere: at a file of that name in
+                # the git directory, or at a ref whose name differs only in
+                # case, on a case-insensitive file system.
+                names.append("another ref git finds for that name")
         if len(names) > 1:
-            listed = ", ".join(names[:-1]) + f" or {names[-1]}"
             raise ChecksError(
-                f"{what} is ambiguous: it can mean {listed}; name the one you "
-                "mean in full, such as refs/heads/<branch>, refs/tags/<tag> or "
-                "a full commit id"
+                f"{what} is ambiguous: it can mean {_or_list(names)}; name the "
+                "one you mean in full, such as refs/heads/<branch>, "
+                "refs/tags/<tag> or a full commit id"
             )
-        if found and not as_written:
-            qualified = ref_name = found[0][0] + suffix
+        if exact and not as_written:
+            qualified = ref_name = exact[0][0] + suffix
+        # No ref has the name: git reads it as an object id, or finds a ref
+        # by another spelling, which is checked once git has resolved it.
+        check_unnamed = not exact
     out = _resolve_git(
         repo_root, ("rev-parse", "--verify", f"{qualified}^{{commit}}"), env, what
     )
     oid = out.strip()
     if not _GIT_OID_RE.match(oid):
         raise ChecksError(f"unexpected commit id for {what}")
+    if check_unnamed:
+        printed = _symbolic_full_name(repo_root, name, env, what)
+        # git names a ref in the git directory, such as FETCH_HEAD, as given;
+        # with no ref at all, it read an object id.
+        if printed != name and (printed or abbrev is None):
+            raise ChecksError(
+                f"{what} is ambiguous: no ref has exactly that name, but git "
+                "finds another ref for it; name the one you mean in full, such "
+                "as refs/heads/<branch>, refs/tags/<tag> or a full commit id"
+            )
     return ResolvedCommit(oid=oid, ref_name=ref_name)
+
+
+def _or_list(names: list[str]) -> str:
+    """``names`` joined as "a, b or c"."""
+    return ", ".join(names[:-1]) + f" or {names[-1]}" if len(names) > 1 else names[0]
+
+
+def _object_id_length(repo_root: Path, env: Mapping[str, str] | None, what: str) -> int:
+    """How many hex digits a full object id has in this repository."""
+    fmt = _resolve_git(repo_root, ("rev-parse", "--show-object-format"), env, what)
+    length = _OBJECT_ID_LENGTHS.get(fmt.strip())
+    if length is None:
+        raise ChecksError(f"cannot resolve {what} to a commit: unknown object format")
+    return length
+
+
+def _symbolic_full_name(
+    repo_root: Path, name: str, env: Mapping[str, str] | None, what: str
+) -> str:
+    """The one ref git's own lookup finds for ``name``, in full.
+
+    Empty when it finds none, as for an object id, or more than one.
+    """
+    args = ("rev-parse", "--verify", "--symbolic-full-name", name)
+    return _resolve_git(repo_root, args, env, what).strip()
 
 
 def _existing_refs(
@@ -2141,19 +2205,41 @@ def _existing_refs(
     *,
     env: Mapping[str, str] | None,
     what: str,
+    ignore_case: bool = False,
 ) -> list[tuple[str, str]]:
-    """Those of ``candidates``, full ref names, that exist, in their order.
+    """The refs ``candidates``, full ref names, name, in the candidates' order.
 
     Each comes with the ref it points to when it is a symbolic ref, else "".
+    With ``ignore_case``, a ref whose name differs from a candidate only in
+    ASCII case is listed too, after any of that exact name.
     """
     out = _resolve_git(
         repo_root,
-        ("for-each-ref", "--format=%(refname)%00%(symref)", *candidates),
+        (
+            "for-each-ref",
+            *(["--ignore-case"] if ignore_case else []),
+            "--format=%(refname)%00%(symref)",
+            *candidates,
+        ),
         env,
         what,
     )
-    listed = dict(line.partition("\0")[::2] for line in out.split("\n"))
-    return [(name, listed[name]) for name in candidates if name in listed]
+    listed = dict(line.partition("\0")[::2] for line in out.split("\n") if line)
+    by_case: dict[bytes, list[str]] = {}
+    for full in listed if ignore_case else ():
+        by_case.setdefault(_ascii_fold(full), []).append(full)
+    found: dict[str, str] = {}
+    for cand in candidates:
+        if cand in listed:
+            found.setdefault(cand, listed[cand])
+        for full in by_case.get(_ascii_fold(cand), ()):
+            found.setdefault(full, listed[full])
+    return list(found.items())
+
+
+def _ascii_fold(text: str) -> bytes:
+    """``text`` with ASCII letters in lower case, as git's --ignore-case matches."""
+    return text.encode("utf-8", "surrogateescape").lower()
 
 
 def _resolve_git(
