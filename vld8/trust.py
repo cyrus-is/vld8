@@ -2,8 +2,8 @@
 
 Implements design §6 (``<git-common-dir>/vld8`` state directory), §9/§10
 (fetching a PR's ``headRefOid`` as git objects, fork/bot detection,
-base-ref/external TOML config loading, ``--evidence`` tree-id enforcement, and
-trusted command guard) using the Python 3.14 standard library plus
+base-ref/external TOML config loading, and ``--evidence`` tree-id enforcement)
+using the Python 3.14 standard library plus
 :mod:`vld8.checks` and :mod:`vld8.findings`.
 """
 
@@ -61,24 +61,6 @@ class PRMetadata:
     is_cross_repository: bool
     trusted: bool
     untrusted_reasons: tuple[str, ...]
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize metadata with camelCase JSON keys."""
-        return {
-            "schemaVersion": SCHEMA_VERSION,
-            "number": self.number,
-            "title": self.title,
-            "body": self.body,
-            "url": self.url,
-            "authorLogin": self.author_login,
-            "authorIsBot": self.author_is_bot,
-            "headRefName": self.head_ref_name,
-            "headRefOid": self.head_ref_oid,
-            "baseRefName": self.base_ref_name,
-            "isCrossRepository": self.is_cross_repository,
-            "trusted": self.trusted,
-            "untrustedReasons": list(self.untrusted_reasons),
-        }
 
 
 def _scrubbed_git_env() -> dict[str, str]:
@@ -941,82 +923,6 @@ def load_trusted_config(
     return _parse_toml_bytes(raw, source_label=source_label), prov
 
 
-def _validate_dest_dir(dest_dir: str | Path, resolved_repo: Path) -> Path:
-    """Allow external dest dirs or ones in ``<git-common-dir>/vld8/runs``.
-
-    A dest dir that reaches the repository must be in the runs dir, compared by
-    identity once it exists, and pass the same rule as a state dir in the git
-    common dir, so files written there can't land in ``.git/hooks`` or the
-    worktree.
-    """
-    raw = _validate_path_string(dest_dir, label="dest-dir")
-    dest_path = Path(raw)
-    _reject_symlink(dest_path, label="dest-dir")
-    resolved_dest = _safe_resolve(dest_path, label="dest-dir")
-    if not _path_reaches_repo(dest_path, resolved_repo):
-        return resolved_dest
-
-    runs_dir = resolve_state_dir(resolved_repo, state_dir=None) / "runs"
-    _reject_symlink(runs_dir, label="runs-dir")
-    try:
-        try:
-            in_runs = (
-                _ancestor_with_identity(resolved_dest, _dir_identity(runs_dir))
-                is not None
-            )
-        except FileNotFoundError:
-            # No runs dir yet, so nothing to compare with but its spelling.
-            in_runs = resolved_dest.is_relative_to(runs_dir.resolve())
-        allowed = in_runs and _in_git_dir_outside_worktree(
-            dest_path, resolved_dest, resolved_repo
-        )
-    except OSError, RuntimeError, TrustError:
-        allowed = False
-    if not allowed:
-        raise TrustError(
-            "dest-dir must reside outside repo_root or under <git-common-dir>/vld8/runs"
-        )
-    return resolved_dest
-
-
-def extract_base_tool_config(
-    repo_root: str | Path,
-    base_ref: str,
-    config_rel_path: str,
-    dest_dir: str | Path,
-) -> Path | None:
-    """Extract a linter/analyzer config strictly from ``base_ref`` into ``dest_dir``."""
-    try:
-        resolved_repo, _ = checks.resolve_repo_root(repo_root)
-        clean_rel = checks.validate_repo_relative_path(config_rel_path)
-    except checks.ChecksError as exc:
-        raise TrustError(str(exc)) from exc
-    clean_base = _validate_single_git_ref(base_ref, label="baseRef")
-    resolved_dest = _validate_dest_dir(dest_dir, resolved_repo)
-
-    try:
-        raw = checks._read_git_tree_regular_file(
-            resolved_repo,
-            clean_base,
-            clean_rel,
-            max_bytes=MAX_CONFIG_BYTES,
-            raise_on_oversized=True,
-            env=_scrubbed_git_env(),
-        )
-    except checks.ChecksError as exc:
-        raise TrustError(str(exc)) from exc
-    if raw is None:
-        return None
-
-    parts = clean_rel.split("/")
-    parent_dir = _ensure_safe_dir_tree(
-        resolved_dest, tuple(parts[:-1]), label="dest-dir"
-    )
-    out_file = parent_dir / parts[-1]
-    _atomic_write_bytes(out_file, raw)
-    return out_file
-
-
 def _parse_sarif_evidence(
     data: dict[str, Any],
 ) -> tuple[Any, list[str], list[Any], bool]:
@@ -1280,36 +1186,3 @@ def load_evidence(
 def can_run_repo_tools(trusted: Any) -> bool:
     """Return True only when execution against the reviewed PR/repo is permitted."""
     return trusted is True
-
-
-def run_trusted_command(
-    argv: list[str],
-    *,
-    cwd: Path,
-    trusted: bool,
-    timeout: float = checks.MAX_COMMAND_TIMEOUT_S,
-    max_stdout_bytes: int = checks.MAX_COMMAND_STDOUT_BYTES,
-    max_stderr_bytes: int = checks.MAX_COMMAND_STDERR_BYTES,
-) -> bytes:
-    """Execute a tool/linter command only when ``trusted`` is True."""
-    if not can_run_repo_tools(trusted):
-        raise TrustError(
-            "refusing to run repo tools or linters on untrusted PR (fork or bot)"
-        )
-    if (
-        not isinstance(argv, list)
-        or not argv
-        or not all(isinstance(arg, str) for arg in argv)
-    ):
-        raise TrustError("command argv must be a non-empty list of strings")
-    try:
-        return checks._run_command(
-            argv,
-            cwd=cwd,
-            timeout=timeout,
-            max_stdout_bytes=max_stdout_bytes,
-            max_stderr_bytes=max_stderr_bytes,
-            env=_scrubbed_git_env(),
-        )
-    except checks.ChecksError as exc:
-        raise TrustError(str(exc)) from exc
