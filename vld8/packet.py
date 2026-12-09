@@ -230,10 +230,13 @@ def _lookup_git_tree_blobs(
         return {}
     pathspecs = [f":(literal){rel}" for rel in candidate_paths]
     try:
-        ls_raw = trust._run_git(
+        argv, env = checks.git_command(
             repo_root, "ls-tree", "--full-tree", "-z", "-l", tree_ref, "--", *pathspecs
         )
-    except trust.TrustError as exc:
+        ls_raw = checks._run_command(
+            checks.names_as_given(argv), cwd=repo_root, env=env
+        )
+    except checks.ChecksError as exc:
         raise PacketError(str(exc)) from exc
 
     wanted = set(candidate_paths)

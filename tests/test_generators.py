@@ -33,13 +33,16 @@ import threading
 import time
 import types
 import unicodedata
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import vld8  # noqa: E402
-from vld8 import checks, paths  # noqa: E402  (the preview milestone table)
+
+# paths: the preview milestone table.
+from vld8 import checks, paths, servicemap  # noqa: E402
 
 GENERATORS = {
     "peer": ROOT / "generate-peer-review" / "generate.py",
@@ -73,6 +76,46 @@ def isolated_env() -> dict[str, str]:
         XDG_CONFIG_HOME=_GIT_SANDBOX.name,
     )
     return env
+
+
+def _commit_exact(repo: Path, files: dict[str, str]) -> str:
+    """A commit of ``files``, each named by its exact bytes, from a new index.
+
+    Names go to git as given, so a file system that composes Unicode can't
+    merge two of them into one.
+    """
+
+    def git(*args: str, data: str = "", **env: str) -> str:
+        return (
+            subprocess.run(
+                ["git", "-c", "core.precomposeunicode=false", *args],
+                cwd=repo,
+                env={**isolated_env(), **env},
+                input=data.encode("utf-8"),
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode("utf-8", "surrogateescape")
+            .strip()
+        )
+
+    index = str(repo / ".git" / "exact-index")
+    info = "".join(
+        f"100644 {git('hash-object', '-w', '--stdin', data=text)}\t{path}\n"
+        for path, text in files.items()
+    )
+    git("update-index", "--add", "--index-info", data=info, GIT_INDEX_FILE=index)
+    tree = git("write-tree", GIT_INDEX_FILE=index)
+    return git(
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "user.name=t",
+        "commit-tree",
+        tree,
+        "-m",
+        "names as given",
+    )
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -1006,14 +1049,21 @@ def check_generator_git_hardening() -> None:
 
         # Variables the caller exported must not point git at another repo, or
         # turn the untracked listing's :(exclude) pathspecs into literal names.
+        # Older git (2.31 among them) fails most commands while
+        # GIT_INTERNAL_SUPER_PREFIX is set, and the ignored file would then
+        # show up in the walk; it is dropped on any git.
         decoy = make_repo(base, "decoy", {"decoy.py": "print(1)\n"})
         target = make_repo(base, "target", {"main.go": "package main\n"})
         (target / "new.py").write_text("print(2)\n")
+        (target / ".git" / "info").mkdir(exist_ok=True)
+        (target / ".git" / "info" / "exclude").write_text("*.tmp\n")
+        (target / "x.tmp").write_text("scratch\n")
         saved = dict(os.environ)
         os.environ.update(
             GIT_DIR=str(decoy / ".git"),
             GIT_WORK_TREE=str(decoy),
             GIT_INDEX_FILE=str(decoy / ".git" / "index"),
+            GIT_INTERNAL_SUPER_PREFIX="elsewhere/",
             GIT_LITERAL_PATHSPECS="1",
         )
         try:
@@ -1021,13 +1071,18 @@ def check_generator_git_hardening() -> None:
                 g: set(load_generator(path).RepoAnalyzer(str(target)).relative_paths())
                 for g, path in GENERATORS.items()
             }
+            passed = {
+                g: load_generator(path)._git_env() for g, path in GENERATORS.items()
+            }
         finally:
             os.environ.clear()
             os.environ.update(saved)
         for g, rels in indexed.items():
             check(
-                f"{g}: GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE and GIT_LITERAL_PATHSPECS don't change the index",
-                rels == {"main.go", "new.py"},
+                f"{g}: GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_INTERNAL_SUPER_PREFIX "
+                "and GIT_LITERAL_PATHSPECS don't change the index",
+                rels == {"main.go", "new.py"}
+                and "GIT_INTERNAL_SUPER_PREFIX" not in passed[g],
             )
 
         # The index cap counts files kept, not paths git lists: skipped
@@ -1149,11 +1204,13 @@ def index_in_child(
     env: dict[str, str],
     timeout_s="",
     select: bool | None = None,
+    cwd: Path | None = None,
 ) -> tuple[int, list | str]:
     """A generator's file index, built in a child process in its own session.
 
     timeout_s and select override GIT_TIMEOUT_S and SELECT_PIPES; left out,
-    the generator's own values apply. Returns the child's pid, which is also
+    the generator's own values apply. cwd is the child's working directory.
+    Returns the child's pid, which is also
     its process group, and the index, or "timed out" after 30 seconds, so a
     regression fails a check instead of hanging the suite.
     """
@@ -1165,6 +1222,7 @@ def index_in_child(
         stderr=subprocess.DEVNULL,
         text=True,
         env=env,
+        cwd=cwd,
         start_new_session=True,
     )
     try:
@@ -1279,6 +1337,521 @@ def check_git_deadline() -> None:
                 os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
             except OSError:
                 pass
+
+
+def check_generator_git_lookup() -> None:
+    """The generators run git only from PATH's absolute entries outside the repo.
+
+    Each generator's copy of the PATH rule behaves as vld8's
+    servicemap._search_path. A `git` the repo ships, on an empty, relative or
+    in-repo entry, never runs; with no git left on PATH, the index walks, as
+    with no git at all.
+    """
+    real_git = shutil.which("git")
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-git-path-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(
+            base, "repo", {".gitignore": "*.log\n", "main.go": "package main\n"}
+        )
+        (repo / "debug.log").write_text("noise\n")
+        ran = base / "repo-git-ran"
+        for rel in ("git", "bin/git", ".venv/bin/git"):
+            planted = repo / rel
+            planted.parent.mkdir(parents=True, exist_ok=True)
+            planted.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexit 1\n")
+            planted.chmod(0o755)
+        (base / "linked-bin").symlink_to(repo / "bin")
+        (base / "alias").symlink_to(repo)
+        (base / "loop-bin").symlink_to("loop-bin")
+        no_git = base / "no-git"
+        no_git.mkdir()
+        in_repo = [
+            "",
+            ".",
+            "bin",
+            str(repo),
+            str(repo / "bin"),
+            str(repo / ".venv" / "bin"),
+            str(base / "linked-bin"),
+            str(base / "alias" / "bin"),
+            str(base / "loop-bin"),
+        ]
+        outside = [str(no_git), str(base / "absent"), str(Path(real_git).parent)]
+        entries = [*in_repo, str(repo).swapcase(), *outside]
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(entries)}):
+                same = all(
+                    mod._search_path(target) == servicemap._search_path(target)
+                    for target in (repo, base / "alias", base / "absent", None)
+                )
+            with mock.patch.dict(
+                os.environ, {"PATH": os.pathsep.join(in_repo + outside)}
+            ):
+                searched = mod._search_path(repo)
+            check(
+                f"{g}: its PATH rule is vld8's, leaving out entries in the repo",
+                same and searched == os.pathsep.join(outside),
+            )
+
+        # Run from inside the repo, where an empty or relative entry names its files.
+        listing = isolated_env() | {"PATH": os.pathsep.join(in_repo + outside)}
+        repo_only = isolated_env() | {"PATH": os.pathsep.join([*in_repo, str(no_git)])}
+        none = isolated_env() | {"PATH": str(no_git)}
+        walk = [".gitignore", "bin/git", "debug.log", "git", "main.go"]
+        for g, path in GENERATORS.items():
+            _, listed = index_in_child(path, repo, listing, cwd=repo)
+            walked = [
+                index_in_child(path, repo, e, cwd=repo)[1] for e in (repo_only, none)
+            ]
+            check(
+                f"{g}: a git in the repo never runs, and the one outside lists it [{listed}]",
+                listed == [".gitignore", "bin/git", "git", "main.go"]
+                and not ran.exists(),
+            )
+            check(
+                f"{g}: with git only in the repo, the index walks as with no git [{walked}]",
+                [sorted(w) for w in walked] == [walk, walk] and not ran.exists(),
+            )
+
+
+def promisor_source(base: Path, name: str, *, modules: bool) -> Path:
+    """A repo that serves blob-less clones: .gitignore and app.py, and with modules a submodule."""
+    src = make_repo(base, name, {".gitignore": "*.log\n", "app.py": "1\n"})
+    if modules:
+        sub = make_repo(base, f"{name}-sub", {"main.rs": "fn main() {}\n"})
+        _git(
+            src,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "-q",
+            "add",
+            str(sub),
+            "sub",
+        )
+        _git(src, "commit", "-qm", "add submodule")
+    _git(src, "config", "uploadpack.allowFilter", "true")
+    return src
+
+
+def make_partial_clone(base: Path, src: Path, name: str, marker: Path) -> Path:
+    """A blob-less clone of src missing the blob of its skip-worktree .gitignore.
+
+    When src has a submodule, its skip-worktree .gitmodules instead. The
+    remote's uploadpack touches marker, so a fetch git starts shows. The clone
+    ignores *.tmp in info/exclude and holds x.tmp, so a listing by git and a
+    walk come out different.
+    """
+    _git(
+        base,
+        "clone",
+        "-q",
+        "--no-checkout",
+        "--filter=blob:none",
+        f"file://{src}",
+        name,
+    )
+    clone = base / name
+    _git(clone, "read-tree", "HEAD")
+    unread = ".gitmodules" if (src / ".gitmodules").exists() else ".gitignore"
+    _git(clone, "update-index", "--skip-worktree", unread)
+    _git(
+        clone,
+        "config",
+        "remote.origin.uploadpack",
+        f"touch {shlex.quote(str(marker))}; git-upload-pack",
+    )
+    (clone / ".git" / "info").mkdir(exist_ok=True)
+    with open(clone / ".git" / "info" / "exclude", "a", encoding="utf-8") as exclude:
+        exclude.write("*.tmp\n")
+    (clone / "new.py").write_text("print(2)\n")
+    (clone / "x.tmp").write_text("scratch\n")
+    return clone
+
+
+def check_generator_lazy_fetch() -> None:
+    """A partial clone's missing objects start no fetch from the generators' git.
+
+    The fetch would run the repo's own uploadpack. GIT_NO_LAZY_FETCH tells git
+    not to fetch, and an empty GIT_ALLOW_PROTOCOL refuses it every transport,
+    so a git that ignores the first fails a listing that needs a missing
+    object, and the index walks; one that needs none still lists through git.
+    Each run gets fresh clones, so a fetch in one can't change what the next
+    sees.
+    """
+    real_git = shutil.which("git")
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-lazy-fetch-") as tmp:
+        base = Path(tmp)
+        marker = base / "fetched"
+        sources = {
+            variant: promisor_source(base, f"src-{variant}", modules=modules)
+            for variant, modules in (("ignore", False), ("modules", True))
+        }
+
+        def fresh_clones(label: str) -> dict[str, Path]:
+            return {
+                variant: make_partial_clone(base, src, f"{label}-{variant}", marker)
+                for variant, src in sources.items()
+            }
+
+        # The fixture is a real one: unguarded, each listing starts the fetch.
+        unguarded = {}
+        for variant, clone in fresh_clones("control").items():
+            flags = (
+                ["--cached", "--recurse-submodules"]
+                if variant == "modules"
+                else ["--others", "--exclude-standard"]
+            )
+            subprocess.run(
+                ["git", "-C", str(clone), "ls-files", "-z", *flags],
+                env=isolated_env(),
+                capture_output=True,
+            )
+            unguarded[variant] = marker.exists()
+            marker.unlink(missing_ok=True)
+        check(
+            f"an unguarded listing of the partial clones fetches {unguarded}",
+            all(unguarded.values()),
+        )
+
+        for g, path in GENERATORS.items():
+            for variant, clone in fresh_clones(g).items():
+                rels = load_generator(path).RepoAnalyzer(str(clone)).relative_paths()
+                check(
+                    f"{g}: a partial clone's missing {variant} blob starts no fetch, and git lists the repo [{rels}]",
+                    rels == ["new.py"] and not marker.exists(),
+                )
+                marker.unlink(missing_ok=True)
+
+        # A git that ignores GIT_NO_LAZY_FETCH, and reports a release from
+        # before it as such a git would, is still refused the transport: a
+        # listing that needs a missing object fails and the index walks. In a
+        # blob-less clone that is checked out, and so lacks nothing a listing
+        # reads, it still lists through git, leaving ignored files out.
+        ignoring = base / "ignoring-bin"
+        ignoring.mkdir()
+        (ignoring / "git").write_text(
+            "#!/bin/sh\n"
+            'case "$1" in version | --version) echo "git version 2.39.3"; exit 0 ;; esac\n'
+            "unset GIT_NO_LAZY_FETCH\n"
+            f'exec {shlex.quote(real_git)} "$@"\n'
+        )
+        (ignoring / "git").chmod(0o755)
+
+        def checked_out_clone(name: str) -> Path:
+            _git(
+                base,
+                "clone",
+                "-q",
+                "--filter=blob:none",
+                f"file://{sources['ignore']}",
+                name,
+            )
+            clone = base / name
+            _git(
+                clone,
+                "config",
+                "remote.origin.uploadpack",
+                f"touch {shlex.quote(str(marker))}; git-upload-pack",
+            )
+            with open(clone / ".git" / "info" / "exclude", "a", encoding="utf-8") as ex:
+                ex.write("*.tmp\n")
+            _write_files(
+                clone,
+                {"new.py": "print(2)\n", "x.tmp": "scratch\n", "debug.log": "x\n"},
+            )
+            return clone
+
+        saved = os.environ["PATH"]
+        try:
+            for g, path in GENERATORS.items():
+                clones = fresh_clones(f"{g}-ignoring")
+                full = checked_out_clone(f"{g}-checked-out")
+                os.environ["PATH"] = f"{ignoring}{os.pathsep}{saved}"
+                mod = load_generator(path)
+                walked = {
+                    v: mod.RepoAnalyzer(str(c)).relative_paths()
+                    for v, c in clones.items()
+                }
+                check(
+                    f"{g}: a git that ignores GIT_NO_LAZY_FETCH is refused the fetch, and the index walks [{walked}]",
+                    walked
+                    == {"ignore": ["new.py", "x.tmp"], "modules": ["new.py", "x.tmp"]}
+                    and not marker.exists(),
+                )
+                marker.unlink(missing_ok=True)
+                in_full = mod.RepoAnalyzer(str(full)).relative_paths()
+                check(
+                    f"{g}: that git still lists a partial clone that lacks nothing, ignored files left out [{in_full}]",
+                    in_full == [".gitignore", "app.py", "new.py"]
+                    and not marker.exists(),
+                )
+                marker.unlink(missing_ok=True)
+        finally:
+            os.environ["PATH"] = saved
+
+        # Nothing a listing does needs a credential, so the repo's askPass
+        # program never runs, nor does a terminal prompt.
+        askpass_ran = base / "askpass-ran"
+        askpass = base / "askpass"
+        askpass.write_text(
+            f"#!/bin/sh\ntouch {shlex.quote(str(askpass_ran))}\necho x\n"
+        )
+        askpass.chmod(0o755)
+        prompting = make_repo(base, "askpass-repo", {"main.go": "package main\n"})
+        _git(prompting, "config", "core.askPass", str(askpass))
+        request = "protocol=https\nhost=example.invalid\n\n"
+
+        def credential_fill(git_args, env) -> int:
+            return subprocess.run(
+                [real_git, *git_args, "-C", str(prompting), "credential", "fill"],
+                input=request,
+                env=env,
+                capture_output=True,
+                text=True,
+            ).returncode
+
+        credential_fill((), isolated_env())
+        control = askpass_ran.exists()
+        askpass_ran.unlink(missing_ok=True)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            status = credential_fill(mod.GIT_CONFIG_ARGS, mod._git_env())
+            check(
+                f"{g}: git runs no askPass program and fails a credential prompt",
+                control and status != 0 and not askpass_ran.exists(),
+            )
+            check(
+                f"{g}: git runs with no hook files and no automatic maintenance",
+                f"core.hooksPath={os.devnull}" in mod.GIT_CONFIG_ARGS
+                and "maintenance.auto=false" in mod.GIT_CONFIG_ARGS,
+            )
+
+
+def check_generator_bare_layout() -> None:
+    """A tracked directory laid out as a bare repository never steers the generators' git.
+
+    Run inside such a directory, git takes it for a repository and obeys its
+    config: here a work tree, index and exclude list of its own, and an
+    fsmonitor command. safe.bareRepository=explicit makes git refuse it, so a
+    generator pointed there walks the directory, while a repo that holds one,
+    its submodule and a linked worktree list as they did without the setting.
+    The generators also pin fsmonitor off, so the layout's fsmonitor command
+    shows git reading its config only when that pin is dropped too: then it
+    runs without the setting and not with it.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-bare-") as tmp:
+        base = Path(tmp)
+        ran = base / "fsmonitor-ran"
+        holder = make_repo(
+            base, "holder", {".gitignore": "*.log\n", "main.go": "package main\n"}
+        )
+        layout = holder / "layout"
+        _write_files(
+            layout,
+            {
+                "HEAD": "ref: refs/heads/main\n",
+                "objects/info/keep": "",
+                "refs/heads/keep": "",
+                "info/exclude": "*\n",
+                "planted.go": "package planted\n",
+                "config": "[core]\n\trepositoryformatversion = 0\n"
+                "\tbare = false\n\tworktree = .\n",
+            },
+        )
+        subprocess.run(
+            ["git", "update-index", "--add", "planted.go"],
+            cwd=layout,
+            env=isolated_env() | {"GIT_DIR": str(layout), "GIT_WORK_TREE": str(layout)},
+            capture_output=True,
+            check=True,
+        )
+        # A script outside the layout, so running it adds no file there.
+        hook = base / "fsmonitor-hook"
+        hook.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexit 1\n")
+        hook.chmod(0o755)
+        with open(layout / "config", "a", encoding="utf-8") as config:
+            config.write(f'\tfsmonitor = "{hook}"\n')
+        sub = make_repo(base, "sub", {"lib.rs": "pub fn f() {}\n"})
+        _git(
+            holder,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "-q",
+            "add",
+            str(sub),
+            "crates/sub",
+        )
+        _git(holder, "add", "-A")
+        _git(holder, "commit", "-qm", "a directory laid out as a bare repository")
+        linked = base / "linked"
+        _git(holder, "worktree", "add", "-q", str(linked))
+        for tree in (holder, linked):
+            (tree / "debug.log").write_text("noise\n")
+        walk = sorted(
+            str(Path(root, name).relative_to(layout))
+            for root, _, names in os.walk(layout)
+            for name in names
+        )
+        dirs = {"layout": layout, "holder": holder, "linked": linked}
+
+        def without(args: tuple[str, ...], *settings: str) -> tuple[str, ...]:
+            """args less the -c pairs that set any of settings."""
+            pairs = zip(args[::2], args[1::2], strict=True)
+            return tuple(
+                arg for pair in pairs if pair[1] not in settings for arg in pair
+            )
+
+        bare_off = "safe.bareRepository=explicit"
+        fsmonitor_off = "core.fsmonitor=false"
+
+        def listed(mod, args: tuple[str, ...], *names: str) -> dict[str, list[str]]:
+            """The index of each named directory, with git run under args."""
+            mod.GIT_CONFIG_ARGS = args
+            return {k: mod.RepoAnalyzer(str(dirs[k])).relative_paths() for k in names}
+
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            ours = mod.GIT_CONFIG_ARGS
+            strict = listed(mod, ours, *dirs)
+            lax = listed(mod, without(ours, bare_off), *dirs)
+            unpinned_ran = ran.exists()
+            listed(mod, without(ours, fsmonitor_off), "layout", "holder")
+            refused = not ran.exists()
+            listed(mod, without(ours, fsmonitor_off, bare_off), "layout")
+            obeyed = ran.exists()
+            ran.unlink(missing_ok=True)
+            check(
+                f"{g}: a directory laid out as a bare repository is walked, its config unread [{strict['layout']}]",
+                sorted(strict["layout"]) == walk
+                and "HEAD" in walk
+                and lax["layout"] == ["planted.go"]
+                and not unpinned_ran,
+            )
+            check(
+                f"{g}: with fsmonitor unpinned, the layout's fsmonitor runs only without the bare-repository setting",
+                refused and obeyed,
+            )
+            check(
+                f"{g}: a repo holding one, its submodule and a linked worktree list as before [{strict['holder']}]",
+                strict["holder"] == lax["holder"]
+                and {"layout/config", "crates/sub/lib.rs", "main.go"}
+                <= set(strict["holder"])
+                and "debug.log" not in strict["holder"]
+                and strict["linked"] == lax["linked"]
+                and "main.go" in strict["linked"]
+                and "debug.log" not in strict["linked"],
+            )
+
+
+def check_index_path_bytes() -> None:
+    """The index is bounded by the bytes of its paths as well as by their count.
+
+    A git index prefix-compresses its paths, so a small one can list long
+    names that would fill memory. The cap counts kept paths the same way with
+    and without git; skipped directories cost nothing against it, and a path
+    git lists once per conflict stage counts once.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-path-bytes-") as tmp:
+        base = Path(tmp)
+        ten = {f"src/f{i}.py": "x = 1\n" for i in range(10)}  # 9 bytes a path
+        over = make_repo(base, "over", ten)
+        over_walk = make_repo(base, "over-walk", ten, git=False)
+        junk = make_repo(
+            base,
+            "junk",
+            {"main.go": "package main\n"}
+            | {f"node_modules/dep{i}/index.js": "x\n" for i in range(20)},
+        )
+        long_index = base / "long-index"
+        _git(base, "init", "-q", "long-index")
+        blob = (
+            subprocess.run(
+                ["git", "-C", str(long_index), "hash-object", "-w", "--stdin"],
+                input=b"",
+                env=isolated_env(),
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        prefix = ("d" * 99 + "/") * 10
+        info = "".join(f"100644 {blob} 0\t{prefix}f{i:02d}\n" for i in range(20))
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(long_index),
+                "update-index",
+                "--index-version",
+                "4",
+                "--add",
+                "--index-info",
+            ],
+            input=info.encode(),
+            env=isolated_env(),
+            check=True,
+        )
+        conflicted = base / "conflicted"
+        _git(base, "init", "-q", "conflicted")
+        stages = "".join(f"100644 {blob} {n}\tdup.py\n" for n in (1, 2, 3))
+        subprocess.run(
+            ["git", "-C", str(conflicted), "update-index", "--index-info"],
+            input=stages.encode(),
+            env=isolated_env(),
+            check=True,
+        )
+        (conflicted / "dup.py").write_text("x = 1\n")
+        long_name = make_repo(base, "long-name", {"a" * 30 + ".py": "x = 1\n"})
+
+        def outcome(mod, repo_dir: Path) -> list[str] | str:
+            try:
+                return mod.RepoAnalyzer(str(repo_dir)).relative_paths()
+            except ValueError as exc:
+                return str(exc)
+
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            mod.MAX_INDEXED_PATH_BYTES = 89
+            below = [outcome(mod, r) for r in (over, over_walk, long_index)]
+            mod.MAX_INDEXED_PATH_BYTES = 90
+            at_cap = [outcome(mod, r) for r in (over, over_walk)]
+            mod.MAX_INDEXED_PATH_BYTES = len(prefix) * 20 + 60
+            long_ok = outcome(mod, long_index)
+            mod.MAX_INDEXED_PATH_BYTES = len("main.go")
+            junk_rels = outcome(mod, junk)
+            mod.MAX_INDEXED_PATH_BYTES = len("dup.py")
+            dup = outcome(mod, conflicted)
+            check(
+                f"{g}: the index caps the bytes of kept paths the same way with and without git [{below}]",
+                below
+                == [
+                    f"the paths of the files to index in {r.resolve()} add up to more than 89 bytes"
+                    for r in (over, over_walk, long_index)
+                ]
+                and at_cap == [sorted(ten)] * 2
+                and long_ok == []
+                and junk_rels == ["main.go"]
+                and dup == ["dup.py"],
+            )
+            mod.MAX_INDEXED_PATH_BYTES = 89
+            status, err = run_main(mod, str(long_index), "--no-service-map", "-n")
+            check(
+                f"{g}: a repo past the path-bytes cap exits with an error, not a traceback",
+                status == 1
+                and err
+                == f"Error: the paths of the files to index in {long_index.resolve()} add up to more than 89 bytes\n",
+            )
+            # Every listed path is held to the length cap, not only one split
+            # across reads.
+            mod.MAX_GIT_PATH_BYTES = 20
+            check(
+                f"{g}: a listed path longer than the cap is refused even when read whole",
+                "listed a path longer than 20 bytes" in outcome(mod, long_name),
+            )
 
 
 def check_generator_path_hardening() -> None:
@@ -3161,6 +3734,280 @@ def check_untrusted_text() -> None:
             )
 
 
+# File names that would run a command, or split into several arguments, if a
+# shell line held them unquoted or in double quotes. Each $(...) and backtick
+# would create the canary file in the working directory.
+SHELL_NAMES = (
+    "src/a b.py",
+    "src/$(touch canary).py",
+    "src/`touch canary`.py",
+    "src/x;touch canary.py",
+    "src/it's.py",
+    'src/say "$(touch canary)".py',
+    "-O touch canary.py",
+    # As a pathspec, git reads these as magic and as a glob.
+    ":lead.py",
+    "src/*.py",
+)
+
+# Placeholders the skills fill with a name or pattern from the code under review.
+_REVIEWED_PLACEHOLDERS = ("<path>", "<pattern>", "<file>", "<scheme>", "<encoded path>")
+
+
+def _code_spans(text: str) -> list[str]:
+    """The inline code spans of Markdown ``text``, one line at a time."""
+    spans = []
+    for line in text.splitlines():
+        for m in re.finditer(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", line):
+            body = m.group(2)
+            if body.startswith(" ") and body.endswith(" ") and body.strip():
+                body = body[1:-1]
+            spans.append(body)
+    return spans
+
+
+def _shell_quoting_at(command: str, index: int) -> str:
+    """Whether ``index`` of a POSIX shell line is in single, double or no quotes."""
+    state, i = "none", 0
+    while i < index:
+        c = command[i]
+        if state == "single":
+            state = "none" if c == "'" else state
+        elif c == "\\":
+            i += 1
+        elif state == "double":
+            state = "none" if c == '"' else state
+        elif c in "'\"":
+            state = "single" if c == "'" else "double"
+        i += 1
+    return state
+
+
+def _fill(template: str, **values: str) -> str:
+    """``template`` with each <name> filled in as the skill says, quotes escaped."""
+    for key, value in values.items():
+        template = template.replace(f"<{key}>", value.replace("'", "'\\''"))
+    return template
+
+
+def _run_sh(line: str, cwd: Path, stubs: str = "") -> subprocess.CompletedProcess:
+    """Run ``line`` with ``sh -c`` in ``cwd``, after shell functions ``stubs``."""
+    return subprocess.run(
+        ["sh", "-c", stubs + line],
+        cwd=cwd,
+        env=isolated_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+# Shell functions standing in for a program: each prints its arguments, one
+# per line, so a test sees exactly the argv a filled-in command would pass.
+_PRINT_ARGS = '() { for a in "$@"; do printf \'%s\\n\' "$a"; done; }; '
+
+
+def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
+    """Names and patterns from the reviewed code reach commands single-quoted.
+
+    Every command the skills give with such a placeholder holds it in single
+    quotes, and each one, filled in with shell syntax as the skill says to,
+    reads the right file or passes the right arguments and runs nothing else.
+    """
+    unquoted = []
+    for (gen, name), text in outputs.items():
+        for span in _code_spans(text):
+            if span in _REVIEWED_PLACEHOLDERS:
+                continue  # prose naming the placeholder
+            for placeholder in _REVIEWED_PLACEHOLDERS:
+                at = span.find(placeholder)
+                if at >= 0 and _shell_quoting_at(span, at) != "single":
+                    unquoted.append((gen, name, span))
+    check(
+        f"skills hold every reviewed name or pattern in single quotes {unquoted[:2]}",
+        not unquoted,
+    )
+    peer = outputs[("peer", "auth-docs")]
+    apple = outputs[("peer", "apple")]
+    flat = " ".join(peer.split())
+    check(
+        "peer: no command puts a name in double quotes or posts the review via a heredoc",
+        '"repos/{owner}/{repo}/contents/' not in peer
+        and "<<'COMMENT'" not in peer
+        and '--body "' not in peer
+        and "`gh pr comment <number> --body-file '<file>'`" in flat
+        and "write it with your file-writing tool" in flat,
+    )
+    check(
+        "both skills say to single-quote names and give git grep -e and --",
+        all(
+            "put each one in single quotes, writing a `'` inside it as `'\\''`"
+            in " ".join(outputs[(gen, "auth-docs")].split())
+            and "`git -c core.precomposeunicode=false grep -e '<pattern>' <commit> -- "
+            "':(literal)<path>'`"
+            in " ".join(outputs[(gen, "auth-docs")].split())
+            for gen in GENERATORS
+        ),
+    )
+
+    def template(text: str, start: str) -> str:
+        return next(span for span in _code_spans(text) if span.startswith(start))
+
+    exact = "git -c core.precomposeunicode=false"
+    show = template(peer, f"{exact} show <headRefOid>")
+    grep = template(peer, f"{exact} grep -e '<pattern>' <headRefOid>")
+    grep_in = template(peer, f"{exact} grep -e '<pattern>' <commit>")
+    api = template(peer, "gh api -H")
+    ruff = template(peer, "ruff check -- ")
+    settings = template(peer, "ruff check --show-settings")
+    mypy = template(peer, "mypy --")
+    xcode = template(apple, "xcodebuild -scheme")
+    swiftlint = template(apple, "swiftlint lint")
+
+    repo = base / "shell-names"
+    contents = {
+        name: f"file {i}: -O touch canary\n" for i, name in enumerate(SHELL_NAMES)
+    }
+    for name, text in contents.items():
+        dest = repo / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(text)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "fixture")
+    oid = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo,
+        env=isolated_env(),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    canary = repo / "canary"
+    shown, ran = [], []
+    for name in SHELL_NAMES:
+        proc = _run_sh(_fill(show, headRefOid=oid, path=name), repo)
+        if proc.returncode != 0 or proc.stdout != contents[name]:
+            shown.append((name, proc.returncode, proc.stderr[-200:]))
+        if canary.exists():
+            ran.append(name)
+            canary.unlink()
+    check(
+        f"peer: git show at the PR head, filled in as told, reads each file {shown[:2]}",
+        not shown,
+    )
+
+    proc = _run_sh(_fill(grep, headRefOid=oid, pattern="-O touch canary"), repo)
+    check(
+        "peer: git grep with a pattern that reads as an option searches for it",
+        proc.returncode == 0 and len(proc.stdout.splitlines()) == len(SHELL_NAMES),
+    )
+    one = [
+        _run_sh(
+            _fill(grep_in, commit=oid, pattern="-O touch canary", path=name), repo
+        ).stdout
+        for name in SHELL_NAMES
+    ]
+    # git quotes a name holding '"' in its output, so each file is told
+    # apart by its content. src/*.py would match every file under src/, and
+    # :lead.py would name lead.py, unless read as literal.
+    check(
+        "git grep in one file, filled in as told, searches only that file",
+        all(
+            len(out.splitlines()) == 1 and out.endswith(f":{contents[name]}")
+            for out, name in zip(one, SHELL_NAMES, strict=True)
+        ),
+    )
+    if canary.exists():
+        ran.append("grep")
+        canary.unlink()
+
+    # git on macOS composes names in its arguments to NFC, unless told not
+    # to, so it would read an NFD name's NFC twin. A file system that composes
+    # can't hold both, so the commit is made from the index.
+    nfd, nfc = "src/re\u0301sume\u0301.py", "src/r\u00e9sum\u00e9.py"
+    twins = base / "nfd-names"
+    twins.mkdir()
+    _git(twins, "init", "-q", "-b", "main")
+    _git(twins, "config", "core.precomposeunicode", "true")
+    twin_oid = _commit_exact(twins, {nfc: "decoy\n", nfd: "real\n"})
+    read_nfd = _run_sh(_fill(show, headRefOid=twin_oid, path=nfd), twins).stdout
+    grep_nfd = _run_sh(
+        _fill(grep_in, commit=twin_oid, pattern="e", path=nfd), twins
+    ).stdout
+    check(
+        "peer: git show and git grep read an NFD name, not its NFC twin",
+        read_nfd == "real\n"
+        and len(grep_nfd.splitlines()) == 1
+        and grep_nfd.endswith(":real\n"),
+    )
+
+    api_args = []
+    for name in SHELL_NAMES:
+        encoded = urllib.parse.quote(name, safe="/")
+        proc = _run_sh(
+            _fill(api, headRefOid=oid, **{"encoded path": encoded}),
+            repo,
+            stubs="gh" + _PRINT_ARGS,
+        )
+        api_args.append(
+            proc.stdout.splitlines()
+            == [
+                "api",
+                "-H",
+                "Accept: application/vnd.github.raw",
+                f"repos/{{owner}}/{{repo}}/contents/{encoded}?ref={oid}",
+            ]
+        )
+        if canary.exists():
+            ran.append(f"api {name}")
+            canary.unlink()
+    check(
+        "peer: the contents API gets one percent-encoded path, ref intact",
+        all(api_args),
+    )
+
+    quoted = " ".join("'" + n.replace("'", "'\\''") + "'" for n in SHELL_NAMES)
+    for label, line, program, want in (
+        ("python: ruff", ruff, "ruff", ["check", "--", *SHELL_NAMES]),
+        ("python: mypy", mypy, "mypy", ["--", *SHELL_NAMES]),
+        (
+            "apple: swiftlint",
+            swiftlint,
+            "swiftlint",
+            ["lint", "--strict", "--quiet", "--", *SHELL_NAMES],
+        ),
+    ):
+        filled = line.replace(line[line.index("<") : line.index(">") + 1], quoted)
+        proc = _run_sh(filled, repo, stubs=program + _PRINT_ARGS)
+        check(
+            f"peer/{label} gets each changed file as one argument after --",
+            proc.stdout.splitlines() == want,
+        )
+    shown_settings = [
+        _run_sh(_fill(settings, file=name), repo, stubs="ruff" + _PRINT_ARGS).stdout
+        for name in SHELL_NAMES
+    ]
+    check(
+        "peer: ruff --show-settings gets the file as one argument after --",
+        shown_settings
+        == [f"check\n--show-settings\n--\n{name}\n" for name in SHELL_NAMES],
+    )
+    scheme = "App $(touch canary) `touch canary`; it's"
+    proc = _run_sh(
+        _fill(xcode, scheme=scheme, **{"supported destination": "platform=macOS"}),
+        repo,
+        stubs="xcodebuild" + _PRINT_ARGS,
+    )
+    check(
+        "peer/apple: xcodebuild gets the scheme name as one argument",
+        proc.stdout.splitlines()[:2] == ["-scheme", scheme],
+    )
+    if canary.exists():
+        ran.append("xcodebuild")
+    check(f"filled-in commands ran nothing a name or pattern holds {ran}", not ran)
+
+
 def main() -> int:
     # In-process RepoAnalyzer calls run git with this process's environment.
     env = isolated_env()
@@ -3176,6 +4023,7 @@ def main() -> int:
         }
         marked = {k: command_marks(v) for k, v in outputs.items() if command_marks(v)}
         check(f"no fixture's skill holds a command mark {marked}", not marked)
+        check_quoted_names_in_commands(outputs, Path(tmp))
         # A guidance file without `verification:` gets no Phase 0, so it must
         # get no pointer to one either.
         import yaml
@@ -3533,9 +4381,10 @@ def main() -> int:
     )
     check(
         "peer: without a worktree, Phases 1-3 read the PR's head, not the checkout",
-        "contents/<path>?ref=<headRefOid>" in flat
+        "contents/<encoded path>?ref=<headRefOid>'" in flat
         and "`git cat-file -e <headRefOid>`" in flat
-        and "`git grep <pattern> <headRefOid>`" in flat
+        and "`git -c core.precomposeunicode=false grep -e '<pattern>' <headRefOid> --`"
+        in flat
         and "the caller search was limited" in flat,
     )
     check(
@@ -3582,9 +4431,11 @@ def main() -> int:
         and "gh repo view --json url -q .url" in no_phase0
         and "`--json sshUrl -q .sshUrl`" in no_phase0
         and "`git cat-file -e <headRefOid>`" in no_phase0
-        and "`git show <headRefOid>:<path>`" in no_phase0
-        and "`git grep <pattern> <headRefOid>`" in no_phase0
-        and "contents/<path>?ref=<headRefOid>" in no_phase0
+        and "`git -c core.precomposeunicode=false show <headRefOid>:'<path>'`"
+        in no_phase0
+        and "`git -c core.precomposeunicode=false grep -e '<pattern>' <headRefOid> --`"
+        in no_phase0
+        and "contents/<encoded path>?ref=<headRefOid>'" in no_phase0
         and "the caller search was limited" in no_phase0
         and "4. Review the diff." in no_phase0
         and "5. Post findings" in no_phase0,
@@ -3811,6 +4662,10 @@ def main() -> int:
     check_generator_git_hardening()
     check_git_timeout_with_wrapper()
     check_git_deadline()
+    check_generator_git_lookup()
+    check_generator_lazy_fetch()
+    check_generator_bare_layout()
+    check_index_path_bytes()
     check_generator_path_hardening()
     check_generator_matching()
     check_generator_input_shapes()

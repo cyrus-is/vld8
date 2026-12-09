@@ -1275,12 +1275,14 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         _rcall = json.loads(_rlog.read_text(encoding="utf-8"))
         check(
             "validator run: claude -p gets no tools, no MCP servers, no project "
-            "settings or slash commands, and --model=",
+            "settings or slash commands, the dontAsk mode, and --model=",
             _rcall["argv"]
             == [
                 "-p",
                 "--setting-sources",
                 "user",
+                "--permission-mode",
+                "dontAsk",
                 "--disable-slash-commands",
                 "--strict-mcp-config",
                 "--tools",

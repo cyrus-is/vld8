@@ -362,12 +362,15 @@ def _claude_missing(here: Path | None, excluded: Path | None) -> str:
 
 # How the sweep runs claude, as vld8's map crawl does (vld8/servicemap.py):
 # project and local settings aren't loaded, so the repository can add no hooks
-# or permissions, nor CLAUDE.md; no skill or slash command can be invoked; and
-# only MCP servers named on the command line (none) start.
+# or permissions, nor CLAUDE.md; a tool use no rule allows is denied, whatever
+# default mode the user's settings name; no skill or slash command can be
+# invoked; and only MCP servers named on the command line (none) start.
 CLAUDE_OPTIONS = (
     "-p",
     "--setting-sources",
     "user",
+    "--permission-mode",
+    "dontAsk",
     "--disable-slash-commands",
     "--strict-mcp-config",
 )
