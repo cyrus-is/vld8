@@ -1292,7 +1292,8 @@ def check_generator_path_hardening() -> None:
         sm_outside.write_text(json.dumps(SERVICE_MAP))
 
         # A symlink in the repo that leads out of it, or into .git/, is neither
-        # indexed nor read; one that stays inside is kept.
+        # indexed nor read; one that stays inside is kept. A dangling link, a
+        # link to a directory and a FIFO aren't files, so they aren't indexed.
         repos = {}
         for kind in ("git", "walk"):
             repo_dir = make_repo(
@@ -1309,11 +1310,18 @@ def check_generator_path_hardening() -> None:
             (repo_dir / "leak.py").symlink_to(outside / "secret.py")
             (repo_dir / "alias.py").symlink_to(Path("src") / "real.py")
             (repo_dir / "inner.py").symlink_to(Path(".git") / "probe.py")
+            (repo_dir / "dangling.py").symlink_to("no-such.py")
+            (repo_dir / "dir.py").symlink_to("src")
             if kind == "git":
                 _git(repo_dir, "init", "-q", "-b", "main")
                 _git(repo_dir, "add", "-A")
                 _git(repo_dir, "commit", "-qm", "links")
-                (repo_dir / ".git" / "probe.py").write_text("import jwt\n")
+            else:
+                # A plain directory, not a repository, so the walk index sees
+                # inner.py lead to a real file under .git/.
+                (repo_dir / ".git").mkdir()
+                os.mkfifo(repo_dir / "pipe.py")
+            (repo_dir / ".git" / "probe.py").write_text("import jwt\n")
             repos[kind] = repo_dir
         for g, path in GENERATORS.items():
             mod = load_generator(path)
@@ -1329,6 +1337,11 @@ def check_generator_path_hardening() -> None:
                     and an._read_text(repo_dir / "inner.py") is None
                     and an._read_text(repo_dir / "alias.py") == "x = 1\n",
                 )
+                check(
+                    f"{g}/{kind}: a dangling link, a directory link and a FIFO aren't indexed [{sorted(rels)}]",
+                    not rels & {"dangling.py", "dir.py", "pipe.py"}
+                    and (an._git_index() is None) == (kind == "walk"),
+                )
             walk_rels = set(mod.RepoAnalyzer(str(repos["walk"])).relative_paths())
             check(
                 f"{g}/walk: bower_components/ and Carthage/ are skipped like node_modules/",
@@ -1336,11 +1349,12 @@ def check_generator_path_hardening() -> None:
                     r.startswith(("bower_components/", "Carthage/")) for r in walk_rels
                 ),
             )
-        sec_text = generate(GENERATORS["security"], repos["git"], None)
-        check(
-            "security: a symlinked file outside the repo or in .git/ can't trigger detection",
-            not detection_line(sec_text, "JWT Authentication"),
-        )
+        for kind, repo_dir in repos.items():
+            sec_text = generate(GENERATORS["security"], repo_dir, None)
+            check(
+                f"security/{kind}: a symlinked file outside the repo or in .git/ can't trigger detection",
+                not detection_line(sec_text, "JWT Authentication"),
+            )
 
         # The copy of vld8's in_repo_tree finds the root by file identity, so
         # another spelling of it counts, and refuses a nested repo's .git/ too.
@@ -2097,6 +2111,141 @@ def check_null_guidance_mappings() -> None:
             )
 
 
+def check_guidance_sections() -> None:
+    """#225: odd `cross_cutting` and `verification` sections aren't a traceback.
+
+    In the peer guidance, a null `why` or `applies_when` reads as none, a null
+    gated set is left out, and a section left empty isn't written at all.
+    Where a mapping belongs, anything else is a one-line error. The security
+    generator gives the two keys no meaning, so there they are categories of
+    platforms, checked like any other.
+    """
+    go = {"name": "Go", "detect_files": ["**/*.go"]}
+    area = {"area": "Area", "description": "Desc.", "lens": "correctness"}
+    # case -> (guidance, {generator: the error it gives, or None to run})
+    cases = {
+        "why-null": (
+            {"cross_cutting": {"universal": {"focus_areas": [area | {"why": None}]}}},
+            {"peer": None},
+        ),
+        "gate-null": (
+            {
+                "cross_cutting": {
+                    "service": {"applies_when": None, "focus_areas": [area]}
+                }
+            },
+            {"peer": None},
+        ),
+        "sets-null": (
+            {"cross_cutting": {"service": None, "client": {"focus_areas": []}}},
+            {"peer": None},
+        ),
+        "cross-cutting-list": (
+            {"cross_cutting": [area]},
+            {
+                "peer": "cross_cutting must be a mapping",
+                "security": "cross_cutting must map platform names to mappings",
+            },
+        ),
+        "set-list": (
+            {"cross_cutting": {"service": [area]}},
+            {
+                "peer": "cross_cutting.service must be a mapping",
+                "security": "cross_cutting must map platform names to mappings",
+            },
+        ),
+        "universal-null": (
+            {"cross_cutting": {"universal": None}},
+            {"security": "cross_cutting must map platform names to mappings"},
+        ),
+        "verification-list": (
+            {"verification": [1]},
+            {
+                "peer": "verification must be a mapping",
+                "security": "verification must map platform names to mappings",
+            },
+        ),
+        "ladders-list": (
+            {"verification": {"platforms": [1]}},
+            {
+                "peer": "verification.platforms must map platform names to mappings",
+                "security": "verification must map platform names to mappings",
+            },
+        ),
+        # The gate key is passed over. In the security guidance, the same
+        # tree is a gated platform named `platforms`.
+        "ladder-list": (
+            {"verification": {"platforms": {"go": ["go build"], "preview": "2.1"}}},
+            {"peer": "verification.platforms.go must be a mapping"},
+        ),
+        "ladders-null": (
+            {"verification": {"platforms": None}},
+            {"security": "verification must map platform names to mappings"},
+        ),
+        # YAML, since a JSON key is always a string.
+        "cross-cutting-key": (
+            "cross_cutting:\n  1:\n    detect_files: ['x']\n",
+            {"security": "cross_cutting: platform key 1 must be a string"},
+        ),
+    }
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-sections-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "repo", {"main.go": "package main\n"}, git=False)
+        for case, (tree, _) in cases.items():
+            text = (
+                f"backend:\n  go: {json.dumps(go)}\n{tree}"
+                if isinstance(tree, str)
+                else json.dumps({"backend": {"go": go}} | tree)
+            )
+            (base / f"{case}.yaml").write_text(text)
+        runs = {}
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            for case, (_, wants) in cases.items():
+                if g not in wants:
+                    continue
+                guidance = base / f"{case}.yaml"
+                out = io.StringIO()
+                status, err = run_main(
+                    mod,
+                    str(repo),
+                    "-g",
+                    str(guidance),
+                    "--no-service-map",
+                    "-n",
+                    stdout=out,
+                )
+                runs[g, case] = (status, err, out.getvalue())
+                want = wants[g]
+                if want is not None:
+                    check(
+                        f"{g}: guidance {case} is a one-line error [{status} {err!r}]",
+                        status == 1
+                        and err == f"Error: cannot load guidance {guidance}: {want}\n",
+                    )
+        failed = [
+            f"{case}: {status} {err[-120:]!r}"
+            for (g, case), (status, err, _) in runs.items()
+            if cases[case][1][g] is None and status != 0
+        ]
+        check(f"peer: null section fields read as none {failed}", not failed)
+        why = runs["peer", "why-null"][2]
+        gate = runs["peer", "gate-null"][2]
+        check(
+            "peer: a null why or applies_when is left out, not written as text",
+            "- **Area**: Desc. *(Lens: correctness)*" in why
+            and "*Why this matters*" not in why
+            and "### Services and multi-user components — conditional" in gate
+            and "**Applies when:**" not in gate
+            and "None" not in why + gate,
+        )
+        check(
+            "peer: a cross-cutting section with only null or empty sets isn't written",
+            "## Cross-Cutting Review" not in runs["peer", "sets-null"][2]
+            and "## Cross-Cutting Review" in why,
+        )
+
+
 def check_named_pipes() -> None:
     """#155: a service map or guidance the user names may be a pipe, as `<(cat x)` gives.
 
@@ -2271,8 +2420,9 @@ def check_discovered_map_links() -> None:
     system follows, so a test that follows links would take the map for
     missing and run without one. A loop can't be resolved, and a long chain
     that leads out of the repo leads outside; both are refused, as `vld8
-    install` refuses them. A dangling link inside the repo gets the "not
-    found" warning, and the run goes on without a map.
+    install` refuses them. A long chain that ends at a map in the repo is
+    judged by where it leads, so that map is loaded. A dangling link inside
+    the repo gets the "not found" warning, and the run goes on without a map.
     """
     with tempfile.TemporaryDirectory(prefix="vld8-gen-maplink-") as tmp:
         base = Path(tmp).resolve()
@@ -2288,6 +2438,16 @@ def check_discovered_map_links() -> None:
         for n in range(64):
             (hops / f"l{n}").symlink_to(f"l{n + 1}")
         (hops / "l64").symlink_to(Path("..") / "secret.json")
+        hops_in = make_repo(
+            base,
+            "hops-in",
+            {"main.go": "package main\n", "docs/map.json": json.dumps(SERVICE_MAP)},
+            git=False,
+        )
+        (hops_in / "servicemap.json").symlink_to("l0")
+        for n in range(64):
+            (hops_in / f"l{n}").symlink_to(f"l{n + 1}")
+        (hops_in / "l64").symlink_to(Path("docs") / "map.json")
         dangling = repo("dangling")
         (dangling / "servicemap.json").symlink_to("no-such-map.json")
         dangling_out = repo("dangling-out")
@@ -2295,12 +2455,13 @@ def check_discovered_map_links() -> None:
         check(
             "the looping and long-chain maps are links the system can't follow",
             not (loop / "servicemap.json").exists()
-            and not (hops / "servicemap.json").exists(),
+            and not (hops / "servicemap.json").exists()
+            and not (hops_in / "servicemap.json").exists(),
         )
         for g, path in GENERATORS.items():
             mod = load_generator(path)
             results = {}
-            for r in (loop, hops, dangling, dangling_out):
+            for r in (loop, hops, hops_in, dangling, dangling_out):
                 out = io.StringIO()
                 status, err = run_main(mod, str(r), "-n", stdout=out)
                 results[r.name] = (status, err, out.getvalue())
@@ -2314,6 +2475,14 @@ def check_discovered_map_links() -> None:
                 f"{g}: a servicemap.json chain longer than the system follows is refused",
                 results["hops"][:2]
                 == (1, f"Error: {sm['hops']} leads outside the repository {hops}\n"),
+            )
+            status, err, out = results["hops-in"]
+            check(
+                f"{g}: a servicemap.json chain longer than the system follows, to a map in the repo, is loaded",
+                status == 0
+                and err == ""
+                and f"Loading service map from: {sm['hops-in']}\n" in out
+                and "  2 reviewable components" in out,
             )
             check(
                 f"{g}: a dangling servicemap.json link out of the repo is refused",
@@ -2666,8 +2835,32 @@ def check_untrusted_text() -> None:
     output unescaped, in either generator.
     """
     hidden = {"Cc", "Cf", "Cs", "Zl", "Zp"}
+    # The space separators but U+0020, the Braille blank and private use.
+    lookalikes = {
+        code
+        for code in range(0x110000)
+        if unicodedata.category(chr(code)) == "Co"
+        or (unicodedata.category(chr(code)) == "Zs" and code != 0x20)
+    } | {0x2800}
+
+    def unescaped(text: str) -> list[str]:
+        """Hidden or lookalike characters in text, but its newlines."""
+        return sorted(
+            {
+                hex(ord(ch))
+                for ch in text
+                if ch != "\n"
+                and (unicodedata.category(ch) in hidden or ord(ch) in lookalikes)
+            }
+        )
+
     for g, path in GENERATORS.items():
         mod = load_generator(path)
+        check(
+            f"{g}: it escapes the space separators but U+0020, U+2800 and private use as lookalikes",
+            {c for lo, hi in mod._LOOKALIKE_RANGES for c in range(lo, hi + 1)}
+            == lookalikes,
+        )
         cases = {
             "a\nb": "a\\x0ab",
             "a\r\tb": "a\\x0d\\x09b",
@@ -2689,6 +2882,11 @@ def check_untrusted_text() -> None:
             "a\u2065\ufff0\ufff8b": "a\\u2065\\ufff0\\ufff8b",
             "a\U000e0000\U000e0002\U000e001fb": "a\\U000e0000\\U000e0002\\U000e001fb",
             "a\udcffb": "a\\udcffb",
+            # Characters that pass for a space, or that a font draws as it
+            # likes; U+0020 itself is plain text.
+            "a\u00a0b c": "a\\xa0b c",
+            "a\u1680\u2000\u200a\u202f\u205f\u3000b": "a\\u1680\\u2000\\u200a\\u202f\\u205f\\u3000b",
+            "a\u2800\ue000\uf8ff\U000f0000\U0010fffdb": "a\\u2800\\ue000\\uf8ff\\U000f0000\\U0010fffdb",
             # A backslash that would read as an escape is escaped itself.
             "a\\x21 \\u202e \\U000e0041": "a\\x5cx21 \\x5cu202e \\x5cU000e0041",
             "a\\b\\ \\X\\": "a\\b\\ \\X\\",
@@ -2704,7 +2902,7 @@ def check_untrusted_text() -> None:
             "x @~/.ssh/id": "x \\x40~/.ssh/id",
             "(@x)": "(\\x40x)",
             "a\t@b": "a\\x09\\x40b",
-            "a\u3000@b": "a\u3000\\x40b",
+            "a\u3000@b": "a\\u3000\\x40b",
             "@scope/ui": "@scope/ui",
             "pkg/@scope/ui u@h a-@b a_@b a.@b": "pkg/@scope/ui u@h a-@b a_@b a.@b",
         }
@@ -2736,8 +2934,9 @@ def check_untrusted_text() -> None:
             ("x`", False): "`` x` ``",
             ("plain", False): "`plain`",
             ("", False): "",
-            ("a|b", True): "`a\\|b`",
-            ("a\\|b", True): "`a\\\\\\|b`",
+            ("a|b", True): "`a\\x7cb`",
+            ("a\\|b", True): "`a\\\\x7cb`",
+            ("a\\x7c|", True): "`a\\x5cx7c\\x7c`",
             ("a|b", False): "`a|b`",
             ("@x`", False): "`` \\x40x` ``",
             ("!`echo X`", False): "`` \\x21`echo X` ``",
@@ -2767,19 +2966,44 @@ def check_untrusted_text() -> None:
                     "connections": [
                         {"source": 1, "target": True},
                         {"source": 1.0, "target": 1},
+                        {"source": "1", "target": None},
                     ]
                 },
                 get_reviewable_components=lambda: [],
             )
             hints = mod.SkillGenerator(vld8_version="0")._deep_review_section(stub)
             check(
-                "peer: flow hints keep ids 1, true and 1.0 apart, and say 1 connection",
-                "   - `1` (2 connections)\n   - `true` (1 connection)\n"
-                "   - `1.0` (1 connection)\n" in hints,
+                "peer: flow hints keep ids 1, '1', true, 1.0 and null apart, and say which aren't strings",
+                "   - `1` (a JSON number, 2 connections)\n"
+                "   - `true` (a JSON boolean, 1 connection)\n"
+                "   - `1.0` (a JSON number, 1 connection)\n"
+                "   - `1` (1 connection)\n"
+                "   - `null` (JSON null, 1 connection)\n" in hints,
+            )
+            # Guidance text in a table cell: a pipe would start a new cell.
+            ladder = {
+                "proves": [
+                    {"green": "a | b", "excludes": "x | y"},
+                    {
+                        "green": "lint",
+                        "rules": [
+                            {"pattern": "p | q", "rule": "R1, R|2", "default": 1}
+                        ],
+                    },
+                ]
+            }
+            phase0 = mod.SkillGenerator(vld8_version="0")._verification_section(
+                {"go": {"name": "Go"}}, {"platforms": {"go": ladder}}
+            )
+            rows = [line for line in phase0.splitlines() if line.startswith("| ")]
+            check(
+                f"peer: pipes in the linter tables' guidance text are escaped {rows}",
+                "| `a \\| b` | x \\| y |" in rows
+                and "| p \\| q | `R1`, `R\\|2` | yes |" in rows,
             )
 
     injected = "\n## INJECTED"
-    name = "api`" + injected + "-NAME\x1b[2J|x"
+    name = "api`" + injected + "-NAME\x1b[2J|x\u00a0\ue000"
     long_name = "L" * 5000
     service_map = {
         "components": [
@@ -2788,7 +3012,7 @@ def check_untrusted_text() -> None:
                 "name": name,
                 "type": "service",
                 "path": "svc|a`b" + injected + "-PATH",
-                "language": "go\x1b]0;title\x07\u202e",
+                "language": "go\x1b]0;title\x07\u202e\u3000",
             },
             {"id": "long", "name": long_name, "type": "app", "path": "web"},
             {"id": 7, "name": 7, "type": "service", "path": ["a"], "language": None},
@@ -2827,7 +3051,7 @@ def check_untrusted_text() -> None:
     }
     with tempfile.TemporaryDirectory(prefix="vld8-gen-untrusted-") as tmp:
         base = Path(tmp)
-        hostile_dir = "pkg`" + injected + "-DIR\x1b[31m\u202e|z"
+        hostile_dir = "pkg`" + injected + "-DIR\x1b[31m\u202e|z\u2800"
         repo = make_repo(
             base,
             "untrusted",
@@ -2847,15 +3071,9 @@ def check_untrusted_text() -> None:
                 line for line in lines if re.match(r"\s*(?:#+|-)?\s*INJECTED", line)
             ]
             check(f"{g}: no repo or map text starts a line {starts[:3]}", not starts)
-            hidden_chars = sorted(
-                {
-                    hex(ord(ch))
-                    for ch in text
-                    if ch != "\n" and unicodedata.category(ch) in hidden
-                }
-            )
+            hidden_chars = unescaped(text)
             check(
-                f"{g}: the skill holds no control or hidden characters {hidden_chars}",
+                f"{g}: the skill holds no control, hidden or lookalike characters {hidden_chars}",
                 not hidden_chars,
             )
             check(
@@ -2873,7 +3091,7 @@ def check_untrusted_text() -> None:
                 if line.startswith("| ")
                 and (" | service | " in line or " | app | " in line)
             ]
-            cells = {re.sub(r"\\.", "", r).count("|") for r in rows}
+            cells = {r.count("|") for r in rows}
             check(
                 f"{g}: each component row keeps its four cells {cells}",
                 row in lines and len(rows) == 4 and cells == {5},
@@ -2933,15 +3151,9 @@ def check_untrusted_text() -> None:
                 text=True,
                 env=isolated_env(),
             )
-            leaked = sorted(
-                {
-                    hex(ord(ch))
-                    for ch in proc.stdout
-                    if ch != "\n" and unicodedata.category(ch) in hidden
-                }
-            )
+            leaked = unescaped(proc.stdout)
             check(
-                f"{g}: --dry-run prints no control or hidden characters {leaked}",
+                f"{g}: --dry-run prints no control, hidden or lookalike characters {leaked}",
                 proc.returncode == 0
                 and "INJECTED" in proc.stdout
                 and not leaked
@@ -3396,9 +3608,11 @@ def main() -> int:
     )
 
     # #111: PR <url> in both templates, confirm target repo before posting, and fetch wording.
+    # #225: the url comes before the author's title, and only Mode 2 has a PR.
     check(
         "peer: output templates carry PR url and Mode 2 confirms target repo before posting",
-        py.count("**PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)") == 2
+        py.count("**PR:** <url> — #<number> <title>  (Mode 2 only)") == 2
+        and "omit for Mode 1 and 3" not in py
         and flat.count(
             "if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), or there is no `origin` remote, confirm the target repository with the user first"
         )
@@ -3421,7 +3635,7 @@ def main() -> int:
         "security: Mode 2 fetches the PR's url and names the PR by it",
         "`gh pr view 123 --json number,title,body,url,headRefName,baseRefName`" in sec
         and "Name the PR by its `url` in the report" in sec
-        and sec.count("**PR:** #<number> — <title> (<url>)  (Mode 2 only)") == 2,
+        and sec.count("**PR:** <url> — #<number> <title>  (Mode 2 only)") == 2,
     )
     check(
         "security: precedent rule says the description never clears a finding",
@@ -3605,6 +3819,7 @@ def main() -> int:
     check_discovered_map_shown()
     check_null_guidance_lists()
     check_null_guidance_mappings()
+    check_guidance_sections()
     check_gated_guidance()
     check_generator_write()
     check_output_dir_links()

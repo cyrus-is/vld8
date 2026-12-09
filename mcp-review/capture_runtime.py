@@ -260,7 +260,10 @@ class MCPSession:
                 bufsize=1,
             )
         except (FileNotFoundError, PermissionError, OSError) as e:
-            raise SessionError(f"launch failed: {e}") from e
+            detail = e.strerror or A.terminal_safe(str(e))
+            raise SessionError(
+                f"launch failed: {A.terminal_safe(str(self.command))}: {detail}"
+            ) from e
         threading.Thread(target=self._drain_stdout, daemon=True).start()
         threading.Thread(target=self._drain_stderr, daemon=True).start()
         return self
@@ -331,7 +334,18 @@ class MCPSession:
                 msg = json.loads(line)
             except json.JSONDecodeError:
                 continue  # servers routinely log noise to stdout
+            except (ValueError, RecursionError) as e:
+                # Valid JSON that Python won't build: an integer past the
+                # digit limit, or nesting past the recursion limit.
+                raise SessionError(
+                    "server sent a JSON line too large to parse "
+                    "(an over-long integer or too much nesting)"
+                ) from e
             if isinstance(msg, dict) and msg.get("id") == want_id:
+                if A._nests_deeper_than(msg, A.MAX_JSON_DEPTH):
+                    raise SessionError(
+                        f"server response nests JSON more than {A.MAX_JSON_DEPTH} levels"
+                    )
                 return msg
         raise SessionError(f"timeout waiting for response id={want_id}")
 
@@ -656,14 +670,17 @@ def baseline_from_analysis(path: Path, server: str | None) -> dict:
     """Per-tool digests out of an analyze_mcp.py record."""
     data = A.load_json_file(path, "--baseline", require_object=False)
     tools = data.get("tools", []) if isinstance(data, dict) else []
+    if not isinstance(tools, list):
+        raise A.InputError("--baseline file's tools must be a JSON array")
     out = {}
     for t in tools:
         if not isinstance(t, dict):
             continue
         if server and t.get("server") and t["server"] != server:
             continue
-        if t.get("name") and t.get("digest"):
-            out[t["name"]] = t["digest"]
+        name, tool_digest = t.get("name"), t.get("digest")
+        if name and isinstance(name, str) and tool_digest:
+            out[name] = tool_digest
     return out
 
 
@@ -877,7 +894,8 @@ def run_capture(
     command = entry.get("command")
     if not command:
         raise SessionError(
-            f"server '{server}' has no command — it is a remote/url server. "
+            f"server '{A.terminal_safe(server)}' has no command — it is a remote/url "
+            "server. "
             f"Behavioral capture is stdio-only in this phase; there is no local "
             f"process to launch or observe."
         )
@@ -1153,14 +1171,17 @@ def print_plan(server: str, entry: dict, g: A.Guidance, probe: bool, relaunch: b
     command = entry.get("command")
     args = A.mask_args(entry.get("args") or [])
     sensitive = [k for k in (entry.get("env") or {}) if g.is_sensitive_key(k)]
-    print(f"Behavioral capture plan — server '{server}' (NOTHING HAS RUN)\n")
+    print(
+        f"Behavioral capture plan — server '{A.terminal_safe(server)}' "
+        "(NOTHING HAS RUN)\n"
+    )
     if not command:
         print(
             "  REFUSED: remote/url server — no local process to launch.\n"
             "  Behavioral capture is stdio-only in this phase."
         )
         return
-    print(f"  Would launch : {command} {' '.join(map(str, args))}")
+    print(f"  Would launch : {A.terminal_safe_list([command, *args], ' ', 200)}")
     print(
         f"  Launches     : {2 if relaunch else 1}"
         f"{'  (second launch diffed against the first)' if relaunch else ''}"
@@ -1172,7 +1193,7 @@ def print_plan(server: str, entry: dict, g: A.Guidance, probe: bool, relaunch: b
     if sensitive:
         print(
             f"                 credential-shaped keys seeded with canaries, "
-            f"never real values: {', '.join(sensitive)}"
+            f"never real values: {A.terminal_safe_list(sensitive)}"
         )
     print(
         f"  HOME         : throwaway temp dir seeded with decoy credential files "
@@ -1244,21 +1265,20 @@ def main():
         else Path(__file__).parent / "mcp_risk_guidance.yaml"
     )
     if not gpath.exists():
-        print(f"Error: guidance file not found: {gpath}", file=sys.stderr)
-        sys.exit(1)
+        A.exit_not_found("guidance file", gpath)
     g = A.load_or_exit(A.Guidance, gpath)
 
     cfg_path = Path(args.config)
     if not cfg_path.exists():
-        print(f"Error: config not found: {cfg_path}", file=sys.stderr)
-        sys.exit(1)
+        A.exit_not_found("config", cfg_path)
     cfg = A.load_or_exit(A.load_json_file, cfg_path, "--config", require_object=False)
 
     servers = A.find_server_map(cfg)
     if args.server not in servers:
+        available = A.terminal_safe_list(sorted(servers)) or "(none)"
         print(
-            f"Error: server '{args.server}' not found in {cfg_path}. "
-            f"Available: {', '.join(sorted(servers)) or '(none)'}",
+            f"Error: server '{A.terminal_safe(args.server)}' not found in "
+            f"{A.terminal_safe(str(cfg_path))}. Available: {available}",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -1270,8 +1290,7 @@ def main():
 
     baseline_path = Path(args.baseline) if args.baseline else None
     if baseline_path and not baseline_path.exists():
-        print(f"Error: baseline not found: {baseline_path}", file=sys.stderr)
-        sys.exit(1)
+        A.exit_not_found("baseline", baseline_path)
 
     try:
         record = run_capture(
@@ -1307,9 +1326,14 @@ def main():
 
     text = json.dumps(record, indent=args.indent)
     if args.out:
-        Path(args.out).write_text(text)
+        try:
+            A.write_atomic(args.out, text + "\n")
+        except (OSError, ValueError) as e:
+            detail = getattr(e, "strerror", None) or e
+            print(f"Error: cannot write --out file: {detail}", file=sys.stderr)
+            sys.exit(1)
         print(
-            f"Behavioral record -> {args.out} "
+            f"Behavioral record -> {A.terminal_safe(args.out)} "
             f"({len(record.get('findings', []))} finding(s))",
             file=sys.stderr,
         )

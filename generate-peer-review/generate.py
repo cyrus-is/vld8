@@ -414,6 +414,14 @@ def code_span(text: str) -> str:
     return f"{fence} {text} {fence}"
 
 
+def table_cell(text: str) -> str:
+    """Guidance text for a table cell, with each pipe written \\|.
+
+    A pipe starts a new cell even inside code; a table reads \\| as a pipe.
+    """
+    return text.replace("|", "\\|")
+
+
 # ---------------------------------------------------------------------------
 # Repo Analyzer (shared logic with security review generator)
 # ---------------------------------------------------------------------------
@@ -591,13 +599,16 @@ class RepoAnalyzer:
 
     def _walk_index(self) -> list[Path]:
         # Outside git, fall back to a walk with a name denylist. Sorted so the
-        # order is deterministic across filesystems.
+        # order is deterministic across filesystems. As in _git_index, only a
+        # regular file is kept: a dangling link, a FIFO or a socket names no
+        # file, so it can't say what platform the repo is.
         skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
         files = []
         for root, dirs, names in os.walk(self.repo_path):
             dirs[:] = sorted(d for d in dirs if d not in skip)
             for name in sorted(names):
-                if real := self._repo_file(f := Path(root) / name):
+                real = self._repo_file(f := Path(root) / name)
+                if real is not None and real.is_file():
                     self._real[str(f)] = real
                     files.append(f)
                     if len(files) > MAX_INDEXED_FILES:
@@ -911,9 +922,10 @@ class RepoAnalyzer:
 
 
 # Text from the repo (file names and service-map fields) goes into the skill as
-# one-line inline code. Controls, and characters that hide text or change how it
-# reads, are escaped, so a value can't add lines, end its span or table cell, or
-# carry terminal escapes into --dry-run output.
+# one-line inline code. Controls, characters that hide text or change how it
+# reads, and characters that pass for a space, are escaped, so a value can't add
+# lines, end its span or table cell, carry terminal escapes into --dry-run
+# output, or look like another.
 MAX_SHOWN_CHARS = 200
 _ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 # Unicode 16's Default_Ignorable_Code_Point ranges, inclusive: characters that
@@ -941,6 +953,25 @@ _IGNORABLE_RANGES = (
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
+# Characters that aren't hidden but can pass for others: Unicode's space
+# separators other than U+0020, such as U+00A0 and U+3000, and the Braille
+# blank U+2800, which show as a space, and the private-use ranges, which a font
+# draws as it likes, often as nothing. Claude Code's patterns take the space
+# separators for blanks too. vld8's hidden characters leave these out, since
+# `vld8 map links` refuses a name with a hidden character rather than escape it.
+_LOOKALIKE_RANGES = (
+    (0x00A0, 0x00A0),
+    (0x1680, 0x1680),
+    (0x2000, 0x200A),
+    (0x202F, 0x202F),
+    (0x205F, 0x205F),
+    (0x2800, 0x2800),
+    (0x3000, 0x3000),
+    (0xE000, 0xF8FF),
+    (0xF0000, 0xFFFFD),
+    (0x100000, 0x10FFFD),
+)
+_ESCAPED_RANGES = _IGNORABLE_RANGES + _LOOKALIKE_RANGES
 
 
 def _at_may_follow(ch: str) -> bool:
@@ -949,7 +980,7 @@ def _at_may_follow(ch: str) -> bool:
 
 
 def _one_line(value) -> str:
-    """Untrusted text as one visible line, with hidden and control characters escaped.
+    """Untrusted text as one visible line, with hidden and lookalike characters escaped.
 
     A map field can hold any JSON value. null reads as empty, anything else
     but a string is shown as JSON, and an object or array only by its kind.
@@ -981,7 +1012,7 @@ def _one_line(value) -> str:
         code = ord(ch)
         if (
             unicodedata.category(ch) in _ESCAPED_CATEGORIES
-            or any(lo <= code <= hi for lo, hi in _IGNORABLE_RANGES)
+            or any(lo <= code <= hi for lo, hi in _ESCAPED_RANGES)
             or ch == "!"
             or (ch == "@" and i > 0 and not _at_may_follow(shown[i - 1]))
             or (ch == "\\" and shown[i + 1 : i + 2] in ("x", "u", "U"))
@@ -1002,14 +1033,15 @@ def _md_code(value, *, in_table: bool = False) -> str:
 
     The fence is one backtick longer than the longest run of backticks inside,
     as CommonMark allows. In a table row a pipe starts a new cell even inside
-    code, so there it is escaped. When the span needs a space inside each
+    code, so there it is written \\x7c, in the notation the skill's header
+    explains for every other escape. When the span needs a space inside each
     fence, a leading "@" after that space is escaped (see _one_line).
     """
     text = _one_line(value)
     if not text:
         return ""
     if in_table:
-        text = re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + "\\|", text)
+        text = text.replace("|", "\\x7c")
     fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
     pad = " " if text[0] == "`" or text[-1] == "`" else ""
     if pad and text[0] == "@":
@@ -1077,7 +1109,6 @@ class ServiceMapLoader:
         except RecursionError:
             raise ValueError("the JSON is nested too deeply") from None
         _check_service_map(self.data)
-        self.components = {c["id"]: c for c in self.data.get("components", [])}
 
     def get_reviewable_components(self) -> list[dict]:
         """Components that can be targeted for full review (services + apps)."""
@@ -1537,7 +1568,9 @@ class SkillGenerator:
                         if p.get("rules")
                         else p["excludes"]
                     )
-                    lines.append(f"| {code_span(p['green'])} | {excludes} |")
+                    lines.append(
+                        f"| {table_cell(code_span(p['green']))} | {table_cell(excludes)} |"
+                    )
                 lines.append("")
                 # A linter's green run says nothing about rules its config leaves
                 # off; an exclusion claimed for them drops real findings (#92).
@@ -1560,7 +1593,10 @@ class SkillGenerator:
                             code_span(x.strip()) for x in r["rule"].split(",")
                         )
                         default = "yes" if r.get("default") else "no (opt-in)"
-                        lines.append(f"| {r['pattern']} | {rule_ids} | {default} |")
+                        lines.append(
+                            f"| {table_cell(r['pattern'])} | {table_cell(rule_ids)} "
+                            f"| {default} |"
+                        )
                     lines.append("")
 
             unproven = ladder.get("still_unproven", [])
@@ -1796,7 +1832,7 @@ class SkillGenerator:
             out = []
             for area in areas:
                 desc = area["description"].strip().replace("\n", " ")
-                why = area.get("why", "").strip().replace("\n", " ")
+                why = (area.get("why") or "").strip().replace("\n", " ")
                 out.append(f"- **{area['area']}**: {desc} *(Lens: {area['lens']})*")
                 if why:
                     out.append(f"  - *Why this matters*: {why}")
@@ -1808,7 +1844,17 @@ class SkillGenerator:
             cross_cutting = {"universal": cross_cutting}
 
         universal = (cross_cutting.get("universal") or {}).get("focus_areas") or []
-        if not universal and not any(k in cross_cutting for k in ("service", "client")):
+        # A null or empty gated set is left out, and so is the section when
+        # nothing is left to show.
+        gated = [
+            (heading, group)
+            for key, heading in (
+                ("service", "Services and multi-user components"),
+                ("client", "Client applications"),
+            )
+            if (group := cross_cutting.get(key)) and group.get("focus_areas")
+        ]
+        if not universal and not gated:
             return ""
 
         lines = [
@@ -1831,14 +1877,8 @@ class SkillGenerator:
             lines.append("### Universal — apply to every review\n")
             lines.extend(render(universal))
 
-        for key, heading in (
-            ("service", "Services and multi-user components"),
-            ("client", "Client applications"),
-        ):
-            group = cross_cutting.get(key)
-            if not group or not group.get("focus_areas"):
-                continue
-            gate = group.get("applies_when", "").strip().replace("\n", " ")
+        for heading, group in gated:
+            gate = (group.get("applies_when") or "").strip().replace("\n", " ")
             lines.append(f"### {heading} — conditional\n")
             if gate:
                 lines.append(f"**Applies when:** {gate}\n")
@@ -1973,7 +2013,7 @@ class SkillGenerator:
             ```
             ## Principal Engineer Code Review
 
-            **PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)
+            **PR:** <url> — #<number> <title>  (Mode 2 only)
             **Verdict: APPROVE** — no issues found.
             ```
 
@@ -1985,7 +2025,7 @@ class SkillGenerator:
             ```
             ## Principal Engineer Code Review
 
-            **PR:** #<number> — <title> (<url>)  (omit for Mode 1 and 3)
+            **PR:** <url> — #<number> <title>  (Mode 2 only)
             **Verdict:** APPROVE / APPROVE with concerns / DISCUSS / REQUEST CHANGES
             **Findings:** N total (X ISSUE, Y CONCERN; Z reported with no check behind them)
             **Components touched:** <list>
@@ -2079,11 +2119,23 @@ class SkillGenerator:
                     key = (type(end), end)
                     conn_counts[key] = conn_counts.get(key, 0) + 1
             top = sorted(conn_counts.items(), key=lambda x: -x[1])[:5]
-            flow_hints = "\n".join(
-                f"   - {_md_code(end) or '(an empty id)'} "
-                f"({v} connection{'' if v == 1 else 's'})"
-                for (_, end), v in top
-            )
+
+            def hint(end, v: int) -> str:
+                count = f"{v} connection{'' if v == 1 else 's'}"
+                if isinstance(end, str):
+                    return f"   - {_md_code(end) or '(an empty id)'} ({count})"
+                # The id 1 and the id "1" are different ids that would both
+                # show as `1`, so one that isn't a string says what it is.
+                kind = (
+                    "JSON null"
+                    if end is None
+                    else "a JSON boolean"
+                    if isinstance(end, bool)
+                    else "a JSON number"
+                )
+                return f"   - {_md_code(json.dumps(end))} ({kind}, {count})"
+
+            flow_hints = "\n".join(hint(end, v) for (_, end), v in top)
 
         if service_map is None:
             components_line = (
@@ -2354,6 +2406,41 @@ def load_guidance(path: Path) -> dict:
     return guidance
 
 
+def _check_guidance_sections(guidance: dict) -> None:
+    """Refuse a `cross_cutting` or `verification` section the skill can't read.
+
+    Each may be null, and so may a gated set or a platform's ladder in it,
+    which reads as none. Anything else where a mapping belongs is a one-line
+    error here, not a traceback when the section is written. A gate key's
+    value is a milestone, not a ladder, so it is passed over.
+    """
+    cross_cutting = guidance.get("cross_cutting")
+    if cross_cutting is not None:
+        if not isinstance(cross_cutting, dict):
+            raise ValueError("cross_cutting must be a mapping")
+        # The old flat shape is one set, with no gated sets in it.
+        if "focus_areas" not in cross_cutting:
+            for key in ("universal", "service", "client"):
+                group = cross_cutting.get(key)
+                if group is not None and not isinstance(group, dict):
+                    raise ValueError(f"cross_cutting.{key} must be a mapping")
+    verification = guidance.get("verification")
+    if verification is None:
+        return
+    if not isinstance(verification, dict):
+        raise ValueError("verification must be a mapping")
+    ladders = verification.get("platforms")
+    if ladders is None:
+        return
+    if not isinstance(ladders, dict):
+        raise ValueError("verification.platforms must map platform names to mappings")
+    for key, ladder in ladders.items():
+        if key in ("preview", "replaced_in") or ladder is None:
+            continue
+        if not isinstance(ladder, dict):
+            raise ValueError(f"verification.platforms.{key} must be a mapping")
+
+
 def check_guidance_patterns(guidance: dict) -> None:
     """Compile every platform's globs and content regexes once, before any scan.
 
@@ -2363,9 +2450,11 @@ def check_guidance_patterns(guidance: dict) -> None:
     `name` when set, must be strings, since the summary line formats the name,
     or the key in its place, as one. This runs before apply_previews, so it
     passes over the `preview` and `replaced_in` gate keys and checks gated-off
-    entries too.
+    entries too. `cross_cutting` and `verification` hold no platforms;
+    _check_guidance_sections checks them.
     """
     gate_keys = ("preview", "replaced_in")
+    _check_guidance_sections(guidance)
     for category, platforms in guidance.items():
         if category in ("cross_cutting", "verification", *gate_keys):
             continue
@@ -2598,8 +2687,10 @@ def main():
         sm_path = sm_shown = repo_path / args.service_map
     elif not args.no_service_map:
         candidate = repo_path / "servicemap.json"
-        # lexists, as `vld8 install` checks: a link that loops, or names a
-        # chain too long to follow, is refused below, not taken for no map.
+        # lexists, as `vld8 install` checks: exists() follows the link, and
+        # takes one that loops, or a chain longer than the system follows, for
+        # no map. A loop can't be resolved, so it is refused below; a long
+        # chain is judged by where it leads, like any other link.
         if os.path.lexists(candidate):
             print(f"Auto-detected service map at: {candidate}")
             # The repo's own map is the repo's to plant, so it must resolve
