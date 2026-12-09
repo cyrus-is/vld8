@@ -942,6 +942,30 @@ for line in sys.stdin:
         sys.stdout.write(json.dumps(reply) + "\\n")
         sys.stdout.flush()
 """
+# A server that stops reading its input ("pages": every page answered at once,
+# each with a SIZE-character cursor; "name": one tool whose name is SIZE
+# characters), or ("endless") answers each tools/list page with another cursor.
+_STUCK_SERVER = """
+import json, sys, threading
+MODE, SIZE = sys.argv[1], int(sys.argv[2])
+def out(msg_id, result):
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": result}))
+    sys.stdout.write("\\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        out(msg["id"], {"capabilities": {"tools": {}}})
+    elif msg.get("method") == "tools/list" and MODE == "endless":
+        out(msg["id"], {"tools": [], "nextCursor": f"c{msg['id']}"})
+    elif msg.get("method") == "tools/list":
+        if MODE == "pages":
+            for k in range(50):
+                out(msg["id"] + k, {"tools": [], "nextCursor": f"{k:04d}" + "c" * SIZE})
+        else:
+            out(msg["id"], {"tools": [{"name": "n" * SIZE}]})
+        threading.Event().wait()  # never read again
+"""
 _STALE = '{"captured": true, "findings": []}\n'
 _NO_NAME = "name must be a non-empty string"
 
@@ -1173,6 +1197,95 @@ with tempfile.TemporaryDirectory() as td:
     check(
         "pages: a list at both bounds is read",
         isinstance(at_bounds, dict) and at_bounds["tools_observed"] == ["a", "b"],
+    )
+
+    # A cursor, a message and the whole list each have a size bound.
+    saved_sizes = C.MAX_CURSOR_CHARS, C.MAX_MESSAGE_CHARS, C.MAX_TOOLS_LIST_CHARS
+    C.MAX_CURSOR_CHARS, C.MAX_MESSAGE_CHARS = 10, 300
+    try:
+        long_cursor = _capture(paged({"tools": [], "nextCursor": "c" * 11}, {}))
+        at_cursor = _capture(
+            paged({"tools": [], "nextCursor": "c" * 10}, {"c" * 10: {"tools": []}})
+        )
+        long_message = _capture(listing({"name": "a", "description": "d" * 300}))
+        C.MAX_MESSAGE_CHARS = saved_sizes[1]
+        C.MAX_TOOLS_LIST_CHARS = 200
+        long_list = _capture(
+            paged(
+                {"tools": [{"name": "a"}], "nextCursor": "p2"},
+                {
+                    "p2": {"tools": [{"name": "b"}], "nextCursor": "p3"},
+                    "p3": {"tools": []},
+                },
+            )
+        )
+    finally:
+        C.MAX_CURSOR_CHARS, C.MAX_MESSAGE_CHARS, C.MAX_TOOLS_LIST_CHARS = saved_sizes
+    check(
+        "sizes: a nextCursor past MAX_CURSOR_CHARS ends the capture",
+        long_cursor == "server's tools/list nextCursor is longer than 10 characters"
+        and isinstance(at_cursor, dict),
+    )
+    check(
+        "sizes: a line of output past MAX_MESSAGE_CHARS ends the capture",
+        long_message == "server sent a message longer than 300 characters",
+    )
+    check(
+        "sizes: tools/list responses past MAX_TOOLS_LIST_CHARS end the capture",
+        long_list == "server's tools/list ran past 200 characters",
+    )
+
+    # A server that stops reading its input can't hold a write past the
+    # deadline: the capture ends, uncaptured, within the timeout. Part of the
+    # message may be in the pipe, so mid-probe it ends the capture too.
+    stuck_server = Path(td) / "stuck_server.py"
+    stuck_server.write_text(_STUCK_SERVER, encoding="utf-8")
+
+    def stuck(mode, size, probe=False, timeout=2):
+        entry = {
+            "command": sys.executable,
+            "args": [str(stuck_server), mode, str(size)],
+        }
+        started = time.monotonic()
+        try:
+            result = C.run_capture(
+                entry,
+                "stuck",
+                G,
+                probe=probe,
+                relaunch=False,
+                baseline_path=None,
+                timeout=timeout,
+                call_timeout=timeout,
+                keep_home=False,
+            )
+        except C.SessionError as e:
+            result = (type(e).__name__, str(e))
+        return result, time.monotonic() - started
+
+    _send_timeout = "timeout sending to the server: it stopped reading its input"
+    result, elapsed = stuck("pages", 4000)
+    check(
+        "send: cursors to a server that stopped reading time out the list",
+        result == ("SendTimeout", _send_timeout) and elapsed < 10,
+    )
+    result, elapsed = stuck("name", 1_000_000, probe=True)
+    check(
+        "send: a probe call to a server that stopped reading ends the capture",
+        result == ("SendTimeout", _send_timeout) and elapsed < 10,
+    )
+    # The whole tools/list has one deadline, not one per page.
+    saved_pages = C.MAX_TOOL_PAGES
+    C.MAX_TOOL_PAGES = 10**6
+    try:
+        result, elapsed = stuck("endless", 0, timeout=1)
+    finally:
+        C.MAX_TOOL_PAGES = saved_pages
+    check(
+        "deadline: endless pages end at one timeout for the whole list",
+        isinstance(result, tuple)
+        and result[1].startswith("timeout waiting for response id=")
+        and elapsed < 10,
     )
 
     odd = _capture(

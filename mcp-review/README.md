@@ -166,9 +166,17 @@ and never part of the default review.
    object and a tool that the analyzer's `--tools-list` check would refuse. The exception is a server
    that declares no `tools` capability and answers `tools/list` with an error: MCP has it serve no
    tools, so the record says it has no tool surface. Every page of a paginated `tools/list` is read, by
-   sending back each page's `nextCursor` until one has none (null or `""`). A list that runs past 100
-   pages or 10,000 tools, sends the same cursor twice or sends a cursor that isn't a string also gets
-   `captured: false`.
+   sending back each page's `nextCursor` until one has none (null or `""`). These also get `captured:
+   false`:
+   - a list that runs past 100 pages, 10,000 tools or 67,108,864 characters of responses (64 MiB of
+     ASCII);
+   - a cursor sent twice, one that isn't a string, or one longer than 65,536 characters;
+   - a line of server output longer than 16,777,216 characters (16 MiB of ASCII);
+   - a server that stops reading its input, so a message to it can't be written in time.
+
+   `--timeout` (30 seconds by default) bounds the `initialize` handshake, and separately the whole
+   `tools/list`, every page together. `--call-timeout` bounds each probe call. Each includes sending to
+   the server.
 
    With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
    starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink to

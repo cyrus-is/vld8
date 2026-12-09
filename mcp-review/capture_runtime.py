@@ -77,6 +77,7 @@ import json
 import os
 import queue
 import re
+import selectors
 import shutil
 import stat
 import subprocess
@@ -228,9 +229,20 @@ class SessionError(RuntimeError):
     pass
 
 
+class SendTimeout(SessionError):
+    """The server stopped reading its input before a message was written. Part
+    of it may be in the pipe already, so nothing after it can be trusted: the
+    capture ends, even mid-probe."""
+
+
 # How far list_tools follows a paginated tools/list before refusing it.
 MAX_TOOL_PAGES = 100
 MAX_TOOLS = 10_000
+MAX_CURSOR_CHARS = 64 * 1024
+MAX_TOOLS_LIST_CHARS = 64 * 1024 * 1024  # all pages' responses together
+# A line of server output longer than this ends the capture (16 MiB of ASCII).
+MAX_MESSAGE_CHARS = 16 * 1024 * 1024
+_OVERSIZE = object()  # queued by _drain_stdout for a line past MAX_MESSAGE_CHARS
 
 
 def _rpc_result(resp: dict, method: str) -> dict:
@@ -265,6 +277,8 @@ class MCPSession:
         self._q: queue.Queue = queue.Queue()
         self._stderr: list[str] = []
         self._next_id = 0
+        # The length of the last response _await returned, for list_tools.
+        self.last_response_chars = 0
         # Set by initialize(): whether the server declared the tools capability.
         self.declares_tools = False
         # Set by list_tools() when the server has no tool surface to list.
@@ -290,6 +304,9 @@ class MCPSession:
             raise SessionError(
                 f"launch failed: {A.terminal_safe(str(self.command))}: {detail}"
             ) from e
+        # _send writes without blocking, so a server that stops reading its
+        # input can't hold a write past its deadline.
+        os.set_blocking(self.proc.stdin.fileno(), False)
         threading.Thread(target=self._drain_stdout, daemon=True).start()
         threading.Thread(target=self._drain_stderr, daemon=True).start()
         return self
@@ -318,7 +335,10 @@ class MCPSession:
 
     def _drain_stdout(self):
         try:
-            for line in iter(self.proc.stdout.readline, ""):
+            while line := self.proc.stdout.readline(MAX_MESSAGE_CHARS + 1):
+                if len(line) > MAX_MESSAGE_CHARS:
+                    self._q.put(_OVERSIZE)  # and read no further
+                    return
                 self._q.put(line)
         except OSError, ValueError:
             pass
@@ -338,12 +358,31 @@ class MCPSession:
         return "".join(self._stderr)
 
     # -- JSON-RPC -----------------------------------------------------------
-    def _send(self, msg: dict):
+    def _send(self, msg: dict, deadline: float):
+        """Write one message to the server's stdin. The pipe is non-blocking:
+        while it's full, the write waits for room only until ``deadline``. A
+        server that stops reading its input then gets SendTimeout, and close()
+        stops it."""
+        data = memoryview((json.dumps(msg) + "\n").encode("utf-8"))
         try:
-            self.proc.stdin.write(json.dumps(msg) + "\n")
-            self.proc.stdin.flush()
-        except (BrokenPipeError, OSError) as e:
-            raise SessionError(f"server closed stdin: {e}") from e
+            fd = self.proc.stdin.fileno()
+        except ValueError as e:
+            raise SessionError("server closed stdin") from e
+        with selectors.DefaultSelector() as room:
+            room.register(fd, selectors.EVENT_WRITE)
+            while data:
+                try:
+                    data = data[os.write(fd, data) :]
+                    continue
+                except BlockingIOError:
+                    pass
+                except OSError as e:
+                    raise SessionError(f"server closed stdin: {e}") from e
+                remaining = deadline - time.time()
+                if remaining <= 0 or not room.select(remaining):
+                    raise SendTimeout(
+                        "timeout sending to the server: it stopped reading its input"
+                    )
 
     def _await(self, want_id: int, deadline: float) -> dict:
         while time.time() < deadline:
@@ -353,6 +392,10 @@ class MCPSession:
                 continue
             if line is None:
                 raise SessionError("server closed stdout")
+            if line is _OVERSIZE:
+                raise SessionError(
+                    f"server sent a message longer than {MAX_MESSAGE_CHARS} characters"
+                )
             line = line.strip()
             if not line:
                 continue
@@ -372,17 +415,32 @@ class MCPSession:
                     raise SessionError(
                         f"server response nests JSON more than {A.MAX_JSON_DEPTH} levels"
                     )
+                self.last_response_chars = len(line)
                 return msg
         raise SessionError(f"timeout waiting for response id={want_id}")
 
-    def _request(self, method: str, params: dict, timeout: float | None = None) -> dict:
+    def _request(
+        self,
+        method: str,
+        params: dict,
+        timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> dict:
+        """Send a request and await its response, both by ``deadline``
+        (default: ``timeout``, or the session timeout, from now)."""
+        if deadline is None:
+            deadline = time.time() + (timeout or self.timeout)
         self._next_id += 1
         rid = self._next_id
-        self._send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
-        return self._await(rid, time.time() + (timeout or self.timeout))
+        msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
+        self._send(msg, deadline)
+        return self._await(rid, deadline)
 
     # -- MCP ----------------------------------------------------------------
     def initialize(self) -> dict:
+        """The handshake: initialize, then notifications/initialized, both
+        within one session timeout."""
+        deadline = time.time() + self.timeout
         resp = self._request(
             "initialize",
             {
@@ -390,6 +448,7 @@ class MCPSession:
                 "capabilities": {},
                 "clientInfo": {"name": "vld8-capture-runtime", "version": "1"},
             },
+            deadline=deadline,
         )
         result = _rpc_result(resp, "initialize")
         caps = result.get("capabilities")
@@ -398,7 +457,7 @@ class MCPSession:
         if not isinstance(caps, dict):
             raise SessionError("server's initialize result has no capabilities object")
         self.declares_tools = caps.get("tools") is not None
-        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"}, deadline)
         return result
 
     def list_tools(self) -> list[dict]:
@@ -408,10 +467,12 @@ class MCPSession:
         capture ends with an uncaptured record.
 
         A page's nextCursor, a string other than "", is sent back for the
-        next page until one has none, so no tool is missed past page 1. A
-        nextCursor of another type, a cursor the server already sent, and a
-        list longer than MAX_TOOL_PAGES pages or MAX_TOOLS tools are each a
-        SessionError: the surface couldn't be read whole.
+        next page until one has none, so no tool is missed past page 1. Each
+        of these is a SessionError, since the surface couldn't be read whole:
+        a nextCursor that isn't a string, or is longer than MAX_CURSOR_CHARS;
+        a cursor the server already sent; a list longer than MAX_TOOL_PAGES
+        pages, MAX_TOOLS tools or MAX_TOOLS_LIST_CHARS characters of
+        responses; and not finishing by one session timeout for all pages.
 
         MCP has a server that supports tools declare the tools capability, and
         both sides use only what was negotiated. So an error answering
@@ -423,8 +484,15 @@ class MCPSession:
         tools: list[dict] = []
         cursors: set[str] = set()
         params: dict = {}
+        deadline = time.time() + self.timeout
+        total_chars = 0
         for page in range(MAX_TOOL_PAGES):
-            resp = self._request("tools/list", params)
+            resp = self._request("tools/list", params, deadline=deadline)
+            total_chars += self.last_response_chars
+            if total_chars > MAX_TOOLS_LIST_CHARS:
+                raise SessionError(
+                    f"server's tools/list ran past {MAX_TOOLS_LIST_CHARS} characters"
+                )
             if page == 0 and "error" in resp and "result" not in resp:
                 if not self.declares_tools:
                     self.no_tool_surface = True
@@ -447,6 +515,11 @@ class MCPSession:
                 return tools
             if not isinstance(cursor, str):
                 raise SessionError("server's tools/list nextCursor isn't a string")
+            if len(cursor) > MAX_CURSOR_CHARS:
+                raise SessionError(
+                    "server's tools/list nextCursor is longer than "
+                    f"{MAX_CURSOR_CHARS} characters"
+                )
             if cursor in cursors:
                 raise SessionError(
                     "server's tools/list sent a cursor it had sent before"
@@ -1044,6 +1117,8 @@ def run_capture(
                                         "result_text": result_text(resp),
                                     }
                                 )
+                            except SendTimeout:
+                                raise
                             except SessionError as e:
                                 warnings.append(f"call {name}[{kind}] failed: {e}")
                                 calls.append(
@@ -1406,10 +1481,17 @@ def main():
         "fails writes a record with captured: false",
     )
     ap.add_argument(
-        "--timeout", type=float, default=30.0, help="Handshake/list timeout (s)"
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="Seconds allowed for the initialize handshake, and for the whole "
+        "tools/list (every page together), each including sending to the server",
     )
     ap.add_argument(
-        "--call-timeout", type=float, default=15.0, help="Per tools/call timeout (s)"
+        "--call-timeout",
+        type=float,
+        default=15.0,
+        help="Seconds allowed for each tools/call, including sending to the server",
     )
     ap.add_argument(
         "--keep-home",
