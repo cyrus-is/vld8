@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -912,6 +912,135 @@ def test_run_command_bounds_output() -> None:
     )
 
 
+def test_streamed_output_and_snapshot_diffs() -> None:
+    """A stdout sink sees all of a command's output; a snapshot diff is fixed."""
+
+    def py(code: str) -> list[str]:
+        return [sys.executable, "-c", code]
+
+    got = bytearray()
+    out = checks._run_command(
+        py("import sys\nfor _ in range(64): sys.stdout.buffer.write(b'y' * 65536)"),
+        cwd=ROOT,
+        max_stdout_bytes=1000,
+        timeout=30,
+        stdout_sink=got.extend,
+    )
+    check(
+        "a stdout sink is handed all the output, past the cap, and none is returned",
+        out == b"" and bytes(got) == b"y" * (64 * 65536),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sink-") as tmp:
+        pid_file = Path(tmp) / "pid"
+        seen = [0]
+
+        def full(chunk: bytes) -> None:
+            seen[0] += len(chunk)
+            if seen[0] > 100_000:
+                raise ValueError("the sink is full")
+
+        try:
+            checks._run_command(
+                py(
+                    "import os, sys\n"
+                    f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                    "while True: sys.stdout.buffer.write(b'z' * 65536)"
+                ),
+                cwd=ROOT,
+                timeout=30,
+                stdout_sink=full,
+            )
+            raised = ""
+        except ValueError as exc:
+            raised = str(exc)
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        try:
+            os.kill(pid, 0)
+            alive = True
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            alive = False
+        check(
+            "what a sink raises is raised, and the endless command is reaped",
+            raised == "the sink is full" and not alive,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-snapshot-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n", "b.py": "B = 1\n"}, "base")
+        (repo / "a.py").write_text("A = 2\nA2 = 3\n", encoding="utf-8")
+        with checks.index_copy(repo) as (copy, _):
+            env = {**os.environ, "GIT_INDEX_FILE": str(copy)}
+            subprocess.run(
+                ["git", "update-index", "-q", "--refresh"], cwd=repo, env=env
+            )
+            subprocess.run(
+                ["git", "update-index", "a.py"], cwd=repo, env=env, check=True
+            )
+            snap = subprocess.run(
+                ["git", "write-tree"],
+                cwd=repo,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        # Edits after the snapshot: b.py changes, a.py is deleted.
+        (repo / "b.py").write_text("B = 2\n", encoding="utf-8")
+        (repo / "a.py").unlink()
+        index = repo / ".git" / "index"
+        before = (index.read_bytes(), index.stat().st_mtime_ns)
+        paths_now, _ = checks._git_changed_paths(repo, "HEAD")
+        paths_snap, unsafe = checks._git_changed_paths(repo, "HEAD", snapshot=snap)
+        stats, commits, _ = checks._git_diff_stats(repo, "HEAD", snapshot=snap)
+        check(
+            "a snapshot diff names what the saved tree changed, not later edits",
+            paths_now == ["a.py", "b.py"]
+            and paths_snap == ["a.py"]
+            and unsafe == 0
+            and [(e.path, e.additions, e.deletions) for e in stats] == [("a.py", 2, 1)]
+            and commits == 0
+            and (index.read_bytes(), index.stat().st_mtime_ns) == before,
+        )
+        _expect_error(
+            "a snapshot goes with a single ref only",
+            checks._git_changed_paths,
+            repo,
+            "HEAD..HEAD",
+            snapshot=snap,
+            needle="single ref",
+        )
+        _expect_error(
+            "a snapshot is a tree id",
+            checks._git_diff_stats,
+            repo,
+            "HEAD",
+            snapshot="HEAD",
+            needle="tree id",
+        )
+        with mock.patch.object(
+            checks, "_scan_contents", wraps=checks._scan_contents
+        ) as scan:
+            routed = checks.select_checks(
+                changed=["a.py"], lens="code", repo=repo, tree_ref=snap
+            )
+        check(
+            "content routing reads a tree given as tree_ref",
+            routed["changedPaths"] == ["a.py"]
+            and scan.call_args.kwargs["tree_ref"] == snap,
+        )
+        _expect_error(
+            "a tree_ref that names no tree is refused",
+            checks.select_checks,
+            changed=["a.py"],
+            repo=repo,
+            tree_ref="0" * 40,
+            needle="to a tree",
+        )
+
+
 def test_unsafe_paths_and_root_component() -> None:
     """#168: names vld8 won't print are counted, and '.' is the root component."""
     with tempfile.TemporaryDirectory(prefix="vld8-unsafe-") as tmp:
@@ -1588,13 +1717,13 @@ def test_toplevel_and_pinned_refs() -> None:
 
         # Every content read uses the commit id the ref named at the start.
         read_refs: list[str] = []
-        real_read = checks._read_git_tree_regular_file
+        real_read = checks._tree_blobs
 
-        def spy_read(repo_root, tree_ref, rel_path, **kwargs):
+        def spy_read(repo_root, tree_ref, rels, **kwargs):
             read_refs.append(tree_ref)
-            return real_read(repo_root, tree_ref, rel_path, **kwargs)
+            return real_read(repo_root, tree_ref, rels, **kwargs)
 
-        with mock.patch("vld8.checks._read_git_tree_regular_file", spy_read):
+        with mock.patch("vld8.checks._tree_blobs", spy_read):
             pinned = checks.select_checks(
                 changed=["app/auth.py"], repo=repo, tree_ref="HEAD"
             )
@@ -2589,33 +2718,45 @@ def test_round1_review_regressions() -> None:
             repo=repo,
         )
 
-        # Finding 3: _BoundedTextCache bounds bytes and zero-byte miss entries.
-        orig_bytes = checks.MAX_TEXT_CACHE_BYTES
-        orig_entries = checks.MAX_TEXT_CACHE_ENTRIES
-        try:
-            checks.MAX_TEXT_CACHE_BYTES = 12
-            checks.MAX_TEXT_CACHE_ENTRIES = 2
-            tcache = checks._BoundedTextCache(repo)
-            _commit_files(repo, {"c1.py": "12345678\n", "c2.py": "abcdefgh\n"}, "c")
-            t1 = tcache.get_text("c1.py")
-            t2 = tcache.get_text("c2.py")
-            check(
-                "_BoundedTextCache evicts under byte cap",
-                t1 == "12345678\n"
-                and t2 == "abcdefgh\n"
-                and len(tcache._cache) == 1
-                and "c2.py" in tcache._cache,
+        # Content routing reads each file once, all from one git process, and
+        # stops at the content-read cap; the files past it are listed.
+        _commit_files(repo, {"c1.py": "12345678\n", "c2.py": "abcdefgh\n"}, "c")
+        seen_git: list[list[str]] = []
+        timeouts: list[float] = []
+        real_run = checks._run_command
+
+        def spy_run(argv, **kwargs):
+            seen_git.append(argv)
+            if "cat-file" in argv:
+                timeouts.append(kwargs["timeout"])
+            return real_run(argv, **kwargs)
+
+        with mock.patch("vld8.checks._run_command", spy_run):
+            both = checks.select_checks(
+                changed=["c1.py", "c2.py"], lens="both", repo=repo, tree_ref="HEAD"
             )
-            tcache.get_text("missing1.py")
-            tcache.get_text("missing2.py")
-            tcache.get_text("missing3.py")
-            check(
-                "_BoundedTextCache evicts zero-byte miss entries under entry cap",
-                len(tcache._cache) == 2 and "c2.py" not in tcache._cache,
-            )
-        finally:
-            checks.MAX_TEXT_CACHE_BYTES = orig_bytes
-            checks.MAX_TEXT_CACHE_ENTRIES = orig_entries
+        check(
+            "content routing reads every file from one git cat-file --batch",
+            sum("cat-file" in argv for argv in seen_git) == 1
+            and sum("ls-tree" in argv for argv in seen_git) == 1
+            and any("--batch" in argv for argv in seen_git)
+            and not any("-l" in argv for argv in seen_git if "ls-tree" in argv)
+            # As long as two commands, one per file, had.
+            and timeouts == [2 * checks.MAX_COMMAND_TIMEOUT_S]
+            and both["contentCapPaths"] == [],
+        )
+        capped = {}
+        for where in ("HEAD", None):
+            for cap in ("MAX_CONTENT_READ_FILES", "MAX_CONTENT_READ_BYTES"):
+                with mock.patch.object(checks, cap, 1):
+                    capped[(where, cap)] = checks.select_checks(
+                        changed=["c1.py", "c2.py"], repo=repo, tree_ref=where
+                    )["contentCapPaths"]
+        check(
+            "files past the content-read cap, of files or bytes, aren't read, "
+            "and are listed",
+            all(paths == ["c2.py"] for paths in capped.values()),
+        )
 
         # Finding 4: symlinked --repo target basename with C1 controls is escaped.
         ctrl_target = root / "evil\x9b31m"
@@ -3868,6 +4009,420 @@ def test_git_transport_settings() -> None:
         )
 
 
+def test_streamed_listings_and_batched_reads() -> None:
+    """Diff listings are read as they come; file contents in one git process."""
+    long_name = b"d/" + b"n" * checks.MAX_NAME_BYTES
+
+    def fed(sink: Any, stream: bytes) -> Any:
+        for at in range(0, len(stream), 7):
+            sink.feed(stream[at : at + 7])
+        sink.finish()
+        return sink
+
+    names = fed(
+        checks._ChangedNames(2),
+        b"\x00".join([b"z.py", b"b.py", b"b.py", b"tab\there.py", long_name, long_name])
+        + b"\x00a.py\x00c.py",
+    )
+    every = fed(checks._ChangedNames(), b"b.py\x00a.py\x00")
+    check(
+        "changed names are counted in full, and the first few kept",
+        names.paths == ["a.py", "b.py"]
+        and names.total == 4
+        and names.unsafe == 3
+        and every.paths == ["a.py", "b.py"]
+        and every.total == 2,
+    )
+    stats = fed(
+        checks._DiffStats(2),
+        b"3\t1\tz.py\x00-\t-\tbin.dat\x00"
+        b"2\t0\t\x00old.py\x00new.py\x00"
+        b"5\t5\ttab\there.py\x00-\t-\tbad\tbin\x00"
+        b"1\t1\ta.py\x00",
+    )
+    check(
+        "line counts are totalled in full, and the first few files kept",
+        [(e.path, e.additions, e.deletions, e.binary) for e in stats.entries]
+        == [("a.py", 1, 1, False), ("bin.dat", 0, 0, True)]
+        and (stats.total, stats.additions, stats.deletions) == (4, 6, 2)
+        and stats.unsafe == checks._UnsafeStats(2, 5, 5, 1),
+    )
+    for name, stream, needle in (
+        ("a numstat record with no counts", b"a.py\x00", "malformed"),
+        ("a rename record cut short", b"1\t1\t\x00old.py\x00", "truncated"),
+    ):
+        try:
+            fed(checks._DiffStats(), stream)
+            raised = ""
+        except checks.ChecksError as exc:
+            raised = str(exc)
+        check(f"{name} is refused", needle in raised)
+
+    records: list[bytes] = []
+    split = checks._NulRecords(records.append)
+    split.feed(b"x" * (checks._MAX_RECORD_BYTES + 50) + b"\x00short")
+    split.finish()
+    split.finish()
+    check(
+        "a record is kept only to its bound, and a last one with no NUL counts",
+        [len(r) for r in records] == [checks._MAX_RECORD_BYTES + 1, 5],
+    )
+
+    blobs: list[tuple[str, bytes]] = []
+    large: list[str] = []
+    one, two, big = "1" * 40, "2" * 40, "3" * 40
+    batch = checks._BatchBlobs(
+        [one, big, two], 8, lambda oid, b: blobs.append((oid, b)), large.append
+    )
+    stream = f"{one} blob 3\nabc\n{big} blob 9\n123456789\n{two} blob 0\n\n"
+    for at in range(len(stream)):
+        batch.feed(stream[at : at + 1].encode())
+    batch.finish()
+    check(
+        "git cat-file --batch output is parsed as it arrives, past a large blob",
+        blobs == [(one, b"abc"), (two, b"")] and large == [big],
+    )
+    bad_batches = (
+        ("an object git reports missing", f"{one} missing\n", "cannot read"),
+        ("another object than asked for", f"{two} blob 1\nx\n", "unexpected"),
+        ("a large object cut short", f"{one} blob 9\n1234", "truncated"),
+        ("a tree in place of a blob", f"{one} tree 1\n", "unexpected"),
+        ("a header with no end", "x" * 300, "unexpected"),
+        ("output cut short", f"{one} blob 3\nab", "truncated"),
+        ("output that ends early", "", "truncated"),
+    )
+    for name, text, needle in bad_batches:
+        try:
+            batch = checks._BatchBlobs([one], 8, lambda oid, b: None, large.append)
+            batch.feed(text.encode())
+            batch.finish()
+            raised = ""
+        except checks.ChecksError as exc:
+            raised = str(exc)
+        check(f"{name} in git cat-file --batch output is refused", needle in raised)
+
+    with tempfile.TemporaryDirectory(prefix="vld8-batched-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(
+            repo,
+            {"a.py": "same\n", "b.py": "same\n", "dir/c.py": "c\n", "x.sh": "x\n"},
+            "init",
+        )
+        (repo / "link.py").symlink_to("a.py")
+        _git(repo, "add", "link.py")
+        _git(repo, "commit", "-qm", "link")
+        listings: list[list[str]] = []
+        real_run = checks._run_command
+
+        def spy_run(argv: list[str], **kwargs: Any) -> bytes:
+            if "ls-tree" in argv:
+                listings.append(argv)
+            return real_run(argv, **kwargs)
+
+        with (
+            mock.patch.object(checks, "MAX_PATHSPEC_CHARS", 20),
+            mock.patch("vld8.checks._run_command", spy_run),
+        ):
+            found = checks._tree_blobs(
+                repo, "HEAD", ["a.py", "b.py", "dir", "gone.py", "link.py", "x.sh"]
+            )
+        check(
+            "tree entries are listed in groups, regular files only",
+            sorted(found) == ["a.py", "b.py", "x.sh"]
+            and found["a.py"] == found["b.py"]
+            and all(len(oid) in (40, 64) for oid in found.values())
+            and len(listings) >= 3,
+        )
+        plan = checks._plan_block(
+            lens="code",
+            category="c",
+            key="k",
+            data={"detect_content": ["^same$"], "detect_mode": "any"},
+            changed_paths=["a.py", "b.py"],
+        )
+        checks._scan_contents(repo, [plan], tree_ref="HEAD", env=None)
+        check(
+            "files with the same contents are each matched, from one read",
+            plan.content_matches == {("a.py", "^same$"), ("b.py", "^same$")},
+        )
+        checks._read_tree_blobs(repo, [], lambda oid, b: None, large.append)
+
+
+_SIGNAL_CHILD = r"""
+import os, signal, subprocess, sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+from vld8 import checks
+
+# Python ignores Ctrl-C in a job started in the background.
+signal.signal(signal.SIGINT, signal.default_int_handler)
+repo, case = Path(sys.argv[2]), sys.argv[3]
+PAUSE = "import signal\nwhile True: signal.pause()\n"
+
+
+class Collected:
+    def __del__(self):
+        os.kill(os.getpid(), signal.SIGTERM)
+        sum(range(1000))  # The handler runs here, in __del__.
+
+
+def make_ref():
+    name = checks.register_temporary_ref(repo, "refs/vld8/tmp/" + case)
+    argv, env = checks.git_command(repo, "update-ref", name, "HEAD")
+    checks._run_command(argv, cwd=repo, env=env)
+
+
+with checks._cleanup_on_sigterm():
+    if case == "popen":
+        real_exec = subprocess.Popen._execute_child
+
+        def execute_child(self, *args, **kwargs):
+            real_exec(self, *args, **kwargs)
+            print(self.pid, flush=True)
+            # As Popen waits to learn whether the command started.
+            os.kill(os.getpid(), signal.SIGTERM)
+            sum(range(1000))
+
+        subprocess.Popen._execute_child = execute_child
+        checks._run_command([sys.executable, "-c", PAUSE], cwd=repo)
+    elif case in ("term-ref", "int-ref"):
+        make_ref()
+        sig = signal.SIGTERM if case == "term-ref" else signal.SIGINT
+        os.kill(os.getpid(), sig)
+        sum(range(1000))
+    elif case == "int-held":
+        with checks._sigterm_held():
+            os.kill(os.getpid(), signal.SIGINT)
+            sum(range(1000))
+            print("held", flush=True)
+    elif case == "lost":
+        Collected()
+        print("lost", flush=True)
+        checks._run_command([sys.executable, "-V"], cwd=repo)
+    elif case == "lost-held":
+        with checks._sigterm_held():
+            Collected()
+            print("lost", flush=True)
+    elif case == "term-sweep":
+        make_ref()
+        real_delete = checks._delete_ref_quietly
+
+        def term_then_delete(*args):
+            os.kill(os.getpid(), signal.SIGTERM)
+            sum(range(1000))
+            return real_delete(*args)
+
+        checks._delete_ref_quietly = term_then_delete
+print("still running", flush=True)
+"""
+
+
+def test_signals_are_held_and_temporary_refs_deleted() -> None:
+    """SIGTERM and Ctrl-C wait for a started command and leave no temporary ref."""
+    with tempfile.TemporaryDirectory(prefix="vld8-signals-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "a = 1\n"}, "init")
+        ends: dict[str, tuple[int, list[str], bool]] = {}
+        cases = ("popen", "term-ref", "int-ref", "int-held", "lost", "lost-held")
+        for case in (*cases, "term-sweep"):
+            child = subprocess.run(
+                [sys.executable, "-c", _SIGNAL_CHILD, str(ROOT), str(repo), case],
+                env=dict(os.environ, PYTHONPATH=str(ROOT)),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            refs = subprocess.run(
+                ["git", "for-each-ref", "--format=%(refname)", "refs/vld8/"],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.split()
+            ends[case] = (
+                child.returncode,
+                child.stdout.splitlines(),
+                not refs and "Exception ignored" not in child.stderr,
+            )
+        pid = int(ends["popen"][1][0])
+        try:
+            os.kill(pid, 0)
+            started_left = True
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            started_left = False
+        check(
+            "a SIGTERM as a command starts kills it, and the run ends by SIGTERM",
+            ends["popen"][0] == -signal.SIGTERM
+            and len(ends["popen"][1]) == 1
+            and not started_left,
+        )
+        check(
+            "a temporary ref left by a SIGTERM or Ctrl-C run is deleted",
+            ends["term-ref"] == (-signal.SIGTERM, [], True)
+            and ends["int-ref"] == (-signal.SIGINT, [], True),
+        )
+        check(
+            "a SIGTERM as the last refs are deleted waits for them, then ends the run",
+            ends["term-sweep"] == (-signal.SIGTERM, [], True),
+        )
+        check(
+            "a Ctrl-C waits for the end of a held block",
+            ends["int-held"] == (-signal.SIGINT, ["held"], True),
+        )
+        check(
+            "a SIGTERM raised where Python only reports it ends the run at the "
+            "next command, or at the end of a held block",
+            ends["lost"] == (-signal.SIGTERM, ["lost"], True)
+            and ends["lost-held"] == (-signal.SIGTERM, ["lost"], True),
+        )
+
+        # In the test's own process: handlers put back, the registry emptied.
+        hook = sys.unraisablehook
+        name = "refs/vld8/tmp/inline"
+        # As in a job started in the background, where Ctrl-C is ignored.
+        prior_int = signal.signal(signal.SIGINT, signal.default_int_handler)
+        try:
+            with checks._cleanup_on_sigterm():
+                inner = signal.getsignal(signal.SIGINT)
+                checks.register_temporary_ref(repo, name)
+                _git(repo, "update-ref", name, "HEAD")
+                raise KeyboardInterrupt
+        except KeyboardInterrupt:
+            pass
+        restored = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, prior_int)
+        check(
+            "Ctrl-C's handler is set and put back, and a recorded ref is deleted",
+            inner is not signal.default_int_handler
+            and restored is signal.default_int_handler
+            and sys.unraisablehook is hook
+            and name not in checks._temporary_refs
+            and not (repo / ".git" / name).exists(),
+        )
+        seen: list[Any] = []
+        with mock.patch.object(sys, "unraisablehook", seen.append):
+            with checks._cleanup_on_sigterm():
+                sys.unraisablehook(SimpleNamespace(exc_value=ValueError("x")))
+        check(
+            "other unraisable exceptions still go to the hook that was set",
+            len(seen) == 1 and isinstance(seen[0].exc_value, ValueError),
+        )
+        seen_kwargs: dict[str, Any] = {}
+
+        def failing_run(argv: list[str], **kwargs: Any) -> Any:
+            seen_kwargs.update(kwargs)
+            return subprocess.CompletedProcess(argv, 1, b"", b"")
+
+        with mock.patch.object(subprocess, "run", failing_run):
+            failed = checks._delete_ref_quietly(repo, name, None)
+        with mock.patch.object(subprocess, "run", side_effect=OSError("gone")):
+            gone = checks._delete_ref_quietly(repo, name, None)
+        check(
+            "a ref deletion runs git in a process group of its own, and one that "
+            "fails raises nothing",
+            seen_kwargs.get("process_group") == 0 and failed is False and gone is False,
+        )
+
+        # A signal sent to vld8's whole process group ends a git deleting a
+        # ref as well: the ref stays recorded, for one more try as vld8 ends,
+        # and a Ctrl-C then waits for that try.
+        group_ref = "refs/vld8/tmp/group"
+        tries: list[str] = []
+        real_delete = checks._delete_ref_quietly
+
+        def ended_once(repo_: Path, name_: str, env_: Any) -> bool:
+            tries.append(name_)
+            if len(tries) == 1:
+                return False
+            os.kill(os.getpid(), signal.SIGINT)
+            sum(range(1000))
+            return real_delete(repo_, name_, env_)
+
+        prior_int = signal.signal(signal.SIGINT, signal.default_int_handler)
+        kept = ended = False
+        try:
+            with mock.patch.object(checks, "_delete_ref_quietly", ended_once):
+                with checks._cleanup_on_sigterm():
+                    checks.register_temporary_ref(repo, group_ref)
+                    _git(repo, "update-ref", group_ref, "HEAD")
+                    checks.delete_temporary_ref(group_ref)
+                    kept = group_ref in checks._temporary_refs
+        except KeyboardInterrupt:
+            ended = True
+        restored = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, prior_int)
+        check(
+            "a ref git didn't delete stays recorded and is deleted as vld8 ends, "
+            "and a Ctrl-C meanwhile waits for that",
+            kept
+            and ended
+            and tries == [group_ref, group_ref]
+            and group_ref not in checks._temporary_refs
+            and not (repo / ".git" / group_ref).exists()
+            and restored is signal.default_int_handler
+            and sys.unraisablehook is hook,
+        )
+
+        # A second signal taken as _run_held starts, before its hold, where
+        # a command is killed or a temporary index removed: done all the same.
+        def taken_at_start(action: Callable[[], object]) -> None:
+            raise KeyboardInterrupt
+
+        def stop(chunk: bytes) -> None:
+            raise ValueError("stop")
+
+        started: list[subprocess.Popen[bytes]] = []
+        real_popen = subprocess.Popen
+
+        def recording_popen(*args: Any, **kwargs: Any) -> Any:
+            proc = real_popen(*args, **kwargs)
+            started.append(proc)
+            return proc
+
+        waits = "print(1, flush=True)\nimport signal\nwhile True: signal.pause()\n"
+        killed = False
+        with (
+            mock.patch.object(subprocess, "Popen", recording_popen),
+            mock.patch.object(checks, "_run_held", taken_at_start),
+        ):
+            try:
+                checks._run_command(
+                    [sys.executable, "-c", waits], cwd=repo, stdout_sink=stop
+                )
+            except KeyboardInterrupt:
+                killed = started[0].returncode == -signal.SIGKILL
+        for proc in started:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        made: list[str] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def recording_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            made.append(real_mkdtemp(*args, **kwargs))
+            return made[-1]
+
+        removed = False
+        with (
+            mock.patch.object(tempfile, "mkdtemp", recording_mkdtemp),
+            mock.patch.object(checks, "_run_held", taken_at_start),
+        ):
+            try:
+                with checks.index_copy(repo):
+                    pass
+            except KeyboardInterrupt:
+                removed = bool(made) and not any(os.path.exists(d) for d in made)
+        check(
+            "a command is killed, and a temporary index removed, even if a "
+            "second signal comes as that begins",
+            killed and removed,
+        )
+
+
 def test_tracked_bare_repository_is_not_used() -> None:
     """A directory in a working tree laid out as a bare repository isn't one."""
     with tempfile.TemporaryDirectory(prefix="vld8-tracked-bare-") as tmp:
@@ -4393,6 +4948,7 @@ def main() -> int:
     test_checks_changed()
     test_checks_diff_and_subproc_errors()
     test_run_command_bounds_output()
+    test_streamed_output_and_snapshot_diffs()
     test_format_characters_in_git_paths()
     test_size_diff_tiers_renames_binary_and_servicemap()
     test_size_pr_mocked_gh()
@@ -4406,6 +4962,8 @@ def main() -> int:
     test_git_command_isolation()
     test_programs_found_outside_the_repo()
     test_git_transport_settings()
+    test_streamed_listings_and_batched_reads()
+    test_signals_are_held_and_temporary_refs_deleted()
     test_tracked_bare_repository_is_not_used()
     test_moved_worktree_is_refused()
     test_repo_gpg_program_never_runs()

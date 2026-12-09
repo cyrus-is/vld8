@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import secrets
 import shlex
 import shutil
 import subprocess
@@ -234,7 +233,7 @@ def _fetch_pr_base(
     if remote is None or remote.startswith("-"):
         raise PrepareError("cannot fetch the PR base branch: no usable remote")
 
-    tmp_ref = f"refs/vld8/tmp/base-{secrets.token_hex(8)}"
+    tmp_ref = trust.new_tmp_ref(repo_root, "base", env=env)
     try:
         argv, git_env = checks.git_command(
             repo_root,
@@ -254,13 +253,7 @@ def _fetch_pr_base(
             f"{exc}"
         ) from exc
     finally:
-        try:
-            argv, git_env = checks.git_command(
-                repo_root, "update-ref", "-d", tmp_ref, env=env
-            )
-            checks._run_command(argv, cwd=repo_root, env=git_env)
-        except checks.ChecksError:
-            pass
+        trust.delete_tmp_ref(tmp_ref)
 
     if fetch_source in ("origin", "upstream"):
         # Fully qualified, so a tag can't stand in for the remote-tracking ref.
@@ -283,28 +276,49 @@ def _fetch_pr_base(
 
 
 def _deleted_paths(
-    repo_root: Path, diff_range: str, *, env: dict[str, str]
+    repo_root: Path,
+    diff_range: str,
+    *,
+    env: dict[str, str],
+    among: set[str],
+    snapshot: str | None = None,
 ) -> set[str]:
-    """Paths the diff deletes, so the prompt doesn't send runners to read them."""
+    """The paths in ``among`` the diff deletes, so the prompt doesn't send
+    runners to read them.
+
+    The listing is read as git writes it, of any size; only names in
+    ``among`` are kept. ``snapshot``: see checks._snapshot_revs.
+    """
+    deleted: set[str] = set()
+
+    def keep(raw: bytes) -> None:
+        # An unsafe name is never in scope, so it needs no mark either.
+        rel = raw.decode("utf-8", "surrogateescape")
+        if rel in among:
+            deleted.add(rel)
+
+    records = checks._NulRecords(keep)
     try:
-        with checks.index_copy_for_diff(repo_root, diff_range, env) as index:
+        revs = checks._snapshot_revs(diff_range, snapshot)
+        with checks._index_for_diff(repo_root, revs, env) as index:
             argv, git_env = checks.git_command(
                 repo_root,
                 "diff",
                 "--name-only",
                 "-z",
                 "--diff-filter=D",
-                diff_range,
+                *revs,
                 "--",
                 env=env,
                 index_file=index,
             )
-            raw = checks._run_command(argv, cwd=repo_root, env=git_env)
+            checks._run_command(
+                argv, cwd=repo_root, env=git_env, stdout_sink=records.feed
+            )
     except checks.ChecksError as exc:
         raise PrepareError(str(exc)) from exc
-    # An unsafe name is never in scope, so it needs no mark either.
-    names = (tok.decode("utf-8", "surrogateescape") for tok in raw.split(b"\x00"))
-    return {rel for rel in names if rel and checks._is_safe_repo_path(rel)}
+    records.finish()
+    return deleted
 
 
 def _diff_start(repo_root: Path, diff_range: str, *, env: dict[str, str]) -> str:
@@ -558,28 +572,101 @@ def _is_vendored(rel: str, *, prefix: str = "") -> bool:
     )
 
 
-def _list_tracked_paths(repo_root: Path, commit: str) -> tuple[list[str], list[str]]:
-    """The tracked paths at ``commit``, and the names checks._is_safe_repo_path refuses.
+class _TrackedScope:
+    """The tracked files under ``prefixes``, counted in full, kept in part.
 
-    The refused names are only counted, never shown.
+    Fed ``git ls-tree -r -z --name-only`` output a chunk at a time, it counts
+    every name, and keeps only the first ``keep`` in sorted order of the
+    in-scope ones checks._is_safe_repo_path accepts, so a repository of any
+    size costs bounded memory. Names the path rule refuses are counted, never
+    kept; files under a vendored directory (_is_vendored) are counted apart.
+    A name listed twice in a row, as only a malformed tree can list it, counts
+    once.
     """
-    try:
-        raw = trust._run_git(
-            repo_root, "ls-tree", "--full-tree", "-r", "--name-only", "-z", commit
-        )
-    except trust.TrustError as exc:
-        raise PrepareError(str(exc)) from exc
-    safe: set[str] = set()
-    unsafe: list[str] = []
-    for tok in raw.split(b"\x00"):
-        if not tok:
-            continue
-        rel = tok.decode("utf-8", "surrogateescape")
-        if checks._is_safe_repo_path(rel):
-            safe.add(rel)
+
+    def __init__(self, prefixes: list[str], keep: int) -> None:
+        self.prefixes = prefixes
+        self.keep = keep
+        self.paths: list[str] = []
+        self.total = 0  # in scope, with a safe name
+        self.unsafe = 0  # in scope, with a name the path rule refuses
+        self.vendored = 0
+        self._last = b""
+        self._records = checks._NulRecords(self._add)
+
+    def feed(self, chunk: bytes) -> None:
+        self._records.feed(chunk)
+
+    def finish(self) -> None:
+        """Count a last name with no terminator, and sort what is kept."""
+        self._records.finish()
+        self._trim()
+
+    def _trim(self) -> None:
+        self.paths = sorted(set(self.paths))[: self.keep]
+
+    def _add(self, raw: bytes) -> None:
+        if not raw or raw == self._last:
+            return
+        # A name cut short may match the one before it, and is another name.
+        self._last = raw if len(raw) <= checks.MAX_NAME_BYTES else b""
+        # Only a long name's start is kept: enough to tell whether it's in
+        # scope, as no component path is that long.
+        rel = raw.decode("utf-8", "surrogateescape")
+        owner = next((p for p in self.prefixes if checks.in_component(rel, p)), None)
+        if owner is None:
+            return
+        if _is_vendored(rel, prefix=owner):
+            self.vendored += 1
+        elif checks._safe_listed_name(raw) is None:
+            self.unsafe += 1
         else:
-            unsafe.append(rel)
-    return sorted(safe), unsafe
+            self.total += 1
+            self.paths.append(rel)
+            if len(self.paths) >= 2 * self.keep:
+                self._trim()
+
+
+def _list_tracked_scope(
+    repo_root: Path, commit: str, prefixes: list[str], *, env: dict[str, str]
+) -> _TrackedScope:
+    """The tracked files at ``commit`` under ``prefixes`` ("" is the root).
+
+    The listing is read as git writes it, so its size is bounded only by the
+    command's timeout; what's kept is bounded by MAX_SCOPED_FILES. The rest
+    are counted, and a run with more than that many is capped as a large
+    diff is (see _compute_run_outputs).
+    """
+    scope = _TrackedScope(prefixes, MAX_SCOPED_FILES)
+    # Only a component's own paths, when they fit; each name is checked
+    # against the prefixes all the same.
+    pathspecs = [] if "" in prefixes else [f":(literal){p}" for p in prefixes]
+    # Past checks.MAX_PATHSPEC_CHARS the whole tree is listed.
+    if sum(len(spec) for spec in pathspecs) > checks.MAX_PATHSPEC_CHARS:
+        pathspecs = []
+    try:
+        argv, git_env = checks.git_command(
+            repo_root,
+            "ls-tree",
+            "--full-tree",
+            "-r",
+            "--name-only",
+            "-z",
+            commit,
+            "--",
+            *pathspecs,
+            env=env,
+        )
+        checks._run_command(
+            checks.names_as_given(argv),
+            cwd=repo_root,
+            env=git_env,
+            stdout_sink=scope.feed,
+        )
+    except checks.ChecksError as exc:
+        raise PrepareError(str(exc)) from exc
+    scope.finish()
+    return scope
 
 
 def _load_trusted_prepare_config(
@@ -888,6 +975,7 @@ def _build_unruled_entries(
     packet_doc: dict[str, Any],
     dropped_other_lens: int,
     unsafe_paths: int = 0,
+    evidence_unsafe: int = 0,
 ) -> list[dict[str, Any]]:
     unruled: list[dict[str, Any]] = []
     if unsafe_paths:
@@ -896,6 +984,14 @@ def _build_unruled_entries(
                 "kind": "unsafe-path",
                 "reason": report.UNSAFE_PATH_REASON,
                 "omittedCount": unsafe_paths,
+            }
+        )
+    if evidence_unsafe:
+        unruled.append(
+            {
+                "kind": "evidence-unsafe-path",
+                "reason": report.EVIDENCE_UNSAFE_PATH_REASON,
+                "omittedCount": evidence_unsafe,
             }
         )
     if files_truncated:
@@ -1439,6 +1535,15 @@ def render_prompt_markdown(
                 else ""
             )
         )
+        lines.append(
+            "  The accepted evidence rules these out on the reviewed tree: "
+            "don't report a finding that one of them covers"
+            + (
+                ", including those listed only in `prepare.json`."
+                if len(ev["exclusions"]) > 30
+                else "."
+            )
+        )
     sarif_results = ev.get("sarifResults", [])
     if sarif_results:
         lines.extend(
@@ -1672,12 +1777,14 @@ def _compute_run_outputs(
     unsafe_paths: int,
     effective_trusted: bool,
     trusted_packet_arg: bool | None,
-    scoped_tree_ref: str | None,
+    scoped_tree_ref: str,
     all_scoped_paths: list[str],
+    total_files: int,
     additions: int,
     deletions: int,
     commits: int,
     file_stats: list[checks._FileStat],
+    listed_files: int,
     pr_meta: trust.PRMetadata | None,
     config_prov: dict[str, Any],
     service_map_data: dict[str, Any] | None,
@@ -1692,7 +1799,6 @@ def _compute_run_outputs(
     env: dict[str, str],
 ) -> PrepareResult:
     warnings = list(pre_warnings)
-    total_files = len(all_scoped_paths)
     files_truncated = total_files > MAX_SCOPED_FILES
     scoped_paths = all_scoped_paths[:MAX_SCOPED_FILES]
     # Files left out: the one sentence for each kind, then the count on a line
@@ -1730,6 +1836,17 @@ def _compute_run_outputs(
             "unmatchedPaths": [],
             "blocks": [],
         }
+    content_capped = len(routing.get("contentCapPaths", []))
+    if content_capped:
+        # They're still in scope; only the guidance they'd pick may be missing.
+        packet._append_warning(
+            warnings,
+            f"{content_capped} file(s) past the content-read cap "
+            f"({checks.MAX_CONTENT_READ_BYTES // (1024 * 1024)} MiB or "
+            f"{checks.MAX_CONTENT_READ_FILES:,} files) weren't scanned for "
+            "detect_content patterns; guidance their contents would select may "
+            "be missing",
+        )
 
     try:
         pkt_res = packet.build_context_packet(
@@ -1737,7 +1854,7 @@ def _compute_run_outputs(
             tree_id=tree_id,
             changed_paths=scoped_paths,
             base_ref=clean_base,
-            target_ref=target_ref,
+            target_ref=scoped_tree_ref,
             trusted=trusted_packet_arg,
             spec_path=spec_path,
             pr_meta=pr_meta,
@@ -1747,6 +1864,18 @@ def _compute_run_outputs(
         )
     except packet.PacketError as exc:
         raise PrepareError(str(exc)) from exc
+
+    # Evidence findings for this lens left out for their file names: their
+    # files weren't assessed, as files with such names in the change aren't.
+    evidence_unsafe = (
+        pkt_res.packet.get("evidence", {}).get("unsafePathFiles", {}).get(lens, 0)
+    )
+    if evidence_unsafe:
+        packet._append_warning(warnings, report.EVIDENCE_UNSAFE_PATH_REASON)
+        packet._append_warning(
+            warnings,
+            f"{evidence_unsafe} file(s) not assessed (evidence-unsafe-path)",
+        )
 
     filtered_findings: list[dict[str, Any]] = []
     dropped_other_lens = 0
@@ -1796,7 +1925,14 @@ def _compute_run_outputs(
             partitions.append(part)
         ordered_paths.extend(members)
     deleted_set = (
-        _deleted_paths(resolved_repo, diff_range_used, env=env)
+        _deleted_paths(
+            resolved_repo,
+            diff_range_used,
+            env=env,
+            among=set(ordered_paths),
+            # A single ref is the working tree's diff, against its saved tree.
+            snapshot=None if ".." in diff_range_used else tree_id,
+        )
         if diff_range_used is not None
         else set()
     )
@@ -1807,7 +1943,7 @@ def _compute_run_outputs(
         "scopedFiles": len(scoped_paths),
         "filesTruncated": files_truncated,
         "unsafePathCount": unsafe_paths,
-        "listedFiles": len(file_stats),
+        "listedFiles": listed_files,
         "additions": additions,
         "deletions": deletions,
         "commits": commits,
@@ -1835,12 +1971,14 @@ def _compute_run_outputs(
         packet_doc=packet_doc,
         dropped_other_lens=dropped_other_lens,
         unsafe_paths=unsafe_paths,
+        evidence_unsafe=evidence_unsafe,
     )
 
     ev = packet_doc.get("evidence", {})
     partial = bool(
         files_truncated
         or unsafe_paths
+        or evidence_unsafe
         or packet_doc.get("skipped")
         or packet_doc.get("budget", {}).get("partial")
         or ev.get("toolsTruncated")
@@ -1927,24 +2065,41 @@ def _compute_run_outputs(
             },
         )
 
+    prepare_json = _render_prepare_json(prepare_doc)
+    # A SIGTERM whose raise was lost ends the run before it writes anything.
+    checks._raise_if_terminated()
+    run_dir: Path | None = None
     try:
-        run_dir = trust.prepare_run_dir(
-            state_dir_path, tree_id, run_id=run_id, exclusive=True
-        )
-    except trust.TrustError as exc:
-        raise PrepareError(str(exc)) from exc
-    try:
+        # A SIGTERM waits until the directory is made and named here, so that
+        # it's removed below.
+        with checks._sigterm_held():
+            run_dir = trust.prepare_run_dir(
+                state_dir_path, tree_id, run_id=run_id, exclusive=True
+            )
         prepare_path = run_dir / "prepare.json"
-        trust.atomic_write_json(prepare_path, prepare_doc)
+        trust.atomic_write_text(prepare_path, prepare_json)
         prompt_path: Path | None = None
         if prompt_md is not None:
             prompt_path = run_dir / "prompt.md"
             trust.atomic_write_text(prompt_path, prompt_md)
-    except trust.TrustError as exc:
+        # Or while it wrote: the run dir then goes, as for any interrupt.
+        checks._raise_if_terminated()
+    except BaseException as exc:
         # A run dir holding only prepare.json would look like a finished
-        # fast-tier run; remove it so a retry with the same --run-id works.
-        shutil.rmtree(run_dir, ignore_errors=True)
-        raise PrepareError(str(exc)) from exc
+        # fast-tier run; remove it, however the write was cut short, so a
+        # retry with the same --run-id works.
+        if run_dir is not None:
+            try:
+                _remove_run_dir(run_dir)
+            except checks._Terminated, KeyboardInterrupt:
+                # Still there if the signal was taken as the removal began,
+                # before its hold.
+                if run_dir.exists(follow_symlinks=False):
+                    shutil.rmtree(run_dir, ignore_errors=True)
+                raise
+        if isinstance(exc, trust.TrustError):
+            raise PrepareError(str(exc)) from exc
+        raise
 
     # The fast tier's status follows report's rules on the same prepare.json:
     # changed files left out exit 2 whatever else applies, then a blocking
@@ -2003,6 +2158,38 @@ def _compute_run_outputs(
     )
 
 
+def _remove_run_dir(run_dir: Path) -> None:
+    """Remove a run dir whose files weren't all written; SIGTERM waits."""
+    checks._run_held(lambda: shutil.rmtree(run_dir, ignore_errors=True))
+
+
+def _render_prepare_json(prepare_doc: dict[str, Any]) -> str:
+    """prepare.json's text, refused when vld8 review report couldn't read it."""
+    try:
+        rendered = trust.render_json(prepare_doc)
+    except trust.TrustError as exc:
+        raise PrepareError(str(exc)) from exc
+    size = len(rendered.encode("utf-8", "surrogatepass"))
+    if size > report.MAX_PREPARE_BYTES:
+        code_findings = len(prepare_doc["codeFindings"])
+        remedy = (
+            f"it holds {code_findings} code finding(s) from --evidence: give "
+            "fewer or smaller --evidence files, or review a smaller part of "
+            "the change"
+            if code_findings
+            else "review a smaller part of the change"
+        )
+        raise PrepareError(
+            f"prepare.json would be {size} bytes, more than the "
+            f"{report.MAX_PREPARE_BYTES} that vld8 review report reads; {remedy}"
+        )
+    return rendered
+
+
+# Python's default SIGTERM ends vld8 at once, skipping every finally; under
+# this, SIGTERM unwinds the run first, so its temporary refs, index copy, run
+# directory and running git commands are cleaned up, and then ends vld8.
+@checks._cleanup_on_sigterm()
 def prepare_review(
     *,
     repo: str | Path = ".",
@@ -2096,6 +2283,9 @@ def prepare_review(
         # from its tree is written to disk and no checkout filters or hooks run.
         if not checks._GIT_OID_RE.match(pr_meta.head_ref_oid):
             raise PrepareError("PR headRefOid is not a git object id")
+        # Fetches land in temporary refs; drop any a killed run left behind,
+        # which would keep what it fetched reachable.
+        trust.sweep_stale_tmp_refs(resolved_repo)
         fetched, fetch_source, fetch_err = trust._fetch_pr_head(
             resolved_repo, valid_pr, pr_meta.head_ref_oid
         )
@@ -2206,72 +2396,81 @@ def prepare_review(
             )
         try:
             tree_id = trust.compute_tree_id(resolved_repo, head_oid)
-            file_stats, commits, unsafe_stats = checks._git_diff_stats(
-                resolved_repo, pr_range, env=env
+            stats, commits = checks._git_diff_counts(
+                resolved_repo, pr_range, keep=MAX_SCOPED_FILES, env=env
             )
-            all_scoped_paths, unsafe_paths = checks._git_changed_paths(
-                resolved_repo, pr_range, env=env
+            names = checks._git_changed_names(
+                resolved_repo, pr_range, keep=MAX_SCOPED_FILES, env=env
             )
         except (checks.ChecksError, trust.TrustError) as exc:
             raise PrepareError(str(exc)) from exc
-        additions = sum(e.additions for e in file_stats) + unsafe_stats.additions
-        deletions = sum(e.deletions for e in file_stats) + unsafe_stats.deletions
-        scoped_tree_ref: str | None = head_oid
+        scoped_tree_ref = head_oid
         diff_range_used: str | None = pr_range
+        file_stats = stats.entries
+        # Every file git listed with its line counts, not only those kept.
+        listed_files = stats.total
+        additions = stats.additions + stats.unsafe.additions
+        deletions = stats.deletions + stats.unsafe.deletions
+        all_scoped_paths = names.paths
+        unsafe_paths = names.unsafe
+        total_files = names.total
         vendored_skipped = 0
     elif mode == "diff":
         assert diff_range is not None
         try:
-            tree_id = (
-                trust.compute_tree_id(resolved_repo, target_ref)
-                if target_ref is not None
-                else _working_tree_id(resolved_repo, env)
+            if target_ref is not None:
+                tree_id = trust.compute_tree_id(resolved_repo, target_ref)
+                snapshot = None
+            else:
+                # The scope comes from the tree saved here, which prompt.md
+                # diffs and report reads, not from the working tree, which
+                # can change while vld8 runs.
+                tree_id = _working_tree_id(resolved_repo, env)
+                snapshot = tree_id
+            stats, commits = checks._git_diff_counts(
+                resolved_repo,
+                resolved_range,
+                keep=MAX_SCOPED_FILES,
+                env=env,
+                snapshot=snapshot,
             )
-            file_stats, commits, unsafe_stats = checks._git_diff_stats(
-                resolved_repo, resolved_range, env=env
-            )
-            all_scoped_paths, unsafe_paths = checks._git_changed_paths(
-                resolved_repo, resolved_range, env=env
+            names = checks._git_changed_names(
+                resolved_repo,
+                resolved_range,
+                keep=MAX_SCOPED_FILES,
+                env=env,
+                snapshot=snapshot,
             )
         except (checks.ChecksError, trust.TrustError) as exc:
             raise PrepareError(str(exc)) from exc
-        additions = sum(e.additions for e in file_stats) + unsafe_stats.additions
-        deletions = sum(e.deletions for e in file_stats) + unsafe_stats.deletions
-        scoped_tree_ref = target_ref
+        scoped_tree_ref = target_ref if target_ref is not None else tree_id
         diff_range_used = resolved_range
+        file_stats = stats.entries
+        # Every file git listed with its line counts, not only those kept.
+        listed_files = stats.total
+        additions = stats.additions + stats.unsafe.additions
+        deletions = stats.deletions + stats.unsafe.deletions
+        all_scoped_paths = names.paths
+        unsafe_paths = names.unsafe
+        total_files = names.total
         vendored_skipped = 0
     else:
         try:
             tree_id = trust.compute_tree_id(resolved_repo, target_ref)
         except trust.TrustError as exc:
             raise PrepareError(str(exc)) from exc
-        all_tracked, unsafe_tracked = _list_tracked_paths(resolved_repo, target_ref)
         # --deep is one component holding the whole repository.
         prefixes = (
             _resolve_component_prefixes(target_label, service_map_data)[0]
             if mode == "component"
             else [""]
         )
-
-        def scoped(rel: str) -> bool | None:
-            """Whether ``rel`` is in scope; None for a vendored file."""
-            owner = next((p for p in prefixes if checks.in_component(rel, p)), None)
-            if owner is None:
-                return False
-            return None if _is_vendored(rel, prefix=owner) else True
-
-        all_scoped_paths = []
-        vendored_skipped = 0
-        for rel in all_tracked:
-            in_scope = scoped(rel)
-            if in_scope is None:
-                vendored_skipped += 1
-            elif in_scope:
-                all_scoped_paths.append(rel)
-        unsafe_scope = [scoped(rel) for rel in unsafe_tracked]
-        unsafe_paths = sum(1 for in_scope in unsafe_scope if in_scope)
-        vendored_skipped += sum(1 for in_scope in unsafe_scope if in_scope is None)
-        if mode == "component" and not all_scoped_paths:
+        scope = _list_tracked_scope(resolved_repo, target_ref, prefixes, env=env)
+        all_scoped_paths = scope.paths
+        total_files = scope.total
+        unsafe_paths = scope.unsafe
+        vendored_skipped = scope.vendored
+        if mode == "component" and not total_files:
             raise PrepareError(
                 "component matched no tracked files"
                 + (
@@ -2285,6 +2484,7 @@ def prepare_review(
             checks._FileStat(path=rel, additions=0, deletions=0, binary=False)
             for rel in all_scoped_paths
         ]
+        listed_files = len(file_stats)
         commits = 0
         additions = 0
         deletions = 0
@@ -2308,10 +2508,12 @@ def prepare_review(
         trusted_packet_arg=trusted_packet_arg,
         scoped_tree_ref=scoped_tree_ref,
         all_scoped_paths=all_scoped_paths,
+        total_files=total_files,
         additions=additions,
         deletions=deletions,
         commits=commits,
         file_stats=file_stats,
+        listed_files=listed_files,
         pr_meta=pr_meta,
         config_prov=cfg_prov,
         service_map_data=service_map_data,
