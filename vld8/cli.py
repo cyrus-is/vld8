@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 from . import (
     __version__,
@@ -544,7 +545,7 @@ def _cmd_checks(args: argparse.Namespace) -> int:
     except checks.ChecksError as exc:
         # The message's parts are already escaped; don't double their escapes.
         msg = checks.safe_error_text(str(exc), escape_backslash=False)
-        print(f"ERROR: {msg}", file=sys.stderr)
+        report.print_error(sys.stderr, f"ERROR: {msg}")
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
     return 0
@@ -816,7 +817,7 @@ def _cmd_review_size(args: argparse.Namespace) -> int:
     except checks.ChecksError as exc:
         # The message's parts are already escaped; don't double their escapes.
         msg = checks.safe_error_text(str(exc), escape_backslash=False)
-        print(f"ERROR: {msg}", file=sys.stderr)
+        report.print_error(sys.stderr, f"ERROR: {msg}")
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
     return 0
@@ -833,8 +834,21 @@ def _cmd_review_report(args: argparse.Namespace) -> int:
     )
 
 
+class _ArgumentParser(argparse.ArgumentParser):
+    """argparse's parser, but a usage error prints nothing when stderr is closed.
+
+    Python makes sys.stderr None for a closed fd 2, and argparse then prints
+    the usage to stdout, which may be a program's input.
+    """
+
+    def error(self, message: str) -> NoReturn:
+        if sys.stderr is None:
+            self.exit(2)
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _ArgumentParser(
         prog="vld8",
         description=(
             "Dev tooling for Claude Code: service map, code and security review, "
@@ -882,7 +896,7 @@ def main(argv: list[str] | None = None) -> int:
                 if stream is not None:
                     stream.flush()
             except OSError:
-                report._silence(stream)
+                report.silence_stream(stream)
         raise
     # One command reads each repository's git config once.
     with checks.git_config_cache():

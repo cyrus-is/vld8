@@ -15,6 +15,7 @@ import math
 import os
 import re
 import stat
+import subprocess
 import sys
 import urllib.parse
 from collections import OrderedDict
@@ -709,6 +710,20 @@ def _tree_entries(raw: bytes, oid_bytes: int) -> dict[bytes, tuple[bytes, str]]:
     return entries
 
 
+# A submodule's mode in a tree; the stat module has no name for it.
+_S_IFGITLINK = 0o160000
+
+
+def _mode_type(mode: bytes) -> int | None:
+    """The file type bits of a tree entry's octal mode, None if it isn't octal.
+
+    Early git wrote other permission bits, such as 100664, for a regular file.
+    """
+    if not mode or not mode.isdigit() or b"8" in mode or b"9" in mode:
+        return None
+    return stat.S_IFMT(int(mode, 8))
+
+
 def _dirs_above(directory: str) -> list[str]:
     """``directory`` and each directory above it, the top level (``""``) first."""
     parts = directory.split("/") if directory else []
@@ -720,23 +735,26 @@ def _dir_state(
 ) -> str:
     """How the reviewed tree holds ``directory``, given the trees read.
 
-    ``listings`` holds each directory whose tree object was read. The state is
-    "listed" for one of those; "absent" when the tree names the directory but
-    this clone lacks its tree object, as in a treeless partial clone; "link"
-    when a symlink or submodule stands on its path, which isn't followed; and
-    "missing" when nothing there is a directory.
+    ``listings`` holds each directory whose tree object was read. Walking down
+    from the top, the state is "listed" when every step is a directory entry
+    whose tree was read; "absent" when the tree names a directory but this
+    clone lacks its tree object, as in a treeless partial clone; "link" when a
+    symlink, submodule or entry of a mode git doesn't recognize stands on the
+    path, which isn't followed, whatever object it names; and "missing" when
+    nothing or a regular file is there.
     """
-    child = directory
-    while child not in listings:
-        if not child:
-            return "absent"  # The reviewed tree's own object can't be read.
-        parent, _, name = child.rpartition("/")
-        if parent in listings:
-            mode, _ = listings[parent].get(name.encode("utf-8"), (b"", ""))
-            if mode == b"40000":
-                return "absent"
-            return "link" if mode in (b"120000", b"160000") else "missing"
-        child = parent
+    if "" not in listings:
+        return "absent"  # The reviewed tree's own object can't be read.
+    parent = ""
+    for child in _dirs_above(directory)[1:]:
+        name = child.rpartition("/")[2]
+        mode, _ = listings[parent].get(name.encode("utf-8"), (b"", ""))
+        kind = _mode_type(mode)
+        if kind != stat.S_IFDIR:
+            return "missing" if not mode or kind == stat.S_IFREG else "link"
+        if child not in listings:
+            return "absent"
+        parent = child
     return "listed"
 
 
@@ -765,26 +783,88 @@ def _tree_in_repo(repo_root: Path, tree_id: str) -> bool:
     return info is not None and info[1] == "tree"
 
 
-def _work_tree_top(repo_root: Path) -> Path:
-    """The top level of the working tree ``repo_root`` is in."""
-    argv, env = checks.git_command(repo_root, "rev-parse", "--show-toplevel")
-    out = checks._run_command(argv, cwd=repo_root, env=env)
-    top = os.fsdecode(out).strip()
-    if not top:
-        raise checks.ChecksError("git rev-parse --show-toplevel printed nothing")
-    return Path(top)
+_GIT_DIR_REPO = (
+    "--repo is a git directory (a .git directory or a bare repository), not a "
+    "working tree; cited files are read from a working tree on disk, so point "
+    "--repo at one"
+)
 
 
-def _disk_root(repo_root: Path) -> Path:
-    """Where repo-relative paths start on disk: the working tree's top level.
+def _is_git_dir(path: Path) -> bool:
+    """Whether ``path`` is laid out as a git directory: HEAD, objects/ and refs/."""
+    return (
+        os.path.lexists(path / "HEAD")
+        and (path / "objects").is_dir()
+        and (path / "refs").is_dir()
+    )
 
-    A ``--repo`` in a subdirectory, as ``.`` is when run from one, still reads
-    cited paths from the top. Outside any working tree, ``repo_root`` itself.
+
+def _checkout_top(repo_root: Path) -> Path | None:
+    """The nearest of ``repo_root`` and its parents that holds a ``.git`` entry.
+
+    Found on the filesystem, without running git, so no repository config
+    (core.worktree, say) can aim it elsewhere. None when no parent holds one.
+    Raises ChecksError when ``repo_root`` is a git directory or inside one.
     """
+    # To be unified with checks.checkout_root once that lands.
+    for directory in (repo_root, *repo_root.parents):
+        if checks._names_git(directory.parent, directory.name) or _is_git_dir(
+            directory
+        ):
+            raise checks.ChecksError(_GIT_DIR_REPO)
+        if os.path.lexists(directory / ".git"):
+            return directory
+    return None
+
+
+def _tracks_files_under(top: Path, rel_dir: str) -> bool:
+    """Whether the checkout at ``top`` tracks a file under its directory ``rel_dir``.
+
+    git is stopped at the first byte it prints, so a large directory costs no
+    more than a small one. Raises ChecksError when git can't tell.
+    """
+    argv, env = checks.git_command(top, "ls-files", "-z", "--", f":(literal){rel_dir}/")
+    # The repository at top, never one above it.
+    env["GIT_CEILING_DIRECTORIES"] = str(top.parent)
     try:
-        return _work_tree_top(repo_root)
+        proc = checks._run_bounded(
+            argv,
+            cwd=top,
+            env=env,
+            stdin=None,
+            timeout=checks.MAX_COMMAND_TIMEOUT_S,
+            max_stdout_bytes=0,
+            max_stderr_bytes=checks.MAX_COMMAND_STDERR_BYTES,
+        )
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        raise checks.ChecksError(
+            f"git ls-files failed: {checks.safe_error_text(exc)}"
+        ) from exc
+    if proc.stdout:
+        return True
+    if proc.returncode != 0:
+        raise checks.ChecksError(f"git ls-files exited with status {proc.returncode}")
+    return False
+
+
+def _disk_roots(repo_root: Path) -> tuple[list[Path], bool]:
+    """Where cited paths are read on disk, and whether a miss there counts.
+
+    Paths are read under ``repo_root``. When it is a subdirectory of a
+    checkout (see _checkout_top) that tracks files under it, as in a
+    monorepo, they are read under the checkout's top too, where prepare's
+    paths start. When git can't tell what the checkout tracks, ``repo_root``
+    alone is read, and a file or quote missing there says nothing (False).
+    Raises ChecksError when ``repo_root`` is a git directory or inside one.
+    """
+    top = _checkout_top(repo_root)
+    if top is None or top == repo_root:
+        return [repo_root], True
+    try:
+        tracked = _tracks_files_under(top, repo_root.relative_to(top).as_posix())
     except checks.ChecksError:
-        return repo_root
+        return [repo_root], False
+    return ([repo_root, top] if tracked else [repo_root]), True
 
 
 class _RepoFileCache:
@@ -797,10 +877,6 @@ class _RepoFileCache:
     a file read on its own, uncached, costs a few, so at most
     ``MAX_TREE_SINGLE_READS`` are.
 
-    With ``fallback``, the files on disk stand in for a reviewed tree that
-    couldn't be read: a quote found there is still evidence, but a file or
-    quote missing there says nothing about the tree.
-
     Without a tree, files are read under ``repo_root`` with a strict symlink
     policy: no path component may name a .git directory, however spelled,
     every path component inside ``repo_root`` must be a non-symlink,
@@ -809,17 +885,12 @@ class _RepoFileCache:
     within ``MAX_CITED_FILE_BYTES``.
     """
 
-    def __init__(
-        self,
-        repo_root: Path,
-        *,
-        tree_id: str | None = None,
-        fallback: bool = False,
-    ) -> None:
+    # A file or quote missing here counts; see _DiskRoots for when it doesn't.
+    fallback = False
+
+    def __init__(self, repo_root: Path, *, tree_id: str | None = None) -> None:
         self.repo_root = repo_root.resolve()
         self.tree_id = tree_id
-        # The files on disk stand in for a --prepare tree that couldn't be read.
-        self.fallback = fallback
         self._single_reads_left = MAX_TREE_SINGLE_READS
         self._cache: OrderedDict[str, tuple[str, list[str] | None, str | None, int]] = (
             OrderedDict()
@@ -965,6 +1036,15 @@ class _RepoFileCache:
             dir_fd = -1
 
             st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                # The cited file was replaced by a directory: it is gone.
+                return self._remember(
+                    rel_file,
+                    "missing",
+                    None,
+                    f"cited path is a directory: {rel_file}",
+                    0,
+                )
             if not stat.S_ISREG(st.st_mode):
                 return self._remember(
                     rel_file,
@@ -1023,8 +1103,9 @@ class _RepoFileCache:
         step in one ``git cat-file`` call (contents in runs of at most
         MAX_CACHE_BYTES). A file is "missing" when the tree holds no regular
         file at its path: nothing, a directory or a submodule there. A symlink
-        there, a symlink or submodule above it, or a tree object this clone
-        lacks is an error: the file may be there, out of reach.
+        or an entry of a mode git doesn't recognize there, a symlink or
+        submodule above it, or a tree object this clone lacks is an error: the
+        file may be there, out of reach.
         """
         done: set[str] = set()
 
@@ -1067,15 +1148,16 @@ class _RepoFileCache:
                     )
                     continue
                 mode, oid = listings.get(d, {}).get(name.encode("utf-8"), (b"", ""))
-                if mode in (b"100644", b"100755"):
+                kind = _mode_type(mode)
+                if kind == stat.S_IFREG:
                     blobs[rel] = oid
-                elif mode == b"120000":
+                elif kind == stat.S_IFLNK:
                     fail(
                         rel,
                         "cited path is a symlink in the reviewed tree; cite the "
                         f"file it points to: {rel}",
                     )
-                elif mode:
+                elif kind in (stat.S_IFDIR, _S_IFGITLINK):
                     self._remember(
                         rel,
                         "missing",
@@ -1085,6 +1167,12 @@ class _RepoFileCache:
                         0,
                     )
                     done.add(rel)
+                elif mode:
+                    fail(
+                        rel,
+                        "cited path has a mode git doesn't recognize in the "
+                        f"reviewed tree: {rel}",
+                    )
                 else:
                     self._remember(
                         rel,
@@ -1233,6 +1321,67 @@ class _RepoFileCache:
                         }
                     )
         return failures
+
+    def readers(self) -> list[_RepoFileCache]:
+        """The readers a prior finding's code is searched in: this one."""
+        return [self]
+
+
+class _DiskRoots:
+    """Cited files on disk under one or more roots, as _disk_roots finds them.
+
+    A citation holds when any root holds its quoted lines, and a class fix
+    site's lines come from the first root that has them. With ``fallback``, a
+    file or quote missing under every root says nothing: the disk stands in
+    for a reviewed tree that couldn't be read, or git couldn't tell which
+    roots hold the reviewed files.
+    """
+
+    tree_id = None
+
+    def __init__(self, roots: list[Path], *, fallback: bool) -> None:
+        self.caches = [_RepoFileCache(root) for root in roots]
+        self.fallback = fallback
+
+    def readers(self) -> list[_RepoFileCache]:
+        """The readers a prior finding's code is searched in: one per root."""
+        return self.caches
+
+    def prefetch(self, rel_files: list[str]) -> None:
+        """Nothing to read ahead: a file on disk is read when it's cited."""
+
+    def read_region(self, rel_file: str, line_start: int, line_end: int) -> str | None:
+        for cache in self.caches:
+            region = cache.read_region(rel_file, line_start, line_end)
+            if region is not None:
+                return region
+        return None
+
+    def verify_site_ref(
+        self,
+        site: dict[str, Any],
+        *,
+        require_quote: bool,
+    ) -> str | None:
+        """None when any root holds the cited lines, else why none does.
+
+        The reason given is from the first root whose file was read, else the
+        first that failed to read it, else the first root.
+        """
+        failures: list[tuple[int, str]] = []
+        for cache in self.caches:
+            reason = cache.verify_site_ref(site, require_quote=require_quote)
+            if reason is None:
+                return None
+            status = cache.get_lines(site["file"])[0]
+            failures.append(({"ok": 0, "error": 1}.get(status, 2), reason))
+        return min(failures, key=lambda failure: failure[0])[1]
+
+    # The same walk over a finding's sites, through this class's verify_site_ref.
+    verify_finding_citations = _RepoFileCache.verify_finding_citations
+
+
+_CitationReader = _RepoFileCache | _DiskRoots
 
 
 def _split_indent(trimmed_line: str) -> tuple[str, str]:
@@ -1439,7 +1588,7 @@ def _extract_model_candidate_ids(finding: dict[str, Any]) -> set[str]:
 def _attach_class_proposal(
     finding: dict[str, Any],
     candidates_by_id: dict[str, dict[str, Any]],
-    file_cache: _RepoFileCache | None,
+    file_cache: _CitationReader | None,
 ) -> None:
     """Attach code's candidate classProposal when the finding has no class."""
     if finding.get("class") is not None:
@@ -1595,7 +1744,7 @@ def _merge_findings(
     model_findings: list[dict[str, Any]],
     model_code_findings: list[dict[str, Any]],
     candidates_by_id: dict[str, dict[str, Any]],
-    file_cache: _RepoFileCache | None,
+    file_cache: _CitationReader | None,
     *,
     has_prepare: bool = False,
     warnings: list[str] | None = None,
@@ -1885,15 +2034,17 @@ class _PriorCodeCheck:
     """Tells whether prior findings' quoted code is still in the reviewed files.
 
     Each file is searched whole, so code that moved down when lines were added
-    above it still counts. One file's index is kept at a time, so ask in file
-    order; reads add up to at most MAX_PRIOR_SCAN_CHARS characters.
+    above it still counts. One file's index is kept per reader at a time, so
+    ask in file order; reads add up to at most MAX_PRIOR_SCAN_CHARS characters.
     """
 
-    def __init__(self, file_cache: _RepoFileCache | None) -> None:
+    def __init__(self, file_cache: _CitationReader | None) -> None:
         self.file_cache = file_cache
         self.budget = MAX_PRIOR_SCAN_CHARS
-        self._file: str | None = None
-        self._index: tuple[list[str], str, dict[str, list[int]]] | None = None
+        # id(reader) -> (file, its index)
+        self._indexes: dict[
+            int, tuple[str, tuple[list[str], str, dict[str, list[int]]]]
+        ] = {}
 
     def _charge(self, chars: int) -> bool:
         if chars > self.budget:
@@ -1906,17 +2057,22 @@ class _PriorCodeCheck:
         """True if the quote is in the file, False if it or the file is gone.
 
         None when that can't be told: no reviewed files, a file that can't be
-        read, or the read budget spent. When the files on disk stand in for a
-        reviewed tree that couldn't be read (a fallback cache), a file or quote
-        missing there says nothing about the tree, so that is None too: only
-        a quote found counts.
+        read, or the read budget spent. On disk under several roots, the quote
+        is there when any root holds it, and gone only when every root reads
+        cleanly without it. When a miss says nothing (a fallback reader, see
+        _DiskRoots), that is None too: only a quote found counts.
         """
         if self.file_cache is None:
             return None
-        found = self._search(self.file_cache, prior)
-        if found is False and self.file_cache.fallback:
+        results: list[bool | None] = []
+        for reader in self.file_cache.readers():
+            found = self._search(reader, prior)
+            if found:
+                return True
+            results.append(found)
+        if None in results or self.file_cache.fallback:
             return None
-        return found
+        return False
 
     def _search(self, file_cache: _RepoFileCache, prior: dict[str, Any]) -> bool | None:
         rel = prior["file"]
@@ -1928,15 +2084,17 @@ class _PriorCodeCheck:
         # Each search, and the index it may build, reads the whole file.
         if not self._charge(sum(map(len, lines)) + len(lines)):
             return None
-        if self._file != rel or self._index is None:
+        cached = self._indexes.get(id(file_cache))
+        if cached is None or cached[0] != rel:
             # A quote is normalized with each CR as a line break; so is this.
             flat = "\n".join(lines).replace("\r", "\n").split("\n")
             trimmed = [line.rstrip(" \t") for line in flat]
             by_body: dict[str, list[int]] = {}
             for idx, line in enumerate(trimmed):
                 by_body.setdefault(line.lstrip(" \t"), []).append(idx)
-            self._file, self._index = rel, (trimmed, "\n".join(trimmed), by_body)
-        trimmed, joined, by_body = self._index
+            cached = (rel, (trimmed, "\n".join(trimmed), by_body))
+            self._indexes[id(file_cache)] = cached
+        trimmed, joined, by_body = cached[1]
         # A quote passed validation, so it normalizes to text that isn't blank.
         norm = findings.normalize_code_region(prior["quote"])
         if norm in joined:
@@ -1957,7 +2115,7 @@ class _PriorCodeCheck:
 def _compute_prior_dispositions(
     current_findings: list[dict[str, Any]],
     prior_findings: list[dict[str, Any]],
-    file_cache: _RepoFileCache | None = None,
+    file_cache: _CitationReader | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Summarize each prior finding's status across the current run.
 
@@ -2302,35 +2460,43 @@ def _citation_reader(
     tree_id: Any,
     errors: dict[str, list[Any]],
     warnings: list[str],
-) -> _RepoFileCache | None:
+) -> _CitationReader | None:
     """The reader for citations under ``--prepare``: its tree, else the disk.
 
     The reviewed tree is read when ``--repo`` has it. When git reports it
-    missing, or ``tree_id`` isn't a git object id, the files on disk under the
-    working tree's top level are read instead, with a warning. When git itself
-    fails, that's an input error and None is returned.
+    missing, or ``tree_id`` isn't a git object id, the files on disk are read
+    instead (see _disk_roots), with a warning, and only a quote found there
+    counts. When git itself fails, or ``--repo`` is a git directory, that's an
+    input error and None is returned.
     """
-    if not isinstance(tree_id, str) or not checks._GIT_OID_RE.match(tree_id):
-        warnings.append(
+    if isinstance(tree_id, str) and checks._GIT_OID_RE.match(tree_id):
+        try:
+            if _tree_in_repo(repo_root, tree_id):
+                return _RepoFileCache(repo_root, tree_id=tree_id)
+        except checks.ChecksError as exc:
+            detail = checks.safe_error_text(str(exc), escape_backslash=False)
+            errors["inputErrors"].append(
+                f"--repo: cannot look up the reviewed tree {tree_id}: {detail}"
+            )
+            return None
+        note = (
+            f"the reviewed tree {tree_id} isn't in --repo; citations were checked "
+            "against the files on disk"
+        )
+    else:
+        note = (
             "--prepare names no git tree; citations were checked against the "
             "files on disk under --repo's working tree"
         )
-        return _RepoFileCache(_disk_root(repo_root), fallback=True)
     try:
-        if _tree_in_repo(repo_root, tree_id):
-            return _RepoFileCache(repo_root, tree_id=tree_id)
-        top = _work_tree_top(repo_root)
+        roots, _ = _disk_roots(repo_root)
     except checks.ChecksError as exc:
-        detail = checks.safe_error_text(str(exc), escape_backslash=False)
         errors["inputErrors"].append(
-            f"--repo: cannot look up the reviewed tree {tree_id}: {detail}"
+            checks.safe_error_text(str(exc), escape_backslash=False)
         )
         return None
-    warnings.append(
-        f"the reviewed tree {tree_id} isn't in --repo; citations were checked "
-        "against the files on disk"
-    )
-    return _RepoFileCache(top, fallback=True)
+    warnings.append(note)
+    return _DiskRoots(roots, fallback=True)
 
 
 def _cited_files(
@@ -2498,7 +2664,7 @@ def build_report(
     ]
 
     # 5. Validate --repo directory & verify ALL citations from --findings.
-    file_cache: _RepoFileCache | None = None
+    file_cache: _CitationReader | None = None
     repo_valid = False
     unavailable = "cannot verify citation: --repo is unavailable"
     warnings: list[str] = []
@@ -2512,8 +2678,15 @@ def build_report(
                 f"--repo is not an existing directory: {findings._safe_label(repo_str)}"
             )
         elif prepare_doc is None:
-            file_cache = _RepoFileCache(_disk_root(resolved_repo))
-            repo_valid = True
+            try:
+                roots, certain = _disk_roots(resolved_repo)
+            except checks.ChecksError as exc:
+                errors["inputErrors"].append(
+                    checks.safe_error_text(str(exc), escape_backslash=False)
+                )
+            else:
+                file_cache = _DiskRoots(roots, fallback=not certain)
+                repo_valid = True
         else:
             file_cache = _citation_reader(
                 resolved_repo, prepare_doc.get("treeId"), errors, warnings
@@ -3217,7 +3390,7 @@ def render_report(report: dict[str, Any], fmt: str) -> str:
     raise ValueError(f"unsupported format: {fmt!r}")
 
 
-def _print_line(stream: Any, line: str) -> None:
+def print_line(stream: Any, line: str) -> None:
     """Print a line, escaping what the stream's encoding can't hold.
 
     A None stream, as Python gives for a closed stderr, takes nothing: print
@@ -3232,15 +3405,15 @@ def _print_line(stream: Any, line: str) -> None:
         print(line.encode(encoding, "backslashreplace").decode(encoding), file=stream)
 
 
-def _print_error(stream: Any, line: str) -> None:
+def print_error(stream: Any, line: str) -> None:
     """Print a line to stderr, or, when its reader is gone, silence the stream."""
     try:
-        _print_line(stream, line)
+        print_line(stream, line)
     except OSError:
-        _silence(stream)
+        silence_stream(stream)
 
 
-def _write_output(stream: Any, text: str) -> None:
+def write_output(stream: Any, text: str) -> None:
     """Write the rendered report to ``stream`` as UTF-8, whatever its encoding.
 
     Raises OSError when it can't, including for a None stream, as Python gives
@@ -3259,7 +3432,7 @@ def _write_output(stream: Any, text: str) -> None:
             stream.flush()
 
 
-def _silence(stream: Any) -> None:
+def silence_stream(stream: Any) -> None:
     """Point a stream whose reader went away at the null device.
 
     Python flushes stdout and stderr once more at exit; into a closed pipe
@@ -3323,12 +3496,11 @@ def run_report(
         )
     except BrokenPipeError:
         # Either stream's reader may be gone; Python flushes both at exit.
-        _silence(out_stream)
-        _silence(err_stream)
+        silence_stream(out_stream)
+        silence_stream(err_stream)
         return 2
     except Exception as exc:  # noqa: BLE001 - exit 1 means blocking findings
-        _silence(out_stream)
-        _print_error(
+        print_error(
             err_stream,
             f"ERROR: internal error ({type(exc).__name__}): "
             f"{checks.safe_error_text(str(exc))}",
@@ -3348,7 +3520,7 @@ def _run_report(
     err_stream: Any,
 ) -> int:
     if fmt not in VALID_FORMATS:
-        _print_line(
+        print_line(
             err_stream,
             f"ERROR: unsupported --format {findings._safe_label(fmt)}; "
             "expected md, json, or sarif",
@@ -3367,7 +3539,7 @@ def _run_report(
         try:
             checks.atomic_write_bytes(Path(out_path), rendered.encode("utf-8"))
         except (OSError, ValueError) as exc:
-            _print_line(
+            print_line(
                 err_stream,
                 f"ERROR: cannot write report to {_whole_label(os.fspath(out_path))}: "
                 f"{_write_error_text(exc)}",
@@ -3375,13 +3547,13 @@ def _run_report(
             return 2
     else:
         try:
-            _write_output(out_stream, rendered)
+            write_output(out_stream, rendered)
         except BrokenPipeError:
             raise
         except OSError as exc:
             # Python flushes stdout again at exit; don't let that fail too.
-            _silence(out_stream)
-            _print_error(
+            silence_stream(out_stream)
+            print_error(
                 err_stream,
                 "ERROR: cannot write the report: "
                 f"{checks.safe_error_text(exc.strerror or str(exc))}",
@@ -3389,11 +3561,11 @@ def _run_report(
             return 2
 
     for line in _not_assessed_lines(report):
-        _print_line(err_stream, f"INCOMPLETE: {_sanitize_text(line)}")
+        print_line(err_stream, f"INCOMPLETE: {_sanitize_text(line)}")
     for msg in report["warnings"]:
-        _print_line(err_stream, f"WARNING: {_sanitize_text(msg)}")
+        print_line(err_stream, f"WARNING: {_sanitize_text(msg)}")
     if report["exitCode"] == 2:
         for msg in _error_messages(report["errors"], report.get("errorsOmitted")):
-            _print_line(err_stream, f"ERROR: {msg}")
+            print_line(err_stream, f"ERROR: {msg}")
 
     return int(report["exitCode"])

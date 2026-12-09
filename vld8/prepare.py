@@ -2194,10 +2194,10 @@ def run_prepare(
         checks.ChecksError,
     ) as exc:
         msg = checks.safe_error_text(str(exc), escape_backslash=False)
-        report._print_error(sys.stderr, f"ERROR: {msg}")
+        report.print_error(sys.stderr, f"ERROR: {msg}")
         return 2
     except Exception as exc:  # noqa: BLE001 - exit 1 means blocking findings
-        report._print_error(
+        report.print_error(
             sys.stderr,
             f"ERROR: internal error ({type(exc).__name__}): "
             f"{checks.safe_error_text(str(exc))}",
@@ -2209,24 +2209,24 @@ def run_prepare(
         result.summary, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
     )
     try:
-        report._write_output(sys.stdout, summary + "\n")
+        report.write_output(sys.stdout, summary + "\n")
         # Say which changed files weren't assessed: the reason, then the count.
         prefix = "INCOMPLETE" if result.exit_code == 2 else "WARNING"
         for entry in result.summary.get("notAssessed", []):
-            report._print_line(sys.stderr, f"{prefix}: {entry['reason']}")
-            report._print_line(
+            report.print_line(sys.stderr, f"{prefix}: {entry['reason']}")
+            report.print_line(
                 sys.stderr,
                 f"{prefix}: {entry['omittedCount']} file(s) not assessed "
                 f"({entry['kind']})",
             )
     except BrokenPipeError:
         # Either stream's reader may be gone; Python flushes both at exit.
-        report._silence(sys.stdout)
-        report._silence(sys.stderr)
+        report.silence_stream(sys.stdout)
+        report.silence_stream(sys.stderr)
         return 2
     except OSError as exc:
-        report._silence(sys.stdout)
-        report._print_error(
+        report.silence_stream(sys.stdout)
+        report.print_error(
             sys.stderr,
             "ERROR: cannot write the summary: "
             f"{checks.safe_error_text(exc.strerror or str(exc))}",
