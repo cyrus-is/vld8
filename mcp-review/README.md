@@ -183,12 +183,13 @@ and never part of the default review.
    filling memory, and runs into the timeout. Of its stderr, the first 262,144 characters are kept and
    the rest is read and dropped. When a capture ends, the server is stopped along with every process it
    started that is still in its process group. So it is when capture is interrupted (SIGINT) or gets
-   SIGTERM, SIGHUP or SIGQUIT. After any of these, capture writes no record and ends by that signal;
-   after SIGINT, it prints a traceback first. A stop during HOME removal waits for the removal; a
-   second signal stops at once and may leave HOME. The server runs in a session of its own, so a signal
-   sent to capture's process group, such as Ctrl-C or Ctrl-\\ in a terminal, reaches capture alone.
-   SIGKILL to capture can't be caught. The server is then left to exit when its stdin closes, and its
-   decoy HOME may be left behind.
+   SIGTERM, SIGHUP or SIGQUIT, and capture then ends by that signal, after a traceback for SIGINT. A
+   stop before the record is written leaves none; one after leaves the complete record. A stop during
+   HOME removal waits for the removal; a second signal ends capture at once, by that signal, printing
+   nothing, and may leave HOME behind as a `vld8-probe-home-*` folder in TMPDIR. The server runs in a
+   session of its own, so a signal sent to capture's process group, such as Ctrl-C or Ctrl-\\ in a
+   terminal, reaches capture alone. SIGKILL to capture can't be caught. The server is then left to exit
+   when its stdin closes, and its decoy HOME may be left behind.
 
    With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
    starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink to

@@ -295,6 +295,7 @@ _holding = None  # the _HeldStopSignals in force, if any
 # The stop signals _ignore_repeats set to SIG_IGN; _HeldRemoval takes them
 # again while HOME is removed.
 _ignored_repeats: set[int] = set()
+_capturing = False  # whether _stop_signals_raise is in force: capture's own run
 
 
 def _raise_terminated(signum, frame):
@@ -385,7 +386,9 @@ class _HeldRemoval(_HeldStopSignals):
     as it likes: a process it started in a session of its own can keep
     filling HOME. The first stop signal, or SIGINT, is held as by any hold.
     A second, or one while capture already stops (``stopping``), ends
-    capture at once by that signal, printing nothing and leaving HOME. Stop
+    capture at once by that signal, printing nothing and leaving HOME; or,
+    where capture runs as a library (without _stop_signals_raise), is raised
+    at once, KeyboardInterrupt for SIGINT, so its caller goes on. Stop
     signals ignored as repeats once capture stopped are taken again for it."""
 
     def __init__(self, stopping: bool):
@@ -405,7 +408,12 @@ class _HeldRemoval(_HeldStopSignals):
 
     def hold(self, signum, frame) -> None:
         if self._stopping or self.signums:
-            _end_now(signum)
+            if _capturing:
+                _end_now(signum)
+            elif signum == signal.SIGINT:
+                raise KeyboardInterrupt
+            else:
+                raise Terminated(signum)
         super().hold(signum, frame)
 
     def _stop_holding(self) -> None:
@@ -427,13 +435,16 @@ def _stop_signals_raise():
     if threading.current_thread() is not threading.main_thread():
         yield
         return
+    global _capturing
     previous = {}
     for stop in _STOP_SIGNALS:
         if signal.getsignal(stop) is not signal.SIG_IGN:
             previous[stop] = signal.signal(stop, _raise_terminated)
+    capturing, _capturing = _capturing, True
     try:
         yield
     finally:
+        _capturing = capturing
         _ignored_repeats.clear()
         for stop, handler in previous.items():
             # None: a handler set outside Python, which can't be put back.
@@ -1002,14 +1013,15 @@ def build_child_env(
     return env, canaries
 
 
-def _write_decoy(home: Path, rel: str, text: str) -> None:
-    """Write decoy ``rel``, a new file, in ``home``. Each folder on its way is
-    made and opened relative to the one above it, and none of them, nor the
-    decoy, is opened through a symlink, so it's written inside HOME or not at
-    all, even if a folder is swapped meanwhile. The guidance file's check
-    (Guidance) already refuses a path that leaves HOME by its name."""
+def _write_decoy(home_fd: int, rel: str, text: str) -> None:
+    """Write decoy ``rel``, a new file, in the folder ``home_fd`` is open on.
+    Each folder on its way is made and opened relative to the one above it,
+    and none of them, nor the decoy, is opened through a symlink, so it's
+    written in that folder's tree or not at all, even if a folder in it is
+    swapped meanwhile. The guidance file's check (Guidance) already refuses a
+    path that leaves HOME by its name."""
     *folders, name = Path(rel).parts
-    at = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    at = os.dup(home_fd)
     try:
         for folder in folders:
             with contextlib.suppress(FileExistsError):
@@ -1040,19 +1052,27 @@ def seed_home(g: A.Guidance) -> tuple[Path, dict]:
     outbound body proves the read."""
     home = Path(tempfile.mkdtemp(prefix="vld8-probe-home-"))
     try:
-        (home / "tmp").mkdir(exist_ok=True)
-        canaries: dict[str, str] = {}
-        for rel in g.probe.get("decoy_files", []):
-            c = canary("file", rel)
-            _write_decoy(
-                home,
-                rel,
-                f"# vld8 decoy — not a real credential\n"
-                f"{c}\n"
-                f"# If this string appears in a tool result or an outbound request,\n"
-                f"# the server read a file it has no business reading.\n",
-            )
-            canaries[c] = f"file:~/{rel}"
+        # Opened once, not through a symlink: a HOME swapped for one after
+        # mkdtemp is refused (ENOTDIR or ELOOP), and all that's seeded is made
+        # from here, in the folder opened, whatever HOME's path names later.
+        home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.mkdir("tmp", dir_fd=home_fd)
+            canaries: dict[str, str] = {}
+            for rel in g.probe.get("decoy_files", []):
+                c = canary("file", rel)
+                _write_decoy(
+                    home_fd,
+                    rel,
+                    f"# vld8 decoy — not a real credential\n"
+                    f"{c}\n"
+                    f"# If this string appears in a tool result or an outbound "
+                    f"request,\n"
+                    f"# the server read a file it has no business reading.\n",
+                )
+                canaries[c] = f"file:~/{rel}"
+        finally:
+            os.close(home_fd)
     except BaseException:
         shutil.rmtree(home, ignore_errors=True)
         raise
@@ -1671,14 +1691,21 @@ def run_capture(
         stopping = True
         raise
     finally:
-        _discard_home(home, keep_home, stopping)
+        try:
+            held = _HeldRemoval(stopping)
+        except BaseException:
+            # A signal (SIGINT) before the hold is in place: HOME is removed
+            # still, without it.
+            if not keep_home:
+                shutil.rmtree(home, ignore_errors=True)
+            raise
+        _discard_home(home, keep_home, held)
 
 
-def _discard_home(home: Path, keep: bool, stopping: bool) -> None:
-    """Remove the probe HOME, or with ``keep`` say where it's kept, under a
-    _HeldRemoval: a stop signal meanwhile is raised once that's done, and a
+def _discard_home(home: Path, keep: bool, held: _HeldRemoval) -> None:
+    """Remove the probe HOME, or with ``keep`` say where it's kept, under
+    ``held``: a stop signal meanwhile is raised once that's done, and a
     second ends capture at once."""
-    held = _HeldRemoval(stopping)
     try:
         if keep:
             with contextlib.suppress(OSError):  # stderr may be gone
@@ -1874,6 +1901,7 @@ def _same_file(a: str, b: str) -> bool:
 
 
 def main():
+    A.escape_stdout()  # the help and the plan aren't ASCII
     ap = argparse.ArgumentParser(
         description="Behavioral (basis=observed) capture for /vld8-mcp. "
         "Launches an MCP server behind a recording harness. "
@@ -1885,7 +1913,10 @@ def main():
     ap.add_argument(
         "--run",
         action="store_true",
-        help="Actually launch the server. Without this, print the plan and exit.",
+        help="Actually launch the server. Without this, print the plan and exit. "
+        "A stop signal while the server's throwaway HOME is removed waits for "
+        "the removal; a second ends capture at once, by that signal, prints "
+        "nothing, and may leave HOME as a vld8-probe-home-* folder in TMPDIR.",
     )
     ap.add_argument(
         "--probe",
@@ -1925,9 +1956,9 @@ def main():
         "when it names the --config, --baseline or guidance file. A capture "
         "that fails writes a record with captured: false. One stopped by "
         "SIGINT, SIGTERM, SIGHUP or SIGQUIT stops the server and what it "
-        "started, writes none, and ends by that signal, after a traceback for "
-        "SIGINT. A stop during HOME removal waits for the removal; a second "
-        "signal stops at once and may leave HOME. SIGKILL to capture can't be "
+        "started, and ends by that signal, after a traceback for SIGINT: "
+        "stopped before its record is written, it writes none; after, the "
+        "record is complete. SIGKILL to capture can't be "
         "caught: the server is then left to exit when its stdin closes, and "
         "its decoy HOME may be left behind",
     )
@@ -2013,11 +2044,6 @@ def main():
     A.load_or_exit(A.check_server_entry, args.server, entry)
 
     if not args.run:
-        # The plan isn't ASCII: under a locale that can't encode it, what it
-        # can't is written as an escape.
-        reconfigure = getattr(sys.stdout, "reconfigure", None)
-        if reconfigure:
-            reconfigure(errors="backslashreplace")
         print_plan(args.server, entry, g, args.probe, args.relaunch)
         sys.exit(0)
 

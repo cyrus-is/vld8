@@ -2429,7 +2429,16 @@ def reconcile(servers: list[dict], tools: list[dict], suppressions: list[dict]) 
 # ---------------------------------------------------------------------------
 
 
+def escape_stdout() -> None:
+    """Under a locale that can't encode all it prints (its help isn't ASCII),
+    have stdout write such a character as an escape, not fail."""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure:
+        reconfigure(errors="backslashreplace")
+
+
 def main():
+    escape_stdout()
     parser = argparse.ArgumentParser(
         description="Analyze an MCP config and/or tools/list for /vld8-mcp.",
         formatter_class=argparse.RawDescriptionHelpFormatter,

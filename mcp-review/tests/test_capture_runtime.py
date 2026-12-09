@@ -1158,7 +1158,7 @@ def _discard_signalled(signals, stopping):
     C._end_now = _ended_by.append
     os.unlink = unlink
     try:
-        C._discard_home(home, False, stopping)
+        C._discard_home(home, False, C._HeldRemoval(stopping))
         raised = None
     except C.Terminated as e:
         raised = e.signum
@@ -1204,9 +1204,64 @@ check(
     and signal.getsignal(signal.SIGINT) is signal.default_int_handler
     and C._holding is None,
 )
+# Where capture runs as a library, without _stop_signals_raise, that second
+# SIGINT is raised to its caller instead, at once, ending nothing more.
+_library_stops = [
+    _discard_signalled([signal.SIGINT, signal.SIGINT], stopping=False),
+    _discard_signalled([signal.SIGINT], stopping=True),
+]
+check(
+    "stop signals: as a library, a second SIGINT while HOME is removed is raised",
+    [(raised, ended) for raised, ended, _ in _library_stops]
+    == [(signal.SIGINT, []), (signal.SIGINT, [])]
+    and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    and C._holding is None,
+)
 
-# A decoy is never written through a symlink, one on its way or the decoy
-# itself. Only a HOME made with one in it, as here, could hold one.
+# A signal before the removal's hold is in place (a SIGINT just as the
+# capture ends) still has HOME removed, without the hold.
+_real_removal = C._HeldRemoval
+_unheld = []
+
+
+def _interrupted_removal(stopping):
+    signal.raise_signal(signal.SIGINT)
+    return _real_removal(stopping)
+
+
+C._HeldRemoval = _interrupted_removal
+tempfile.mkdtemp = _recording_mkdtemp
+_made_homes.clear()
+try:
+    C.run_capture(
+        entry_for("drift_server.py"),
+        "drift",
+        G,
+        probe=False,
+        relaunch=False,
+        baseline_path=None,
+        timeout=30,
+        call_timeout=5,
+        keep_home=False,
+    )
+    _unheld.append("ran")
+except KeyboardInterrupt:
+    _unheld.append("interrupted")
+finally:
+    C._HeldRemoval = _real_removal
+    tempfile.mkdtemp = _saved_mkdtemp
+check(
+    "stop signals: one before the removal's hold still has HOME removed",
+    _unheld == ["interrupted"]
+    and len(_made_homes) == 1
+    and not _made_homes[0].exists(),
+)
+for _home in _made_homes:
+    _real_rmtree(_home, ignore_errors=True)
+
+# Nothing seeded is written through a symlink: not HOME's own path, which is
+# opened once, a folder on the way to a decoy, or the decoy itself. Here HOME
+# is made with symlinks already in it, or swapped for one after mkdtemp.
 with tempfile.TemporaryDirectory() as td:
     _outside = Path(td) / "outside"
     _outside.mkdir()
@@ -1239,6 +1294,29 @@ with tempfile.TemporaryDirectory() as td:
         _through_links == ["refused", False, "refused", False]
         and list(_outside.iterdir()) == [],
     )
+
+    def _swapped_mkdtemp(*args, **kwargs):
+        _planted.mkdir()
+        _planted.rename(_planted.with_name("moved-home"))
+        _planted.symlink_to(_outside)
+        return str(_planted)
+
+    tempfile.mkdtemp = _swapped_mkdtemp
+    try:
+        C.seed_home(G)
+        _home_swap = "seeded"
+    except OSError:
+        _home_swap = "refused"
+    finally:
+        tempfile.mkdtemp = _saved_mkdtemp
+    check(
+        "seed_home: a HOME swapped for a symlink after mkdtemp is refused",
+        _home_swap == "refused" and list(_outside.iterdir()) == [],
+    )
+    _planted.unlink()
+    _real_rmtree(_planted.with_name("moved-home"), ignore_errors=True)
+    _real_rmtree(_outside, ignore_errors=True)  # what a failure wrote there
+    _outside.mkdir()
     # Nor if a folder on its way is swapped for one while the decoy is
     # written: before the folder is opened it's refused, and after, the
     # decoy goes in the folder that was opened, still in HOME.
@@ -1558,6 +1636,21 @@ with tempfile.TemporaryDirectory() as td:
         planned.returncode == 0
         and "SCRUBBED \\u2014 os.environ" in planned.stdout
         and "Re-run with --run" in planned.stdout,
+    )
+    # So does each script's --help, which isn't ASCII either.
+    helped = [
+        subprocess.run(
+            [sys.executable, str(ROOT / script), "--help"],
+            capture_output=True,
+            text=True,
+            env=locale_env,
+            timeout=60,
+        )
+        for script in ("capture_runtime.py", "analyze_mcp.py")
+    ]
+    check(
+        "locale: under one that isn't UTF-8, --help prints, escaped",
+        all(h.returncode == 0 and "\\u2014" in h.stdout for h in helped),
     )
 
     # Once the server's output ends, a call isn't sent, so a server that
