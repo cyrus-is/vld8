@@ -1292,14 +1292,16 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             "validator run: the prompt goes in on stdin", _rcall["stdin"] == _big_prompt
         )
 
-        # The current directory is the repository under review: claude runs
+        # The current directory is in the repository under review: claude runs
         # from a new, empty directory, with no PYTHONPATH, and neither a claude
-        # nor a PATH entry from that repository.
+        # nor a PATH entry from anywhere in that repository's checkout.
         _rrepo = _rdir / "repo"
         _rrepo_bin = _rrepo / ".venv" / "bin"
         _rrepo_bin.mkdir(parents=True)
+        (_rrepo / ".git").mkdir()
+        (_rrepo / "sub").mkdir()
         _planted = _rdir / "planted.log"
-        for _where in (_rrepo, _rrepo_bin):
+        for _where in (_rrepo, _rrepo / "sub", _rrepo_bin):
             (_where / "claude").write_text(
                 f"#!/bin/sh\necho planted > {_planted}\nexit 7\n", encoding="utf-8"
             )
@@ -1308,7 +1310,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         os.environ["PATH"] = os.pathsep.join(
             ["", ".", str(_rrepo_bin), str(_rbin), "relative/bin"]
         )
-        os.chdir(_rrepo)
+        os.chdir(_rrepo / "sub")
         try:
             _fake_reply(out="{}")
             _risolated = V.run_claude("p")
@@ -1945,12 +1947,33 @@ with tempfile.TemporaryDirectory(prefix="vld8-vpath-") as _ptmp:
     finally:
         os.environ["PATH"] = _psaved if _psaved is not None else ""
     _proot = _prepo.resolve()
+    (_prepo / ".git").mkdir()
+    (_prepo / "sub").mkdir()
+    _pwheres = [
+        _prepo,
+        _prepo / "sub",
+        _prepo / "no-such-dir",
+        _pinner,
+        _pdir / "linked-bin",
+        _pdir / "loop-bin",
+        _pdir,
+    ]
     check(
         "validator run: the PATH rule is vld8's (copy held equal)",
         all(_pseen)
         and [V._inside(e, _proot) for e in _pentries if e]
-        == [checks._inside(e, _proot) for e in _pentries if e],
+        == [checks._inside(e, _proot) for e in _pentries if e]
+        and [V._checkout_root(w) for w in _pwheres]
+        == [checks.checkout_root(w) for w in _pwheres]
+        and V._checkout_root(_prepo / "sub") == _proot,
     )
+
+from vld8 import servicemap  # noqa: E402
+
+check(
+    "validator run: claude runs with the map crawl's options (copy held equal)",
+    V.CLAUDE_OPTIONS == servicemap.CRAWL_OPTIONS,
+)
 
 with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
     _sdir = Path(_stmp)

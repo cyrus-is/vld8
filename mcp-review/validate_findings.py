@@ -210,8 +210,8 @@ def _read_capped(stream, limit: int, sink: list[bytes]) -> None:
         pass
 
 
-# Copies of vld8/checks.py's _inside and _search_path, since this script runs
-# on its own; a test holds them equal.
+# Copies of vld8/checks.py's _inside, _search_path and checkout_root, since
+# this script runs on its own; a test holds them equal.
 def _inside(entry: str, root: Path) -> bool:
     """True if the directory ``entry`` lies inside ``root``, or can't be resolved."""
     try:
@@ -244,6 +244,18 @@ def _search_path(target: Path | None = None) -> str:
     return os.pathsep.join(entries)
 
 
+def _checkout_root(path: Path) -> Path | None:
+    """The nearest of ``path`` and its parents that holds a ``.git``, or None."""
+    try:
+        start = Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+    except OSError:
+        return None
+    for candidate in (start, *start.parents):
+        if os.path.lexists(candidate / ".git"):
+            return candidate
+    return None
+
+
 # How the sweep runs claude, as vld8's map crawl does (vld8/servicemap.py):
 # project and local settings aren't loaded, so the repository can add no hooks
 # or permissions, nor CLAUDE.md; no skill or slash command can be invoked; and
@@ -264,11 +276,11 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
     prompt-injection vector, so the model runs with no tools and no MCP servers:
     the sweep only reads the prompt and answers. The current directory is the
     repository whose MCP config is under review, so ``claude`` is found in
-    PATH's absolute entries outside it and runs from a new, empty directory,
-    with that PATH and no PYTHONPATH, under :data:`CLAUDE_OPTIONS`. The prompt
-    goes in on stdin, because Linux caps a single argument at 128 KiB, and
-    ``--model=`` keeps the model name from being read as a flag. Errors never
-    print raw model output.
+    PATH's absolute entries outside the checkout that holds it, and runs from
+    a new, empty directory, with that PATH and no PYTHONPATH, under
+    :data:`CLAUDE_OPTIONS`. The prompt goes in on stdin, because Linux caps a
+    single argument at 128 KiB, and ``--model=`` keeps the model name from
+    being read as a flag. Errors never print raw model output.
     """
     if not MODEL_NAME_RE.match(model):
         raise ModelError("invalid model name")
@@ -276,12 +288,13 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
         here: Path | None = Path.cwd()
     except OSError:
         here = None
-    search = _search_path(here)
+    # The checkout that holds the current directory, as vld8 finds programs.
+    search = _search_path(here and (_checkout_root(here) or here))
     claude = shutil.which("claude", path=search)
     if claude is None:
         raise ModelError(
             "cannot run claude: not found in PATH's absolute directories outside "
-            "the current directory"
+            "the current repository"
         )
     cmd = [claude, *CLAUDE_OPTIONS, "--tools", "", f"--model={model}"]
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
