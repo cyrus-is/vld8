@@ -880,8 +880,46 @@ def test_moved_worktree_is_refused() -> None:
         check("...and nothing is written", not (root / "state").exists())
         _git(repo, "config", "--unset", "core.worktree")
 
-        # A submodule's git directory, in the checkout's .git, named as --repo:
-        # its core.worktree, which git sets, names the submodule's checkout.
+        # A --repo in the checkout's .git directory is used only as a git
+        # directory: one that git gives a working tree, from its own config,
+        # is refused, before anything the checkout ships runs. Its own .git,
+        # with a core.worktree naming a directory in the checkout laid out as
+        # another checkout:
+        (repo / "planted" / ".git").mkdir(parents=True)
+        _git(repo, "config", "core.worktree", "../planted")
+        ran = root / "planted-ran"
+        (repo / "bin").mkdir()
+        (repo / "bin" / "git").write_text(
+            f"#!/bin/sh\necho ran >> {shlex.quote(str(ran))}\nexit 1\n",
+            encoding="utf-8",
+        )
+        (repo / "bin" / "git").chmod(0o755)
+        real_git = shutil.which("git")
+        assert real_git is not None
+        git_dir_message = (
+            "--repo is inside a .git directory whose working tree is elsewhere; "
+            "pass the working tree as --repo"
+        )
+        planted_path = os.pathsep.join(
+            [str(repo / "bin"), os.path.dirname(real_git), "/usr/bin", "/bin"]
+        )
+        with mock.patch.dict(os.environ, {"PATH": planted_path}):
+            _expect_error(
+                "a --repo in a .git directory that git gives a working tree is refused",
+                prepare.prepare_review,
+                repo=repo / ".git",
+                diff_range=base,
+                state_dir=root / "state-git-dir",
+                run_id="git-dir",
+                needle=git_dir_message,
+            )
+        check(
+            "...before anything the checkout ships runs",
+            not ran.exists() and not (root / "state-git-dir").exists(),
+        )
+        _git(repo, "config", "--unset", "core.worktree")
+        # A submodule's git directory, whose core.worktree git sets: refused,
+        # while the submodule's own working tree works.
         modules = repo / ".git" / "modules" / "nested"
         nested = repo / "nested"
         modules.parent.mkdir()
@@ -891,27 +929,22 @@ def test_moved_worktree_is_refused() -> None:
         _git(nested, "config", "user.name", "Test User")
         nested_base = _commit_files(nested, {"e.py": "E = 1\n"})
         _commit_files(nested, {"e.py": "E = 2\n"}, "two")
-        check(
-            "a submodule's git directory has its own checkout as its top level",
-            prepare._toplevel(modules) == nested,
+        _expect_error(
+            "...as is a submodule's git directory",
+            prepare._toplevel,
+            modules,
+            needle=git_dir_message,
         )
         packet = prepare.prepare_review(
-            repo=modules,
+            repo=nested,
             diff_range=nested_base,
             state_dir=root / "state-nested",
             run_id="nested",
         )
         check(
-            "...and a review of it is prepared there",
+            "...while a review of the submodule's working tree is prepared",
             packet.exit_code == 0
             and packet.tree_id == trust.compute_tree_id(nested, "HEAD"),
-        )
-        _git(modules, "config", "core.worktree", str(other))
-        _expect_error(
-            "...but not when its core.worktree leaves the checkout",
-            prepare._toplevel,
-            modules,
-            needle="isn't the checkout that holds --repo",
         )
 
 

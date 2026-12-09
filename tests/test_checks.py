@@ -3241,9 +3241,9 @@ def test_git_transport_settings() -> None:
             and Path(left[0]).name.startswith("vld8-index-"),
         )
         # A SIGTERM in the body, and another while the copy is removed; one
-        # while the copy is removed, with another thread alive, which the
-        # system's hold doesn't cover; one as the temporary directory is made;
-        # and one as the default handling is put back.
+        # while, or just after, the copy is removed, with another thread
+        # alive that doesn't block SIGTERM; one as the temporary directory is
+        # made; and one as the default handling is put back.
         child_code = (
             "import os, shutil, signal, sys, tempfile, threading\n"
             "from pathlib import Path\n"
@@ -3259,8 +3259,10 @@ def test_git_transport_settings() -> None:
             "        busy()\n"
             "    real_rmtree(path, *args, **kwargs)\n"
             "    print('removed', flush=True)\n"
+            "    if case == 'thread-after':\n"
+            "        os.kill(os.getpid(), signal.SIGTERM)\n"
             "shutil.rmtree = rmtree\n"
-            "if case == 'thread':\n"
+            "if case in ('thread', 'thread-after'):\n"
             "    threading.Thread(target=threading.Event().wait, daemon=True).start()\n"
             "if case == 'mkdtemp':\n"
             "    real_mkdtemp = tempfile.mkdtemp\n"
@@ -3286,7 +3288,7 @@ def test_git_transport_settings() -> None:
             "print('still running', flush=True)\n"
         )
         endings = []
-        for case in ("body", "cleanup", "thread", "mkdtemp", "restore"):
+        for case in ("body", "cleanup", "thread", "thread-after", "mkdtemp", "restore"):
             child = subprocess.run(
                 [sys.executable, "-c", child_code, str(repo), case],
                 env=dict(os.environ, PYTHONPATH=str(ROOT)),
@@ -3303,7 +3305,7 @@ def test_git_transport_settings() -> None:
         check(
             "a SIGTERM while the copy is made, used or removed, first or second, "
             "or as the default handling is put back, removes it and ends vld8",
-            endings == [True] * 5,
+            endings == [True] * 6,
         )
         with checks._cleanup_on_sigterm():
             kept_handler = signal.getsignal(signal.SIGTERM)
@@ -3313,6 +3315,41 @@ def test_git_transport_settings() -> None:
             "the SIGTERM handler is set once and put back",
             kept_handler is nested_handler
             and kept_handler is not signal.SIG_DFL
+            and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL,
+        )
+        # SIGTERM is blocked as the default handling is put back, and in the
+        # threads that read a command's output, so the system can only hand
+        # it to the main thread, after that.
+        mask_before = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        blocked_at: list[bool] = []
+        real_signal = signal.signal
+        real_read = checks._read_pipe_capped
+
+        def set_handler(signum: int, handler: Any) -> Any:
+            if handler is signal.SIG_DFL:
+                held = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+                blocked_at.append(signal.SIGTERM in held)
+            return real_signal(signum, handler)
+
+        def read(*args: Any, **kwargs: Any) -> Any:
+            held = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+            blocked_at.append(signal.SIGTERM in held)
+            return real_read(*args, **kwargs)
+
+        with mock.patch("vld8.checks.signal.signal", side_effect=set_handler):
+            with checks._cleanup_on_sigterm():
+                pass
+        with mock.patch("vld8.checks._read_pipe_capped", side_effect=read):
+            printed = checks._run_command(
+                [sys.executable, "-c", "print('ok')"], cwd=Path(tmp)
+            )
+        check(
+            "SIGTERM is blocked as the default handling is put back, and in "
+            "vld8's output readers, but not in the main thread after",
+            blocked_at == [True, True, True]
+            and printed == b"ok\n"
+            and signal.pthread_sigmask(signal.SIG_BLOCK, set()) == mask_before
+            and signal.SIGTERM not in mask_before
             and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL,
         )
 
@@ -3422,25 +3459,33 @@ def test_tracked_bare_repository_is_not_used() -> None:
         # another way than the index has them, as a filesystem that doesn't
         # tell those apart (macOS's, by default) lets them be named.
         nfd, nfc = "e\u0301vil.git", "\u00e9vil.git"
-        for name in ("evil.git", nfd):
+        uber = "\u00fcber.git"
+        for name in ("evil.git", nfd, uber):
             for sub in ("objects", "refs"):
                 (outer / name / sub).mkdir(parents=True)
                 (outer / name / sub / ".keep").touch()
             (outer / name / "HEAD").write_text("ref: refs/heads/main\n")
             (outer / name / "config").write_text("[core]\n\tbare = true\n")
-        _git(outer, "-c", "core.precomposeunicode=false", "add", "evil.git", nfd)
+        _git(outer, "-c", "core.precomposeunicode=false", "add", "evil.git", nfd, uber)
         _git(outer, "-c", "core.precomposeunicode=false", "commit", "-qm", "more")
-        spellings = ["evil.git", "EVIL.git", "Evil.Git", nfd, nfc, nfc.upper()]
-        # Each spelling as if the filesystem took it, whichever one runs this.
-        with (
-            mock.patch("vld8.checks.resolve_links", side_effect=Path),
-            mock.patch("vld8.checks._is_git_dir", return_value=True),
-        ):
-            pins = [checks._pins_bare(outer / name) for name in spellings]
-            untracked = [
-                checks._pins_bare(outer / name) for name in ("mirror.git", "MIRROR.git")
-            ]
+        spellings = [
+            "evil.git",
+            "EVIL.git",
+            "Evil.Git",
+            nfd,
+            nfc,
+            nfc.upper(),
+            uber,
+            uber.upper(),
+            "U\u0308BER.git",
+        ]
         on_disk = [name for name in spellings if (outer / name).is_dir()]
+        pins = [checks._pins_bare(outer / name) for name in on_disk]
+        untracked = [
+            checks._pins_bare(outer / name)
+            for name in ("mirror.git", "MIRROR.git")
+            if (outer / name).is_dir()
+        ]
         refused = []
         for name in on_disk:
             try:
@@ -3448,13 +3493,22 @@ def test_tracked_bare_repository_is_not_used() -> None:
                 refused.append(False)
             except checks.ChecksError:
                 refused.append(True)
+        folds = (outer / "EVIL.git").is_dir()
         check(
-            "a tracked one is pinned however its name is spelled, and an "
-            "untracked one still isn't",
-            pins == [True] * len(spellings)
-            and untracked == [False, False]
-            and {"evil.git", nfd} <= set(on_disk)
+            "a tracked one is pinned however the filesystem lets its name be "
+            "spelled, and an untracked one still isn't",
+            {"evil.git", nfd, uber} <= set(on_disk)
+            and (not folds or {uber.upper(), nfc.upper()} <= set(on_disk))
+            and pins == [True] * len(on_disk)
+            and untracked == [False] * len(untracked)
             and refused == [True] * len(on_disk),
+        )
+        check(
+            "a path is named as its directories list it",
+            checks._listed_name(outer / uber / "refs", outer) == f"{uber}/refs"
+            and checks._listed_name(outer / "no-such.git", outer) is None
+            and checks._listed_name(tmp_path, outer) is None
+            and (not folds or checks._listed_name(outer / uber.upper(), outer) == uber),
         )
         # git is asked with the caller's environment, as the command it pins.
         wrap = tmp_path / "wrap"
@@ -3611,8 +3665,21 @@ def test_moved_worktree_is_refused() -> None:
         )
         _git(repo, "config", "--unset", "core.worktree")
 
-        # A submodule's git directory, in the checkout's .git, named as --repo:
-        # its core.worktree, which git sets, names the submodule's checkout.
+        # A --repo in the checkout's .git directory is used only as a git
+        # directory: one that git gives a working tree, from its own config,
+        # is refused. Its own .git directory, with a core.worktree naming a
+        # directory in the checkout laid out as another checkout:
+        (repo / "planted" / ".git").mkdir(parents=True)
+        _git(repo, "config", "core.worktree", "../planted")
+        own_git_dir = [
+            _run_cli(*args, "--repo", str(repo / ".git"))
+            for args in (
+                ("checks", "--diff", "HEAD~1..HEAD"),
+                ("review", "size", "--diff", "HEAD~1..HEAD"),
+            )
+        ]
+        _git(repo, "config", "--unset", "core.worktree")
+        # A submodule's git directory, whose core.worktree git sets.
         modules = repo / ".git" / "modules" / "nested"
         nested = repo / "nested"
         modules.parent.mkdir()
@@ -3622,39 +3689,70 @@ def test_moved_worktree_is_refused() -> None:
         _git(nested, "config", "user.name", "Test")
         _commit_files(nested, {"e.py": "E = 1\n"}, "e")
         _commit_files(nested, {"f.py": "F = 1\n"}, "f")
-        (nested / "e.py").write_text("E = 2\n", encoding="utf-8")
+        # A linked worktree's git directory, whose config.worktree names one.
+        _git(repo, "worktree", "add", "-q", "--detach", str(tmp_path / "linked"))
+        _git(repo, "config", "extensions.worktreeConfig", "true")
+        linked = repo / ".git" / "worktrees" / "linked"
+        _git(
+            linked,
+            "config",
+            "--file",
+            "config.worktree",
+            "core.worktree",
+            "../../../planted",
+        )
+        git_dir_message = (
+            "--repo is inside a .git directory whose working tree is elsewhere; "
+            "pass the working tree as --repo"
+        )
         try:
             os.environ["PATH"] = os.pathsep.join(
                 [str(repo / "bin"), os.path.dirname(real_git), "/usr/bin", "/bin"]
             )
-            sub_runs = [
-                _run_cli("checks", "--diff", diff, "--repo", str(modules))
-                for diff in ("HEAD~1..HEAD", "HEAD")
+            git_dir_runs = own_git_dir + [
+                _run_cli(*args, "--repo", str(where))
+                for where in (modules, linked)
+                for args in (
+                    ("checks", "--diff", "HEAD~1..HEAD"),
+                    ("review", "size", "--diff", "HEAD~1..HEAD"),
+                )
             ]
-            sub_top = checks._git_toplevel(modules, None)
-            sub_pins = checks._pins_bare(modules)
+            bare_git_dir = checks._git_toplevel(repo / ".git", None)
+            git_dir_res = checks.select_checks(
+                diff_range="HEAD~1..HEAD", repo=repo / ".git"
+            )
         finally:
             os.environ.clear()
             os.environ.update(saved)
+        nested_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=nested)
         check(
-            "a submodule's git directory is used as given, its working tree read, "
-            "and programs are still found outside the whole checkout",
-            sub_top == modules
-            and not sub_pins
-            and [r.returncode for r in sub_runs] == [0, 0]
-            and '"f.py"' in sub_runs[0].stdout
-            and '"e.py"' in sub_runs[1].stdout
+            "a --repo in a .git directory that git gives a working tree is "
+            "refused, before anything the checkout ships runs",
+            [r.returncode for r in git_dir_runs] == [1] * 6
+            and all(f"ERROR: {git_dir_message}" in r.stderr for r in git_dir_runs)
             and not ran.exists(),
         )
-        _git(modules, "config", "core.worktree", str(other))
-        try:
-            checks._git_toplevel(modules, None)
-            sub_moved = ""
-        except checks.ChecksError as exc:
-            sub_moved = str(exc)
         check(
-            "...but not when its core.worktree leaves the checkout",
-            "isn't the checkout that holds --repo" in sub_moved,
+            "...while the checkout's .git with none is used as given, and the "
+            "submodule's own working tree works",
+            bare_git_dir == repo / ".git"
+            and git_dir_res["changedPaths"] == ["b.py"]
+            and nested_res["changedPaths"] == ["f.py"],
+        )
+        # Programs for a --repo anywhere in a .git directory are found outside
+        # the checkout that holds it, whatever .git is laid out inside it.
+        inner = repo / ".git" / "modules" / "inner"
+        (inner / ".git").mkdir(parents=True)
+        folded = repo / ".GIT" / "modules" / "folded"
+        (folded / ".git").mkdir(parents=True)
+        folds = (repo / ".GIT").samefile(repo / ".git")
+        check(
+            "the checkout holding a path in a .git directory is the one holding "
+            "that .git, in any case the filesystem folds",
+            checks.checkout_root(inner) == repo
+            and checks.checkout_root(inner / ".git") == repo
+            and checks.checkout_root(repo / ".git") == repo
+            and checks.checkout_root(folded) == (repo if folds else folded),
         )
 
         # A checkout whose .git is a file naming its git directory elsewhere.

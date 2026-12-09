@@ -278,9 +278,7 @@ def _git_toplevel(repo: Path, env: Mapping[str, str] | None) -> Path:
     directory, is used as given: a range diff reads only objects, and gh can
     find its repository from GH_REPO. A git that can't run fails the next
     command just the same. The top level must be the checkout that holds
-    ``repo`` (see :func:`own_worktree_top`). A directory in a checkout's .git,
-    such as a submodule's git directory, is used as given too, so programs are
-    still found outside that whole checkout.
+    ``repo`` (see :func:`own_worktree_top`).
     """
     argv, git_env = git_command(repo, "rev-parse", "--show-toplevel", env=env)
     try:
@@ -296,8 +294,7 @@ def _git_toplevel(repo: Path, env: Mapping[str, str] | None) -> Path:
         raise ChecksError(
             f"cannot resolve the working tree top level: {safe_error_text(exc)}"
         ) from exc
-    top = own_worktree_top(repo, top)
-    return repo if _in_git_dir(repo) else top
+    return own_worktree_top(repo, top)
 
 
 def _in_git_dir(repo: Path) -> bool:
@@ -319,15 +316,11 @@ def own_worktree_top(repo: Path, top: Path) -> Path:
     find programs by that directory, and read its files, or another
     repository's. So the top level must be the checkout that holds ``repo``
     (see :func:`checkout_root`), which is also where git's working-tree reads
-    go; raises ChecksError when it isn't. A directory in that checkout's .git,
-    such as a submodule's git directory, has the working tree git itself set
-    with ``core.worktree``, which must lie in the checkout.
+    go; raises ChecksError when it isn't, and for any ``repo`` in a .git
+    directory (see :func:`refuse_git_dir_worktree`).
     """
+    refuse_git_dir_worktree(repo)
     checkout = checkout_root(repo)
-    if _in_git_dir(repo):
-        if checkout is None or repo_relative(top, checkout) is None:
-            raise ChecksError(_MOVED_WORKTREE)
-        return top
     try:
         same = checkout is not None and os.path.samefile(checkout, top)
     except OSError:
@@ -341,6 +334,24 @@ _MOVED_WORKTREE = (
     "git's working tree isn't the checkout that holds --repo; vld8 reviews only "
     "that checkout"
 )
+
+
+def refuse_git_dir_worktree(repo: Path) -> None:
+    """Raise ChecksError when ``repo``, which git gives a working tree, is in .git.
+
+    A ``--repo`` that is a checkout's .git directory or inside it, such as a
+    submodule's git directory or a linked worktree's, is used only as a git
+    directory, with no working tree, and programs are found outside that
+    whole checkout. The working tree git gives one comes from its own config
+    (``core.worktree``, or a linked worktree's ``config.worktree``), which can
+    name any directory, even one in the checkout laid out to look like a
+    checkout of its own. Call this once git has printed a top level for it.
+    """
+    if _in_git_dir(repo):
+        raise ChecksError(
+            "--repo is inside a .git directory whose working tree is elsewhere; "
+            "pass the working tree as --repo"
+        )
 
 
 def _as_bytes(data: bytes | str | None) -> bytes:
@@ -452,8 +463,12 @@ def _run_bounded(
                     ),
                 )
             )
-        for _, thread in jobs:
-            thread.start()
+        # With SIGTERM blocked, which they keep: the system then hands it to
+        # the main thread, where Python runs its handler (see
+        # _cleanup_on_sigterm).
+        with _sigterm_blocked():
+            for _, thread in jobs:
+                thread.start()
         reader = jobs[0][1]
         reader.join(left())
         if len(out) > max_stdout_bytes:
@@ -591,15 +606,36 @@ def checkout_root(path: Path) -> Path | None:
     That is the working tree git finds from ``path`` when nothing in the
     environment points it elsewhere. The repository's own config can't move
     it, as ``core.worktree`` moves what ``rev-parse --show-toplevel`` prints.
+    A path inside a ``.git`` directory is in the checkout that holds the
+    first ``.git`` on it, counted from the filesystem root: nothing inside a
+    ``.git`` directory, such as another ``.git`` laid out there, counts.
     """
     try:
         start = resolve_links(path)
     except OSError:
         return None
+    parts = start.parts
+    for i in range(1, len(parts)):
+        holder = Path(*parts[:i])
+        if _is_dot_git(holder, parts[i]):
+            return holder
     for candidate in (start, *start.parents):
         if os.path.lexists(candidate / ".git"):
             return candidate
     return None
+
+
+def _is_dot_git(holder: Path, name: str) -> bool:
+    """Whether ``name`` in ``holder`` is its ``.git``, in any case it folds."""
+    if name == ".git":
+        return True
+    if name.casefold() != ".git":
+        return False
+    try:
+        named, dot_git = os.lstat(holder / name), os.lstat(holder / ".git")
+    except OSError:
+        return False
+    return (named.st_dev, named.st_ino) == (dot_git.st_dev, dot_git.st_ino)
 
 
 def find_program(
@@ -954,12 +990,14 @@ def _pins_bare_uncached(repo: Path, env: Mapping[str, str] | None) -> bool:
         return True
     # Tracked files can only lay a bare repository out; one that git doesn't
     # track came from the user's own tools. git in the checkout itself finds
-    # its .git first, so this never asks about a bare repository again. The
-    # name may be spelled in another case, or with its accents composed
-    # another way, than the index has it, on a filesystem that doesn't tell
-    # them apart: every spelling is asked for, and matching too much only
-    # adds the pin.
-    rel = resolved.relative_to(checkout).as_posix()
+    # its .git first, so this never asks about a bare repository again. A
+    # filesystem that folds case, or composes accents, finds the directory
+    # under a spelling git's own matching may not fold: git is asked about
+    # its name as the directories list it, in either composition and any
+    # case, and matching too much only adds the pin.
+    rel = _listed_name(resolved, checkout)
+    if rel is None:
+        return True
     spellings = {unicodedata.normalize(form, rel) for form in ("NFC", "NFD")}
     try:
         argv, git_env = git_command(
@@ -976,6 +1014,36 @@ def _pins_bare_uncached(repo: Path, env: Mapping[str, str] | None) -> bool:
     except ChecksError:
         return True  # More than one byte, or an error: treated as tracked.
     return bool(tracked)
+
+
+def _listed_name(path: Path, root: Path) -> str | None:
+    """``path`` relative to ``root``, each part named as its directory lists it.
+
+    Each part is found by file identity, so any spelling the filesystem takes
+    for it gives the same name. None when a part can't be found.
+    """
+    names = []
+    parent = root
+    try:
+        for part in path.relative_to(root).parts:
+            want = os.lstat(parent / part)
+            with os.scandir(parent) as entries:
+                name = next(
+                    (
+                        entry.name
+                        for entry in entries
+                        if entry.inode() == want.st_ino
+                        and entry.stat(follow_symlinks=False).st_dev == want.st_dev
+                    ),
+                    None,
+                )
+            if name is None:
+                return None
+            names.append(name)
+            parent = parent / name
+    except OSError, ValueError:
+        return None
+    return "/".join(names)
 
 
 def _is_git_dir(path: Path) -> bool:
@@ -1374,6 +1442,13 @@ def _cleanup_on_sigterm() -> Iterator[None]:
     takes signals: a handler someone else set, or an ignored SIGTERM, is kept.
     Cleanup that must not be cut short by a first SIGTERM runs under
     :func:`_sigterm_held`.
+
+    Python drops a SIGTERM that the system hands to a thread other than the
+    main one, if it takes it only as the default handling is put back.
+    vld8's own threads keep SIGTERM blocked (see :func:`_run_bounded`), so
+    the system hands it to the main thread, where it is blocked while the
+    default handling is put back and takes effect after. A thread something
+    else started can still take one then, and it is lost.
     """
     if (
         threading.current_thread() is not threading.main_thread()
@@ -1400,7 +1475,8 @@ def _cleanup_on_sigterm() -> Iterator[None]:
         # Setting a handler first runs a pending one, which may raise.
         while True:
             try:
-                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                with _sigterm_blocked():
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
                 break
             except _Terminated:
                 pass
@@ -1409,33 +1485,51 @@ def _cleanup_on_sigterm() -> Iterator[None]:
 
 
 # While a _sigterm_held() block runs in the main thread, a SIGTERM that
-# _cleanup_on_sigterm() takes is kept for the block's end. The system's own
-# hold covers only the thread that asks for it: with another thread alive, the
-# signal can still reach the handler, which always runs in the main thread.
+# _cleanup_on_sigterm() takes is kept for the block's end. SIGTERM isn't
+# blocked there meanwhile: the system would hand it to another thread that
+# doesn't block it, which Python can take too late (see _cleanup_on_sigterm).
 _sigterm_holds = 0
 _sigterm_waiting = False
 
 
 @contextmanager
 def _sigterm_held() -> Iterator[None]:
-    """A SIGTERM that arrives while the block runs takes effect when it ends."""
+    """A SIGTERM that arrives while the block runs takes effect when it ends.
+
+    That holds only in the main thread, where Python runs signal handlers. In
+    another thread the block does nothing, and a SIGTERM takes effect in the
+    main thread at once.
+    """
     global _sigterm_holds, _sigterm_waiting
     main = threading.current_thread() is threading.main_thread()
     if main:
         _sigterm_holds += 1
-    old = None
     try:
-        if hasattr(signal, "pthread_sigmask"):
-            old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
         yield
     finally:
-        if old is not None:
-            signal.pthread_sigmask(signal.SIG_SETMASK, old)
         if main:
             _sigterm_holds -= 1
             if not _sigterm_holds and _sigterm_waiting:
                 _sigterm_waiting = False
                 raise _Terminated
+
+
+@contextmanager
+def _sigterm_blocked() -> Iterator[None]:
+    """SIGTERM is blocked in this thread while the block runs, where it can be.
+
+    The system keeps one that arrives meanwhile for when it's unblocked, or
+    hands it to another thread that doesn't block it. Threads started in the
+    block keep it blocked.
+    """
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 @contextmanager

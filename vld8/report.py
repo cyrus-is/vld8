@@ -715,22 +715,20 @@ def _work_tree_top(repo_root: Path) -> Path:
     git says whether there is one, but the directory it names follows the
     repository's own ``core.worktree``, which can name any directory; the
     files are read under the checkout that holds ``repo_root`` instead (see
-    :func:`checks.checkout_root`), or, for a directory in that checkout's
-    .git such as a submodule's git directory, under its working tree when it
-    lies in the checkout (see :func:`checks.own_worktree_top`).
+    :func:`checks.checkout_root`). A ``repo_root`` in a .git directory that
+    git gives a working tree is refused (see
+    :func:`checks.refuse_git_dir_worktree`).
     """
     argv, env = checks.git_command(repo_root, "rev-parse", "--show-toplevel")
     out = checks._run_command(argv, cwd=repo_root, env=env)
     top = os.fsdecode(out).strip()
     if not top:
         raise checks.ChecksError("git rev-parse --show-toplevel printed nothing")
+    checks.refuse_git_dir_worktree(repo_root)
     checkout = checks.checkout_root(repo_root)
     if checkout is None:
         raise checks.ChecksError("--repo is in no directory that holds a .git")
-    try:
-        return checks.own_worktree_top(repo_root, Path(top).resolve(strict=True))
-    except OSError, RuntimeError, checks.ChecksError:
-        return checkout
+    return checkout
 
 
 class _RepoFileCache:
