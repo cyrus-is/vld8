@@ -130,11 +130,10 @@ def _git_env() -> dict[str, str]:
     Plus ones that keep git from fetching or prompting. A partial clone
     fetches any object it lacks from its promisor remote, through whatever
     transport the repo's config names, its uploadpack command included. A
-    listing never needs that: an ignore or modules file git can't read counts
-    as absent. GIT_NO_LAZY_FETCH turns the fetch off, and an empty
-    GIT_ALLOW_PROTOCOL refuses every transport, which an older git honours
-    too. No fetch, so no credential prompt either: an empty GIT_ASKPASS
-    outranks the repo's core.askPass.
+    listing never needs that. GIT_NO_LAZY_FETCH turns the fetch off, and an
+    empty GIT_ALLOW_PROTOCOL refuses every transport, so a git that ignores
+    the first can't fetch either. No fetch, so no credential prompt either:
+    an empty GIT_ASKPASS outranks the repo's core.askPass.
     """
     dropped = GIT_LOCAL_ENV_VARS | GIT_PATHSPEC_ENV_VARS
     env = {k: v for k, v in os.environ.items() if k not in dropped}
@@ -571,10 +570,10 @@ class RepoAnalyzer:
         of their paths, or for a listed path longer than MAX_GIT_PATH_BYTES.
 
         git is looked up only in PATH's absolute entries outside the repo; with
-        none there, the repo is walked, as without git. In a partial clone, a
-        listing that needs an object the clone lacks fetches nothing: a git
-        too old to honour GIT_NO_LAZY_FETCH is refused the transport and
-        fails, and the repo is walked, as for any other git failure.
+        none there, the repo is walked, as without git. git never fetches for
+        it: in a partial clone, an ignore or modules file whose contents the
+        clone lacks counts as absent or, on some git versions, fails the
+        listing, and the repo is walked, as for any other git failure.
         """
         git = shutil.which("git", path=_search_path(self.repo_path))
         if git is None:

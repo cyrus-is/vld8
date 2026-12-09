@@ -106,11 +106,10 @@ For a platform detected by file content, naming the directories that hold it rea
 The index is git's list of tracked and untracked, unignored files. The generator runs the
 first `git` in PATH's absolute entries outside the repo, so a `git` the repo ships never
 runs; with none there, or outside a git repo, it walks the directory instead. git never
-fetches for it. In a partial clone, an ignore or modules file whose contents the clone lacks
-counts as absent; a git older than the May 2024 security releases (2.45.1, or 2.39.4,
-2.40.2, 2.41.1, 2.42.2, 2.43.4 or 2.44.1 on older lines) is refused that fetch instead and
-fails, and the directory is walked. On git 2.38 or later, a directory the repo tracks that
-is laid out as a bare repository is never read as one.
+fetches for it: in a partial clone, an ignore or modules file whose contents the clone lacks
+counts as absent or, on some git versions, fails the listing, and the directory is walked.
+On git 2.38 or later, a directory the repo tracks that is laid out as a bare repository is
+never read as one.
 
 Guidance entries can be gated on a milestone: `preview: "2.1"` keeps an entry only under
 `--preview 2.1`, and `replaced_in: "2.1"` keeps it only without that flag.
