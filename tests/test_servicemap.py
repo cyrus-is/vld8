@@ -3210,8 +3210,8 @@ def test_credential_warnings() -> None:
             "https://api.example.com/v1?state_token=xyz&redirect="
             f"https://cb.example.com&access_token={base62_32}",
         ),
-        # A key in a parameter of a query string, a fragment or a `;` list,
-        # whatever the parameter's name and whatever value follows.
+        # A key in a query string's first parameter, or in a word judged
+        # whole because it isn't one, whatever value follows.
         *(
             ("secret setting", text)
             for text in (
@@ -3241,6 +3241,41 @@ def test_credential_warnings() -> None:
             "servicebus_token: SharedAccessSignature sr=orders.servicebus.windows.net"
             f"&sig={sas_sig}&se=1767225599&skn=RootManageSharedAccessKey",
         ),
+        # A key in a later parameter named for a secret, or after a shell's
+        # `&&`; a known prefix, whatever follows it.
+        ("secret setting", f"api_key=$API_KEY&client_secret={base62_32}"),
+        ("secret setting", f"token=abc&page=2&refresh_token={base62_32}"),
+        ("secret setting", f"API_TOKEN=$VAULT_TOKEN&&API_KEY={base62_32}"),
+        ("secret setting", "SECRET_KEY = 'django-insecure-#&x=1'"),
+        # A 50-character Django key that reads as a query string but for an
+        # `=` in a value.
+        (
+            "secret setting",
+            "SECRET_KEY = 'x9k(2m!q&ab=c3=d4e5f6g7h8&cd=i9j0k1l2m3n4o5p6q7r8s'",
+        ),
+        # Symbols of three kinds, `@` among them, with 12 letters and digits.
+        ("secret setting", "client_secret: Kx9@@Rq7!!Zm4##Vb2Lp"),
+        # A shared access signature after `SharedAccessSignature` and `=` or
+        # `:`, and a SAS's own `sig=` under any name.
+        (
+            "shared access signature",
+            "Endpoint=sb://orders.servicebus.windows.net/;"
+            f"SharedAccessSignature=sr=orders&sig={base62_32}",
+        ),
+        (
+            "shared access signature",
+            f"SharedAccessSignature: sr=orders&sig={base62_32}",
+        ),
+        (
+            "shared access signature",
+            "BlobEndpoint=https://orders.blob.core.windows.net/;"
+            f"SharedAccessSignature={sas_query}",
+        ),
+        (
+            "shared access signature",
+            f"https://orders.blob.core.windows.net/exports?{sas_query}",
+        ),
+        ("shared access signature", f"AzureWebJobsStorage=x;sig={sas_sig}"),
         # Go's and make's `:=`, and make's `?=` and `+=`.
         ("secret setting", f'apiKey := "{base62_32}"'),
         ("secret setting", f"API_KEY := {base62_32}"),
@@ -3341,6 +3376,19 @@ def test_credential_warnings() -> None:
         "API_TOKEN += --token=$(TOKEN)",
         "PASSWORD ?= $(DB_PASSWORD)",
         "apiKey := cfg.Stripe.ApiKey",
+        # A secret's placeholder before an id, a 50-character query string, a
+        # shell's next command, and a pod's name.
+        f"https://api.example.com/v1/orders?token=REDACTED&request_id={uuid}",
+        f"?access_token=$TOKEN&commit={hex32}{hex32[:8]}&page=2",
+        "ClientSecret=${CLIENT_SECRET};TenantId=" + uuid,
+        "SECRET_KEY = 'x9k(2m!q&ab=c3xd4e5f6g7h8&cd=i9j0k1l2m3n4o5p6q7r8s'",
+        "API_TOKEN=$VAULT_TOKEN&&COUNT=$((COUNT+1))",
+        "auth_token: ingress-nginx-controller-7c9f8d6b54-x2k4p",
+        # A `sig=` that is no SAS signature: of one case, short, or a word.
+        "https://orders.blob.core.windows.net/c?sv=2022-11-02&sig=" + "X" * 44,
+        "https://cdn.example.com/a.png?sig=" + hex32 + hex32,
+        f"?sig={base62_32}&se=1767225599",
+        "?sv=2022-11-02&sig=REDACTED",
         "DB_PASSWORD := $(shell cat /run/secrets/db_password)",
         'apiKey := os.Getenv("API_KEY")',
         *token_lookalikes,
@@ -3410,6 +3458,8 @@ def test_credential_warnings() -> None:
     setting_runs += ("token=" + "a!" * 25 + "&", "token=" + "a" * 49)
     setting_runs += ("token=a&amp;", "token=a;b#", "token=%2F", "pwd?=", "x+=")
     setting_runs += ("SharedAccessSignature ", "token=&a=b&c=" + "a!" * 22, "&a=")
+    setting_runs += ("SharedAccessSignature=", "SharedAccessSignature :", "sig=")
+    setting_runs += ("sig=a%2F", "sig=aB", "token=a&&b", "token=&&", "a-b2-bcdfg-")
     # And one long value of each kind the key test reads.
     key_values = ("aB", "Ab3/", "0123456789abcdef-", "a.", "Orders", "x:", "a+")
     key_values += ("!#$", "a(", "00", "key-a", "GOCSPX-", "SG.", "a://", "sha256:")
@@ -3417,6 +3467,7 @@ def test_credential_warnings() -> None:
     key_values += ("&a", "&a=", "a&b", "Ab-", "aB+1/", "3abc", "qz", "a!" * 25)
     key_values += ("%2F", "a%2Fb", "&amp;", "#a=", ";a", "$A&", "https%3A%2F%2F")
     key_values += ("a=&b=" + "!" * 41, "&a=b&c=" + "a" * 43 + ";")
+    key_values += ("&&a", "a&&", "&sig=a", "&api_key=a", "a-", "a-1", "a-bcdfg-")
     check(
         "the setting and key tests run in linear time",
         all(
@@ -3463,7 +3514,8 @@ def test_credential_warnings() -> None:
         ],
     )
 
-    # A key in any parameter of a field named for a secret.
+    # A key in a parameter of a field named for a secret that holds one, and a
+    # SAS signature under any name.
     fields = _base_v12_map()
     fields["components"][0]["config"] = {
         "sas_token": sas_query,
@@ -3474,19 +3526,23 @@ def test_credential_warnings() -> None:
         "auth_token": f"v1&next={callback}&sig={base62_32}",
         "client_secret": f"v1&next={callback}&state=xyz",
     }
+    fields["components"][0]["config"]["url"] = (
+        f"https://orders.blob.core.windows.net/exports?{sas_query}"
+    )
     check(
-        "map validate warns about a field named for a secret with a key in any of "
-        "its parameters",
+        "map validate warns about a field named for a secret with a key in the "
+        "first parameter or a secret's, and a SAS signature under any name",
         [w for w in SM.validate_map(fields).warnings if "credential" in w]
         == [
-            f"WARN: components[0].config.{name} looks like a credential (secret "
-            f"field); {SM.CREDENTIAL_ADVICE}"
-            for name in (
-                "sas_token",
-                "storage_sas_token",
-                "api_key",
-                "token",
-                "auth_token",
+            f"WARN: components[0].config.{name} looks like a credential ({kind}); "
+            f"{SM.CREDENTIAL_ADVICE}"
+            for name, kind in (
+                ("sas_token", "shared access signature"),
+                ("storage_sas_token", "shared access signature"),
+                ("api_key", "secret field"),
+                ("token", "secret field"),
+                ("auth_token", "secret field"),
+                ("url", "shared access signature"),
             )
         ],
     )
@@ -3625,16 +3681,20 @@ class _KeyStream:
         return "".join(alphabet[self.below(len(alphabet))] for _ in range(n))
 
 
-def _key_sets() -> tuple[dict, dict, dict]:
+def _key_sets() -> tuple[dict, dict, dict, dict]:
     """The key benchmark's generators: random keys by class, keys of known
-    services' shapes, and values of secrets that are no key. Each takes a
-    _KeyStream and returns one value."""
+    services' shapes, Azure shared access signatures, which are flagged under
+    any name, and values of secrets that are no key. Each takes a _KeyStream
+    and returns one value."""
     a62 = string.ascii_letters + string.digits
     lc36 = string.ascii_lowercase + string.digits
     url64 = a62 + "-_"
     std64 = a62 + "+/"
-    # The characters Django's get_random_secret_key() draws from.
+    # The characters Django's get_random_secret_key() draws from, a password
+    # manager's symbols, and WordPress's salts'.
     django = lc36 + "!@#$%^&*(-_=+)"
+    symbols = a62 + "!@#$%^&*"
+    wordpress = a62 + "!@#$%^&*()-_ []{}<>~`+=,.;:/?|"
 
     def b64(r: _KeyStream, n: int) -> str:
         return base64.b64encode(r.bytes(n)).decode()
@@ -3670,6 +3730,9 @@ def _key_sets() -> tuple[dict, dict, dict]:
         "16 base32 characters": drawn(string.ascii_uppercase + "234567", 16),
         "16 letters of both cases": drawn(string.ascii_letters, 16),
         "20 characters of PagerDuty's alphabet": drawn(a62 + "_-+", 20),
+        "20 characters of letters, digits and `!@#$%^&*`": drawn(symbols, 20),
+        "32 characters of letters, digits and `!@#$%^&*`": drawn(symbols, 32),
+        "64 characters of the WordPress-salt alphabet": drawn(wordpress, 64),
     }
     # Keys of known services' shapes: none missed.
     shapes = {
@@ -3717,6 +3780,9 @@ def _key_sets() -> tuple[dict, dict, dict]:
         ),
         "Laravel base64:": lambda r: "base64:" + b64(r, 32),
         "a key behind a word": lambda r: "prod:" + r.text(a62, 32),
+        "`django-insecure-` and a Django key": lambda r: (
+            "django-insecure-" + r.text(django, 50)
+        ),
         **{
             name: classes[name]
             for name in (
@@ -3728,19 +3794,94 @@ def _key_sets() -> tuple[dict, dict, dict]:
         },
     }
 
-    # Values of secrets that are no key: none flagged. A Kubernetes pod's
-    # name ends in its pod template's hash, of up to 10 characters, and 5
-    # more, from an alphabet with no vowels, nor 0, 1 or 3.
+    def connection_string(r: _KeyStream) -> str:
+        account = r.text(lc36, 12)
+        return (
+            f"BlobEndpoint=https://{account}.blob.core.windows.net/;"
+            f"QueueEndpoint=https://{account}.queue.core.windows.net/;"
+            "SharedAccessSignature=sv=2022-11-02&ss=bq&srt=sco&sp=rl"
+            "&se=2026-12-31T23:59:59Z&spr=https&sig=" + sig(r)
+        )
+
+    # Azure shared access signatures, flagged under any name: none missed.
+    signatures = {
+        "Azure Storage connection string with a SAS": connection_string,
+        "SAS URL under a non-secret name": lambda r: (
+            f"https://{r.text(lc36, 12)}.blob.core.windows.net/exports"
+            "?sv=2022-11-02&ss=b&srt=co&sp=rl&se=2026-12-31T23:59:59Z&spr=https"
+            "&sig=" + sig(r)
+        ),
+    }
+
+    # Values of secrets that are no key: none flagged, but for 1% of query
+    # strings with an id. A Kubernetes pod's name ends in its pod template's
+    # hash, of up to 10 characters, and 5 more, from an alphabet with no
+    # vowels, nor 0, 1 or 3.
     pod_alphabet = "bcdfghjklmnpqrstvwxz2456789"
     deployments = (
-        "orders-api",
-        "payments",
-        "nginx-deployment",
         "coredns",
-        "web",
-        "checkout-service",
+        "metrics-server",
+        "cert-manager",
+        "cert-manager-webhook",
+        "cert-manager-cainjector",
+        "ingress-nginx-controller",
+        "aws-load-balancer-controller",
+        "cluster-autoscaler",
+        "external-dns",
         "argocd-server",
+        "argocd-repo-server",
+        "argocd-redis",
+        "argocd-dex-server",
+        "argocd-applicationset-controller",
+        "argocd-notifications-controller",
+        "kube-state-metrics",
+        "prometheus-operator",
+        "grafana",
+        "keda-operator",
+        "calico-kube-controllers",
+        "cilium-operator",
+        "hubble-relay",
+        "vault-agent-injector",
+        "external-secrets",
+        "external-secrets-webhook",
+        "istiod",
+        "istio-ingressgateway",
+        "traefik",
+        "velero",
+        "local-path-provisioner",
+        "snapshot-controller",
+        "kubernetes-dashboard",
+        "dashboard-metrics-scraper",
+        "ebs-csi-controller",
+        "sealed-secrets-controller",
+        "tigera-operator",
+        "kyverno-admission-controller",
+        "gatekeeper-controller-manager",
+        "loki-gateway",
+        "tempo-distributor",
+        "orders-api",
+        "payments-service",
+        "notification-service",
+        "user-profile-service",
+        "checkout-service",
+        "inventory-service",
+        "recommendation-engine",
+        "payment-gateway-api",
+        "order-processing-worker",
+        "frontend",
+        "web",
+        "auth-service",
+        "email-sender",
+        "search-api",
+        "cart-service",
     )
+
+    def pod(hash_length: int):
+        return lambda r: (
+            f"{deployments[r.below(len(deployments))]}"
+            f"-{r.text(pod_alphabet, hash_length)}-{r.text(pod_alphabet, 5)}"
+        )
+
     params = (
         "q=red+shoes",
         "page=2",
@@ -3775,14 +3916,43 @@ def _key_sets() -> tuple[dict, dict, dict]:
             if len(value) == 50:
                 return value
 
+    placeholders = (
+        "$TOKEN",
+        "$API_KEY",
+        "REDACTED",
+        "YOUR_API_KEY",
+        "<token>",
+        "xxx",
+        "changeme",
+        "abc",
+        "TOKEN",
+    )
+
+    def with_id(r: _KeyStream) -> str:
+        # A query string after `token=`: a placeholder, then an id among
+        # other parameters, in any order.
+        name = ("id", "order_id", "request_id", "trace_id", "commit", "etag")[
+            r.below(6)
+        ]
+        if name == "commit":
+            value = r.bytes(20).hex()
+        elif name == "etag":
+            value = r.bytes(16).hex()
+        else:
+            value = str(uuid.UUID(bytes=r.bytes(16), version=4))
+        rest = [f"{name}={value}", "page=2", "limit=100", "format=json"][
+            : 1 + r.below(4)
+        ]
+        rest = [rest.pop(r.below(len(rest))) for _ in range(len(rest))]
+        return "&".join([placeholders[r.below(len(placeholders))], *rest])
+
     negatives = {
-        "Kubernetes pod names": lambda r: (
-            f"{deployments[r.below(len(deployments))]}"
-            f"-{r.text(pod_alphabet, 10)}-{r.text(pod_alphabet, 5)}"
-        ),
+        "Kubernetes pod names, 9-character hash": pod(9),
+        "Kubernetes pod names, 10-character hash": pod(10),
         "query strings of 50 characters": query,
+        "query strings with a placeholder and an id": with_id,
     }
-    return classes, shapes, negatives
+    return classes, shapes, signatures, negatives
 
 
 def _key_accessors() -> list[str]:
@@ -3845,21 +4015,28 @@ def _key_accessors() -> list[str]:
 
 def _key_count(group: dict, label: str, n: int, keys: bool) -> dict[str, int]:
     """For each generator in ``group``, how many of ``n`` values it draws the
-    key test misses, if ``keys``, or else flags."""
+    key test misses, if ``keys``, or else flags. A signature is judged as text
+    under any name (credential_kind)."""
+    judge = (
+        (lambda value: bool(SM.credential_kind(value)))
+        if label == "signature"
+        else SM._looks_like_key
+    )
     counts = {}
     for name, make in group.items():
         r = _KeyStream(f"{label} {name}")
-        counts[name] = sum(SM._looks_like_key(make(r)) is not keys for _ in range(n))
+        counts[name] = sum(judge(make(r)) is not keys for _ in range(n))
     return counts
 
 
 def _print_key_benchmark(n: int) -> None:
     """Print the key benchmark's counts at ``n`` values a generator:
     `python tests/test_servicemap.py --key-benchmark N`."""
-    classes, shapes, negatives = _key_sets()
+    classes, shapes, signatures, negatives = _key_sets()
     for title, group, label, keys in (
         ("keys missed", classes, "class", True),
         ("keys of a known shape missed", shapes, "shape", True),
+        ("shared access signatures missed", signatures, "signature", True),
         ("values that are no key flagged", negatives, "negative", False),
     ):
         print(f"{title}, of {n:,} each:")
@@ -3882,7 +4059,7 @@ def test_key_benchmark() -> None:
     file holds no key. `--key-benchmark N` prints the counts at N values a
     generator.
     """
-    classes, shapes, negatives = _key_sets()
+    classes, shapes, signatures, negatives = _key_sets()
     missed = _key_count(classes, "class", 1000, keys=True)
     most = max(missed.values())
     check(
@@ -3916,9 +4093,34 @@ def test_key_benchmark() -> None:
         not shape_misses,
     )
 
+    # Each shared access signature as text, a setting and a field, under
+    # names that are no secret's.
+    def signature_flagged(text: str) -> bool:
+        fields = SM._Validator()
+        SM._check_credentials(
+            fields, {"config": {"connection_string": text, "url": text}}
+        )
+        return bool(
+            SM.credential_kind(text)
+            and SM.credential_kind(f"AzureWebJobsStorage={text}")
+            and SM.credential_kind(f'storage_url: "{text}"')
+            and len(fields.warnings) == 2
+        )
+
+    signature_misses = {
+        name: sum(not signature_flagged(make(r)) for _ in range(500))
+        for name, make in signatures.items()
+        for r in (_KeyStream(f"signature {name}"),)
+    }
+    check(
+        f"the SAS check misses no shared access signature under any name "
+        f"{signature_misses}",
+        not any(signature_misses.values()),
+    )
+
     flagged = _key_count(negatives, "negative", 1000, keys=False)
     check(
-        f"the key test flags no pod name or plain query string {flagged}",
+        f"the key test flags no pod name or query string with no key {flagged}",
         not any(flagged.values()),
     )
     accessors = _key_accessors()
@@ -3928,21 +4130,38 @@ def test_key_benchmark() -> None:
         f"of {len(accessors)})",
         accessors_flagged * 100 <= 3 * len(accessors),
     )
-    printed = io.StringIO()
-    argv = sys.argv
-    sys.argv = [argv[0], "--key-benchmark", "1"]
-    try:
-        with contextlib.redirect_stdout(printed):
-            rc = main()
-    finally:
-        sys.argv = argv
+
+    def benchmark(*args: str) -> tuple[int, str, str]:
+        printed, errors = io.StringIO(), io.StringIO()
+        argv = sys.argv
+        sys.argv = [argv[0], "--key-benchmark", *args]
+        try:
+            with (
+                contextlib.redirect_stdout(printed),
+                contextlib.redirect_stderr(errors),
+            ):
+                rc = main()
+        finally:
+            sys.argv = argv
+        return rc, printed.getvalue(), errors.getvalue()
+
+    rc, printed, _ = benchmark("1")
     check(
         "--key-benchmark N prints the benchmark's counts at N values a generator",
         rc == 0
-        and "keys missed, of 1 each:" in printed.getvalue()
-        and "values that are no key flagged, of 1 each:" in printed.getvalue()
+        and "keys missed, of 1 each:" in printed
+        and "shared access signatures missed, of 1 each:" in printed
+        and "values that are no key flagged, of 1 each:" in printed
         and f"dotted accessors flagged: {accessors_flagged} of {len(accessors):,}"
-        in printed.getvalue(),
+        in printed,
+    )
+    check(
+        "--key-benchmark with no N, or an N that isn't a whole number above 0, "
+        "prints its usage and exits 2",
+        all(
+            benchmark(*args) == (2, "", KEY_BENCHMARK_USAGE + "\n")
+            for args in ((), ("0",), ("00",), ("-1",), ("1.5",), ("ten",), ("1", "2"))
+        ),
     )
 
     # Values that name where a secret is kept, or are plainly no key: none
@@ -4057,8 +4276,9 @@ def test_key_benchmark() -> None:
             loud.append(text)
     check(f"query strings and shell lines with no key pass {loud}", not loud)
     # What it flags that is no key, as the README says: a name with digits
-    # between letters or many short pieces, a call with short names, a commit
-    # hash, base64 of text.
+    # between letters or many short pieces, a call with short names, shell
+    # arithmetic, an address with `+`, `@` and `=`, a commit hash, base64 of
+    # text.
     check(
         "the key test flags the lookalikes the README names",
         all(
@@ -4069,6 +4289,8 @@ def test_key_benchmark() -> None:
                 "AWSAccessKeyIdForOrders2",
                 "SimpleXMLRPCServer",
                 "base64url(sha256(x))",
+                "RETRIES=$((RETRIES+1))",
+                "ops+alerts@example.com?x=1",
                 "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3",
                 "dGhpcyBpcyBub3QgYSBzZWNyZXQ=",
             )
@@ -4086,6 +4308,9 @@ def test_key_benchmark() -> None:
         f"{sum(not n for n in missed.values())} of the classes."
         in readme
         and f"It misses no key of the {len(shapes)} known shapes" in readme
+        and f"Nor does it miss any of the {len(signatures)} forms of shared access "
+        "signature"
+        in readme
         and f"flags none of its {len(passes)} secret-store references" in readme
         and f"nor any of its {len(quiet)} query strings and shell lines" in readme
         and f"Of the {len(accessors):,} dotted accessors it builds "
@@ -5895,9 +6120,18 @@ def test_strict_with_stale_components() -> None:
         )
 
 
+KEY_BENCHMARK_USAGE = (
+    "usage: test_servicemap.py --key-benchmark N, where N is a whole number above 0"
+)
+
+
 def main() -> int:
     if sys.argv[1:2] == ["--key-benchmark"]:
-        _print_key_benchmark(int(sys.argv[2]))
+        count = sys.argv[2] if len(sys.argv) == 3 else ""
+        if not (re.fullmatch(r"[0-9]+", count) and int(count) > 0):
+            print(KEY_BENCHMARK_USAGE, file=sys.stderr)
+            return 2
+        _print_key_benchmark(int(count))
         return 0
     # Copy-on-read test of legacy validate(data) global state API
     SM.validate({"bad": True})

@@ -1866,28 +1866,34 @@ SECRET_KEY_RE = re.compile(SECRET_NAME + r"\Z", re.IGNORECASE)
 # rule was chosen by measurement: tests/test_servicemap.py's key benchmark
 # holds it to its recall bar and its list of values that must pass.
 #
-# The value splits into words at whitespace, and a word into parameters at
-# each `&`, `;` and `#` (so at `&amp;` too). A parameter after a word's first
-# is `name=value`, and only its value counts. A parameter is passed over when
-# its value names where a secret is kept: when it starts with a secret store's
-# scheme (KEY_STORE_RE: `arn:`, `vault:`, Azure's `@Microsoft.KeyVault(`, …)
-# or a URL's, percent-encoded or not (KEY_URL_RE: `https://…`, `s3://…`,
-# `https%3A%2F%2F…`; `base64://…` is Laravel's `base64:` key, not a URL), is a
-# variable (KEY_VARIABLE_RE: `$TOKEN`, `${TOKEN}`), or holds a digest
-# (KEY_DIGEST_RE: `…@sha256:…`). Any other parameter is a key when it holds a
-# UUID, starts with a known key prefix (Django's `django-insecure-`, Google's
-# `ya29.` and `GOCSPX-`, SendGrid's `SG.`, Mailgun's `key-`, Okta's
-# 42-character `00…`), or doesn't read as words (_key_run), a percent-escape
-# (`%2F`) counting there as one character between segments.
-#
+# The value splits into words at whitespace. A word is a key when it starts
+# with a known key prefix (Django's `django-insecure-`, Google's `ya29.` and
+# `GOCSPX-`, SendGrid's `SG.`, Mailgun's `key-`, Okta's 42-character `00…`).
 # A Django secret key, as get_random_secret_key() makes it, is 50 characters
-# from DJANGO_KEY_RE's alphabet, which has `&`, `#` and `=` but no `;`. So a
-# part of a word between `;`s that is 50 such characters is judged whole
-# first: it is a key when DJANGO_KEY_SYMBOLS or more of its characters are
-# DJANGO_KEY_MARKS, as all but about one in two thousand Django keys are, and
-# it doesn't read as a query string (KEY_QUERY_RE: two or more `&name=` and no
-# `#`), as about one Django key in three thousand does. The rest are judged by
-# their parameters, which leave about one Django key in seven thousand missed.
+# from DJANGO_KEY_RE's alphabet, which has `&`, `#` and `=` but no `;`, so a
+# part of a word between `;`s that is 50 such characters is a key when
+# DJANGO_KEY_SYMBOLS or more of its characters are DJANGO_KEY_MARKS, as all but
+# about one Django key in 1,700 are, unless it reads as a query string
+# (KEY_QUERY_RE: two or more `&name=value`, no other `=` and no `#`), as about
+# one in 6,700 does.
+#
+# A word splits at each `&&`, a shell's next command, into pieces. A piece is a
+# query string when each `&`, `;` and `&amp;` in it (KEY_PARAM_RE) starts a
+# parameter, `name=value` (KEY_PARAM_NAME_RE). Its first parameter is judged on
+# its own, and of the others only the value of a secret's (one whose name
+# SECRET_KEY_RE matches, or Azure's signature, `sig`), so a URL or a reference
+# in a later parameter can't hide the first one's key, and an id in one can't
+# pass for a key. Any other piece is judged whole. What is judged is passed
+# over when it names where a secret is kept: when it starts with a secret
+# store's scheme (KEY_STORE_RE: `arn:`, `vault:`, Azure's
+# `@Microsoft.KeyVault(`, …) or a URL's, percent-encoded or not (KEY_URL_RE:
+# `https://…`, `s3://…`, `https%3A%2F%2F…`; `base64://…` is Laravel's `base64:`
+# key, not a URL), is a variable (KEY_VARIABLE_RE: `$TOKEN`, `${TOKEN}`), or
+# holds a digest (KEY_DIGEST_RE: `…@sha256:…`); and when it is a Kubernetes
+# pod's name (KEY_POD_RE). Otherwise it is a key when it holds a UUID, starts
+# with a known key prefix, or doesn't read as words (_key_run), a
+# percent-escape (`%2F`) counting there as one character between segments.
+# About one Django key in 7,000 is missed in all.
 KEY_STORE_RE = re.compile(
     r"(?:arn|vault|ssm|sm|secretsmanager|gcp|gcpsm|azure|azurekv|keyvault|env|file"
     r"|k8s|kubernetes):|@microsoft\.keyvault\(",
@@ -1901,11 +1907,19 @@ KEY_DIGEST_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:sha1|sha256|sha384|sha512|md5):", re.IGNORECASE
 )
 KEY_VARIABLE_RE = re.compile(r"\$(?:\{\w+\}|\w+)")
-KEY_PARAM_RE = re.compile(r"&amp;|[&;#]")
+KEY_PARAM_RE = re.compile(r"&amp;|[&;]")
+KEY_PARAM_NAME_RE = re.compile(r"[\w.$\-]+=")
+# A Deployment's pod (`orders-api-7c9f8d6b54-x2k4p`: its pod template's hash
+# and 5 more characters, from an alphabet with no vowels, nor 0, 1 or 3), or a
+# StatefulSet's (`postgres-0`).
+KEY_POD_RE = re.compile(
+    r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-(?:[bcdfghjklmnpqrstvwxz2456789]{6,10}"
+    r"-[bcdfghjklmnpqrstvwxz2456789]{5}|[0-9]{1,5})"
+)
 DJANGO_KEY_RE = re.compile(r"[a-z0-9!@#$%^&*(\-_=+)]{50}")
 DJANGO_KEY_MARKS = frozenset("!@#$%^*()")
 DJANGO_KEY_SYMBOLS = 2
-KEY_QUERY_RE = re.compile(r"[^&#]*(?:&[\w.$\-]+=[^&#]*){2,}")
+KEY_QUERY_RE = re.compile(r"[^&#=]*(?:&[\w.$\-]+=[^&#=]*){2,}")
 KEY_UUID_RE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}"
     r"-[0-9A-Fa-f]{12}(?![0-9A-Za-z])"
@@ -1914,8 +1928,12 @@ KEY_PREFIX_RE = re.compile(
     r"django-insecure-.|ya29\.[\w-]{20}|GOCSPX-[\w-]{20}|SG\.[\w-]{16,}\.[\w-]{16}"
     r"|key-[0-9a-z]{32}|00[\w-]{40}(?![\w-])"
 )
-# Parentheses count as one kind, so a call (`f(a=b)`) has two at most.
-KEY_SYMBOLS = frozenset("!#$%^&*=+")
+# A key of KEY_RUN or more characters may mix three or more kinds of these
+# with KEY_SYMBOL_CHARS or more letters and digits, as a password manager's
+# keys with symbols and Django's do. Parentheses count as one kind, so a call
+# (`f(a=b)`) has two at most.
+KEY_SYMBOLS = frozenset("!#$%^&*=+@")
+KEY_SYMBOL_CHARS = 12
 # A word splits into segments of letters and digits, and a segment into pieces
 # at each change between upper case, lower case and digits, a capital starting
 # a lower-case word staying with it (`DbPassword2026`: `Db`, `Password`,
@@ -1967,10 +1985,17 @@ PROSE_WORD_RE = re.compile(r"[A-Za-z]+")
 PROSE_NEXT_RE = re.compile(r"[ \t]+[A-Za-z]")
 BEARER_RE = re.compile(r"(?<![\w-])bearer[ \t]+([A-Za-z0-9._~+/\-]+=*)", re.IGNORECASE)
 # Azure Service Bus's and Event Hubs' `SharedAccessSignature sr=…&sig=…`, in an
-# Authorization header or a connection string.
+# Authorization header or a connection string, and a storage connection
+# string's `SharedAccessSignature=sv=…&sig=…`.
 SHARED_ACCESS_SIGNATURE_RE = re.compile(
-    r"(?<![\w-])SharedAccessSignature[ \t]+([^\s'\",;}]+)", re.IGNORECASE
+    r"(?<![\w-])SharedAccessSignature(?:[ \t]+|[ \t]*[=:][ \t]*)([^\s'\",;}]+)",
+    re.IGNORECASE,
 )
+# An Azure shared access signature's own `sig=`, in a URL, query string or
+# connection string under any name: base64 of a 32-byte HMAC, percent-escaped
+# or not, so SAS_SIGNATURE_CHARS or more characters of both cases.
+SAS_SIGNATURE_RE = re.compile(r"(?<![\w-])sig=((?:[A-Za-z0-9+/]|%2[BbFf])+)")
+SAS_SIGNATURE_CHARS = 40
 # A value that names where a secret comes from rather than holding it: an
 # environment variable or constant (`DB_PASSWORD`), an accessor
 # (`settings.DB_PASSWORD`, `process.env.DB_PASSWORD`), or a boolean.
@@ -2135,8 +2160,8 @@ def _segment_reads_as_words(segment: str) -> bool:
 
 
 def _key_run(word: str) -> bool:
-    """True if ``word`` mixes three or more kinds of KEY_SYMBOLS with KEY_RUN
-    or more letters and digits, as Django's generated keys do; or if its
+    """True if ``word`` mixes three or more kinds of KEY_SYMBOLS with
+    KEY_SYMBOL_CHARS or more letters and digits; or if its
     segments of letters and digits that don't read as words
     (_segment_reads_as_words) make the stretch, or the share of a short or long
     key, that the comment above KEY_RUN gives."""
@@ -2145,7 +2170,7 @@ def _key_run(word: str) -> bool:
     segments = list(KEY_SEGMENT_RE.finditer(word))
     chars = sum(len(m[0]) for m in segments)
     if (
-        chars >= KEY_RUN
+        chars >= KEY_SYMBOL_CHARS
         and len(KEY_SYMBOLS.intersection(word)) + ("(" in word or ")" in word) >= 3
     ):
         return True
@@ -2187,33 +2212,50 @@ def _key_run(word: str) -> bool:
     )
 
 
+def _key_judged(value: str) -> bool:
+    """True if ``value``, a word or a parameter of one, looks like a key: it
+    isn't passed over and holds a UUID, starts with a known key prefix, or
+    doesn't read as words, as the comment above KEY_STORE_RE describes."""
+    if (
+        KEY_STORE_RE.match(value)
+        or KEY_URL_RE.match(value)
+        or KEY_VARIABLE_RE.fullmatch(value)
+        or KEY_DIGEST_RE.search(value)
+        or KEY_POD_RE.fullmatch(value)
+    ):
+        return False
+    return bool(
+        KEY_PREFIX_RE.match(value)
+        or KEY_UUID_RE.search(value)
+        or _key_run(KEY_ESCAPE_RE.sub("%", value))
+    )
+
+
 def _looks_like_key(value: str) -> bool:
-    """True if a parameter of ``value`` looks like a generated API key, token
-    or client secret, as the comment above KEY_STORE_RE describes."""
+    """True if a word of ``value`` looks like a generated API key, token or
+    client secret, as the comment above KEY_STORE_RE describes."""
     for word in value.split():
-        if any(
+        if KEY_PREFIX_RE.match(word) or any(
             DJANGO_KEY_RE.fullmatch(part)
             and sum(ch in DJANGO_KEY_MARKS for ch in part) >= DJANGO_KEY_SYMBOLS
             and not KEY_QUERY_RE.fullmatch(part)
             for part in word.split(";")
         ):
             return True
-        for idx, param in enumerate(KEY_PARAM_RE.split(word)):
-            if idx:
-                param = param.partition("=")[2] or param
-            if (
-                KEY_STORE_RE.match(param)
-                or KEY_URL_RE.match(param)
-                or KEY_VARIABLE_RE.fullmatch(param)
-                or KEY_DIGEST_RE.search(param)
-            ):
-                continue
-            if (
-                KEY_PREFIX_RE.match(param)
-                or KEY_UUID_RE.search(param)
-                or _key_run(KEY_ESCAPE_RE.sub("%", param))
-            ):
+        for piece in word.split("&&"):
+            first, *params = KEY_PARAM_RE.split(piece)
+            if not all(KEY_PARAM_NAME_RE.match(param) for param in params):
+                first, params = piece, []
+            if _key_judged(first):
                 return True
+            for param in params:
+                name, _, param_value = param.partition("=")
+                if (
+                    param_value
+                    and (SECRET_KEY_RE.search(name) or name == "sig")
+                    and _key_judged(param_value)
+                ):
+                    return True
     return False
 
 
@@ -2270,6 +2312,14 @@ def credential_kind(text: str) -> str | None:
             return "bearer token"
     for m in SHARED_ACCESS_SIGNATURE_RE.finditer(text):
         if _looks_like_key(m[1]):
+            return "shared access signature"
+    for m in SAS_SIGNATURE_RE.finditer(text):
+        signature = KEY_ESCAPE_RE.sub("+", m[1])
+        if (
+            len(signature) >= SAS_SIGNATURE_CHARS
+            and KEY_UPPER_RE.search(signature)
+            and KEY_LOWER_RE.search(signature)
+        ):
             return "shared access signature"
     return None
 
