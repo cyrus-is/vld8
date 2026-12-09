@@ -1025,6 +1025,15 @@ def _git_argv(
     return [git, *_GIT_CONFIG_ARGS, *bare, "-C", str(repo), *args]
 
 
+def names_as_given(argv: list[str]) -> list[str]:
+    """``argv``, a git command, made to take the names on it as given.
+
+    git on macOS composes the names on its command line to NFC, so a name in
+    another Unicode form would name another file, or none.
+    """
+    return [argv[0], "-c", "core.precomposeunicode=false", *argv[1:]]
+
+
 def _pins_bare(repo: Path, env: Mapping[str, str] | None = None) -> bool:
     """Whether git run in ``repo`` gets safe.bareRepository=explicit.
 
@@ -1075,9 +1084,9 @@ def _pins_bare_uncached(repo: Path, env: Mapping[str, str] | None) -> bool:
             *(f":(literal,icase){name}" for name in sorted(spellings)),
             env=env,
         )
-        # Pathspecs as given, not composed to NFC as git on macOS would.
-        argv = [argv[0], "-c", "core.precomposeunicode=false", *argv[1:]]
-        tracked = _run_command(argv, cwd=checkout, env=git_env, max_stdout_bytes=1)
+        tracked = _run_command(
+            names_as_given(argv), cwd=checkout, env=git_env, max_stdout_bytes=1
+        )
     except ChecksError:
         return True  # More than one byte, or an error: treated as tracked.
     return bool(tracked)
@@ -2345,7 +2354,7 @@ def _read_git_tree_regular_file(
         f":(literal){rel_path}",
         env=env,
     )
-    ls_raw = _run_command(argv, cwd=repo_root, env=git_env)
+    ls_raw = _run_command(names_as_given(argv), cwd=repo_root, env=git_env)
     if not ls_raw:
         return None
     for rec in ls_raw.split(b"\x00"):

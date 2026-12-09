@@ -407,11 +407,11 @@ def _tree_entries(
             argv, git_env = checks.git_command(
                 repo_root, "ls-tree", "--full-tree", "-z", commit, "--", *specs, env=env
             )
-            # Pathspecs as given, not composed to NFC as git on macOS would,
-            # which can name another file.
-            argv = [argv[0], "-c", "core.precomposeunicode=false", *argv[1:]]
             raw = checks._run_command(
-                argv, cwd=repo_root, env=git_env, max_stdout_bytes=size
+                checks.names_as_given(argv),
+                cwd=repo_root,
+                env=git_env,
+                max_stdout_bytes=size,
             )
         except checks.ChecksError as exc:
             raise PrepareError(f"listing blob ids at {commit}: {exc}") from exc
