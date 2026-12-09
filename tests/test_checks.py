@@ -1871,6 +1871,48 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
             {"api-explicit", "worker-explicit", "other"}
             == {p["name"] for p in exp_res["partitions"]},
         )
+        # A leading "./", which 2.0.1's crawls wrote, names the same path, as
+        # `vld8 map validate` reads it; "./.." and ".//x" are still refused.
+        dot_sm = Path(tmp) / "dot.json"
+        dot_sm.write_text(
+            json.dumps(
+                {
+                    "components": [
+                        {
+                            "id": "svc-api",
+                            "name": "api-explicit",
+                            "paths": ["./services/api"],
+                        },
+                        {
+                            "id": "app-w",
+                            "name": "worker-explicit",
+                            "root_path": " ././apps/worker/",
+                        },
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        dot_res = checks.size_review(
+            diff_range="main...feat", repo=repo, service_map=dot_sm
+        )
+        check(
+            "a component path with a leading './' partitions as the plain path",
+            [(p["name"], p["files"]) for p in dot_res["partitions"]]
+            == [(p["name"], p["files"]) for p in exp_res["partitions"]],
+        )
+        for bad_dot in ("./../escape", ".//services/api"):
+            dot_sm.write_text(
+                json.dumps({"components": [{"id": "x", "name": "x", "path": bad_dot}]}),
+                encoding="utf-8",
+            )
+            _expect_error(
+                f"service map with component path {bad_dot!r} fails",
+                checks.size_review,
+                diff_range="main...feat",
+                repo=repo,
+                service_map=dot_sm,
+            )
 
         _expect_error(
             "missing explicit --service-map fails",
@@ -2679,10 +2721,13 @@ def test_round1_review_regressions() -> None:
 
 @contextlib.contextmanager
 def _user_git_config(text: str) -> Iterator[Path]:
-    """Run git with ``text`` as the user's global config and no system config."""
+    """Run git with ``text`` as the user's global config and no system config.
+
+    It is HOME's .gitconfig too, as git before 2.32 ignores GIT_CONFIG_GLOBAL.
+    """
     saved = dict(os.environ)
     with tempfile.TemporaryDirectory(prefix="vld8-git-home-") as home:
-        global_config = Path(home) / "gitconfig"
+        global_config = Path(home) / ".gitconfig"
         global_config.write_text(text, encoding="utf-8")
         for key in list(os.environ):
             if key.startswith(("GIT_", "SSH_ASKPASS")):
@@ -2690,6 +2735,7 @@ def _user_git_config(text: str) -> Iterator[Path]:
         os.environ.update(
             GIT_CONFIG_GLOBAL=str(global_config),
             GIT_CONFIG_NOSYSTEM="1",
+            HOME=home,
             XDG_CONFIG_HOME=home,
         )
         try:
@@ -2697,6 +2743,14 @@ def _user_git_config(text: str) -> Iterator[Path]:
         finally:
             os.environ.clear()
             os.environ.update(saved)
+
+
+def _git_version() -> tuple[int, int, int]:
+    """The version of the git on PATH, which the tests run."""
+    out = subprocess.run(
+        ["git", "version"], check=True, capture_output=True, text=True
+    ).stdout
+    return checks._parse_git_version(out) or (0, 0, 0)
 
 
 def _config_overrides(env: dict[str, str]) -> list[tuple[str, str]]:
@@ -2749,10 +2803,13 @@ def test_git_command_isolation() -> None:
                 "HEAD",
             ],
         )
+        # A git without the May 2024 fixes, 2.31 say, gets no local fetches;
+        # test_git_transport_settings covers both.
+        local = "file:" if checks._git_lazy_fetch_is_safe(argv[0]) else ""
         check(
             "any command may lazily fetch, over local, https and ssh transports",
             "GIT_NO_LAZY_FETCH" not in env
-            and env["GIT_ALLOW_PROTOCOL"] == "file:https:ssh"
+            and env["GIT_ALLOW_PROTOCOL"] == f"{local}https:ssh"
             and env["GIT_LFS_SKIP_SMUDGE"] == "1",
         )
         check(
@@ -2807,7 +2864,7 @@ def test_git_command_isolation() -> None:
         )
         check(
             "fetch may use local, https and ssh remotes; submodules https and ssh",
-            fetch_env["GIT_ALLOW_PROTOCOL"] == "file:https:ssh"
+            fetch_env["GIT_ALLOW_PROTOCOL"] == f"{local}https:ssh"
             and sub_env["GIT_ALLOW_PROTOCOL"] == "https:ssh",
         )
 
@@ -2824,7 +2881,11 @@ def test_git_command_isolation() -> None:
             listed and set(listed) <= checks._GIT_LOCAL_ENV_VARS,
         )
         # The caller's own config variables are kept; see the check below.
-        aiming = set(listed) - checks._GIT_CALLER_CONFIG_VARS
+        # Older git (2.31 among them) also lists GIT_INTERNAL_SUPER_PREFIX and
+        # fails most commands when it is set; it is dropped on any git.
+        aiming = (
+            set(listed) | {"GIT_INTERNAL_SUPER_PREFIX"}
+        ) - checks._GIT_CALLER_CONFIG_VARS
         dirty_env = dict(os.environ, KEEP="1", GIT_LITERAL_PATHSPECS="1")
         dirty_env.update({name: "/elsewhere" for name in aiming})
         _, scrubbed = checks.git_command(
@@ -3447,7 +3508,9 @@ def test_git_transport_settings() -> None:
         # A caller that asks for no lazy fetch gets none on an old git either.
         _git(repo, "config", "remote.origin.promisor", "true")
         asked = dict(os.environ, GIT_NO_LAZY_FETCH="1")
-        new_git = checks.git_command(repo, "cat-file", "--batch", env=asked)[1]
+        # As on a git with the May 2024 fixes, whichever git runs this.
+        with mock.patch("vld8.checks._git_lazy_fetch_is_safe", return_value=True):
+            new_git = checks.git_command(repo, "cat-file", "--batch", env=asked)[1]
         with mock.patch("vld8.checks._git_lazy_fetch_is_safe", return_value=False):
             old_git = checks.git_command(repo, "cat-file", "--batch", env=asked)[1]
             old_free = checks.git_command(repo, "cat-file", "--batch")[1]
@@ -3849,24 +3912,28 @@ def test_tracked_bare_repository_is_not_used() -> None:
             except checks.ChecksError:
                 refused = True
             outcomes.append((read_marker(where).stdout, refused))
-        check(
-            "git run by vld8 in a tracked directory laid out as a bare repository "
-            "neither uses it nor reads its config",
-            tracked == ["emb/HEAD", "emb/config"]
-            and unpinned == "embedded\n"
-            and outcomes == [("", True), ("", True)],
-        )
-        cli = subprocess.run(
-            [sys.executable, "-m", "vld8", "checks", "--diff", "HEAD~1..HEAD"],
-            cwd=emb,
-            env=dict(os.environ, PYTHONPATH=str(ROOT)),
-            capture_output=True,
-            text=True,
-        )
-        check(
-            "...nor does vld8 run from inside it",
-            cli.returncode == 1 and cli.stdout == "" and "two.py" not in cli.stderr,
-        )
+        # git before 2.38 ignores safe.bareRepository, as the README says.
+        if _git_version() < (2, 38, 0):
+            print("SKIP tracked bare repository: git before 2.38 ignores the pin")
+        else:
+            check(
+                "git run by vld8 in a tracked directory laid out as a bare repository "
+                "neither uses it nor reads its config",
+                tracked == ["emb/HEAD", "emb/config"]
+                and unpinned == "embedded\n"
+                and outcomes == [("", True), ("", True)],
+            )
+            cli = subprocess.run(
+                [sys.executable, "-m", "vld8", "checks", "--diff", "HEAD~1..HEAD"],
+                cwd=emb,
+                env=dict(os.environ, PYTHONPATH=str(ROOT)),
+                capture_output=True,
+                text=True,
+            )
+            check(
+                "...nor does vld8 run from inside it",
+                cli.returncode == 1 and cli.stdout == "" and "two.py" not in cli.stderr,
+            )
 
         outer_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=outer)
         _git(outer, "worktree", "add", "-q", "--detach", str(tmp_path / "wt"))
