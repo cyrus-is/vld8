@@ -4061,6 +4061,108 @@ def test_map_hash() -> None:
     )
 
 
+def test_origin_lookup_isolation() -> None:
+    """The validator's origin lookup runs git as vld8 does, from a copied rule."""
+    from vld8 import checks, evidence
+
+    check(
+        "the origin lookup drops the GIT_* variables vld8 drops (copy held equal)",
+        SM._GIT_SCRUBBED_ENV_VARS
+        == (checks._GIT_LOCAL_ENV_VARS - checks._GIT_CALLER_CONFIG_VARS)
+        | checks._GIT_PATHSPEC_ENV_VARS,
+    )
+    saved = dict(os.environ)
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-origin-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        repo = tmp_path / "sample-repo"
+        inner = repo / ".venv" / "bin"
+        inner.mkdir(parents=True)
+        outer = tmp_path / "bin"
+        outer.mkdir()
+        (tmp_path / "linked-bin").symlink_to(inner)
+        (tmp_path / "loop-bin").symlink_to("loop-bin")
+        entries = [
+            "",
+            ".",
+            "relative/bin",
+            str(inner),
+            str(tmp_path / "linked-bin"),
+            str(tmp_path / "loop-bin"),
+            str(outer),
+            str(tmp_path / "absent"),
+            str(outer / ".." / "sample-repo" / ".venv" / "bin"),
+            # Another spelling of the repository, on a case-insensitive filesystem.
+            str(inner).swapcase(),
+        ]
+        same = []
+        try:
+            for path in (os.pathsep.join(entries), "", os.pathsep):
+                os.environ["PATH"] = path
+                for target in (repo, None, tmp_path / "no-such-target"):
+                    same.append(SM._search_path(target) == checks._search_path(target))
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        root = repo.resolve()
+        check(
+            "the origin lookup finds git by vld8's PATH rule (copy held equal)",
+            all(same)
+            and [SM._inside(e, root) for e in entries if e]
+            == [checks._inside(e, root) for e in entries if e],
+        )
+
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://example.invalid/a/sample-repo"],
+            cwd=repo,
+            check=True,
+        )
+        other = tmp_path / "other-repo"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=other, check=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://example.invalid/a/other-repo"],
+            cwd=other,
+            check=True,
+        )
+        # A git the repository ships, reachable through an empty, relative or
+        # in-repo PATH entry, records that it ran.
+        ran = tmp_path / "planted-ran"
+        for where in (repo, inner):
+            (where / "git").write_text(
+                f"#!/bin/sh\necho ran >> {ran}\nexit 0\n", encoding="utf-8"
+            )
+            (where / "git").chmod(0o755)
+        real_git = shutil.which("git")
+        assert real_git is not None
+        validator_mod = evidence._map_validator()
+        try:
+            os.environ.update(
+                GIT_DIR=str(other / ".git"),
+                GIT_WORK_TREE=str(other),
+                PATH=os.pathsep.join(["", ".", str(inner), os.path.dirname(real_git)]),
+            )
+            os.chdir(repo)
+            named = SM._git_origin_repo_name(repo)
+            hashed = evidence._origin_repo_name(validator_mod, repo)
+            os.environ["PATH"] = os.pathsep.join(["", ".", str(inner)])
+            missing = SM._git_origin_repo_name(repo)
+        finally:
+            os.chdir(ROOT)
+            os.environ.clear()
+            os.environ.update(saved)
+        check(
+            "the validator's origin lookup ignores the caller's GIT_DIR and the "
+            "repository's own git, and agrees with `vld8 map hash`",
+            named == "sample-repo" == hashed and not ran.exists(),
+        )
+        check(
+            "the validator's origin lookup names nothing when only the repository "
+            "has a git",
+            missing is None and not ran.exists(),
+        )
+
+
 def main() -> int:
     # Copy-on-read test of legacy validate(data) global state API
     SM.validate({"bad": True})
@@ -4082,6 +4184,7 @@ def main() -> int:
     test_main_bounded_open()
     test_bounded_walks_and_reads()
     test_map_hash()
+    test_origin_lookup_isolation()
 
     for name, ok in _results:
         print(("PASS " if ok else "FAIL ") + name)
