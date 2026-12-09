@@ -660,7 +660,8 @@ before writing the file.
 
 **Every component:** `id`, `name`, `type`, `confidence`, `discovery_method`, `last_crawled`,
 `stub`, and `source_repo` (required in `1.1+`; `null` allowed only for unresolved stubs).
-Non-stub components also need `path`, except `external` ones.
+Non-stub components also need `path`, except `external` ones, and the validator rejects a
+`path` that isn't in the form `vld8 checks` requires (see "For each component discovered").
 
 **`type` must be one of:** `service`, `app`, `library`, `infrastructure`, `pipeline`,
 `datastore`, `external`.
