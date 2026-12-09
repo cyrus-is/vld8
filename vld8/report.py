@@ -802,20 +802,13 @@ _GIT_HEAD_RE = re.compile(rb"ref:[ \t\n\r]*refs/|[0-9a-fA-F]{40}")
 def _is_git_dir(path: Path) -> bool:
     """Whether ``path`` is a git directory, as git tells one.
 
-    It has a HEAD git would take, a symlink into refs/ or a file that starts
-    with a symbolic ref under refs/ or an object id (only its first 255
-    bytes count, as with git), and objects/ and refs/. Nothing is followed:
-    HEAD is read only as a regular file, and a symlinked objects/ or refs/
-    counts as there.
+    It has objects/ and refs/, and a HEAD git would take: a symlink into
+    refs/, or a file that starts with a symbolic ref under refs/ or an object
+    id (only its first 255 bytes count, as with git). Nothing is followed: a
+    symlinked objects/ or refs/ counts as there, and HEAD is read only as a
+    regular file, and only once both are there, so a folder that isn't laid
+    out as a git directory has nothing in it opened.
     """
-    head = path / "HEAD"
-    try:
-        if not os.readlink(head).startswith("refs/"):
-            return False
-    except OSError:
-        # Not a symlink.
-        if _GIT_HEAD_RE.match(_file_start(head)) is None:
-            return False
     for name in ("objects", "refs"):
         try:
             mode = os.lstat(path / name).st_mode
@@ -823,7 +816,12 @@ def _is_git_dir(path: Path) -> bool:
             return False
         if not (stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
             return False
-    return True
+    head = path / "HEAD"
+    try:
+        return os.readlink(head).startswith("refs/")
+    except OSError:
+        pass  # Not a symlink.
+    return _GIT_HEAD_RE.match(_file_start(head)) is not None
 
 
 def _file_start(path: Path) -> bytes:
@@ -903,11 +901,12 @@ class _RepoFileCache:
     ``MAX_TREE_SINGLE_READS`` are.
 
     Without a tree, files are read under ``repo_root`` with a strict symlink
-    policy: no path component may name a .git directory, however spelled,
-    every path component inside ``repo_root`` must be a non-symlink,
-    ``O_NOFOLLOW`` is passed when supported, the resolved path must stay
-    relative to ``repo_root``, and the open fd must refer to a regular file
-    within ``MAX_CITED_FILE_BYTES``.
+    policy. A path with a ``..`` part, or a part named .git however it is
+    cased, is refused before anything is opened. The rest is opened one name
+    at a time from a descriptor on ``repo_root``, each with ``O_NOFOLLOW``,
+    so no symlink is followed and the read stays under ``repo_root``; a name
+    that opens its folder's .git by another spelling is refused too. The
+    file opened must be a regular file within ``MAX_CITED_FILE_BYTES``.
     """
 
     # A file or quote missing here counts; see _DiskReader for when it doesn't.
@@ -1458,24 +1457,36 @@ class _DiskReader:
 
 _CitationReader = _RepoFileCache | _DiskReader
 
-# How a reason for a file read from disk opens when it names the file first.
-_READ_REASON_OPENINGS = ("cannot stat ", "cannot open ", "cannot read ", "cited file ")
+# The reasons a file read from disk gives that name it, as the text before
+# and after the name: a whole reason when nothing comes after, else its start,
+# with a detail following. Whole reasons are matched first.
+_NAMED_READ_REASONS = (
+    ("cited path is inside a .git directory: ", ""),
+    ("cited path escapes repository root: ", ""),
+    ("cited file not found: ", ""),
+    ("cited path traverses symlink: ", ""),
+    ("cited path is a directory: ", ""),
+    ("cited path is not a regular file: ", ""),
+    ("cannot stat ", ": "),
+    ("cannot open ", ": "),
+    ("cannot read ", ": "),
+    ("cited file ", " exceeds max "),
+)
 
 
 def _as_cited(reason: str, rel: str, cited: str) -> str:
     """``reason``, given for the file read at ``rel``, naming it as ``cited``.
 
-    A reason names the file once: at its end, after ": ", or right after one
-    of _READ_REASON_OPENINGS. A reason that doesn't name it is kept.
+    Matched against the reasons a disk read gives, with ``rel`` in its place,
+    so a file whose name reads like another part of a reason is still found
+    where the reason names it. A reason that doesn't name it is kept.
     """
     if rel == cited:
         return reason
-    if reason.endswith(f": {rel}"):
-        return reason[: len(reason) - len(rel)] + cited
-    for opening in _READ_REASON_OPENINGS:
-        rest = reason[len(opening) + len(rel) :]
-        if reason.startswith(opening + rel) and rest[:1] in (":", " "):
-            return opening + cited + rest
+    for before, after in _NAMED_READ_REASONS:
+        named = before + rel + after
+        if reason.startswith(named) if after else reason == named:
+            return before + cited + reason[len(before) + len(rel) :]
     return reason
 
 

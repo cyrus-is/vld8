@@ -5173,6 +5173,11 @@ def test_disk_reads_map_paths_onto_repo() -> None:
             ("cited file not found: not", "not", "s/not"),
             ("quote not found in cited lines 1-1", "b.py", "s/b.py"),
             ("cited file not found: b.py", "b.py", "b.py"),
+            (
+                "cannot open Permission denied: Permission denied",
+                "Permission denied",
+                "s/Permission denied",
+            ),
         ]
         check(
             "a reason for a file read under another path names it as cited",
@@ -5183,6 +5188,7 @@ def test_disk_reads_map_paths_onto_repo() -> None:
                 "cited file not found: s/not",
                 "quote not found in cited lines 1-1",
                 "cited file not found: b.py",
+                "cannot open s/Permission denied: Permission denied",
             ],
         )
         bounded = report._DiskReader(foo, fallback=False)
@@ -5194,6 +5200,42 @@ def test_disk_reads_map_paths_onto_repo() -> None:
             len(bounded._steps) <= 2
             and bounded.paths("services/foo/b.py") == ["services/foo/b.py", "b.py"],
             repr(bounded._steps),
+        )
+
+        # Above --repo, a HEAD is opened only in a folder laid out as a git
+        # directory, with objects and refs.
+        laid_out = root / "laid-out"
+        for rel in ("objects/k", "refs/k", "HEAD", "mid/HEAD", "mid/repo/a.py"):
+            _write_repo_file(laid_out, rel, "x\n")
+        deep = laid_out / "mid" / "repo"
+        opened: list[Path] = []
+        real_os_open, real_readlink = os.open, os.readlink
+
+        def recording(real: Any) -> Any:
+            def call(path: Any, *args: Any, **kw: Any) -> Any:
+                opened.append(Path(path))
+                return real(path, *args, **kw)
+
+            return call
+
+        with (
+            mock.patch.object(os, "open", recording(real_os_open)),
+            mock.patch.object(os, "readlink", recording(real_readlink)),
+        ):
+            report._refuse_git_dir(deep)
+        outside_repo = [p for p in opened if not p.is_relative_to(deep)]
+        check(
+            "refusing a git directory opens no HEAD above --repo but in a "
+            "folder with objects and refs",
+            laid_out / "HEAD" in outside_repo
+            and laid_out / "mid" / "HEAD" not in outside_repo
+            and all(
+                p.name == "HEAD"
+                and os.path.lexists(p.parent / "objects")
+                and os.path.lexists(p.parent / "refs")
+                for p in outside_repo
+            ),
+            repr(outside_repo),
         )
 
         # What git takes as HEAD makes a folder a git directory.
