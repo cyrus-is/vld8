@@ -521,8 +521,9 @@ This phase is where the map becomes genuinely valuable. Using the data from Phas
    - **File (`type: "file"`):** Record shared control files or directories used as channels with
      `path_expr` and `mode` (`read`, `write`, `read_write`, `append`, `lock`, `watch`).
 
-   Schema 1.2 added these three types. While step 9 of "When an existing servicemap.json is
-   found" keeps the map below 1.2, leave them out of the map and list them in your report.
+   Schema 1.2 added these three types. Record them as usual: if the map stays below 1.2, step 9
+   of "When an existing servicemap.json is found" takes them out of the map, and they go in your
+   report.
 3. **Service-to-data-store**: Match database connection configs to Terraform/IaC resources that
    provision those stores. Flag shared databases (multiple services connecting to the same store).
 4. **Service-to-external**: Catalog all third-party API dependencies.
@@ -634,8 +635,9 @@ Components are never removed from the map automatically. They can only be:
    - in a `path`, `root_path` or `paths[]` entry, drop a leading `./`, write each `\` as `/`, write
      a `/./` or `//` inside it as `/` (`infra/./lambda` and `infra//lambda` become
      `infra/lambda`), drop a trailing `/.` (`services/api/.` becomes `services/api`), and collapse
-     a `..` segment with the one before it (`infra/../lambda` becomes `lambda`); a `..` with
-     nothing before it to collapse stays;
+     a `..` segment with the one before it (`infra/../lambda` becomes `lambda`, and
+     `services/..` becomes `.`, the repository root); a `..` with nothing before it to collapse
+     stays;
    - give a repeated connection `id` a suffix that makes it unique (`-2`, `-3`);
    - write `{}` or `""` as `[]` where the schema asks for a list;
    - complete a date-only timestamp that ends in `Z` with a time (`2026-03-14Z` becomes
@@ -670,9 +672,15 @@ Components are never removed from the map automatically. They can only be:
 9. If no break of a 1.2 rule is left in the map, set `schema_version` to `"1.2.0"`. A break can be
    left only where step 2 allows mechanical fixes alone: in another repository's entries, or in
    this repository's stale ones.
-   - If the map already declared `"1.2.0"`, each such break is an error, and the map would fail
-     `vld8 map validate`. Stop and tell the user which entries hold one, rather than write the
-     map.
+   - If the map already declared `"1.2.0"` or later, each such break is an error, and the map
+     would fail `vld8 map validate`. Stop and tell the user which entries hold one, rather than
+     write the map.
+   - Stop the same way when one of those entries holds an error at every schema version, one that
+     no mechanical fix of step 2 mends, such as a missing required field: fixing it would mean
+     guessing a value step 2 forbids.
+   - If you stop only once the map is written, as when `vld8 map validate` reports such an error,
+     write back the map exactly as step 1 read it, so the crawl leaves it as it found it, and
+     tell the user what you found.
    - Otherwise keep the version the map declared (`"1.1.0"` for a map migrated from 1.0), so the
      validator reports each break as a warning, and report it: another repository's entry needs a
      re-crawl of that repository, and one of this repository's stale entries needs the user to

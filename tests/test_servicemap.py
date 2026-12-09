@@ -4606,9 +4606,20 @@ def test_map_hash() -> None:
         '`"1.2.0"`. A break can be left only where step 2 allows mechanical fixes '
         "alone: in another repository's entries, or in this repository's stale ones."
         in flat_skill
-        and '- If the map already declared `"1.2.0"`, each such break is an error, and '
-        "the map would fail `vld8 map validate`. Stop and tell the user which entries "
-        "hold one, rather than write the map."
+        and '- If the map already declared `"1.2.0"` or later, each such break is an '
+        "error, and the map would fail `vld8 map validate`. Stop and tell the user "
+        "which entries hold one, rather than write the map."
+        in flat_skill
+        # An error at every version in such an entry can't be fixed without the
+        # guessing step 2 forbids, so it stops the crawl too.
+        and "- Stop the same way when one of those entries holds an error at every "
+        "schema version, one that no mechanical fix of step 2 mends, such as a "
+        "missing required field: fixing it would mean guessing a value step 2 "
+        "forbids."
+        in flat_skill
+        and "- If you stop only once the map is written, as when `vld8 map validate` "
+        "reports such an error, write back the map exactly as step 1 read it, so the "
+        "crawl leaves it as it found it, and tell the user what you found."
         in flat_skill
         and "and report it: another repository's entry needs a re-crawl of that "
         "repository, and one of this repository's stale entries needs the user to "
@@ -4619,13 +4630,18 @@ def test_map_hash() -> None:
         "out of the map, and list each in your report until the map can declare "
         '`"1.2.0"`.'
         in flat_skill
-        and 'Schema 1.2 added these three types. While step 9 of "When an existing '
-        'servicemap.json is found" keeps the map below 1.2, leave them out of the '
-        "map and list them in your report."
+        # Phase 3 records them; step 9 alone decides whether the map can hold them.
+        and "Schema 1.2 added these three types. Record them as usual: if the map "
+        'stays below 1.2, step 9 of "When an existing servicemap.json is found" takes '
+        "them out of the map, and they go in your report."
         in flat_skill
+        and "leave them out of the map" not in flat_skill
         and "write a `/./` or `//` inside it as `/` (`infra/./lambda` and "
         "`infra//lambda` become `infra/lambda`), drop a trailing `/.` "
         "(`services/api/.` becomes `services/api`)"
+        in flat_skill
+        and "collapse a `..` segment with the one before it (`infra/../lambda` "
+        "becomes `lambda`, and `services/..` becomes `.`, the repository root)"
         in flat_skill
         and "Then set `schema_version`" not in flat_skill
         and "The one other change is step 2's mechanical fixes of a break of a 1.2 "
