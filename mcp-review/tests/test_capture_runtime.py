@@ -1274,6 +1274,25 @@ with tempfile.TemporaryDirectory() as td:
         "send: a probe call to a server that stopped reading ends the capture",
         result == ("SendTimeout", _send_timeout) and elapsed < 10,
     )
+    # A server that has exited fails a send at once, as does a send after close.
+    gone = C.MCPSession(sys.executable, ["-c", "pass"], {}, timeout=5)
+    with gone:
+        gone.proc.wait(timeout=30)
+        try:
+            gone._send({"jsonrpc": "2.0", "method": "x"}, time.time() + 5)
+            after_exit = "sent"
+        except C.SessionError as e:
+            after_exit = str(e)
+    try:
+        gone._send({"jsonrpc": "2.0", "method": "x"}, time.time() + 5)
+        after_close = "sent"
+    except C.SessionError as e:
+        after_close = str(e)
+    check(
+        "send: to a server that has exited, or after close, fails at once",
+        after_exit.startswith("server closed stdin: ")
+        and after_close == "server closed stdin",
+    )
     # The whole tools/list has one deadline, not one per page.
     saved_pages = C.MAX_TOOL_PAGES
     C.MAX_TOOL_PAGES = 10**6
