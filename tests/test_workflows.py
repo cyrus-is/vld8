@@ -12,11 +12,12 @@ where no tool a step calls by name can reach the network; ``python -`` runs the
 step's floor heredoc on the real interpreter), the split between the build job
 and the token-holding publish job, the build job's check that the run's ref is
 the tag it publishes and the publish job's dist check (both run on an empty
-PATH), the keys each publish job and step may set (no ``continue-on-error``,
-and no ``if``, ``env`` or ``shell`` on a check step), that no ``run`` block in
-either workflow contains a ``${{ }}`` expression, the smoke test's
-sdist-then-wheel build, the diff-coverage gate and its coverage config, and
-Dependabot coverage without running workflows or creating tags/releases.
+PATH), the keys publish.yml and each of its jobs and steps may set (no
+workflow-level ``defaults``, no ``continue-on-error``, and no ``if``, ``env`` or
+``shell`` on a check step), that no ``run`` block in either workflow contains a
+``${{ }}`` expression, the smoke test's sdist-then-wheel build, the
+diff-coverage gate and its coverage config, and Dependabot coverage without
+running workflows or creating tags/releases.
 """
 
 from __future__ import annotations
@@ -638,10 +639,15 @@ def _check_publish_jobs(publish: dict) -> None:
 def _check_publish_keys(publish: dict) -> None:
     """No job or step can be told to skip, ignore or redefine a check.
 
-    A check step with `continue-on-error`, an `if`, its own `env` (TAG or
-    GITHUB_REF redefined) or a `shell` without -e would still pass every
-    behavioural test above, and could let a run past the gate on GitHub.
+    A check step with `continue-on-error`, an `if`, its own `env` (TAG
+    redefined) or a custom `shell` would still pass every behavioural test
+    above, and could let a run past the gate on GitHub. A workflow-level
+    `defaults` would set the shell for every run step at once.
     """
+    check(
+        "publish.yml: sets no workflow-level defaults",
+        "defaults" not in publish,
+    )
     jobs = publish.get("jobs") or {}
     steps = [s for job in jobs.values() for s in job.get("steps") or []]
     lenient = [
