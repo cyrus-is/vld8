@@ -199,6 +199,13 @@ vld8 map schema                                            # print the schema's 
 vld8 map skill                                             # print the path of vld8's own /vld8-map skill
 vld8 map check-path PATH [--repo DIR]                      # check where a map path leads, as /vld8-map does, and print it exactly; exits 1 on a location it can't print exactly
 vld8 map links --repo DIR                                  # list a repo's symlinks, each after `path: `, which /vld8-map leaves unread; a dir/ (every node_modules, an unreadable dir, or dirs listed whole to fit) stands for all beneath it; exits 1 on an unprintable name or INCOMPLETE
+```
+
+### CLI helpers
+
+These are 2.1's review commands. No installed skill calls them yet: the review skills switch to them behind `--preview 2.1` (see the [roadmap](docs/ROADMAP.md)), and until then their output may change between releases.
+
+```bash
 vld8 checks (--changed PATH... | --diff RANGE) [--lens code|security|both] [--repo PATH]  # select guidance checks
 vld8 review prepare (--diff RANGE | --pr NUMBER | --component NAME | --deep) [--lens code|security] [--tier fast|deep] [--base-ref REF] [--config FILE] [--service-map FILE] [--spec FILE] [--evidence FILE]... [--fetch-issues] [--budget CHARS] [--untrusted] [--state-dir DIR] [--run-id ID] [--repo PATH]  # write prepare.json and prompt.md
 vld8 review size (--diff RANGE | --pr NUMBER) [--repo PATH] [--service-map PATH]          # size a diff or PR
@@ -241,8 +248,22 @@ vld8 review report --findings m.json [--prepare p.json] [--prior old.json] [--re
   - the report has already searched 64 Mi characters of files for prior findings' code, or has read 1,000 files from the reviewed tree one at a time, as it does once the cited files add up to more than 64 MiB or 10,000 files (rule on the rest in `--findings`, or carry fewer prior findings in `--prior`).
 - **Output size:** prepare refuses, exiting `2`, to write a `prepare.json` larger than the 10 MiB `vld8 review report` reads. Evidence findings are most of what can make it that large: the error says to give fewer or smaller `--evidence` files when they gave findings, and to review a smaller part of the change.
 - **Interrupted runs:** on SIGTERM or Ctrl-C, prepare stops the git commands it is running, removes its temporary files and refs, and removes a run directory it hadn't finished writing, so the same `--run-id` can be used again; on SIGTERM it then exits as SIGTERM would. `--pr` fetches into temporary refs under `refs/vld8/tmp/`, which prepare deletes as it ends, on SIGTERM or Ctrl-C too, and tries once more if git doesn't delete one, as when a signal sent to the whole process group ends git. One left behind more than an hour, as SIGKILL or a failed delete can leave it, is deleted by the next `--pr` run, which leaves a symbolic ref there alone.
-- **Exit codes:** `0` prepared; `1` blocking code findings (`--tier fast` only, which writes `prepare.json` alone); `2` preparation failed, or (`--tier fast`) changed files were left out of scope. `vld8 review report` exits `0` for APPROVE, `1` for REQUEST CHANGES, and `2` for INCOMPLETE, invalid input, changed files left out of the review, or a failure; `2` wins over `1`.
 - **Report files:** `vld8 review report` reads `--findings`, `--prepare` and `--prior` only as regular files, never through a symlink. It writes `--out` atomically and refuses a symlink, a directory or a name with control characters there; an existing file keeps its permission bits, never a setuid, setgid or sticky bit.
+
+### Exit codes
+
+| Command | `0` | `1` | `2` |
+|---|---|---|---|
+| `vld8 install` | installed, or nothing to write | an error, or a command that couldn't be generated, copied or given its preview | a usage error |
+| `vld8 map validate` | the map is valid; warnings don't count | the map has errors | the file can't be read, isn't a regular file, is over 50 MiB, isn't JSON or nests too deeply; a usage error |
+| `vld8 map hash`, `check-path`, `links`, `schema` and `skill` | done | refused or failed; for `links`, also an incomplete list | a usage error |
+| `vld8 mcp analyze`, `fetch` and `validate` | done | an error, such as a malformed input file | a usage error |
+| `vld8 mcp capture` | captured, or (without `--run`) the plan printed | an error | the server wasn't captured: the record says `captured: false`; a usage error |
+| `vld8 checks` and `vld8 review size` | done | failed, including a change too large for them or output that can't be written | a usage error |
+| `vld8 review prepare` | prepared | blocking code findings (`--tier fast` only) | failed, or (`--tier fast`) changed files left out of scope; a usage error |
+| `vld8 review report` | APPROVE | REQUEST CHANGES | INCOMPLETE, invalid input, changed files left out of the review, or a failure; `2` wins over `1` |
+
+A command stopped by a signal ends as that signal would, so a shell reports `128` plus the signal's number: `130` for Ctrl-C, `143` for SIGTERM. Some clean up first: `vld8 review prepare` (see **Interrupted runs**), `vld8 install --crawl`, which stops the crawl's `claude` and exits `143` on SIGTERM, and `vld8 mcp capture`, which stops the server and what it started.
 
 ### From a clone
 
