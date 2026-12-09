@@ -1992,8 +1992,8 @@ def check_generator_path_hardening() -> None:
             check(f"{g}: a FIFO is refused without blocking the open", refused)
 
         # The service map. One the user names is read wherever it is or points;
-        # the repo's own servicemap.json must resolve inside the repo, so a link
-        # to another file in the repo works and one out of it is refused.
+        # the repo's own servicemap.json may not be a symlink at all, as no vld8
+        # command reads one through a link, wherever it leads.
         sm_out = make_repo(base, "sm-out", {"main.go": "package main\n"}, git=False)
         (sm_out / "servicemap.json").symlink_to(sm_outside)
         sm_in = make_repo(
@@ -2018,11 +2018,14 @@ def check_generator_path_hardening() -> None:
             check(
                 f"{g}: the repo's own service map may not lead into .git/",
                 git_status == 1
-                and git_err.strip()
-                == f"Error: {sm_git.resolve() / 'servicemap.json'} leads into .git/",
+                and git_err.startswith(
+                    f"Error: {sm_git.resolve() / 'servicemap.json'} is a symlink, "
+                    "and vld8 reads no service map through one;"
+                )
+                and ".git" not in git_err.replace(str(sm_git.resolve()), ""),
             )
             out_status, out_err = run_main(mod, str(sm_out), "-n")
-            in_status, _ = run_main(mod, str(sm_in), "-n")
+            in_status, in_err = run_main(mod, str(sm_in), "-n")
             fifo_status, fifo_err = run_main(mod, str(sm_fifo), "-n")
             named = [
                 run_main(mod, str(sm_dir), "-s", arg, "-n")[0]
@@ -2034,10 +2037,12 @@ def check_generator_path_hardening() -> None:
                 )
             ]
             check(
-                f"{g}: a named service map is read wherever it points; the repo's own must resolve inside",
+                f"{g}: a named service map is read wherever it points; the repo's own may not be a link",
                 out_status == 1
-                and "leads outside the repository" in out_err
-                and in_status == 0
+                and "is a symlink, and vld8 reads no service map through one" in out_err
+                and str(sm_outside) not in out_err
+                and in_status == 1
+                and "is a symlink, and vld8 reads no service map through one" in in_err
                 and fifo_status == 1
                 and "is not a regular file" in fifo_err
                 and named == [0, 0, 0, 0],
@@ -2312,6 +2317,15 @@ def check_generator_input_shapes() -> None:
                 '{"components": ' + "[" * 1_000_000 + "]" * 1_000_000 + "}",
                 {"peer", "security"},
             ),
+            # One level past `vld8 map validate`'s MAX_MAP_DEPTH, which parses.
+            "deep-past-cap": (
+                '{"components": [], "x": ' + "[" * 256 + "]" * 256 + "}",
+                {"peer", "security"},
+            ),
+            "deep-at-cap": (
+                '{"components": [], "x": ' + "[" * 255 + "]" * 255 + "}",
+                set(),
+            ),
         }
         guidances = {
             "list": "- a\n- b\n",
@@ -2337,6 +2351,10 @@ def check_generator_input_shapes() -> None:
                 )
                 if refused != (g in refusers) or status not in (0, 1):
                     bad.append(f"map {name}: {status} {err[-120:]!r}")
+                elif name.startswith("deep-p") and not err.endswith(
+                    ": the JSON is nested too deeply\n"
+                ):
+                    bad.append(f"map {name}: {err[-120:]!r}")
                 elif name == "deep" and not err.endswith(
                     ": the JSON is nested too deeply\n"
                 ):
@@ -2415,8 +2433,8 @@ def check_validator_accepted_maps() -> None:
                 f"a map the validator accepts ({name}) loads in both generators [validator {validated}, {statuses}]",
                 validated == 0 and set(statuses.values()) == {0},
             )
-        # A map past the 10 MiB vld8's own commands allow, but under the
-        # validator's MAX_MAP_BYTES, which the generators' cap matches.
+        # A map past 10 MiB, under the validator's MAX_MAP_BYTES, which the
+        # generators' caps match, as vld8's own commands' do.
         spec = importlib.util.spec_from_file_location("validate_servicemap", validator)
         validator_mod = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = validator_mod  # its dataclasses look themselves up
@@ -2436,8 +2454,53 @@ def check_validator_accepted_maps() -> None:
                 f"{g}: an 11 MiB map the validator accepts loads [{status} {err[-80:]!r}]",
                 big_validated == 0
                 and status == 0
-                and mod.MAX_SERVICEMAP_BYTES == validator_mod.MAX_MAP_BYTES,
+                and mod.MAX_SERVICEMAP_BYTES == validator_mod.MAX_MAP_BYTES
+                and mod.MAX_SERVICEMAP_DEPTH == validator_mod.MAX_MAP_DEPTH,
             )
+            nested = {"a": [{"b": [[]]}], "c": [[], [[[[]]]]]}
+            check(
+                f"{g}: the depth walk is the validator's",
+                [mod._nests_deeper_than(nested, n) for n in (4, 5, 6)]
+                == [validator_mod._nests_deeper_than(nested, n) for n in (4, 5, 6)]
+                == [True, True, False],
+            )
+        # A duplicate key loads, as 2.0.1 read it, the last value winning, with
+        # a warning: `vld8 map validate` refuses it in a schema 1.2 map.
+        dup_path = base / "dup.json"
+        dup_path.write_text(
+            json.dumps(base_map)[:-1] + ', "components": []}', encoding="utf-8"
+        )
+        for g, mod in mods.items():
+            out = io.StringIO()
+            status, err = run_main(
+                mod, str(repo), "-s", str(dup_path), "-n", stdout=out
+            )
+            check(
+                f"{g}: a map with a duplicate key loads, with a warning",
+                status == 0
+                and err
+                == "Warning: the service map repeats a key in an object, or holds "
+                "NaN or Infinity, which it reads as 2.0.1 did, the last value of a "
+                "key winning; run `vld8 map validate` on it\n"
+                and "  0 reviewable components" in out.getvalue(),
+            )
+        # NaN or Infinity loads too, with the same warning, whatever the schema.
+        nan_path = base / "nan.json"
+        nan_path.write_text(
+            json.dumps(base_map)[:-1] + ', "x": NaN, "y": -Infinity}', encoding="utf-8"
+        )
+        out = io.StringIO()
+        status, err = run_main(
+            mods["peer"], str(repo), "-s", str(nan_path), "-n", stdout=out
+        )
+        check(
+            "peer: a map holding NaN or Infinity loads, with a warning",
+            status == 0
+            and err
+            == "Warning: the service map repeats a key in an object, or holds "
+            "NaN or Infinity, which it reads as 2.0.1 did, the last value of a "
+            "key winning; run `vld8 map validate` on it\n",
+        )
         rendered = repo / "security-endpoints-strings.md"
         check(
             "security: endpoints listed as strings are rendered, not dropped",
@@ -2519,17 +2582,15 @@ def check_discovered_map_shown() -> None:
                 out = io.StringIO()
                 status, err = run_main(mod, str(repo), "-n", stdout=out)
                 results[name] = (status, out.getvalue() + err)
-            expected = {
-                "valid": 0,
-                "fifo": 1,
-                "unreadable": 0 if os.geteuid() == 0 else 1,
-            }
             check(
-                f"{g}: a discovered map's link target never reaches the terminal",
-                all(results[n][0] == want for n, want in expected.items())
-                and all("\x1b" not in text for _, text in results.values())
-                and f"Loading service map from: {cases['valid'].resolve() / 'servicemap.json'}"
-                in results["valid"][1],
+                f"{g}: a discovered map's link is refused, its target never printed",
+                all(status == 1 for status, _ in results.values())
+                and all(
+                    "is a symlink, and vld8 reads no service map through one" in text
+                    and "\x1b" not in text
+                    and "owned" not in text
+                    for _, text in results.values()
+                ),
             )
 
 
@@ -2974,8 +3035,10 @@ def check_long_link_chains() -> None:
             check(
                 f"{g}: the repo's own servicemap.json through a long link chain is refused",
                 status == 1
-                and err.strip()
-                == f"Error: {sm_repo / 'servicemap.json'} is a symlink that can't be resolved",
+                and err.startswith(
+                    f"Error: {sm_repo / 'servicemap.json'} is a symlink, and vld8 "
+                    "reads no service map through one;"
+                ),
             )
             stub = types.SimpleNamespace(repo_path=sm_repo)
             check(
@@ -2990,12 +3053,10 @@ def check_discovered_map_links() -> None:
     """The repo's own servicemap.json is found even when it is a link the system can't follow.
 
     os.stat fails on a link that loops, or that takes more hops than the
-    system follows, so a test that follows links would take the map for
-    missing and run without one. A loop can't be resolved, and a long chain
-    that leads out of the repo leads outside; both are refused, as `vld8
-    install` refuses them. A long chain that ends at a map in the repo is
-    judged by where it leads, so that map is loaded. A dangling link inside
-    the repo gets the "not found" warning, and the run goes on without a map.
+    system follows, or that names nothing, so a test that follows links would
+    take the map for missing and run without one. Every such link is refused,
+    as `vld8 install` refuses it: no vld8 command reads the repo's own map
+    through a symlink, wherever it leads, and where it leads is never printed.
     """
     with tempfile.TemporaryDirectory(prefix="vld8-gen-maplink-") as tmp:
         base = Path(tmp).resolve()
@@ -3039,42 +3100,23 @@ def check_discovered_map_links() -> None:
                 status, err = run_main(mod, str(r), "-n", stdout=out)
                 results[r.name] = (status, err, out.getvalue())
             sm = {name: base / name / "servicemap.json" for name in results}
-            check(
-                f"{g}: a looping servicemap.json is refused, not taken for no map",
-                results["loop"][:2]
-                == (1, f"Error: {sm['loop']} is a symlink that can't be resolved\n"),
-            )
-            check(
-                f"{g}: a servicemap.json chain longer than the system follows is refused",
-                results["hops"][:2]
-                == (1, f"Error: {sm['hops']} leads outside the repository {hops}\n"),
-            )
-            status, err, out = results["hops-in"]
-            check(
-                f"{g}: a servicemap.json chain longer than the system follows, to a map in the repo, is loaded",
-                status == 0
-                and err == ""
-                and f"Loading service map from: {sm['hops-in']}\n" in out
-                and "  2 reviewable components" in out,
-            )
-            check(
-                f"{g}: a dangling servicemap.json link out of the repo is refused",
-                results["dangling-out"][:2]
-                == (
+            refused = {
+                name: (
                     1,
-                    f"Error: {sm['dangling-out']} leads outside the repository "
-                    f"{dangling_out}\n",
-                ),
-            )
-            status, err, out = results["dangling"]
+                    f"Error: {sm[name]} is a symlink, and vld8 reads no service map "
+                    "through one; replace the link with the map itself, pass "
+                    "--service-map with the map's path, or pass --no-service-map\n",
+                )
+                for name in results
+            }
             check(
-                f"{g}: a dangling servicemap.json link in the repo warns and runs map-less",
-                status == 0
-                and err == ""
-                and f"Warning: service map not found at {sm['dangling']}, "
-                "proceeding without it"
-                in out
-                and "no-such-map" not in out,
+                f"{g}: a looping, long-chain or dangling servicemap.json link is "
+                "refused, not taken for no map",
+                {name: r[:2] for name, r in results.items()} == refused
+                and not any(
+                    "secret" in out or "no-such-map" in out or "docs" in out
+                    for _, _, out in results.values()
+                ),
             )
 
 

@@ -1400,6 +1400,185 @@ def test_run_dir_reuse_and_internal_errors() -> None:
         check("an unexpected error exits 2, not 1", rc == 2, str(rc))
 
 
+def test_service_map_policy_in_prepare() -> None:
+    """What prepare leaves out of the map, and files too large to scan, are said.
+
+    The base-ref map is read by the same policy as `review size`: a component
+    whose label or path vld8 won't use is ignored with a warning, in
+    prepare.json, in the prompt's warnings, in the summary, and on stderr;
+    --component naming it says why rather than matching nothing.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-smpol-") as tmp:
+        root = Path(tmp)
+        state_dir = root / "state"
+        repo = root / "repo"
+        _init_git_repo(repo)
+        _commit_files(
+            repo,
+            {
+                "src/a.py": "A = 1\n",
+                "lib/b.py": "def v(t, k):\n    return jwt.verify(t, k)\n",
+                "servicemap.json": json.dumps(
+                    {
+                        "schema_version": "1.2.0",
+                        "repositories": [{"name": "repo"}, {"name": "beta"}],
+                        "components": [
+                            {
+                                "id": "app-web",
+                                "name": "web",
+                                "source_repo": "beta",
+                                "path": "src",
+                            },
+                            {"id": "svc-src", "name": "src", "path": "src"},
+                            {"id": "svc-bad", "name": "tab\there", "path": "lib"},
+                            {
+                                "id": "svc-lib",
+                                "name": "lib",
+                                "paths": ["../x", "lib"],
+                            },
+                            {"id": "svc-api", "name": "API", "path": "../api"},
+                        ],
+                    }
+                ),
+            },
+        )
+        map_warnings = [
+            "servicemap.json: ignored 1 component(s) of other repositories than "
+            "this one (repo)",
+            "servicemap.json: ignored components[2]: its name has a control character",
+            "servicemap.json: ignored components[3].paths[0] ../x: path must not "
+            "contain empty, '.', or '..' segments",
+            "servicemap.json: ignored components[4].path ../api: path must not "
+            "contain empty, '.', or '..' segments",
+        ]
+        n_map = len(map_warnings)
+        _expect_error(
+            "--component naming another repository's component says so",
+            prepare.prepare_review,
+            repo=repo,
+            component="web",
+            state_dir=state_dir,
+            needle="component web is in the service map, but vld8 ignored it: it "
+            "belongs to beta",
+        )
+        _expect_error(
+            "--component naming an ignored component says why",
+            prepare.prepare_review,
+            repo=repo,
+            component="svc-bad",
+            state_dir=state_dir,
+            needle="component svc-bad is in the service map, but vld8 ignored it: "
+            "its name has a control character",
+        )
+        _expect_error(
+            "--component naming a component vld8 took no path of says why",
+            prepare.prepare_review,
+            repo=repo,
+            component="API",
+            state_dir=state_dir,
+            needle="service map component has no repo paths: API; vld8 ignored its "
+            "path ../api: path must not contain empty, '.', or '..' segments",
+        )
+        # A --service-map that is a link is refused by its name.
+        (root / "real.json").write_text('{"components": []}', encoding="utf-8")
+        (root / "link.json").symlink_to(root / "real.json")
+        for untrusted in (False, True):
+            _expect_error(
+                f"a --service-map link is refused by name (untrusted={untrusted})",
+                prepare.prepare_review,
+                repo=repo,
+                deep=True,
+                service_map_path=root / "link.json",
+                untrusted=untrusted,
+                state_dir=state_dir,
+                needle="service map must not be a symlink: link.json",
+            )
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(checks, "MAX_CONTENT_FILE_BYTES", 8),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = prepare.run_prepare(
+                repo=repo,
+                deep=True,
+                lens="security",
+                state_dir=state_dir,
+                run_id="smpol",
+            )
+        summary = json.loads(out.getvalue())
+        doc = json.loads(Path(summary["preparePath"]).read_text(encoding="utf-8"))
+        prompt = Path(summary["promptPath"]).read_text(encoding="utf-8")
+        oversized = sorted(
+            p
+            for p in doc["coverage"]["scopedPaths"]
+            if p in doc["coverage"]["checks"]["oversizedPathsSample"]
+        )
+        count_line = (
+            f"{len(oversized)} file(s) not scanned for content (content-oversized)"
+        )
+        check(
+            "the map's ignored component and path are warnings, everywhere",
+            rc == 0
+            and all(w in doc["coverage"]["warnings"] for w in map_warnings)
+            # The prompt escapes Markdown's brackets.
+            and all(
+                "- " + w.replace("[", "\\[").replace("]", "\\]") + "\n" in prompt
+                for w in map_warnings
+            )
+            and summary["warnings"][:n_map] == map_warnings
+            and err.getvalue().splitlines()[:n_map]
+            == [f"WARNING: {w}" for w in map_warnings]
+            and doc["coverage"]["serviceMap"]["source"] == "base-ref",
+            err.getvalue(),
+        )
+        check(
+            "files too large to scan for content are reported as notAssessed is",
+            "lib/b.py" in oversized
+            and doc["coverage"]["checks"]["oversizedPathsCount"] == len(oversized)
+            and doc["coverage"]["checks"]["oversizedPathsTruncated"] is False
+            and {
+                "kind": "content-oversized",
+                "reason": prepare.CONTENT_OVERSIZED_REASON,
+                "omittedCount": len(oversized),
+            }
+            in doc["unruled"]
+            and summary["warnings"][n_map:]
+            == [prepare.CONTENT_OVERSIZED_REASON, count_line]
+            and err.getvalue().splitlines()[n_map:]
+            == [
+                f"WARNING: {prepare.CONTENT_OVERSIZED_REASON}",
+                f"WARNING: {count_line}",
+            ]
+            and f"- {prepare.CONTENT_OVERSIZED_REASON}\n" in prompt
+            and summary["notAssessed"] == []
+            and doc["partial"] is False,
+            json.dumps(summary),
+        )
+
+        # A base-ref map vld8 won't read leaves --component a path, and the
+        # no-match error says why the map wasn't used.
+        link_repo = root / "link-repo"
+        _init_git_repo(link_repo)
+        (link_repo / "docs").mkdir()
+        (link_repo / "docs" / "map.json").write_text(
+            json.dumps({"components": [{"name": "api", "path": "src"}]}),
+            encoding="utf-8",
+        )
+        (link_repo / "servicemap.json").symlink_to(Path("docs") / "map.json")
+        _commit_files(link_repo, {"src/a.py": "A = 1\n"})
+        _expect_error(
+            "--component with an ignored map says the map was ignored, and why",
+            prepare.prepare_review,
+            repo=link_repo,
+            component="api",
+            state_dir=state_dir,
+            needle="component matched no tracked files: api (ignored base-ref "
+            "service map: servicemap.json is a symlink, and vld8 reads no service "
+            "map through one)",
+        )
+
+
 def test_config_service_map_and_component_branches() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-prep-cfg-") as tmp:
         root = Path(tmp)
@@ -4785,17 +4964,40 @@ def test_interrupted_or_oversized_output_leaves_no_run_dir() -> None:
         uncapped = prepare.prepare_review(
             repo=repo, deep=True, state_dir=state_dir, run_id="no-cap", lens="security"
         )
+        # Reported as files over 1 MiB are, beside them: the reason and the
+        # count, in the warnings, the summary and coverage.checks, and as an
+        # unruled entry.
+        cap_lines = [
+            prepare.CONTENT_CAP_REASON,
+            "1 file(s) not scanned for content (content-cap)",
+        ]
+        cap_checks = capped.prepare_doc["coverage"]["checks"]
         check(
-            "prepare warns of files past the content-read cap",
-            any(
-                # The cap here: no file at all.
-                w.startswith("1 file(s) past the content-read cap (64 MiB or 0 files)")
-                for w in capped.prepare_doc["coverage"]["warnings"]
-            )
+            "prepare reports files past the content-read cap as it reports files "
+            "too large to scan",
+            all(w in capped.prepare_doc["coverage"]["warnings"] for w in cap_lines)
+            and capped.summary["warnings"] == cap_lines
+            and f"- {prepare.CONTENT_CAP_REASON}\n" in (capped.prompt_markdown or "")
+            and cap_checks["contentCapPathsCount"] == 1
+            and len(cap_checks["contentCapPathsSample"]) == 1
+            and cap_checks["contentCapPathsTruncated"] is False
+            and cap_checks["oversizedPathsCount"] == 0
+            and {
+                "kind": "content-cap",
+                "reason": prepare.CONTENT_CAP_REASON,
+                "omittedCount": 1,
+            }
+            in capped.prepare_doc["unruled"]
+            and capped.prepare_doc["partial"] is False
+            and capped.summary["notAssessed"] == []
+            and "10,000 files read in a run" in prepare.CONTENT_CAP_REASON
             and not any(
-                "content-read cap" in w
-                for w in uncapped.prepare_doc["coverage"]["warnings"]
-            ),
+                "content-cap" in json.dumps(item)
+                for item in uncapped.prepare_doc["unruled"]
+            )
+            and uncapped.summary["warnings"] == []
+            and uncapped.prepare_doc["coverage"]["checks"]["contentCapPathsCount"] == 0,
+            json.dumps(capped.summary["warnings"]),
         )
 
         check(
@@ -5097,6 +5299,7 @@ def main() -> int:
     test_skipped_context_marks_partial()
     test_run_dir_reuse_and_internal_errors()
     test_config_service_map_and_component_branches()
+    test_service_map_policy_in_prepare()
     test_unsafe_paths_are_counted_not_fatal()
     test_format_characters_in_tracked_paths()
     test_pr_mode_reads_objects_and_fetches_base()

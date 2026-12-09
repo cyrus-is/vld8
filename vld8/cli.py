@@ -752,7 +752,10 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "-s",
         default=None,
         metavar="PATH",
-        help="Path to servicemap.json (auto-discovered at <repo>/servicemap.json).",
+        help=(
+            "Path to servicemap.json (default: the repo's own, read at the "
+            "review's base, as review prepare reads it)."
+        ),
     )
     size_p.set_defaults(func=_cmd_review_size)
 
@@ -852,6 +855,10 @@ def _cmd_review_size(args: argparse.Namespace) -> int:
         msg = checks.safe_error_text(str(exc), escape_backslash=False)
         report.print_error(sys.stderr, f"ERROR: {msg}")
         return 1
+    # What was left out of the service map, also in the output's "warnings".
+    for warning in payload["warnings"]:
+        msg = checks.safe_error_text(warning, max_len=1024, escape_backslash=False)
+        report.print_error(sys.stderr, f"WARNING: {msg}")
     return _print_json(payload)
 
 

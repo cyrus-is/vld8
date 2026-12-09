@@ -28,7 +28,7 @@ import time
 import unicodedata
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import IO, Any
 
@@ -53,7 +53,14 @@ MAX_CONTENT_READ_FILES = 10_000
 # Names given to one git command as pathspecs, at most this many characters
 # in all, so its command line stays short.
 MAX_PATHSPEC_CHARS = 64 * 1024
-MAX_SERVICEMAP_BYTES = 10 * 1024 * 1024
+# A service map's size and nesting caps: those of `vld8 map validate`
+# (MAX_MAP_BYTES, MAX_MAP_DEPTH), which the generators hold too, so every
+# command reads the maps the validator reads. tests/test_servicemap.py holds
+# the copies equal.
+MAX_SERVICEMAP_BYTES = 50 * 1024 * 1024
+MAX_SERVICEMAP_DEPTH = 256
+# Components a service map's warnings name one by one; the rest are counted.
+MAX_SERVICEMAP_NAMED = 10
 MAX_GUIDANCE_BYTES = 10 * 1024 * 1024
 MAX_GLOB_STARS = 8
 
@@ -2581,19 +2588,18 @@ def _pin_diff_range(
     return _resolve_commit(repo_root, diff_range, env=env), None
 
 
-def _read_git_tree_regular_file(
+def _git_tree_entry(
     repo_root: Path,
     tree_ref: str,
     rel_path: str,
     *,
-    max_bytes: int,
-    raise_on_oversized: bool = False,
     env: dict[str, str] | None = None,
-) -> bytes | None:
-    """Read a regular non-symlink blob from ``tree_ref`` bounded by ``max_bytes``.
+) -> list[str] | None:
+    """``rel_path``'s entry at ``tree_ref``: its mode, type, object id and size.
 
-    ls-tree runs without -r, so a path that is a directory at ``tree_ref``
-    lists as one tree entry, not as its whole subtree.
+    None when there is none, or it can't be parsed. ls-tree runs without -r,
+    so a path that is a directory at ``tree_ref`` lists as one tree entry,
+    not as its whole subtree.
     """
     validate_repo_relative_path(rel_path)
     argv, git_env = git_command(
@@ -2608,8 +2614,6 @@ def _read_git_tree_regular_file(
         env=env,
     )
     ls_raw = _run_command(names_as_given(argv), cwd=repo_root, env=git_env)
-    if not ls_raw:
-        return None
     for rec in ls_raw.split(b"\x00"):
         if not rec:
             continue
@@ -2620,28 +2624,67 @@ def _read_git_tree_regular_file(
         if entry_path != rel_path:
             continue
         parts = meta.decode("ascii", "replace").split()
-        if len(parts) != 4:
-            return None
-        mode, obj_type, oid, size_str = parts
-        if (
-            mode not in ("100644", "100755")
-            or obj_type != "blob"
-            or not _GIT_OID_RE.match(oid)
-            or not size_str.isdigit()
-        ):
-            return None
-        if int(size_str) > max_bytes:
-            if raise_on_oversized:
-                raise OversizedFileError(
-                    f"git tree file {safe_error_text(rel_path)} "
-                    f"({size_str} bytes) exceeds max {max_bytes} bytes"
-                )
-            return None
-        argv, git_env = git_command(repo_root, "cat-file", "blob", oid, env=env)
-        return _run_command(
-            argv, cwd=repo_root, max_stdout_bytes=max_bytes, env=git_env
-        )
+        return parts if len(parts) == 4 else None
     return None
+
+
+def _read_git_tree_regular_file(
+    repo_root: Path,
+    tree_ref: str,
+    rel_path: str,
+    *,
+    max_bytes: int,
+    raise_on_oversized: bool = False,
+    env: dict[str, str] | None = None,
+) -> bytes | None:
+    """Read a regular non-symlink blob from ``tree_ref`` bounded by ``max_bytes``.
+
+    Its entry comes from :func:`_git_tree_entry`.
+    """
+    entry = _git_tree_entry(repo_root, tree_ref, rel_path, env=env)
+    if entry is None:
+        return None
+    return _regular_blob(
+        repo_root,
+        entry,
+        rel_path,
+        max_bytes=max_bytes,
+        raise_on_oversized=raise_on_oversized,
+        env=env,
+    )
+
+
+def _regular_blob(
+    repo_root: Path,
+    entry: list[str],
+    rel_path: str,
+    *,
+    max_bytes: int,
+    raise_on_oversized: bool = False,
+    env: dict[str, str] | None = None,
+) -> bytes | None:
+    """The blob ``rel_path``'s tree ``entry`` names (:func:`_git_tree_entry`).
+
+    None unless it is a regular file of at most ``max_bytes``; with
+    ``raise_on_oversized``, OversizedFileError for a larger one.
+    """
+    mode, obj_type, oid, size_str = entry
+    if (
+        mode not in ("100644", "100755")
+        or obj_type != "blob"
+        or not _GIT_OID_RE.match(oid)
+        or not size_str.isdigit()
+    ):
+        return None
+    if int(size_str) > max_bytes:
+        if raise_on_oversized:
+            raise OversizedFileError(
+                f"git tree file {safe_error_text(rel_path)} "
+                f"({size_str} bytes) exceeds max {max_bytes} bytes"
+            )
+        return None
+    argv, git_env = git_command(repo_root, "cat-file", "blob", oid, env=env)
+    return _run_command(argv, cwd=repo_root, max_stdout_bytes=max_bytes, env=git_env)
 
 
 def _tree_blobs(
@@ -2653,9 +2696,9 @@ def _tree_blobs(
 ) -> dict[str, str]:
     """The regular, non-symlink files among ``rels`` at ``tree_ref``.
 
-    Maps each to its blob's id. As in _read_git_tree_regular_file, ls-tree
-    runs without -r, so a path that is a directory at ``tree_ref`` lists as
-    one tree entry; it runs once for each group of names that fits in
+    Maps each to its blob's id. As in _git_tree_entry, ls-tree runs without
+    -r, so a path that is a directory at ``tree_ref`` lists as one tree
+    entry; it runs once for each group of names that fits in
     MAX_PATHSPEC_CHARS. It reads trees only, without -l: in a partial clone,
     a blob's size would be fetched, one blob at a time.
     """
@@ -3604,8 +3647,9 @@ def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
 def _gh_pr_stats(
     repo_root: Path,
     pr_number: int,
-) -> tuple[int, int, int, int, list[_FileStat], int]:
-    """The PR's totals, its listed files, and how many files were left out.
+) -> tuple[int, int, int, int, list[_FileStat], int, object]:
+    """The PR's totals, its listed files, how many files were left out, and
+    the base commit gh names (``baseRefOid``, unchecked; None without one).
 
     A file whose name _is_safe_repo_path refuses isn't listed but is counted.
     """
@@ -3622,7 +3666,7 @@ def _gh_pr_stats(
             "view",
             pr_str,
             "--json",
-            "changedFiles,additions,deletions,commits",
+            "changedFiles,additions,deletions,commits,baseRefOid",
         ],
         cwd=repo_root,
         env=gh_env,
@@ -3699,44 +3743,422 @@ def _gh_pr_stats(
         commits,
         entries,
         unsafe,
+        view_data.get("baseRefOid"),
     )
 
 
-def _parse_service_map_json(raw: bytes, label: str) -> dict[str, Any]:
+def _nests_deeper_than(value: object, max_depth: int) -> bool:
+    """True if ``value`` nests objects and arrays more than ``max_depth`` deep.
+
+    The top-level container is level 1. The walk keeps one iterator per open
+    container, so it can't hit the recursion limit. A copy of `vld8 map
+    validate`'s, which tests/test_servicemap.py holds equal.
+    """
+    if not isinstance(value, (dict, list)):
+        return False
+    stack = [iter(value.values() if isinstance(value, dict) else value)]
+    while stack:
+        if len(stack) > max_depth:
+            return True
+        for child in stack[-1]:
+            if isinstance(child, (dict, list)):
+                stack.append(iter(child.values() if isinstance(child, dict) else child))
+                break
+        else:
+            stack.pop()
+    return False
+
+
+def _map_validator() -> Any:
+    """vld8's bundled map validator, loaded as a module; ValueError if missing.
+
+    Imported here, not at the top: evidence imports servicemap, which imports
+    this module.
+    """
+    from . import evidence
+
+    return evidence._map_validator()
+
+
+def _follows_rules_below_1_2(data: dict[str, Any]) -> bool:
+    """Whether the map declares a schema version below 1.2, as the validator reads it.
+
+    The validator's own test, so a map is legacy here exactly when `vld8 map
+    validate` reports 1.2's rules on it as warnings. A missing validator reads
+    as no: the map is then held to 1.2's rules.
+    """
     try:
-        data = _loads_strict(raw.decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
+        return bool(_map_validator().follows_rules_below_1_2(data))
+    except ValueError:
+        return False
+
+
+def parse_service_map(raw: bytes, label: str, warnings: list[str]) -> dict[str, Any]:
+    """The service map in ``raw``, read as every vld8 command reads a map.
+
+    ChecksError, naming ``label``, for a map that can't be used: not UTF-8, not
+    JSON, nested more than MAX_SERVICEMAP_DEPTH levels deep, not an object, or
+    with a ``components`` that isn't an array. A missing ``components`` is no
+    components. A duplicate key, or NaN or Infinity, is refused too, unless the
+    map declares a schema version below 1.2: 2.0.1 read such a map as json.loads
+    does, so it is read that way, the last value of a key winning, with a
+    warning, as `vld8 map validate` warns.
+    """
+    # What strict JSON refuses: the first one found, and how 2.0.1 read it.
+    # The key isn't named: it could be a credential, and the text goes into
+    # prepare.json, the prompt and size's output. `vld8 map validate` names it.
+    problems: list[tuple[str, str]] = []
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj: dict[str, Any] = {}
+        for key, value in items:
+            if key in obj and not problems:
+                problems.append(("duplicate JSON key", "the key's last value"))
+            obj[key] = value
+        return obj
+
+    def constant(token: str) -> float:
+        if not problems:
+            problems.append(
+                (f"non-standard JSON constant {token}", f"{token} as a number")
+            )
+        return float(token)
+
+    too_deep = f"{label} nests more than {MAX_SERVICEMAP_DEPTH} levels deep"
+    try:
+        data = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant
+        )
+    except RecursionError:
+        raise ChecksError(too_deep) from None
+    except ValueError as exc:
+        # UnicodeDecodeError and JSONDecodeError are ValueErrors.
         raise ChecksError(f"invalid JSON in {label}: {safe_error_text(exc)}") from exc
+    if _nests_deeper_than(data, MAX_SERVICEMAP_DEPTH):
+        raise ChecksError(too_deep)
     if not isinstance(data, dict):
         raise ChecksError(f"{label} root must be a JSON object")
-    if "components" in data and not isinstance(data["components"], list):
+    if not isinstance(data.get("components", []), list):
         raise ChecksError(f"{label} components must be a JSON array")
+    if problems:
+        problem, reading = problems[0]
+        if not _follows_rules_below_1_2(data):
+            raise ChecksError(f"invalid JSON in {label}: {problem}")
+        warnings.append(
+            f"{label} has a {problem}, which schema 1.2 refuses; as it declares an "
+            f"older schema, it is read as 2.0.1 read it, with {reading}"
+        )
     return data
 
 
-def _load_service_map(
-    repo_root: Path,
-    service_map: str | Path | None,
-) -> dict[str, Any] | None:
-    if service_map is not None:
-        sm_path = Path(service_map)
-        raw = _read_explicit_regular_file(
-            sm_path, max_bytes=MAX_SERVICEMAP_BYTES, label="service map"
-        )
-        return _parse_service_map_json(
-            raw, safe_error_text(sm_path.name or str(sm_path))
-        )
+def _component_label(comp: dict[str, Any]) -> str | None:
+    """The label vld8 gives a component: its name, else its id; None for neither."""
+    for key in ("name", "id"):
+        value = comp.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return None
 
-    # Oversized is an error, as invalid JSON is, not a map silently ignored.
-    raw = _read_repo_regular_file(
+
+def component_label_problem(label: str) -> str | None:
+    """Why vld8 won't use ``label`` as a component's label, or None.
+
+    It must hold no control character (a tab, U+2028 and U+2029 included) and
+    no unpaired surrogate, and be at most findings.MAX_IDENTIFIER_LENGTH
+    characters once stripped. `vld8 map validate` keeps a copy
+    (_component_label_error), which tests/test_servicemap.py holds equal.
+    """
+    if findings._has_control_char(label):
+        return "has a control character"
+    if findings._has_surrogate(label):
+        return "has an unpaired UTF-16 surrogate"
+    if len(label.strip()) > findings.MAX_IDENTIFIER_LENGTH:
+        return f"is longer than {findings.MAX_IDENTIFIER_LENGTH} characters"
+    return None
+
+
+def _component_paths(comp: dict[str, Any]) -> list[tuple[str, str]]:
+    """``(key, path)`` for each string path a component names, as written."""
+    found = [(key, comp[key]) for key in ("path", "root_path") if key in comp]
+    multi = comp.get("paths")
+    if isinstance(multi, list):
+        found.extend((f"paths[{i}]", p) for i, p in enumerate(multi))
+    return [(key, value) for key, value in found if isinstance(value, str)]
+
+
+def _clean_component_path(raw: str) -> str:
+    """A component path as vld8 reads it; "" for none, "." for the root."""
+    return _LEADING_DOT_SLASH_RE.sub("", raw.strip().rstrip("/"))
+
+
+def _component_path_problem(cleaned: str) -> str | None:
+    """Why vld8 won't take a cleaned component path, or None."""
+    if cleaned in ("", "."):
+        return None
+    errors: list[str] = []
+    findings._validate_repo_relative_path(cleaned, "path", errors)
+    return errors[0].removeprefix("path: ") if errors else None
+
+
+def _map_repo_name(
+    data: dict[str, Any], repo_root: Path
+) -> tuple[list[str], str | None]:
+    """The repositories a map declares, and which of them this checkout is.
+
+    Only for a map of schema 1.1 or later that declares several: this
+    checkout is named as `vld8 map hash` and `--check-evidence` name it, by
+    the origin remote, then the directory's name, and is None when neither
+    tells. ``([], None)`` for any other map, whose components are all used.
+    """
+    repos = data.get("repositories")
+    if not isinstance(repos, list) or len(repos) < 2:
+        return [], None
+    try:
+        validator = _map_validator()
+    except ValueError:
+        return [], None
+    from . import evidence
+
+    version = validator._rules_version(data.get("schema_version", ""))
+    if version is None or version[:2] < (1, 1):
+        return [], None
+    declared = validator._declared_repos(data, True)
+    current = validator.resolve_repo_name(
+        data,
+        True,
         repo_root,
-        paths.SERVICEMAP_FILE,
+        origin_lookup=functools.partial(evidence._origin_repo_name, validator),
+    )
+    return declared, current
+
+
+def _name_left_out(left_out: dict[str, str], comp: dict[str, Any], why: str) -> None:
+    for key in ("id", "name"):
+        value = comp.get(key)
+        if isinstance(value, str) and value.strip():
+            left_out.setdefault(value.strip(), why)
+
+
+def usable_service_map(
+    data: dict[str, Any],
+    *,
+    label: str,
+    repo_root: Path,
+    warnings: list[str],
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The map as vld8 partitions and scopes by it, and why components were left out.
+
+    What vld8 leaves out, each time with a warning, never silently:
+    - a component of another repository in a map of several, by its
+      ``source_repo`` (when the checkout can't be named among them, every
+      component is used, with a warning);
+    - a component whose label (component_label_problem) vld8 won't use;
+    - a path vld8 won't take as repo-relative, from its component.
+    Stubs and external components hold no code here and are used as before.
+    The second value maps each left-out component's id and name to why, and
+    a component's whose every path vld8 left out to the first one's reason.
+    """
+    components = data.get("components", [])
+    declared, current = _map_repo_name(data, repo_root)
+    left_out: dict[str, str] = {}
+    named: list[str] = []
+    unnamed = 0
+    other_repo = 0
+    kept: list[Any] = []
+
+    def note(msg: str) -> None:
+        nonlocal unnamed
+        if len(named) < MAX_SERVICEMAP_NAMED:
+            named.append(msg)
+        else:
+            unnamed += 1
+
+    for idx, comp in enumerate(components):
+        if not isinstance(comp, dict) or comp.get("stub"):
+            kept.append(comp)
+            continue
+        if comp.get("type") == "external":
+            kept.append(comp)
+            continue
+        source = comp.get("source_repo")
+        if current is not None and isinstance(source, str) and source != current:
+            other_repo += 1
+            _name_left_out(
+                left_out, comp, f"it belongs to {safe_error_text(source, max_len=64)}"
+            )
+            continue
+        raw_label = _component_label(comp)
+        problem = None if raw_label is None else component_label_problem(raw_label)
+        if problem is not None:
+            why = f"its {'name' if raw_label == comp.get('name') else 'id'} {problem}"
+            _name_left_out(left_out, comp, why)
+            note(f"{label}: ignored components[{idx}]: {why}")
+            continue
+        clean = dict(comp)
+        dropped: list[str] = []
+        for key, raw in _component_paths(comp):
+            reason = _component_path_problem(_clean_component_path(raw))
+            if reason is None:
+                continue
+            dropped.append(f"{key} {safe_error_text(raw, max_len=64)}: {reason}")
+            note(f"{label}: ignored components[{idx}].{dropped[-1]}")
+            if key.startswith("paths["):
+                clean["paths"] = [
+                    p for p in clean["paths"] if not (isinstance(p, str) and p == raw)
+                ]
+            else:
+                del clean[key]
+        if dropped and not any(
+            _clean_component_path(p) for _, p in _component_paths(clean)
+        ):
+            _name_left_out(left_out, comp, f"vld8 ignored its {dropped[0]}")
+        kept.append(clean if dropped else comp)
+
+    if len(declared) > 1 and current is None:
+        warnings.append(
+            f"{label} names several repositories, and vld8 can't tell which one "
+            "this checkout is from its origin remote or its directory's name, so "
+            "the components of every repository are used"
+        )
+    if other_repo:
+        warnings.append(
+            f"{label}: ignored {other_repo} component(s) of other repositories "
+            f"than this one ({safe_error_text(current or '', max_len=64)})"
+        )
+    warnings.extend(named)
+    if unnamed:
+        warnings.append(
+            f"{label}: ignored {unnamed} more component(s) or component path(s)"
+        )
+    return {**data, "components": kept}, left_out
+
+
+@dataclass
+class ServiceMap:
+    """A service map as vld8's review commands read it, and where it came from."""
+
+    # The map, without what vld8 left out; None for no map, or one left out.
+    data: dict[str, Any] | None
+    # {"source", "ref", "path"}, as prepare.json's coverage.serviceMap.
+    provenance: dict[str, Any]
+    # Why the whole map was left out; None when it wasn't.
+    left_out: str | None = None
+    # Each left-out component's id and name, and why it was left out.
+    left_out_components: dict[str, str] = field(default_factory=dict)
+
+
+def read_service_map_at(
+    repo_root: Path, ref: str, *, env: dict[str, str] | None = None
+) -> tuple[bytes | None, str | None]:
+    """``servicemap.json``'s bytes at commit ``ref``, as the base side of a review.
+
+    ``(None, None)`` when there is none; ``(None, why)`` for one vld8 won't
+    read: a symlink, which it reads nowhere, or anything but a regular file.
+    ChecksError for one over MAX_SERVICEMAP_BYTES or a git failure.
+    """
+    rel = paths.SERVICEMAP_FILE
+    entry = _git_tree_entry(repo_root, ref, rel, env=env)
+    if entry is None:
+        return None, None
+    if entry[0] == "120000":
+        return None, "is a symlink, and vld8 reads no service map through one"
+    raw = _regular_blob(
+        repo_root,
+        entry,
+        rel,
         max_bytes=MAX_SERVICEMAP_BYTES,
         raise_on_oversized=True,
+        env=env,
     )
     if raw is None:
+        return None, "is not a regular file"
+    return raw, None
+
+
+def service_map_at_ref(
+    repo_root: Path,
+    ref: str,
+    *,
+    warnings: list[str],
+    env: dict[str, str] | None = None,
+) -> ServiceMap:
+    """The repo's own ``servicemap.json`` at commit ``ref``, by the one map policy.
+
+    A map that can't be used is left out with a warning, so the review goes on
+    without it: parse_service_map's rules, the symlink rule of
+    read_service_map_at, and the size cap. Its components are then held to
+    usable_service_map's rules.
+    """
+    rel = paths.SERVICEMAP_FILE
+    none = {"source": "none", "ref": ref, "path": None}
+    try:
+        raw, why = read_service_map_at(repo_root, ref, env=env)
+        if why is not None:
+            raise ChecksError(f"{rel} {why}")
+        if raw is None:
+            return ServiceMap(None, none)
+        data = parse_service_map(raw, rel, warnings)
+    except ChecksError as exc:
+        reason = f"ignored base-ref service map: {exc}"
+        warnings.append(reason)
+        return ServiceMap(None, none, left_out=reason)
+    data, left_out = usable_service_map(
+        data, label=rel, repo_root=repo_root, warnings=warnings
+    )
+    return ServiceMap(
+        data, {"source": "base-ref", "ref": ref, "path": rel}, None, left_out
+    )
+
+
+def _load_named_service_map(
+    repo_root: Path, service_map: str | Path, *, warnings: list[str]
+) -> ServiceMap:
+    """The map at ``service_map``, a path the user names: an error if unusable.
+
+    A regular file, not a symlink, read by parse_service_map's rules, its
+    components by usable_service_map's.
+    """
+    sm_path = Path(service_map)
+    raw = _read_explicit_regular_file(
+        sm_path, max_bytes=MAX_SERVICEMAP_BYTES, label="service map"
+    )
+    label = safe_error_text(sm_path.name or str(sm_path), max_len=128)
+    data = parse_service_map(raw, label, warnings)
+    data, left_out = usable_service_map(
+        data, label=label, repo_root=repo_root, warnings=warnings
+    )
+    # Named as prepare names a --service-map: in the repository, or not.
+    from . import trust
+
+    source = "repo" if trust._path_reaches_repo(sm_path, repo_root) else "external"
+    return ServiceMap(
+        data, {"source": source, "ref": None, "path": label}, None, left_out
+    )
+
+
+def _pr_base_commit(repo_root: Path, oid: object, *, warnings: list[str]) -> str | None:
+    """The commit a PR's base branch is at, if this clone has it; else a warning.
+
+    ``oid`` is the ``baseRefOid`` gh named (_gh_pr_stats). `review prepare
+    --pr` fetches the base branch and reads the service map there. `review
+    size` fetches nothing, so it reads the map at that commit, when the clone
+    already has it.
+    """
+    if not isinstance(oid, str) or not _GIT_OID_RE.match(oid):
+        warnings.append(
+            "gh named no base commit for the PR, so no service map was read from "
+            "it; pass --service-map to use one"
+        )
         return None
-    return _parse_service_map_json(raw, paths.SERVICEMAP_FILE)
+    try:
+        return _resolve_commit(repo_root, oid)
+    except ChecksError:
+        warnings.append(
+            f"the PR's base commit {oid[:12]} isn't in this clone, so no service "
+            "map was read from it; fetch the PR's base branch, or pass "
+            "--service-map"
+        )
+        return None
 
 
 # A leading "./" (or "././") names the same path, as the crawls of 2.0.1 wrote
@@ -3750,6 +4172,11 @@ _LEADING_DOT_SLASH_RE = re.compile(r"\A(?:\./)+(?=[^/])")
 def _extract_component_prefixes(
     service_map_data: dict[str, Any] | None,
 ) -> list[tuple[str, str]]:
+    """``(prefix, label)`` for each path of each component that holds code.
+
+    For a map usable_service_map has passed. ChecksError for a label or a
+    path that its rules leave out, which no such map holds.
+    """
     if not service_map_data:
         return []
     components = service_map_data.get("components", [])
@@ -3759,39 +4186,16 @@ def _extract_component_prefixes(
             continue
         if comp.get("stub") or comp.get("type") == "external":
             continue
-        name = comp.get("name")
-        comp_id = comp.get("id")
-        if isinstance(name, str) and name.strip():
-            raw_label = name
-        elif isinstance(comp_id, str) and comp_id.strip():
-            raw_label = comp_id
-        else:
+        raw_label = _component_label(comp)
+        if raw_label is None:
             continue
-
-        if findings._has_control_char(raw_label):
-            raise ChecksError("service map component label contains control characters")
-        if findings._has_surrogate(raw_label):
-            raise ChecksError(
-                "service map component label contains unpaired UTF-16 surrogates"
-            )
+        problem = component_label_problem(raw_label)
+        if problem is not None:
+            raise ChecksError(f"service map component label {problem}")
         label = raw_label.strip()
-        if len(label) > findings.MAX_IDENTIFIER_LENGTH:
-            raise ChecksError(
-                f"service map component label exceeds max "
-                f"{findings.MAX_IDENTIFIER_LENGTH} characters"
-            )
 
-        candidates: list[str] = []
-        for single_key in ("path", "root_path"):
-            val = comp.get(single_key)
-            if isinstance(val, str):
-                candidates.append(val)
-        multi = comp.get("paths")
-        if isinstance(multi, list):
-            candidates.extend(x for x in multi if isinstance(x, str))
-
-        for raw_prefix in candidates:
-            cleaned = _LEADING_DOT_SLASH_RE.sub("", raw_prefix.strip().rstrip("/"))
+        for _, raw_prefix in _component_paths(comp):
+            cleaned = _clean_component_path(raw_prefix)
             if not cleaned:
                 continue
             if cleaned == ".":
@@ -3917,12 +4321,20 @@ def size_review(
         raise ChecksError("exactly one of diff_range or pr_number must be provided")
 
     repo_root, _ = resolve_repo_root(repo, toplevel=True)
-    service_map_data = _load_service_map(repo_root, service_map)
+    warnings: list[str] = []
+    sm = (
+        _load_named_service_map(repo_root, service_map, warnings=warnings)
+        if service_map is not None
+        else None
+    )
 
     if diff_range is not None:
         mode = "diff"
         target = diff_range
         pinned, _ = _pin_diff_range(repo_root, diff_range)
+        # The left side, where `review prepare` reads the map: a range's
+        # first commit, or a single ref's.
+        base_ref: str | None = pinned.split("..", 1)[0]
         entries, commits, unsafe = _git_diff_stats(repo_root, pinned)
         unsafe_paths = unsafe.files
         listed_files = len(entries)
@@ -3936,15 +4348,26 @@ def size_review(
         mode = "pr"
         validate_pr_number(pr_number)
         target = str(pr_number)
-        files, additions, deletions, commits, entries, unsafe_paths = _gh_pr_stats(
-            repo_root, pr_number
+        files, additions, deletions, commits, entries, unsafe_paths, base_oid = (
+            _gh_pr_stats(repo_root, pr_number)
         )
         listed_files = len(entries)
         files_truncated = files > listed_files + unsafe_paths
         binary_files = 0
+        base_ref = (
+            None
+            if sm is not None
+            else _pr_base_commit(repo_root, base_oid, warnings=warnings)
+        )
 
+    if sm is None:
+        sm = (
+            service_map_at_ref(repo_root, base_ref, warnings=warnings)
+            if base_ref is not None
+            else ServiceMap(None, {"source": "none", "ref": None, "path": None})
+        )
     tier, strategy, partition_recommended, reasons = _classify_size(files, commits)
-    partitions = _build_partitions(entries, service_map_data)
+    partitions = _build_partitions(entries, sm.data)
 
     return {
         "schemaVersion": SCHEMA_VERSION,
@@ -3964,4 +4387,7 @@ def size_review(
         "partitionRecommended": partition_recommended,
         "reasons": reasons,
         "partitions": partitions,
+        # Where the map came from, and what vld8 left out of it, if anything.
+        "serviceMap": sm.provenance,
+        "warnings": warnings,
     }

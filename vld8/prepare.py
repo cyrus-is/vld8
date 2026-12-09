@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -38,6 +39,28 @@ MAX_PROMPT_CODE_FINDINGS = 100
 # keeps prepare.json under the report validator's 10,000-node limit, and it
 # covers every deletion among the MAX_PROMPT_PATHS files the prompt lists.
 MAX_DELETED_PATHS = 2000
+# Changed files whose contents weren't scanned for detect_content patterns:
+# over 1 MiB (vld8 checks' oversizedPaths), or past the run's content-read cap
+# (contentCapPaths). For each, the sentence, beside which the count is given,
+# as for the changed files report.not_assessed lists. They stay in scope and
+# are reviewed.
+CONTENT_OVERSIZED_REASON = (
+    f"Some changed files are over {checks.MAX_CONTENT_FILE_BYTES // (1024 * 1024)} "
+    "MiB, so their contents weren't scanned for the patterns that select checks. "
+    "Checks their contents would select may be missing"
+)
+CONTENT_CAP_REASON = (
+    "Some changed files are past the content-read cap "
+    f"({checks.MAX_CONTENT_READ_BYTES // (1024 * 1024)} MiB or "
+    f"{checks.MAX_CONTENT_READ_FILES:,} files read in a run), so their contents "
+    "weren't scanned for the patterns that select checks. Checks their contents "
+    "would select may be missing"
+)
+# (unruled kind, vld8 checks' list, reason), in the order they're reported.
+CONTENT_UNSCANNED = (
+    ("content-oversized", "oversizedPaths", CONTENT_OVERSIZED_REASON),
+    ("content-cap", "contentCapPaths", CONTENT_CAP_REASON),
+)
 
 # Rubric order for the code lens; tests check it covers findings.CODE_CATEGORIES.
 RUBRIC_CATEGORIES: tuple[str, ...] = (
@@ -711,12 +734,6 @@ def _load_trusted_prepare_config(
     return cfg, prov
 
 
-def _validate_service_map_dict(data: dict[str, Any], label: str) -> dict[str, Any]:
-    if not isinstance(data.get("components"), list):
-        raise PrepareError(f"{label} components must be a JSON array")
-    return data
-
-
 def _load_prepare_service_map(
     resolved_repo: Path,
     *,
@@ -724,68 +741,66 @@ def _load_prepare_service_map(
     clean_base: str | None,
     trusted: bool,
     warnings: list[str],
-) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+) -> checks.ServiceMap:
+    """The service map for a run, by the map policy every vld8 command applies.
+
+    A ``--service-map`` the user names must be usable, or the run fails; on an
+    untrusted tree it must be outside the repository. Otherwise the repo's own
+    ``servicemap.json`` is read at ``clean_base``, and one that can't be used
+    is left out with a warning (checks.service_map_at_ref).
+    """
     if service_map_path is not None:
         try:
+            raw_sm = trust._validate_path_string(service_map_path, label="service map")
+            sm_cand = Path(raw_sm)
+            # Refused by name, escaped, as `review size` refuses a link.
+            if os.path.islink(sm_cand):
+                raise checks.ChecksError(
+                    "service map must not be a symlink: "
+                    f"{checks.safe_error_text(sm_cand.name or raw_sm)}"
+                )
             if not trusted:
                 sm_cand, _ = trust._validate_external_path(
-                    service_map_path, resolved_repo, label="service map"
+                    sm_cand, resolved_repo, label="service map"
                 )
-            else:
-                raw_sm = trust._validate_path_string(
-                    service_map_path, label="service map"
-                )
-                sm_cand = Path(raw_sm)
-                trust._reject_symlink(sm_cand, label="service map")
             raw_bytes = checks._read_explicit_regular_file(
                 sm_cand, max_bytes=checks.MAX_SERVICEMAP_BYTES, label="service map"
             )
-            data = trust._loads_strict_json_object(
-                raw_bytes,
-                source_label=checks.safe_error_text(sm_cand.name or "service map"),
+            safe_name = checks.safe_error_text(
+                sm_cand.name or "service-map", max_len=128
             )
+            data = checks.parse_service_map(raw_bytes, safe_name, warnings)
         except (trust.TrustError, checks.ChecksError) as exc:
             raise PrepareError(str(exc)) from exc
-        safe_name = checks.safe_error_text(sm_cand.name or "service-map", max_len=128)
-        return _validate_service_map_dict(data, safe_name), {
-            "source": "repo"
-            if trust._path_reaches_repo(sm_cand, resolved_repo)
-            else "external",
-            "ref": None,
-            "path": safe_name,
-        }
+        data, left_out = checks.usable_service_map(
+            data, label=safe_name, repo_root=resolved_repo, warnings=warnings
+        )
+        source = (
+            "repo" if trust._path_reaches_repo(sm_cand, resolved_repo) else "external"
+        )
+        return checks.ServiceMap(
+            data, {"source": source, "ref": None, "path": safe_name}, None, left_out
+        )
 
     if clean_base is not None:
-        try:
-            raw_bytes, prov = trust.load_trusted_file(
-                resolved_repo,
-                base_ref=clean_base,
-                rel_path=paths.SERVICEMAP_FILE,
-                max_bytes=checks.MAX_SERVICEMAP_BYTES,
-                label="service map",
-            )
-        except trust.TrustError as exc:
-            packet._append_warning(warnings, f"ignored base-ref service map: {exc}")
-            return None, {"source": "none", "ref": clean_base, "path": None}
-        if raw_bytes is None:
-            return None, {"source": "none", "ref": clean_base, "path": None}
-        try:
-            data = trust._loads_strict_json_object(
-                raw_bytes, source_label=paths.SERVICEMAP_FILE
-            )
-            return _validate_service_map_dict(data, paths.SERVICEMAP_FILE), prov
-        except (trust.TrustError, PrepareError) as exc:
-            packet._append_warning(warnings, f"ignored base-ref service map: {exc}")
-            return None, {"source": "none", "ref": clean_base, "path": None}
+        return checks.service_map_at_ref(
+            resolved_repo, clean_base, warnings=warnings, env=trust._scrubbed_git_env()
+        )
 
-    return None, {"source": "none", "ref": None, "path": None}
+    return checks.ServiceMap(None, {"source": "none", "ref": None, "path": None})
 
 
 def _resolve_component_prefixes(
     component: str,
-    service_map_data: dict[str, Any] | None,
+    service_map: checks.ServiceMap,
 ) -> tuple[list[str], str]:
+    """The path prefixes ``component`` names: a service map component's, or a path.
+
+    A component the map holds but vld8 left out (checks.usable_service_map)
+    is an error that says why, not a path that matches nothing.
+    """
     clean_name = _validate_component_name(component)
+    service_map_data = service_map.data
     if service_map_data is not None:
         components = service_map_data.get("components", [])
         exact_matches: list[dict[str, Any]] = []
@@ -802,6 +817,15 @@ def _resolve_component_prefixes(
                 exact_matches.append(comp)
             elif lower_target in (cid.strip().casefold(), cname.strip().casefold()):
                 ci_matches.append(comp)
+        left_out = service_map.left_out_components
+        why = left_out.get(clean_name) or next(
+            (
+                reason
+                for key, reason in sorted(left_out.items())
+                if key.casefold() == clean_name.casefold()
+            ),
+            None,
+        )
         chosen: dict[str, Any] | None = None
         if len(exact_matches) == 1:
             chosen = exact_matches[0]
@@ -824,11 +848,18 @@ def _resolve_component_prefixes(
                 raise PrepareError(str(exc)) from exc
             prefixes = sorted({prefix for prefix, _ in pairs})
             if not prefixes:
+                # Why, when vld8 left out every path the component names.
                 raise PrepareError(
                     f"service map component has no repo paths: "
                     f"{checks.safe_error_text(clean_name)}"
+                    + ("" if why is None else f"; {why}")
                 )
             return prefixes, "service-map"
+        if why is not None:
+            raise PrepareError(
+                f"component {checks.safe_error_text(clean_name)} is in the service "
+                f"map, but vld8 ignored it: {why}"
+            )
 
     trimmed = clean_name.rstrip("/")
     try:
@@ -853,6 +884,13 @@ def _build_routing_summary(
                 seen_ids.add(cid)
                 check_ids.append(cid)
     unmatched = routing.get("unmatchedPaths", [])
+    unscanned: dict[str, Any] = {}
+    for _kind, key, _reason in CONTENT_UNSCANNED:
+        listed = routing.get(key, [])
+        stem = key.removesuffix("Paths")
+        unscanned[f"{stem}PathsCount"] = len(listed)
+        unscanned[f"{stem}PathsSample"] = listed[:MAX_UNMATCHED_SAMPLE]
+        unscanned[f"{stem}PathsTruncated"] = len(listed) > MAX_UNMATCHED_SAMPLE
     return {
         "selectedBlocks": [
             {
@@ -871,6 +909,7 @@ def _build_routing_summary(
         "unmatchedPathsCount": len(unmatched),
         "unmatchedPathsSample": unmatched[:MAX_UNMATCHED_SAMPLE],
         "unmatchedPathsTruncated": len(unmatched) > MAX_UNMATCHED_SAMPLE,
+        **unscanned,
     }
 
 
@@ -976,6 +1015,7 @@ def _build_unruled_entries(
     dropped_other_lens: int,
     unsafe_paths: int = 0,
     evidence_unsafe: int = 0,
+    content_unscanned: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     unruled: list[dict[str, Any]] = []
     if unsafe_paths:
@@ -1002,6 +1042,12 @@ def _build_unruled_entries(
                 "omittedCount": total_files - scoped_files,
             }
         )
+    # In scope and reviewed; only the checks their contents select may be
+    # missing, so report.not_assessed leaves these kinds out.
+    for kind, _key, reason in CONTENT_UNSCANNED:
+        count = (content_unscanned or {}).get(kind, 0)
+        if count:
+            unruled.append({"kind": kind, "reason": reason, "omittedCount": count})
     for item in packet_doc.get("skipped", []):
         unruled.append(
             {
@@ -1797,6 +1843,7 @@ def _compute_run_outputs(
     run_id: str | None,
     pre_warnings: list[str],
     env: dict[str, str],
+    service_map_warnings: Sequence[str] = (),
 ) -> PrepareResult:
     warnings = list(pre_warnings)
     files_truncated = total_files > MAX_SCOPED_FILES
@@ -1836,17 +1883,17 @@ def _compute_run_outputs(
             "unmatchedPaths": [],
             "blocks": [],
         }
-    content_capped = len(routing.get("contentCapPaths", []))
-    if content_capped:
-        # They're still in scope; only the guidance they'd pick may be missing.
-        packet._append_warning(
-            warnings,
-            f"{content_capped} file(s) past the content-read cap "
-            f"({checks.MAX_CONTENT_READ_BYTES // (1024 * 1024)} MiB or "
-            f"{checks.MAX_CONTENT_READ_FILES:,} files) weren't scanned for "
-            "detect_content patterns; guidance their contents would select may "
-            "be missing",
-        )
+    # Printed, and listed in the summary, as the files left out are.
+    printed_warnings = list(service_map_warnings)
+    content_unscanned: dict[str, int] = {}
+    for kind, key, reason in CONTENT_UNSCANNED:
+        count = len(routing.get(key, []))
+        if not count:
+            continue
+        content_unscanned[kind] = count
+        for msg in (reason, f"{count} file(s) not scanned for content ({kind})"):
+            packet._append_warning(warnings, msg)
+            printed_warnings.append(msg)
 
     try:
         pkt_res = packet.build_context_packet(
@@ -1972,6 +2019,7 @@ def _compute_run_outputs(
         dropped_other_lens=dropped_other_lens,
         unsafe_paths=unsafe_paths,
         evidence_unsafe=evidence_unsafe,
+        content_unscanned=content_unscanned,
     )
 
     ev = packet_doc.get("evidence", {})
@@ -2133,6 +2181,9 @@ def _compute_run_outputs(
         "codeFindings": len(filtered_findings),
         "blockingFindings": blocking_findings,
         "notAssessed": not_assessed,
+        # What vld8 left out of the service map, and files not scanned for
+        # content.
+        "warnings": printed_warnings,
         "evidenceAccepted": len(
             packet_doc.get("evidence", {}).get("acceptedFiles", [])
         ),
@@ -2368,13 +2419,19 @@ def prepare_review(
         fetch_linked_issues or bool(prep_cfg.get("fetch_linked_issues", False))
     )
 
-    service_map_data, service_map_prov = _load_prepare_service_map(
+    map_warnings: list[str] = []
+    service_map = _load_prepare_service_map(
         resolved_repo,
         service_map_path=service_map_path,
         clean_base=clean_base,
         trusted=effective_trusted,
-        warnings=pre_warnings,
+        warnings=map_warnings,
     )
+    # Kept apart too, for the summary and stderr, as prepare.json words them.
+    service_map_warnings: list[str] = []
+    for msg in map_warnings:
+        packet._append_warning(service_map_warnings, msg)
+        packet._append_warning(pre_warnings, msg)
 
     if mode == "pr":
         assert pr_meta is not None
@@ -2461,7 +2518,7 @@ def prepare_review(
             raise PrepareError(str(exc)) from exc
         # --deep is one component holding the whole repository.
         prefixes = (
-            _resolve_component_prefixes(target_label, service_map_data)[0]
+            _resolve_component_prefixes(target_label, service_map)[0]
             if mode == "component"
             else [""]
         )
@@ -2479,6 +2536,11 @@ def prepare_review(
                     else ""
                 )
                 + f": {checks.safe_error_text(target_label)}"
+                + (
+                    f" ({service_map.left_out})"
+                    if service_map.left_out is not None
+                    else ""
+                )
             )
         file_stats = [
             checks._FileStat(path=rel, additions=0, deletions=0, binary=False)
@@ -2516,8 +2578,8 @@ def prepare_review(
         listed_files=listed_files,
         pr_meta=pr_meta,
         config_prov=cfg_prov,
-        service_map_data=service_map_data,
-        service_map_prov=service_map_prov,
+        service_map_data=service_map.data,
+        service_map_prov=service_map.provenance,
         spec_path=spec_path,
         evidence_paths=evidence_paths,
         fetch_linked_issues=effective_fetch_issues,
@@ -2526,6 +2588,7 @@ def prepare_review(
         run_id=run_id,
         pre_warnings=pre_warnings,
         env=env,
+        service_map_warnings=service_map_warnings,
     )
 
 
@@ -2602,6 +2665,9 @@ def run_prepare(
                 f"{prefix}: {entry['omittedCount']} file(s) not assessed "
                 f"({entry['kind']})",
             )
+        for warning in result.summary.get("warnings", []):
+            msg = checks.safe_error_text(warning, max_len=1024, escape_backslash=False)
+            report.print_line(sys.stderr, f"WARNING: {msg}")
     except BrokenPipeError:
         # Either stream's reader may be gone; Python flushes both at exit.
         report.silence_stream(sys.stdout)

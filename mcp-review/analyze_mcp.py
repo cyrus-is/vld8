@@ -537,9 +537,10 @@ _SENSITIVE_FLAG_RE = re.compile(
 # option (`-k`) or a percent-escape (`%20`, `%3D`). That keeps the search linear
 # in the length of the text. generate-servicemap/validate_servicemap.py keeps a
 # copy (TOKEN_GUARD, TOKEN_SHAPES), and tests/test_servicemap.py checks that the
-# two agree. GitLab's `glpat-` and Stripe's `sk_live_` shapes come last; the
+# two agree. GitLab's `glpat-` and Stripe's `sk_live_` shapes come next; the
 # Stripe shape starts only where _PREFIX_GUARD allows (not after a letter, digit
-# or `_`), so `network_test_integration` doesn't hold one.
+# or `_`), so `network_test_integration` doesn't hold one. SendGrid's `SG.` keys
+# and Google's `ya29.` OAuth access tokens come last.
 _TOKEN_GUARD = r"(?:(?<![\w-])|(?<=(?<![\w-])-[A-Za-z])|(?<=%[0-9A-Fa-f]{2}))"
 _PREFIX_GUARD = r"(?:(?<!\w)|(?<=(?<![\w-])-[A-Za-z])|(?<=%[0-9A-Fa-f]{2}))"
 _SECRET_VALUE_RE = re.compile(
@@ -551,7 +552,8 @@ _SECRET_VALUE_RE = re.compile(
     + r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."
     r"|glpat-[0-9A-Za-z_\-]{20,}|"
     + _PREFIX_GUARD
-    + r"[rs]k_(?:live|test)_[0-9A-Za-z]{10,})"
+    + r"[rs]k_(?:live|test)_[0-9A-Za-z]{10,}"
+    r"|SG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}|ya29\.[0-9A-Za-z_\-]{20,})"
 )
 _SENSITIVE_QUERY_RE = re.compile(
     r"token|secret|password|api[_-]?key|access[_-]?key|auth|bearer|sig|signature|key",
