@@ -181,11 +181,11 @@ and never part of the default review.
    its output stalls, rather than filling memory, and runs into the timeout. Of its stderr, the first
    262,144 characters are kept and the rest is read and dropped. When a capture ends, the server is
    stopped along with every process it started that is still in its process group. So it is when
-   capture is interrupted (SIGINT) or gets SIGTERM, SIGHUP or SIGQUIT; after one of the last three,
-   capture writes no record and ends by that signal. The server runs in a session of its own, so a
-   signal sent to capture's process group, such as Ctrl-C or Ctrl-\\ in a terminal, reaches capture
-   alone. SIGKILL to capture can't be caught. The server is then left to exit when its stdin closes,
-   and its decoy HOME may be left behind.
+   capture is interrupted (SIGINT) or gets SIGTERM, SIGHUP or SIGQUIT. After any of these, capture
+   writes no record and ends by that signal; after SIGINT, it prints a traceback first. The server
+   runs in a session of its own, so a signal sent to capture's process group, such as Ctrl-C or
+   Ctrl-\\ in a terminal, reaches capture alone. SIGKILL to capture can't be caught. The server is
+   then left to exit when its stdin closes, and its decoy HOME may be left behind.
 
    With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
    starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink to

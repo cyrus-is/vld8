@@ -58,7 +58,7 @@ import re
 import stat
 import sys
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import NoReturn
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
@@ -743,6 +743,28 @@ def _g_strings(value, where: str) -> list[str]:
     return value
 
 
+def _g_decoy_paths(value, where: str) -> list[str]:
+    """Where capture_runtime.py writes its decoy credential files: each a
+    path relative to the probe's HOME, with "/" between its parts, naming a
+    file inside it."""
+    paths = _g_strings(value, where)
+    for i, rel in enumerate(paths):
+        parts = rel.split("/")
+        if (
+            rel.startswith("/")
+            or PureWindowsPath(rel).drive
+            or "\\" in rel
+            or "\0" in rel
+            or ".." in parts
+            or all(part in ("", ".") for part in parts)  # HOME itself
+        ):
+            raise InputError(
+                f"guidance file: {where}[{i}] must be a relative path to a file "
+                "inside HOME, with no '..' part or backslash"
+            )
+    return paths
+
+
 def _g_regex(pattern: str, where: str) -> re.Pattern:
     try:
         return re.compile(pattern, re.IGNORECASE)
@@ -817,7 +839,7 @@ class Guidance:
             data.get("behavioral_findings"), "behavioral_findings"
         )
         self.probe = _g_mapping(data.get("behavioral_probe"), "behavioral_probe")
-        _g_strings(self.probe.get("decoy_files"), "behavioral_probe.decoy_files")
+        _g_decoy_paths(self.probe.get("decoy_files"), "behavioral_probe.decoy_files")
         for key in ("path_param_patterns", "url_param_patterns"):
             _g_regexes(self.probe.get(key), f"behavioral_probe.{key}")
         if not isinstance(self.probe.get("benign_string", ""), str):

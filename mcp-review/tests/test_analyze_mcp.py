@@ -2310,6 +2310,40 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
             and _aerr.endswith(")\n" if _expected.endswith("(") else f"{_expected}\n")
             and _aerr.count("\n") == 1,
         )
+    # A decoy path names a file inside the probe's HOME. One that's absolute,
+    # climbs out by "..", names HOME itself, or holds a backslash or NUL is
+    # refused with one line. (The YAML text spells a backslash \\ and NUL \0.)
+    _bad_decoy = (
+        "behavioral_probe.decoy_files[1] must be a relative path to a file "
+        "inside HOME, with no '..' part or backslash"
+    )
+    for _label, _decoy in (
+        ("a leading slash", "/etc/x"),
+        ("a '..' part", "../x"),
+        ("a '..' part further in", ".ssh/../../x"),
+        ("no parts", ""),
+        ("only '.' parts", "./"),
+        ("a backslash", "x\\\\y"),
+        ("a drive", "C:x"),
+        ("a NUL", "x\\0"),
+    ):
+        _gfile.write_text(
+            f'behavioral_probe:\n  decoy_files: [".env", "{_decoy}"]\n',
+            encoding="utf-8",
+        )
+        _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+        check(
+            f"analyzer CLI: a decoy path with {_label} exits 1 with one line",
+            _acode == 1 and _aerr == f"Error: guidance file: {_bad_decoy}\n",
+        )
+    _gfile.write_text(
+        'behavioral_probe:\n  decoy_files: [".env", "a/./b/..x", "c/"]\n',
+        encoding="utf-8",
+    )
+    check(
+        "guidance: decoy paths inside HOME load",
+        A.Guidance(_gfile).probe["decoy_files"] == [".env", "a/./b/..x", "c/"],
+    )
     # re's message can quote the pattern: it's escaped and clipped. A pattern
     # too large or nested too deeply for re is one line too. re's own wording
     # isn't pinned, only that the quoted part comes out escaped.

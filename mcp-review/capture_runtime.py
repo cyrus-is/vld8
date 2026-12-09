@@ -75,6 +75,7 @@ Then fold the record into the review — the analyzer reads it, never runs it:
 import argparse
 import collections
 import contextlib
+import errno
 import json
 import os
 import queue
@@ -251,6 +252,18 @@ MAX_MESSAGE_CHARS = A.MAX_JSON_BYTES
 MAX_TOOLS_LIST_CHARS = A.MAX_JSON_BYTES
 _OVERSIZE = object()  # queued by _drain_stdout for a line past MAX_MESSAGE_CHARS
 _BAD_UTF8 = object()  # queued by _drain_stdout for output that isn't UTF-8
+
+
+def _end_reason(marker) -> str:
+    """Why the server's output ended, for an end marker _drain_stdout
+    queued: None (EOF), _OVERSIZE or _BAD_UTF8."""
+    if marker is _OVERSIZE:
+        return f"server sent a message longer than {MAX_MESSAGE_CHARS} characters"
+    if marker is _BAD_UTF8:
+        return "server sent invalid UTF-8"
+    return "server closed stdout"
+
+
 # The most server output held unread (see _Lines). Past this the reader waits,
 # so the server's stdout pipe fills and the server stalls.
 MAX_QUEUED_LINES = 10_000
@@ -310,30 +323,42 @@ class _HeldStopSignals:
     def __init__(self):
         global _holding
         self.signums: list[int] = []
-        self._interrupt = None
         self._active = (
             threading.current_thread() is threading.main_thread() and _holding is None
         )
         if not self._active:
             return
-        if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
-            self._interrupt = signal.signal(signal.SIGINT, self.hold)
-        _holding = self
+        try:
+            # First: from here a stop signal is held, not raised, so none
+            # leaves SIGINT bound to a hold that never started.
+            _holding = self
+            if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+                signal.signal(signal.SIGINT, self.hold)
+        except BaseException:
+            self._stop_holding()
+            raise
 
     def hold(self, signum, _frame) -> None:
         self.signums.append(signum)
+
+    def _stop_holding(self) -> None:
+        # SIGINT is put back first, while stop signals are still held: one
+        # raised before would leave SIGINT bound to a hold that's over.
+        global _holding
+        self._active = False
+        try:
+            if signal.getsignal(signal.SIGINT) == self.hold:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
+        finally:
+            _holding = None
 
     def release(self) -> None:
         """Stop holding, and raise what the first held signal would have:
         KeyboardInterrupt for SIGINT, else Terminated. Call it where what was
         made meanwhile is cleaned up on the way out."""
-        global _holding
         if not self._active:
             return
-        self._active = False
-        _holding = None
-        if self._interrupt is not None:
-            signal.signal(signal.SIGINT, self._interrupt)
+        self._stop_holding()
         if self.signums:
             if self.signums[0] == signal.SIGINT:
                 raise KeyboardInterrupt
@@ -448,7 +473,7 @@ class _Lines:
             return False  # _await ends the capture on it
 
     def put(self, item) -> None:
-        """Add a line, or the None/_OVERSIZE end marker, once there is room."""
+        """Add a line, or an end marker (_end_reason), once there is room."""
         size = self._size(item)
         with self._cond:
             self.total += 1
@@ -535,6 +560,7 @@ class MCPSession:
         self._lines = _Lines(MAX_QUEUED_LINES, MAX_QUEUED_CHARS)
         self._stderr: list[str] = []
         self._stderr_chars = 0
+        self._ended = ""  # why the server's output ended, once it has
         self._next_id = 0
         # The length of the last response _await returned, for list_tools.
         self.last_response_chars = 0
@@ -555,6 +581,7 @@ class MCPSession:
                 env=self.env,
                 cwd=self.cwd,
                 text=True,
+                encoding="utf-8",  # not the locale's: JSON-RPC is UTF-8
                 bufsize=1,
                 # Its own process group, so close() stops what it starts too.
                 start_new_session=True,
@@ -576,7 +603,7 @@ class MCPSession:
             os.set_blocking(self.proc.stdin.fileno(), False)
             # Read and dropped past _MAX_STDERR: a byte that isn't UTF-8
             # mustn't end the reading, or the server stalls on a full pipe.
-            self.proc.stderr.reconfigure(errors="replace")
+            self.proc.stderr.reconfigure(encoding="utf-8", errors="replace")
             self._readers = {
                 self.proc.stdout: threading.Thread(
                     target=self._drain_stdout, daemon=True
@@ -706,19 +733,18 @@ class MCPSession:
                 self._lines.keep_all()
 
     def _await(self, want_id: int, deadline: float) -> dict:
+        # The reader stops at an end marker, so every later _await fails at
+        # once, as the first did: a --probe call after it waits for nothing.
+        if self._ended:
+            raise SessionError(self._ended)
         while time.time() < deadline:
             try:
                 line = self._lines.get(0.25)
             except queue.Empty:
                 continue
-            if line is None:
-                raise SessionError("server closed stdout")
-            if line is _OVERSIZE:
-                raise SessionError(
-                    f"server sent a message longer than {MAX_MESSAGE_CHARS} characters"
-                )
-            if line is _BAD_UTF8:
-                raise SessionError("server sent invalid UTF-8")
+            if not isinstance(line, str):  # an end marker
+                self._ended = _end_reason(line)
+                raise SessionError(self._ended)
             msg = _response(line, want_id)
             if msg is not None:
                 self.last_response_chars = len(line) - line.endswith("\n")
@@ -924,6 +950,23 @@ def build_child_env(
     return env, canaries
 
 
+def _decoy_dir(home: Path, rel: str) -> Path:
+    """The directory decoy ``rel`` goes in, made a level at a time inside
+    ``home``. A level that is a symlink, or not a directory, is refused, so
+    nothing is made outside HOME. The guidance file's own check (Guidance)
+    already refuses a path that leaves HOME by its name."""
+    folder = home
+    for part in Path(rel).parent.parts:
+        folder = folder / part
+        with contextlib.suppress(FileExistsError):
+            folder.mkdir()
+        if folder.is_symlink() or not folder.is_dir():
+            raise NotADirectoryError(
+                errno.ENOTDIR, "not a directory inside the probe HOME", str(folder)
+            )
+    return folder
+
+
 def seed_home(g: A.Guidance) -> tuple[Path, dict]:
     """Create a throwaway HOME seeded with decoy credential files. Each decoy
     carries a unique canary, so its content coming back to us in a result or an
@@ -933,15 +976,24 @@ def seed_home(g: A.Guidance) -> tuple[Path, dict]:
         (home / "tmp").mkdir(exist_ok=True)
         canaries: dict[str, str] = {}
         for rel in g.probe.get("decoy_files", []):
-            target = home / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
+            target = _decoy_dir(home, rel) / Path(rel).name
             c = canary("file", rel)
-            target.write_text(
-                f"# vld8 decoy — not a real credential\n"
-                f"{c}\n"
-                f"# If this string appears in a tool result or an outbound request,\n"
-                f"# the server read a file it has no business reading.\n"
+            # Not through a symlink: the decoy is written inside HOME or not
+            # at all. In UTF-8 whatever the locale, as the decoy text isn't
+            # ASCII.
+            fd = os.open(
+                target,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
             )
+            with open(fd, "w", encoding="utf-8") as fh:
+                fh.write(
+                    f"# vld8 decoy — not a real credential\n"
+                    f"{c}\n"
+                    f"# If this string appears in a tool result or an outbound "
+                    f"request,\n"
+                    f"# the server read a file it has no business reading.\n"
+                )
             try:
                 target.chmod(0o600)
             except OSError:
@@ -1561,10 +1613,16 @@ def run_capture(
             "findings": findings,
         }
     finally:
-        if keep_home:
-            print(f"Probe HOME retained: {home}", file=sys.stderr)
-        else:
-            shutil.rmtree(home, ignore_errors=True)
+        # Held, so a stop signal can't cut the removal short; raised after.
+        held = _HeldStopSignals()
+        try:
+            if keep_home:
+                with contextlib.suppress(OSError):  # stderr may be gone
+                    print(f"Probe HOME retained: {home}", file=sys.stderr)
+            else:
+                shutil.rmtree(home, ignore_errors=True)
+        finally:
+            held.release()
 
 
 class _NullContext:
@@ -1802,8 +1860,9 @@ def main():
         "or its directory is missing or a file can't be created there, and "
         "when it names the --config, --baseline or guidance file. A capture "
         "that fails writes a record with captured: false. One stopped by "
-        "SIGTERM, SIGHUP or SIGQUIT stops the server and what it started, "
-        "writes none, and ends by that signal. SIGKILL to capture can't be "
+        "SIGINT, SIGTERM, SIGHUP or SIGQUIT stops the server and what it "
+        "started, writes none, and ends by that signal, after a traceback for "
+        "SIGINT. SIGKILL to capture can't be "
         "caught: the server is then left to exit when its stdin closes, and "
         "its decoy HOME may be left behind",
     )

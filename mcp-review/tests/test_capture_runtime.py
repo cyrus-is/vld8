@@ -944,6 +944,64 @@ check(
     and C._holding is None,
 )
 
+# A signal just after a hold binds SIGINT, or just before or after it puts
+# SIGINT back, never leaves SIGINT bound to a hold that's over; nor does a
+# hold that fails to start. A stop signal there is held, then raised.
+_real_signal = signal.signal
+
+
+def _hold_edge(when, act):
+    """What a hold raises when act() runs at ``when``, and whether SIGINT
+    and _holding are as before it after."""
+
+    def patched(sig, handler):
+        unbinding = sig == signal.SIGINT and handler is signal.default_int_handler
+        if unbinding and when == "unbinding":
+            act()
+        previous = _real_signal(sig, handler)
+        if sig == signal.SIGINT and when == ("unbound" if unbinding else "bound"):
+            act()
+        return previous
+
+    with C._stop_signals_raise():
+        signal.signal = patched
+        try:
+            C._HeldStopSignals().release()
+            raised = None
+        except C.Terminated as e:
+            raised = e.signum
+        except KeyboardInterrupt:
+            raised = signal.SIGINT
+        except RuntimeError:
+            raised = "failed"
+        finally:
+            signal.signal = _real_signal
+    restored = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    return raised, restored and C._holding is None
+
+
+def _fail():
+    raise RuntimeError("failed")
+
+
+_hold_edges = [
+    _hold_edge("bound", lambda: signal.raise_signal(signal.SIGTERM)),
+    _hold_edge("bound", _fail),
+    _hold_edge("unbinding", lambda: signal.raise_signal(signal.SIGTERM)),
+    _hold_edge("unbound", lambda: signal.raise_signal(signal.SIGINT)),
+]
+signal.signal(signal.SIGINT, signal.default_int_handler)
+check(
+    "stop signals: a hold binds SIGINT only while it holds",
+    _hold_edges
+    == [
+        (signal.SIGTERM, True),
+        ("failed", True),
+        (signal.SIGTERM, True),
+        (signal.SIGINT, True),
+    ],
+)
+
 # The decoy HOME is made under a hold, and removed if a stop was held.
 _saved_seed = C.seed_home
 _seeded = []
@@ -1016,6 +1074,100 @@ check(
     "seed_home: a HOME it can't finish is removed",
     _bad_seed == "refused" and len(_made_homes) == 1 and not _made_homes[0].exists(),
 )
+
+# Removing HOME is held too: a first stop signal, or SIGINT, landing while
+# it's removed is raised once it's gone.
+_real_rmtree = shutil.rmtree
+_removing = []
+
+
+def _rmtree_signalled(path, *args, **kwargs):
+    """shutil.rmtree, but a HOME's gets signal _removing[0] after its first
+    file is removed."""
+    if "vld8-probe-home-" not in str(path):
+        return _real_rmtree(path, *args, **kwargs)
+    _removing.append(Path(path))
+    real_unlink = os.unlink
+
+    def unlink(*args, **kwargs):
+        os.unlink = real_unlink
+        real_unlink(*args, **kwargs)
+        signal.raise_signal(_removing[0])
+
+    os.unlink = unlink
+    try:
+        return _real_rmtree(path, *args, **kwargs)
+    finally:
+        os.unlink = real_unlink
+
+
+_removal_stops = []
+for _stop in (signal.SIGTERM, signal.SIGINT):
+    _removing[:] = [_stop]
+    shutil.rmtree = _rmtree_signalled
+    try:
+        with C._stop_signals_raise():
+            C.run_capture(
+                {"command": sys.executable, "args": ["-c", "pass"]},
+                "s",
+                G,
+                probe=False,
+                relaunch=False,
+                baseline_path=None,
+                timeout=5,
+                call_timeout=5,
+                keep_home=False,
+            )
+    except C.Terminated as e:
+        _removal_stops.append(e.signum)
+    except KeyboardInterrupt:
+        _removal_stops.append(signal.SIGINT)
+    except C.SessionError:
+        _removal_stops.append("no signal")
+    finally:
+        shutil.rmtree = _real_rmtree
+    _removal_stops.append(len(_removing) == 2 and not _removing[1].exists())
+    for _home in _removing[1:]:
+        _real_rmtree(_home, ignore_errors=True)
+check(
+    "stop signals: one while HOME is removed is raised once it's gone",
+    _removal_stops == [signal.SIGTERM, True, signal.SIGINT, True],
+)
+
+# A decoy is never written through a symlink, one on its way or the decoy
+# itself. Only a HOME made with one in it, as here, could hold one.
+with tempfile.TemporaryDirectory() as td:
+    _outside = Path(td) / "outside"
+    _outside.mkdir()
+    _planted = Path(td) / "home"
+
+    def _planted_mkdtemp(*args, **kwargs):
+        _planted.mkdir()
+        (_planted / "folder").symlink_to(_outside)
+        (_planted / "decoy").symlink_to(_outside / "decoy")
+        return str(_planted)
+
+    class _Decoy:
+        def __init__(self, rel):
+            self.probe = {"decoy_files": [rel]}
+
+    _through_links = []
+    for _rel in ("folder/decoy", "decoy"):
+        tempfile.mkdtemp = _planted_mkdtemp
+        try:
+            C.seed_home(_Decoy(_rel))
+            _through_links.append("seeded")
+        except OSError:
+            _through_links.append("refused")
+        finally:
+            tempfile.mkdtemp = _saved_mkdtemp
+        _through_links.append(_planted.exists())
+        _real_rmtree(_planted, ignore_errors=True)
+    check(
+        "seed_home: a decoy isn't written through a symlink",
+        _through_links == ["refused", False, "refused", False]
+        and list(_outside.iterdir()) == [],
+    )
 
 # Windows has no SIGHUP or SIGQUIT; capture still imports (plan mode runs).
 _no_posix_signals = subprocess.run(
@@ -1093,6 +1245,71 @@ for line in sys.stdin:
     sys.stdout.write(reply)
     sys.stdout.flush()
 """
+# Answers initialize and a tools/list of tools "a" and "b"; to each
+# tools/call, with argv[1] "bad", a byte that isn't UTF-8, and with "eof"
+# nothing: it closes stdout and reads on.
+_ENDING_SERVER = """
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        result = {"capabilities": {"tools": {}}}
+    elif msg["method"] == "tools/list":
+        result = {"tools": [{"name": n, "inputSchema": {}} for n in "ab"]}
+    elif sys.argv[1] == "bad":
+        os.write(1, b"\\xff\\n")
+        continue
+    else:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        continue
+    reply = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+    os.write(1, (json.dumps(reply) + "\\n").encode())
+"""
+# Answers initialize and a tools/list whose one tool has a description that
+# isn't ASCII, in UTF-8, after writing a line that isn't ASCII to stderr.
+_UTF8_SERVER = """
+import json, sys
+sys.stderr.buffer.write("\\u00e9\\n".encode("utf-8"))
+sys.stderr.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        result = {"capabilities": {"tools": {}}}
+    else:
+        result = {"tools": [{"name": "a", "description": "caf\\u00e9 \\u2615"}]}
+    reply = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+    sys.stdout.buffer.write((json.dumps(reply) + "\\n").encode("utf-8"))
+    sys.stdout.flush()
+"""
+# Seeds a HOME and runs _UTF8_SERVER (argv[2]) in a session, then prints the
+# locale's encoding, the decoy .env's first line, the tool's description and
+# the server's stderr.
+_LOCALE_RUN = """
+import json, locale, shutil, sys
+sys.path.insert(0, sys.argv[1])
+from pathlib import Path
+import analyze_mcp as A
+import capture_runtime as C
+home, _ = C.seed_home(A.Guidance(Path(sys.argv[1]) / "mcp_risk_guidance.yaml"))
+try:
+    decoy = (home / ".env").read_bytes().decode("utf-8").splitlines()[0]
+finally:
+    shutil.rmtree(home)
+session = C.MCPSession(sys.executable, ["-c", sys.argv[2]], {}, timeout=30)
+with session:
+    session.initialize()
+    tools = session.list_tools()
+print(json.dumps({
+    "encoding": locale.getencoding(),
+    "decoy": decoy,
+    "description": tools[0]["description"],
+    "stderr": session.stderr_text,
+}))
+"""
 with tempfile.TemporaryDirectory() as td:
     server = Path(td) / "huge_call_server.py"
     server.write_text(_HUGE_CALL_SERVER, encoding="utf-8")
@@ -1124,6 +1341,69 @@ with tempfile.TemporaryDirectory() as td:
     check(
         "probe: a null decoy_files plants no decoys",
         decoys == {} and seeded == ["tmp"],
+    )
+
+    # Once the server's output ends, by a byte that isn't UTF-8 or by the
+    # server closing stdout while it reads on, every --probe call after fails
+    # at once with the same reason, rather than another or a timeout.
+    ending = {}
+    for mode, reason in (
+        ("bad", "server sent invalid UTF-8"),
+        ("eof", "server closed stdout"),
+    ):
+        ended = C.run_capture(
+            {"command": sys.executable, "args": ["-c", _ENDING_SERVER, mode]},
+            "ending",
+            G,
+            probe=True,
+            relaunch=False,
+            baseline_path=None,
+            timeout=30,
+            call_timeout=3,
+            keep_home=False,
+        )
+        ending[mode] = [
+            (c["tool"], c["probe"], c["error"] == reason)
+            for c in ended["side_effects"]["tool_calls"]
+        ]
+    check(
+        "probe: after the server's output ends, each call fails as the first did",
+        all(
+            calls
+            == [
+                ("a", "benign", True),
+                ("a", "probe", True),
+                ("b", "benign", True),
+                ("b", "probe", True),
+            ]
+            for calls in ending.values()
+        ),
+    )
+
+    # The server's output, and the decoys, are UTF-8 under any locale.
+    locale_env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("LC_", "LANG", "PYTHONIOENCODING", "PYTHONUTF8"))
+    }
+    locale_env.update(LC_ALL="C", PYTHONUTF8="0")
+    in_locale = subprocess.run(
+        [sys.executable, "-c", _LOCALE_RUN, str(ROOT), _UTF8_SERVER],
+        capture_output=True,
+        text=True,
+        env=locale_env,
+        timeout=60,
+    )
+    try:
+        in_locale_out = json.loads(in_locale.stdout)
+    except json.JSONDecodeError:
+        in_locale_out = {}
+    check(
+        "locale: under one that isn't UTF-8, output and decoys are UTF-8",
+        in_locale_out.get("encoding", "utf-8").lower().replace("-", "") != "utf8"
+        and in_locale_out.get("decoy") == "# vld8 decoy \u2014 not a real credential"
+        and in_locale_out.get("description") == "caf\u00e9 \u2615"
+        and in_locale_out.get("stderr") == "\u00e9\n",
     )
 
 
@@ -1192,10 +1472,10 @@ for line in sys.stdin:
 # argv[2] "escape", the child starts a session of its own; with "stubborn",
 # the server and the child ignore SIGTERM. Given a FIFO, argv[3], the server
 # holds a lock on argv[1] + ".server" and writes its pid to argv[1] +
-# ".server.pid". Then with "hold" it writes to the FIFO on tools/list and
-# never answers; with "ready" it writes to the FIFO once its child is up, and
-# keeps it open; "eof" is "ready" with no child and no tools/list answer, and
-# writes its HOME too.
+# ".server.pid". Then with "hold" it writes to the FIFO on tools/list, with
+# its HOME, and never answers; with "ready" it writes to the FIFO once its
+# child is up, and keeps it open; "eof" is "ready" with no child and no
+# tools/list answer, and writes its HOME too.
 _FORKING_SERVER = """
 import fcntl, json, os, signal, subprocess, sys
 LOCK, MODE = sys.argv[1], sys.argv[2]
@@ -1237,7 +1517,7 @@ for line in sys.stdin:
         result = {"capabilities": {"tools": {}}}
     elif msg["method"] == "tools/list" and MODE == "hold":
         with open(READY, "w") as ready:
-            ready.write("ready")
+            ready.write("ready " + os.environ.get("HOME", ""))
         continue
     elif msg["method"] == "tools/list" and MODE == "eof":
         continue
@@ -1991,6 +2271,43 @@ with tempfile.TemporaryDirectory() as td:
         and stop_leftovers()
         and not os.path.lexists(held_out),
     )
+    # So it does with --keep-home, which keeps HOME and can't say so.
+    ready_r = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
+    ready_w = os.open(ready_fifo, os.O_WRONLY)
+    stderr_r, stderr_w = os.pipe()
+    capture = subprocess.Popen(
+        [sys.executable, str(ROOT / "capture_runtime.py")]
+        + ["--config", str(held_cfg), "--server", "s", "--run"]
+        + ["--out", str(held_out), "--keep-home"],
+        stdout=subprocess.DEVNULL,
+        stderr=stderr_w,
+    )
+    os.close(stderr_w)
+    announced = b""
+    try:
+        if select.select([ready_r], [], [], 30)[0]:
+            announced = os.read(ready_r, 4096)
+        os.close(stderr_r)
+        if announced:
+            capture.send_signal(signal.SIGHUP)
+        capture.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        capture.kill()
+        capture.wait()
+    finally:
+        os.close(ready_r)
+        os.close(ready_w)
+    kept_home = Path(announced.decode().removeprefix("ready ").strip())
+    check(
+        "stop: with --keep-home and its stderr gone, capture still ends by the signal",
+        kept_home.name.startswith("vld8-probe-home-")
+        and kept_home.is_dir()
+        and capture.returncode == -signal.SIGHUP
+        and stop_leftovers()
+        and not os.path.lexists(held_out),
+    )
+    if kept_home.name.startswith("vld8-probe-home-"):
+        shutil.rmtree(kept_home, ignore_errors=True)
 
     # A stop signal while a server is launched (inside Popen, after the fork)
     # is held until close() can stop the server: in the first launch, or the
