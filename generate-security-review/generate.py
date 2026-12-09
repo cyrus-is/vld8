@@ -556,13 +556,16 @@ class RepoAnalyzer:
 
     def _walk_index(self) -> list[Path]:
         # Outside git, fall back to a walk with a name denylist. Sorted so the
-        # order is deterministic across filesystems.
+        # order is deterministic across filesystems. As in _git_index, only a
+        # regular file is kept: a dangling link, a FIFO or a socket names no
+        # file, so it can't say what platform the repo is.
         skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
         files = []
         for root, dirs, names in os.walk(self.repo_path):
             dirs[:] = sorted(d for d in dirs if d not in skip)
             for name in sorted(names):
-                if real := self._repo_file(f := Path(root) / name):
+                real = self._repo_file(f := Path(root) / name)
+                if real is not None and real.is_file():
                     self._real[str(f)] = real
                     files.append(f)
                     if len(files) > MAX_INDEXED_FILES:
@@ -876,9 +879,10 @@ class RepoAnalyzer:
 
 
 # Text from the repo (file names and service-map fields) goes into the skill as
-# one-line inline code. Controls, and characters that hide text or change how it
-# reads, are escaped, so a value can't add lines, end its span or table cell, or
-# carry terminal escapes into --dry-run output.
+# one-line inline code. Controls, characters that hide text or change how it
+# reads, and characters that pass for a space, are escaped, so a value can't add
+# lines, end its span or table cell, carry terminal escapes into --dry-run
+# output, or look like another.
 MAX_SHOWN_CHARS = 200
 _ESCAPED_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
 # Unicode 16's Default_Ignorable_Code_Point ranges, inclusive: characters that
@@ -906,6 +910,25 @@ _IGNORABLE_RANGES = (
     (0x1D173, 0x1D17A),
     (0xE0000, 0xE0FFF),
 )
+# Characters that aren't hidden but can pass for others: Unicode's space
+# separators other than U+0020, such as U+00A0 and U+3000, and the Braille
+# blank U+2800, which show as a space, and the private-use ranges, which a font
+# draws as it likes, often as nothing. Claude Code's patterns take the space
+# separators for blanks too. vld8's hidden characters leave these out, since
+# `vld8 map links` refuses a name with a hidden character rather than escape it.
+_LOOKALIKE_RANGES = (
+    (0x00A0, 0x00A0),
+    (0x1680, 0x1680),
+    (0x2000, 0x200A),
+    (0x202F, 0x202F),
+    (0x205F, 0x205F),
+    (0x2800, 0x2800),
+    (0x3000, 0x3000),
+    (0xE000, 0xF8FF),
+    (0xF0000, 0xFFFFD),
+    (0x100000, 0x10FFFD),
+)
+_ESCAPED_RANGES = _IGNORABLE_RANGES + _LOOKALIKE_RANGES
 
 
 def _at_may_follow(ch: str) -> bool:
@@ -914,7 +937,7 @@ def _at_may_follow(ch: str) -> bool:
 
 
 def _one_line(value) -> str:
-    """Untrusted text as one visible line, with hidden and control characters escaped.
+    """Untrusted text as one visible line, with hidden and lookalike characters escaped.
 
     A map field can hold any JSON value. null reads as empty, anything else
     but a string is shown as JSON, and an object or array only by its kind.
@@ -946,7 +969,7 @@ def _one_line(value) -> str:
         code = ord(ch)
         if (
             unicodedata.category(ch) in _ESCAPED_CATEGORIES
-            or any(lo <= code <= hi for lo, hi in _IGNORABLE_RANGES)
+            or any(lo <= code <= hi for lo, hi in _ESCAPED_RANGES)
             or ch == "!"
             or (ch == "@" and i > 0 and not _at_may_follow(shown[i - 1]))
             or (ch == "\\" and shown[i + 1 : i + 2] in ("x", "u", "U"))
@@ -967,14 +990,15 @@ def _md_code(value, *, in_table: bool = False) -> str:
 
     The fence is one backtick longer than the longest run of backticks inside,
     as CommonMark allows. In a table row a pipe starts a new cell even inside
-    code, so there it is escaped. When the span needs a space inside each
+    code, so there it is written \\x7c, in the notation the skill's header
+    explains for every other escape. When the span needs a space inside each
     fence, a leading "@" after that space is escaped (see _one_line).
     """
     text = _one_line(value)
     if not text:
         return ""
     if in_table:
-        text = re.sub(r"(\\*)\|", lambda m: m.group(1) * 2 + "\\|", text)
+        text = text.replace("|", "\\x7c")
     fence = "`" * (max(map(len, re.findall("`+", text)), default=0) + 1)
     pad = " " if text[0] == "`" or text[-1] == "`" else ""
     if pad and text[0] == "@":
@@ -1035,7 +1059,6 @@ class ServiceMapLoader:
         except RecursionError:
             raise ValueError("the JSON is nested too deeply") from None
         _check_service_map(self.data)
-        self.components = {c["id"]: c for c in self.data.get("components", [])}
 
     def get_reviewable_components(self) -> list[dict]:
         """Components that can be targeted for full review (services + apps)."""
@@ -1645,7 +1668,7 @@ class SkillGenerator:
             ```
             ## Security Review — `<branch-name or component-name>`
 
-            **PR:** #<number> — <title> (<url>)  (Mode 2 only)
+            **PR:** <url> — #<number> <title>  (Mode 2 only)
             **Verdict: PASS** — no security-relevant findings.
             ```
 
@@ -1656,7 +1679,7 @@ class SkillGenerator:
             ```
             ## Security Review — `<branch-name or component-name>`
 
-            **PR:** #<number> — <title> (<url>)  (Mode 2 only)
+            **PR:** <url> — #<number> <title>  (Mode 2 only)
             **Verdict:** PASS / BLOCK
             **Findings:** N total (X CRITICAL, Y HIGH, Z MEDIUM)
 
@@ -1991,11 +2014,13 @@ def check_guidance_patterns(guidance: dict) -> None:
     `name` when set, must be strings, since the summary line formats the name,
     or the key in its place, as one. This runs before apply_previews, so it
     passes over the `preview` and `replaced_in` gate keys and checks gated-off
-    entries too.
+    entries too. Every other top-level key is a category of platforms here,
+    `cross_cutting` and `verification` included: unlike the peer skill, this
+    one gives them no meaning of their own, and detects platforms in them.
     """
     gate_keys = ("preview", "replaced_in")
     for category, platforms in guidance.items():
-        if category in ("cross_cutting", "verification", *gate_keys):
+        if category in gate_keys:
             continue
         if not isinstance(platforms, dict):
             raise ValueError(f"{category} must map platform names to mappings")
@@ -2229,8 +2254,10 @@ def main():
         sm_path = sm_shown = repo_path / args.service_map
     elif not args.no_service_map:
         candidate = repo_path / "servicemap.json"
-        # lexists, as `vld8 install` checks: a link that loops, or names a
-        # chain too long to follow, is refused below, not taken for no map.
+        # lexists, as `vld8 install` checks: exists() follows the link, and
+        # takes one that loops, or a chain longer than the system follows, for
+        # no map. A loop can't be resolved, so it is refused below; a long
+        # chain is judged by where it leads, like any other link.
         if os.path.lexists(candidate):
             print(f"Auto-detected service map at: {candidate}")
             # The repo's own map is the repo's to plant, so it must resolve

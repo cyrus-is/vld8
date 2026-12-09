@@ -1244,21 +1244,20 @@ def main():
         else Path(__file__).parent / "mcp_risk_guidance.yaml"
     )
     if not gpath.exists():
-        print(f"Error: guidance file not found: {gpath}", file=sys.stderr)
-        sys.exit(1)
+        A.exit_not_found("guidance file", gpath)
     g = A.load_or_exit(A.Guidance, gpath)
 
     cfg_path = Path(args.config)
     if not cfg_path.exists():
-        print(f"Error: config not found: {cfg_path}", file=sys.stderr)
-        sys.exit(1)
+        A.exit_not_found("config", cfg_path)
     cfg = A.load_or_exit(A.load_json_file, cfg_path, "--config", require_object=False)
 
     servers = A.find_server_map(cfg)
     if args.server not in servers:
+        available = A.terminal_safe(", ".join(sorted(servers))) or "(none)"
         print(
-            f"Error: server '{args.server}' not found in {cfg_path}. "
-            f"Available: {', '.join(sorted(servers)) or '(none)'}",
+            f"Error: server '{A.terminal_safe(args.server)}' not found in "
+            f"{A.terminal_safe(str(cfg_path))}. Available: {available}",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -1270,8 +1269,7 @@ def main():
 
     baseline_path = Path(args.baseline) if args.baseline else None
     if baseline_path and not baseline_path.exists():
-        print(f"Error: baseline not found: {baseline_path}", file=sys.stderr)
-        sys.exit(1)
+        A.exit_not_found("baseline", baseline_path)
 
     try:
         record = run_capture(
@@ -1307,9 +1305,14 @@ def main():
 
     text = json.dumps(record, indent=args.indent)
     if args.out:
-        Path(args.out).write_text(text)
+        try:
+            A.write_atomic(args.out, text)
+        except (OSError, ValueError) as e:
+            detail = getattr(e, "strerror", None) or e
+            print(f"Error: cannot write --out file: {detail}", file=sys.stderr)
+            sys.exit(1)
         print(
-            f"Behavioral record -> {args.out} "
+            f"Behavioral record -> {A.terminal_safe(args.out)} "
             f"({len(record.get('findings', []))} finding(s))",
             file=sys.stderr,
         )
