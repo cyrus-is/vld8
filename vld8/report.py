@@ -658,7 +658,7 @@ def _batch_check(
         repo_root,
         "--batch-check",
         names,
-        max_stdout_bytes=sum(len(name) + 100 for name in names),
+        max_stdout_bytes=sum(len(name.encode("utf-8")) + 100 for name in names),
     )
     lines = out.split(b"\n")
     if len(lines) != len(names) + 1 or lines[-1]:

@@ -3795,6 +3795,41 @@ def _committed_repo(repo: Path, files: dict[str, str]) -> str:
     return _git(repo, "rev-parse", "HEAD^{tree}")
 
 
+def test_a_multibyte_missing_path_keeps_the_batch() -> None:
+    """#249: the tree read's output budget counts the bytes git echoes back.
+
+    git names a missing object by the path as given, in UTF-8. Counting its
+    characters instead let one long multibyte path overflow the batch, so
+    every citation in it failed and a real finding was dropped.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-multibyte-") as tmp:
+        root = Path(tmp)
+        tree = _committed_repo(root / "repo", {"app.py": "eval(user_input)\n"})
+        real = _make_finding(file="app.py", quote="eval(user_input)")
+        far = _make_finding(
+            file="\U0001f600" * 62 + "/x.py", quote="anything", check_id="py-check-2"
+        )
+        built = report.build_report(
+            findings_path=_write_json(
+                root / "m.json", _make_doc([real, far], lens="code", tree_id=None)
+            ),
+            prepare_path=_write_json(
+                root / "p.json",
+                {"schemaVersion": "1.0", "lens": "code", "treeId": tree},
+            ),
+            repo_path=root / "repo",
+        )
+        reasons = [e["reason"] for e in built["errors"]["badCitations"]]
+        check(
+            "a long multibyte path that's missing fails only its own citation",
+            len(built["findings"]) == 1
+            and built["verdict"] == "REQUEST CHANGES"
+            and len(reasons) == 1
+            and reasons[0].startswith("cited file not found in the reviewed tree: "),
+            json.dumps({"verdict": built["verdict"], "reasons": reasons}),
+        )
+
+
 def test_files_left_out_withhold_approve_in_every_output() -> None:
     """S5 and #262: files a run left out give INCOMPLETE, with the reason shown."""
     with tempfile.TemporaryDirectory(prefix="vld8-left-out-") as tmp:
@@ -6251,6 +6286,7 @@ def main() -> int:
     test_out_and_input_files_refuse_symlinks()
     test_sanitize_escapes_hidden_chars_and_backslashes()
     test_files_left_out_withhold_approve_in_every_output()
+    test_a_multibyte_missing_path_keeps_the_batch()
     test_left_out_files_exit_2_in_every_combination()
     test_report_failures_exit_2()
     test_a_closed_stderr_exits_2()
