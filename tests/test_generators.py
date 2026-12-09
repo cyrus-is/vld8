@@ -1074,7 +1074,6 @@ def check_generator_git_hardening() -> None:
 
         # A git that lists without end is read as a stream and killed at the
         # cap, so the fake never finishes; so is one printing a path with no end.
-        # It answers `git version` as a git with the lazy-fetch fixes does.
         fake_bin = base / "fake-bin"
         fake_bin.mkdir()
         finished = base / "fake-git-finished"
@@ -1083,7 +1082,6 @@ def check_generator_git_hardening() -> None:
         fake_git = fake_bin / "git"
         fake_git.write_text(
             "#!/bin/sh\n"
-            'if [ "$1" = version ]; then echo "git version 2.50.0"; exit 0; fi\n'
             'case "$FAKE_GIT" in\n'
             '  many) case "$*" in *rev-parse*) echo; exit 0 ;; esac\n'
             "    seq 1 2000000 | tr '\\n' '\\000' ;;\n"
@@ -1423,9 +1421,9 @@ def check_generator_lazy_fetch() -> None:
     """A partial clone's missing objects start no fetch from the generators' git.
 
     The fetch would run the repo's own uploadpack. git with the May 2024 fixes
-    is told not to fetch; any git is refused every transport; and a git too old
-    for the first lists nothing in a partial clone, which walks instead. Each
-    run gets fresh clones, so a fetch in one can't change what the next sees.
+    is told not to fetch, and any git is refused every transport, so one too
+    old for the first fails the listing and the index walks. Each run gets
+    fresh clones, so a fetch in one can't change what the next sees.
     """
     real_git = shutil.which("git")
     with tempfile.TemporaryDirectory(prefix="vld8-gen-lazy-fetch-") as tmp:
@@ -1479,27 +1477,6 @@ def check_generator_lazy_fetch() -> None:
             f'#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec {shlex.quote(real_git)} "$@"\n'
         )
         (ignoring / "git").chmod(0o755)
-        # A git older than the fixes, which logs each command it is given.
-        log = base / "old-git-log"
-        old = base / "old-bin"
-        old.mkdir()
-        (old / "git").write_text(
-            "#!/bin/sh\n"
-            'if [ "$1" = version ]; then echo "git version 2.39.3"; exit 0; fi\n'
-            f'echo "$*" >> {shlex.quote(str(log))}\n'
-            f'exec {shlex.quote(real_git)} "$@"\n'
-        )
-        (old / "git").chmod(0o755)
-        promisor = make_repo(base, "promisor", {"main.go": "package main\n"})
-        _git(promisor, "config", "remote.origin.url", str(base / "absent"))
-        _git(promisor, "config", "remote.origin.promisor", "true")
-        plain = make_repo(base, "plain", {"main.go": "package main\n"})
-        for repo_dir in (promisor, plain):
-            with open(
-                repo_dir / ".git" / "info" / "exclude", "a", encoding="utf-8"
-            ) as exclude:
-                exclude.write("*.tmp\n")
-            (repo_dir / "x.tmp").write_text("scratch\n")
         saved = os.environ["PATH"]
         try:
             for g, path in GENERATORS.items():
@@ -1517,100 +1494,8 @@ def check_generator_lazy_fetch() -> None:
                     and not marker.exists(),
                 )
                 marker.unlink(missing_ok=True)
-                os.environ["PATH"] = f"{old}{os.pathsep}{saved}"
-                mod = load_generator(path)
-                log.unlink(missing_ok=True)
-                in_promisor = mod.RepoAnalyzer(str(promisor)).relative_paths()
-                promisor_cmds = log.read_text().splitlines()
-                in_plain = mod.RepoAnalyzer(str(plain)).relative_paths()
-                plain_cmds = log.read_text().splitlines()[len(promisor_cmds) :]
-                check(
-                    f"{g}: an old git lists nothing in a partial clone, which walks [{in_promisor} {promisor_cmds}]",
-                    in_promisor == ["main.go", "x.tmp"]
-                    and len(promisor_cmds) == 1
-                    and promisor_cmds[0].endswith("config --null --list"),
-                )
-                check(
-                    f"{g}: an old git still lists a repo that isn't a partial clone [{in_plain}]",
-                    in_plain == ["main.go"]
-                    and [
-                        c.split(f"{plain.resolve()} ")[-1].split()[0]
-                        for c in plain_cmds
-                    ]
-                    == ["config", "rev-parse", "ls-files", "ls-files"],
-                )
         finally:
             os.environ["PATH"] = saved
-
-        # The copies read a version and a config entry as vld8 does.
-        versions = [
-            "git version 1.9.5",
-            "git version 2.39.3",
-            "git version 2.39.5 (Apple Git-154)",
-            "git version 2.40.1",
-            "git version 2.40.2",
-            "git version 2.43.0",
-            "git version 2.43.4",
-            "git version 2.44.1",
-            "git version 2.45.0",
-            "git version 2.45.1",
-            "git version 2.45.2.windows.1",
-            "git version 2.46.0",
-            "git version 3.0.0",
-            "git version 2.x",
-            "",
-        ]
-        configs = {
-            "none": "",
-            "extension": "[extensions]\n\tpartialClone = origin\n",
-            "filter": '[remote "o"]\n\tpartialCloneFilter = blob:none\n',
-            "true": '[remote "o"]\n\tpromisor = true\n',
-            "yes": '[remote "o"]\n\tpromisor = yes\n',
-            "bare key": '[remote "o"]\n\tpromisor\n',
-            "false": '[remote "o"]\n\tpromisor = false\n',
-            "empty": '[remote "o"]\n\tpromisor =\n',
-            "off": '[remote "o"]\n\tpromisor = Off\n',
-            "url only": '[remote "o"]\n\turl = https://example.invalid/r\n',
-        }
-        verdicts = {}
-        for name, text in configs.items():
-            repo_dir = make_repo(
-                base, f"cfg-{name.replace(' ', '-')}", {"a.txt": "a\n"}
-            )
-            with open(repo_dir / ".git" / "config", "a", encoding="utf-8") as config:
-                config.write(text)
-            raw = subprocess.run(
-                ["git", "-C", str(repo_dir), "config", "--null", "--list"],
-                env=isolated_env(),
-                capture_output=True,
-                check=True,
-            ).stdout
-            entries = raw.decode().split("\0")[:-1]
-            verdicts[name] = (
-                entries,
-                checks.is_partial_clone(repo_dir, isolated_env()),
-            )
-        for g, path in GENERATORS.items():
-            mod = load_generator(path)
-            check(
-                f"{g}: it reads `git version` as vld8 does",
-                all(
-                    mod._has_lazy_fetch_fixes(v)
-                    == checks._git_has_lazy_fetch_fixes(checks._parse_git_version(v))
-                    for v in versions
-                ),
-            )
-            differ = [
-                name
-                for name, (entries, partial) in verdicts.items()
-                if any(map(mod._names_promisor, entries)) != partial
-            ]
-            check(
-                f"{g}: it tells a partial clone from its config as vld8 does {differ}",
-                not differ
-                and {name for name, (_, partial) in verdicts.items() if partial}
-                == {"extension", "filter", "true", "yes", "bare key"},
-            )
 
         # Nothing a listing does needs a credential, so the repo's askPass
         # program never runs, nor does a terminal prompt.

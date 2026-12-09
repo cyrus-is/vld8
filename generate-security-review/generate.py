@@ -83,10 +83,6 @@ GIT_CONFIG_ARGS = (
     "maintenance.auto=false",
 )
 
-# The first release on each line whose git honours GIT_NO_LAZY_FETCH: the May
-# 2024 security releases. This is vld8's checks._GIT_LAZY_FETCH_FIXES.
-GIT_LAZY_FETCH_FIXES = {39: 4, 40: 2, 41: 1, 42: 2, 43: 4, 44: 1, 45: 1}
-
 # What `git rev-parse --local-env-vars` lists: variables from the calling
 # process that point git at a repository, index or object store other than
 # the one under -C.
@@ -143,63 +139,6 @@ def _git_env() -> dict[str, str]:
         GIT_ASKPASS="",
     )
     return env
-
-
-def _has_lazy_fetch_fixes(version: str) -> bool:
-    """Whether `git version` output names a release that honours GIT_NO_LAZY_FETCH.
-
-    This is vld8's checks._git_has_lazy_fetch_fixes over its _parse_git_version.
-    """
-    match = re.search(r"\bgit version (\d+)\.(\d+)\.(\d+)", version)
-    if match is None:
-        return False
-    major, minor, patch = (int(part) for part in match.groups())
-    if major != 2:
-        return major > 2
-    fixed_patch = GIT_LAZY_FETCH_FIXES.get(minor)
-    return minor > max(GIT_LAZY_FETCH_FIXES) or (
-        fixed_patch is not None and patch >= fixed_patch
-    )
-
-
-@functools.cache
-def _git_honours_no_lazy_fetch(git: str) -> bool:
-    """Whether the git at this path honours GIT_NO_LAZY_FETCH; asked once per git."""
-    try:
-        out = subprocess.run(
-            [git, "version"],
-            env=_git_env(),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=GIT_TIMEOUT_S,
-            check=False,
-        ).stdout
-    except OSError, subprocess.SubprocessError:
-        return False
-    return _has_lazy_fetch_fixes(out.decode("utf-8", "replace"))
-
-
-def _names_promisor(entry: str) -> bool:
-    """True if one `git config --null --list` entry makes the repo a partial clone.
-
-    extensions.partialClone names a promisor remote, a remote's
-    partialCloneFilter makes it one, and so does a remote.<name>.promisor
-    that is true: a key with no value is, an empty value isn't. This reads
-    an entry as vld8's checks.is_partial_clone does.
-    """
-    key, newline, value = entry.partition("\n")
-    section, _, rest = key.partition(".")
-    _, _, var = rest.rpartition(".")
-    if key == "extensions.partialclone" or (
-        section == "remote" and var == "partialclonefilter"
-    ):
-        return True
-    return (
-        section == "remote"
-        and var == "promisor"
-        and (not newline or value.lower() not in ("false", "no", "off", "0", ""))
-    )
 
 
 def _read_pipe(proc: subprocess.Popen, deadline: float) -> Iterator[bytes]:
@@ -626,9 +565,10 @@ class RepoAnalyzer:
         of their paths, or for a listed path longer than MAX_GIT_PATH_BYTES.
 
         git is looked up only in PATH's absolute entries outside the repo; with
-        none there, the repo is walked, as without git. A git too old to
-        honour GIT_NO_LAZY_FETCH lists nothing in a partial clone, which walks
-        instead, since the listing could start a fetch.
+        none there, the repo is walked, as without git. In a partial clone, a
+        listing that needs an object the clone lacks fetches nothing: a git
+        too old to honour GIT_NO_LAZY_FETCH is refused the transport and
+        fails, and the repo is walked, as for any other git failure.
         """
         git = shutil.which("git", path=_search_path(self.repo_path))
         if git is None:
@@ -697,12 +637,6 @@ class RepoAnalyzer:
             if kept_bytes > MAX_INDEXED_PATH_BYTES:
                 raise self._paths_too_long()
 
-        partial_clone = False
-
-        def note_promisor(entry: str) -> None:
-            nonlocal partial_clone
-            partial_clone = partial_clone or _names_promisor(entry)
-
         prefix = ""
 
         def set_prefix(entry: str) -> None:
@@ -714,10 +648,6 @@ class RepoAnalyzer:
         # costs nothing. The filter in keep() still decides.
         excludes = [f":(exclude,glob)**/{d}/**" for d in sorted(untracked_skip)]
         try:
-            if not _git_honours_no_lazy_fetch(git):
-                run_git(["config", "--null", "--list"], note_promisor)
-                if partial_clone:
-                    return None
             run_git(["rev-parse", "--show-prefix"], set_prefix)
             tracked = run_git(
                 ["ls-files", "-z", "--cached", "--recurse-submodules"],
