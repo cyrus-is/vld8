@@ -188,9 +188,10 @@ def _cmd_links(args: argparse.Namespace) -> int:
         )
         return 1
     # The paths go out as they are, and must reach the reader that way:
-    # list_links refuses a name that would need escaping, and a name this
-    # stdout can't encode is refused here rather than escaped, which could make
-    # it read as another path.
+    # list_links refuses a name no printed path may hold, and one that starts
+    # like a line that isn't a path, and prints a hidden character a name may
+    # hold as it is. A name this stdout can't encode is refused here rather
+    # than escaped, which could make it read as another path.
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     for link in found.lines:
         try:
@@ -319,13 +320,14 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             "its module graph exactly. They run code from the repo, so pass it "
             "only for a repo you trust. Without it the crawl reads the build "
             "manifests as text and those tools are denied. make, Gradle, Maven, "
-            "Bazel, MSBuild, bun, deno, the go subcommands that run code, go env "
-            "-w, the go flags that name a program to run, and the infrastructure "
-            "and hosting CLIs (cdk, pulumi, sst, firebase, netlify, vercel, "
-            "terraform, tofu, terragrunt, sam, serverless) are denied either way. "
-            "The flag lifts vld8's deny but grants nothing: the crawl runs in "
-            "Claude Code's dontAsk permission mode, so those tools run only if "
-            "your user settings allow them."
+            "Bazel, MSBuild, bun, deno, Python's test runners and installers "
+            "(pytest, tox, nox, pip install, uv run and the like), the go "
+            "subcommands that run code, go env -w, the go flags that name a "
+            "program to run, and the infrastructure and hosting CLIs (cdk, pulumi, "
+            "sst, firebase, netlify, vercel, terraform, tofu, terragrunt, sam, "
+            "serverless) are denied either way. The flag lifts vld8's deny but "
+            "grants nothing: the crawl runs in Claude Code's dontAsk permission "
+            "mode, so those tools run only if your user settings allow them."
         ),
     )
     p.add_argument(

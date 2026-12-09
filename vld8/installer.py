@@ -458,10 +458,17 @@ def _read_tail_nofollow(path: Path, max_bytes: int) -> str:
         path,
         os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
     )
-    with open(fd, "rb") as handle:
-        size = os.fstat(handle.fileno())
+    # Checked on the descriptor, before a file object takes it: open() refuses
+    # a directory without closing the descriptor it was handed.
+    try:
+        size = os.fstat(fd)
         if not stat.S_ISREG(size.st_mode):
             raise ValueError("it is not a regular file")
+        handle = open(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
         start = max(0, size.st_size - max_bytes)
         handle.seek(start)
         text = handle.read(max_bytes).decode("utf-8", errors="replace")

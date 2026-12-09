@@ -627,6 +627,21 @@ def main() -> int:
                 "_preview_marker_line drops the line its tail read starts inside",
                 cut is None and whole == good_line,
             )
+            # A directory or FIFO there is refused without a descriptor left
+            # open, however often it is read.
+            fd_dir = (
+                "/dev/fd" if os.path.isdir("/dev/fd") else f"/proc/{os.getpid()}/fd"
+            )
+            open_before = len(os.listdir(fd_dir))
+            for _ in range(20):
+                installer._preview_marker_line(cmd_dir, target)
+                installer._preview_marker_line(fifo, target)
+            check(
+                "_preview_marker_line closes what it opened when the path isn't a "
+                "regular file",
+                installer._preview_marker_line(cmd_dir, target) is None
+                and len(os.listdir(fd_dir)) == open_before,
+            )
             for extra in (
                 in_target,
                 out_link,
@@ -1545,6 +1560,10 @@ def main() -> int:
         no_go.start()
 
         # The map a crawl leaves is held to the same rule. `claude` is stubbed.
+        # What a refused crawl left is the crawl's choice, so it is removed, and
+        # the error doesn't offer it for use.
+        left_behind: list[bool] = []
+
         def crawl_leaving(make) -> tuple[str, Path | None]:
             with (
                 mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
@@ -1555,13 +1574,74 @@ def main() -> int:
                 except (RuntimeError, ValueError) as exc:
                     return str(exc), None
                 finally:
+                    left_behind.append(os.path.lexists(sm_file))
                     if os.path.lexists(sm_file):
                         sm_file.unlink()
 
+        shown_target = checks.safe_error_text(str(target))
         raised, made = crawl_leaving(lambda: sm_file.symlink_to(outside_map))
         check(
-            "a crawl that leaves a servicemap.json link out of the repo is refused",
-            "leads outside the repository" in raised and made is None,
+            "a crawl that leaves a servicemap.json link out of the repo is refused, "
+            "the link removed, and the file it names not offered",
+            raised
+            == f"crawl finished, but servicemap.json in {shown_target} is a symlink "
+            f"that leads outside the repository, to {outside_map}, so no map was "
+            "used; the servicemap.json it left was removed."
+            and made is None
+            and left_behind[-1:] == [False]
+            and outside_map.is_file(),
+        )
+        (target / ".git" / "left.json").write_text(map_text)
+        into_git, _ = crawl_leaving(
+            lambda: sm_file.symlink_to(Path(".git") / "left.json")
+        )
+        looped, _ = crawl_leaving(lambda: sm_file.symlink_to(sm_file.name))
+        dangling, _ = crawl_leaving(
+            lambda: sm_file.symlink_to(Path("docs") / "nothing.json")
+        )
+        check(
+            "a crawl that leaves a link into .git/, one that can't be resolved, or "
+            "one to nothing, has it removed, with no --service-map advice",
+            " is a symlink that leads into .git/, to " in into_git
+            and " is a symlink that can't be resolved, so no map was used; the "
+            "servicemap.json it left was removed."
+            in looped
+            and dangling.startswith(
+                f"crawl finished but {target}/servicemap.json was not produced; the "
+                "servicemap.json it left was removed. Run `vld8 install` without"
+            )
+            and not any("--service-map with" in t for t in (into_git, looped))
+            and left_behind[-3:] == [False, False, False]
+            and (target / ".git" / "left.json").is_file(),
+        )
+        (target / ".git" / "left.json").unlink()
+        sm_dir_made = []
+
+        def leave_directory() -> None:
+            sm_file.mkdir()
+            sm_dir_made.append(True)
+
+        with (
+            mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+            mock.patch.object(
+                servicemap.subprocess, "Popen", FakeClaude(leave_directory)
+            ),
+        ):
+            try:
+                servicemap._crawl(target, log=lambda *_: None)
+                dir_text = ""
+            except RuntimeError as exc:
+                dir_text = str(exc)
+        sm_file.rmdir()
+        check(
+            "a crawl that leaves a directory as servicemap.json says it couldn't "
+            "remove it, and to delete it",
+            dir_text.startswith(
+                f"crawl finished, but servicemap.json in {shown_target} is not a "
+                "regular file, so no map was used; it left "
+            )
+            and "delete it before you re-run." in dir_text
+            and sm_dir_made == [True],
         )
         raised, made = crawl_leaving(
             lambda: sm_file.symlink_to(Path("docs") / "servicemap.json")
@@ -1641,8 +1721,8 @@ def main() -> int:
         )
         # Go takes -C as --C too, and either joined to its directory with =,
         # which `:*` doesn't match. A wrapper's rule also covers one in a
-        # subdirectory, such as android/gradlew. `go env -w` and `-u` rewrite
-        # the user's Go settings. bun and deno run a repo's scripts. The
+        # subdirectory, such as android/gradlew. bun and deno run a repo's
+        # scripts, and Python's test runners and installers its code. The
         # infrastructure and hosting CLIs run the repo's code (`cdk synth`,
         # `pulumi preview`, `terraform plan`), flag or not.
         never_run = (
@@ -1652,8 +1732,6 @@ def main() -> int:
             "go tool",
             "go -C",
             "go --C",
-            "go env -w",
-            "go env -u",
             "make",
             "gradle",
             "gradlew",
@@ -1668,6 +1746,19 @@ def main() -> int:
             "bun",
             "bunx",
             "deno",
+            "pytest",
+            "py.test",
+            "tox",
+            "nox",
+            "pip install",
+            "pip3 install",
+            "uv run",
+            "uv tool run",
+            "uvx",
+            "poetry run",
+            "pipenv run",
+            "hatch run",
+            "pdm run",
             "cdk",
             "pulumi",
             "sst",
@@ -1686,7 +1777,7 @@ def main() -> int:
         never_flags = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
         # A program that runs a command or code handed to it as text, or a
         # file's text as commands, would carry any of those past its rule, so it
-        # is denied too. Python only with -c: the vld8 commands run on it.
+        # is denied too. Python only as patterns: the vld8 commands run on it.
         runners = ("env", "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish")
         never_rules = [
             *(f"Bash({cmd}:*)" for cmd in never_run[:6]),
@@ -1700,22 +1791,37 @@ def main() -> int:
             "Bash(watch:*)",
             "Bash(parallel:*)",
             "Bash(git -c:*)",
-            "Bash(git --config-env=*)",
-            "Bash(git submodule foreach:*)",
-            "Bash(git bisect run:*)",
             *(f"Bash({cmd}:*)" for cmd in ("awk", "gawk", "mawk", "nawk")),
             *(f"Bash({cmd}:*)" for cmd in ("node", "perl", "ruby")),
-            "Bash(python -c:*)",
-            "Bash(python3 -c:*)",
             # git's flags that name the repository, or where its subcommands
-            # are, outright.
+            # are, outright, or set its config.
             "Bash(*--git-dir*)",
             "Bash(*--bare*)",
             "Bash(*--exec-path*)",
+            "Bash(*--config-env*)",
+            # Spellings a prefix misses: options first, any python version.
+            "Bash(git * -c *)",
+            "Bash(git *submodule*foreach*)",
+            "Bash(git *bisect*run*)",
+            "Bash(go env *-w*)",
+            "Bash(go env *-u*)",
+            "Bash(python* -c*)",
+            "Bash(python* -*c '*)",
+            'Bash(python* -*c "*)',
+            "Bash(python* *.py)",
+            "Bash(python* *.py *)",
+            *(f"Bash(python* -m {m}*)" for m in ("pytest", "pip", "tox", "nox", "uv")),
+        ]
+        schema_reads = [
+            f"Read(/{schema})"
+            for schema in dict.fromkeys(
+                (paths.SERVICEMAP_SCHEMA, paths.SERVICEMAP_SCHEMA.resolve())
+            )
         ]
         # The crawl runs in the dontAsk mode, whatever the user's default, so
-        # a tool use no rule allows is denied rather than let through; writing
-        # the map at the root, and no other file, is allowed.
+        # a tool use no rule allows is denied rather than let through. Allowed:
+        # the skill's vld8 commands, reading vld8's schema, its go list, and
+        # writing the map at the root, and no other file.
         isolated = [
             FAKE_CLAUDE,
             "-p",
@@ -1731,6 +1837,8 @@ def main() -> int:
                     "permissions": {
                         "allow": [
                             f"Bash({servicemap._vld8_command()} map:*)",
+                            *schema_reads,
+                            f"Bash({servicemap.GO_LIST_COMMAND})",
                             f"Edit(/{repo}/servicemap.json)",
                         ],
                         # The crawl's file tools may write nothing under
@@ -1767,11 +1875,20 @@ def main() -> int:
             "command holds parentheses",
             "--allowedTools" not in odd_argv
             and json.loads(odd_argv[odd_argv.index("--settings") + 1])
-            == {"permissions": {"allow": [f"Bash({odd} map:*)"]}},
+            == {
+                "permissions": {
+                    "allow": [
+                        f"Bash({odd} map:*)",
+                        *schema_reads,
+                        f"Bash({servicemap.GO_LIST_COMMAND})",
+                    ]
+                }
+            },
         )
         # A .claude link, and a commands link beyond it, lead elsewhere; each
         # destination gets its own rule, with a pattern's special characters
-        # escaped, so the rule names that directory and no other.
+        # written so the rule covers that directory: `*`, `[` and `]` escaped,
+        # `?` as it is, and a backslash, which a rule can't hold, as `?`.
         odd_claude = Path(tmp).resolve() / "o [1]*?(x)"
         odd_commands = Path(tmp).resolve() / "cmds\\[2]"
         odd_commands.mkdir(parents=True)
@@ -1785,14 +1902,15 @@ def main() -> int:
         (looped_repo / ".claude").symlink_to(".claude")
         check(
             "the crawl denies writes under .claude, and under where its links lead, "
-            "with the paths' pattern characters escaped",
-            servicemap._glob_escaped("/a b/[x]*?\\") == "/a b/\\[x\\]\\*\\?\\\\"
+            "with the paths' pattern characters written to match them",
+            servicemap._glob_escaped("/a b/[x]*?\\{1}!#~(y)")
+            == "/a b/\\[x\\]\\*??{1}!#~(y)"
             and servicemap._claude_write_denies(linked_repo)
             == [
                 "Edit(./.claude/**)",
                 f"Edit(/{linked_repo}/.claude/**)",
-                f"Edit(/{Path(tmp).resolve()}/o \\[1\\]\\*\\?(x)/**)",
-                f"Edit(/{Path(tmp).resolve()}/cmds\\\\\\[2\\]/**)",
+                f"Edit(/{Path(tmp).resolve()}/o \\[1\\]\\*?(x)/**)",
+                f"Edit(/{Path(tmp).resolve()}/cmds?\\[2\\]/**)",
             ]
             and servicemap._claude_write_denies(looped_repo)
             == ["Edit(./.claude/**)", f"Edit(/{looped_repo}/.claude/**)"],
@@ -1803,9 +1921,9 @@ def main() -> int:
         odd_settings = json.loads(repo_argv[repo_argv.index("--settings") + 1])
         check(
             "the crawl may write the map at the root and no other file, with the "
-            "path's pattern characters escaped",
-            odd_settings["permissions"]["allow"][1:]
-            == [f"Edit(/{Path(tmp).resolve()}/r \\[3\\]\\*\\?/servicemap.json)"],
+            "path's pattern characters written to match them",
+            odd_settings["permissions"]["allow"][-1:]
+            == [f"Edit(/{Path(tmp).resolve()}/r \\[3\\]\\*?/servicemap.json)"],
         )
         check(
             "the crawl's log line shows the skill's arguments, the root included",
@@ -1999,25 +2117,50 @@ def main() -> int:
             mock.patch.object(servicemap, "_crawl_go", return_value=(None, True)),
             mock.patch.dict(os.environ),
         ):
-            os.environ.pop("GOTOOLCHAIN", None)
+            for name in servicemap.GO_ENV:
+                os.environ.pop(name, None)
             crawl_log.clear()
             _made, denied_argv, denied_kwargs = crawl_once()
             denied_line = crawl_log[0]
+        at = argv.index("--settings") + 1
+        go_denied_settings = json.loads(argv[at])
+        go_denied_settings["permissions"]["allow"].remove(
+            f"Bash({servicemap.GO_LIST_COMMAND})"
+        )
         check(
-            "the crawl runs the real go ahead of any shim, or denies go and says so",
+            "the crawl runs the real go ahead of any shim, or denies go, and its go "
+            "list with it, and says so",
             go_kwargs["env"]["PATH"].split(os.pathsep)[0] == str(goroot / "bin")
             and go_argv == argv
             and f", and its go as {goroot / 'bin' / 'go'} (" in go_line
-            and denied_argv == [*argv, "Bash(go:*)"]
+            and denied_argv
+            == [
+                *argv[:at],
+                json.dumps(go_denied_settings),
+                *argv[at + 1 :],
+                "Bash(go:*)",
+            ]
             and ", with go denied, since the go on PATH didn't say where"
             in denied_line,
         )
         # A go run without the skill's settings still runs that Go, not a
-        # toolchain a go.mod names.
+        # toolchain a go.mod names, and downloads nothing.
         check(
-            "the crawl sets GOTOOLCHAIN=local when it lets go run, and only then",
-            go_kwargs["env"]["GOTOOLCHAIN"] == "local"
-            and "GOTOOLCHAIN" not in denied_kwargs["env"],
+            "the crawl sets the skill's go variables when it lets go run, and only "
+            "then",
+            {k: go_kwargs["env"].get(k) for k in servicemap.GO_ENV}
+            == {"GOTOOLCHAIN": "local", "GOPROXY": "off", "GONOPROXY": "none"}
+            and not set(servicemap.GO_ENV) & set(denied_kwargs["env"]),
+        )
+        # The crawl allows the skill's go list exactly as the skill writes it.
+        check(
+            "the go list command the crawl allows is the one the map skill runs",
+            f"\n{servicemap.GO_LIST_COMMAND}\n"
+            in paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
+            and all(
+                f"{k}={v} " in servicemap.GO_LIST_COMMAND
+                for k, v in servicemap.GO_ENV.items()
+            ),
         )
 
         # git in the crawl opens no bare repository it finds by itself: its
@@ -2049,7 +2192,9 @@ def main() -> int:
             == [("safe.bareRepository", "all"), ("core.quotepath", "off"), explicit]
             and "GIT_CONFIG_PARAMETERS" not in kept,
         )
-        malformed = {
+        # Git refuses some of these counts and takes others (`+1`, ` 1`); vld8
+        # keeps the caller's entries only for a count of plain digits.
+        not_plain = {
             "not digits": {"GIT_CONFIG_COUNT": "x"},
             "signed": {"GIT_CONFIG_COUNT": "+1"},
             "spaced": {"GIT_CONFIG_COUNT": " 1"},
@@ -2061,7 +2206,7 @@ def main() -> int:
             "a value missing": {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_1": "x"},
         }
         dropped = {}
-        for label, extra in malformed.items():
+        for label, extra in not_plain.items():
             env = {
                 "GIT_CONFIG_KEY_0": "safe.bareRepository",
                 "GIT_CONFIG_VALUE_0": "all",
@@ -2070,10 +2215,18 @@ def main() -> int:
             }
             servicemap._add_git_config(env)
             dropped[label] = env
+        zero_led = {
+            "GIT_CONFIG_COUNT": "01",
+            "GIT_CONFIG_KEY_0": "core.quotepath",
+            "GIT_CONFIG_VALUE_0": "off",
+        }
+        servicemap._add_git_config(zero_led)
         check(
-            "a count git would refuse drops the caller's git config, and leaves "
-            "only the crawl's",
-            all(
+            "a count that isn't plain digits, or names an entry the environment "
+            "lacks, drops the caller's git config and leaves only the crawl's; one "
+            "of plain digits keeps it",
+            git_config_entries(zero_led) == [("core.quotepath", "off"), explicit]
+            and all(
                 {k: v for k, v in env.items() if k.startswith("GIT_CONFIG_")}
                 == {
                     "GIT_CONFIG_COUNT": "1",
@@ -2381,6 +2534,26 @@ def main() -> int:
             and early.events == ["terminate", "wait 30"]
             and signal.getsignal(signal.SIGTERM) is handler_before,
         )
+        # A second SIGTERM after the first, before the stop knows claude, raises
+        # nothing either: the stop goes on, and claude is still waited for.
+        before_known: list[bool] = []
+
+        def term_before_known(proc, stop) -> None:
+            before_known.append(stop.proc is None and stop.stopping)
+            sigterm()
+            real_stop(proc, stop)
+
+        unknown = FakeClaude(sigterm)
+        with mock.patch.object(servicemap, "_stop_claude", term_before_known):
+            unknown_text = crawl_terminated(unknown)
+        check(
+            "a second SIGTERM before the stop knows claude raises nothing, and claude "
+            "is still signalled and waited for",
+            unknown_text == f"{terminated}, and no map was used."
+            and before_known == [True]
+            and unknown.events == ["terminate", "wait 30"]
+            and signal.getsignal(signal.SIGTERM) is handler_before,
+        )
         # Python takes signals in the main thread only, where vld8 runs; a
         # crawl started from another thread can't install a handler.
         threaded: list = []
@@ -2415,43 +2588,118 @@ def main() -> int:
             and after is signal.SIG_IGN,
         )
 
-        # A flag's deny rule matches it anywhere in a command, and the crawl's
-        # vld8 commands name the target and vld8, so a path holding one would
-        # have them denied: the crawl refuses to start.
-        flagged = Path(tmp) / "acme-vettool"
-        flagged.mkdir()
+        # Some deny rules match text anywhere in a command, and the crawl's
+        # vld8 commands name the target and vld8, so a path holding such text
+        # would have them denied: the crawl refuses to start, naming the rule.
         flag_fake = FakeClaude()
+
+        def refused_start(target: Path) -> str:
+            try:
+                servicemap._crawl(target, log=lambda *_: None)
+            except RuntimeError as err:
+                return str(err)
+            return ""
+
+        refusals = {}
         with (
             mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
             mock.patch.object(servicemap.subprocess, "Popen", flag_fake),
         ):
-            try:
-                servicemap._crawl(flagged, log=lambda *_: None)
-                flagged_text = ""
-            except RuntimeError as err:
-                flagged_text = str(err)
+            for name in ("acme-vettool", "foo--bare", "r--config-envy", "a -cool"):
+                (Path(tmp) / name).mkdir()
+                refusals[name] = refused_start(Path(tmp) / name)
             with mock.patch.object(
                 servicemap,
                 "_vld8_command",
                 return_value="'/opt/go-toolexec/py' -m vld8",
             ):
-                try:
-                    servicemap._crawl(repo, log=lambda *_: None)
-                    command_text = ""
-                except RuntimeError as err:
-                    command_text = str(err)
+                command_text = refused_start(repo)
+        tail = (
+            " a command the map skill runs, so the headless crawl couldn't run it; "
+            "map the repo with /vld8-setup in Claude Code instead"
+        )
         check(
             "the crawl refuses to start when the target's path or vld8's command "
-            "holds a flag its deny rules match anywhere, and says to use /vld8-setup",
-            flagged_text
-            == f"the repository's path, {flagged}, holds `-vettool`, which the "
-            "headless crawl denies anywhere in a command, so it would deny the "
-            "crawl's own vld8 commands; map the repo with /vld8-setup in Claude "
-            "Code instead"
-            and command_text.startswith(
-                "vld8's command, '/opt/go-toolexec/py' -m vld8, holds `-toolexec`"
-            )
+            "would have a deny rule deny the skill's own commands, naming the rule, "
+            "and says to use /vld8-setup",
+            refusals
+            == {
+                name: f"the repository's path, {Path(tmp) / name}, makes the rule "
+                f"`Bash({rule})` deny{tail}"
+                for name, rule in (
+                    ("acme-vettool", "*-vettool*"),
+                    ("foo--bare", "*--bare*"),
+                    ("r--config-envy", "*--config-env*"),
+                    ("a -cool", "python* -c*"),
+                )
+            }
+            and command_text
+            == "vld8's command, '/opt/go-toolexec/py' -m vld8, makes the rule "
+            f"`Bash(*-toolexec*)` deny{tail}"
             and flag_fake.calls == [],
+        )
+        # Each spelling the deny list is meant to catch is matched by one of its
+        # rules, as Claude Code matches them; the skill's own commands, and the
+        # reads a crawl makes, are matched by none.
+        crawl_rules = [
+            arg[len("Bash(") : -1]
+            for arg in argv[argv.index("--disallowedTools") + 1 :]
+        ]
+
+        def denied(command: str) -> bool:
+            return any(servicemap._bash_rule_matches(r, command) for r in crawl_rules)
+
+        caught = [
+            "git -C . -c core.fsmonitor=x status",
+            "git --no-pager -c core.pager=x log",
+            "/usr/bin/git -C . -c core.pager=x log",
+            "git --config-env core.fsmonitor=VAR status",
+            "git --config-env=core.pager=VAR log",
+            "git -C . submodule foreach true",
+            "git submodule --quiet foreach true",
+            "git -C . bisect run true",
+            "git --git-dir=lib diff",
+            "git --no-pager --bare log",
+            "git --exec-path=bin foo",
+            "go env -json -w GOFLAGS=-x",
+            "go env -u GOFLAGS",
+            "python3.14 -c 'print(1)'",
+            "/usr/bin/python3 -c 'print(1)'",
+            "python3 -Ec 'print(1)'",
+            'python -IBc "print(1)"',
+            "python3 tools/gen.py",
+            "python3 -I tools/gen.py --all",
+            "python3 -m pytest",
+            "python -m pip install -e .",
+            "FOO=1 python3 -c 'print(1)'",
+            "pytest -q",
+            "pip install -e .",
+            "uv run app",
+            "tox",
+            "nox -s lint",
+            "uvx ruff",
+            "poetry run app",
+        ]
+        own = servicemap._vld8_command()
+        allowed = [
+            *servicemap._skill_commands(repo, True),
+            f"{own} map links --repo '/x/discord.py'",
+            f"{own} map validate '/x/My Mac/servicemap.json' --check-evidence "
+            "--repo '/x/My Mac'",
+            "git log --oneline -20",
+            "git ls-files",
+            "git status --short",
+            "ls -la",
+            "find . -name '*.py'",
+            "grep -rn 'import' --include=*.py .",
+            "cat pyproject.toml",
+            "python3 --version",
+        ]
+        check(
+            "the crawl's deny rules catch each spelling of what the skill never "
+            "runs, and none of its own commands or reads",
+            [c for c in caught if not denied(c)] == []
+            and [c for c in allowed if denied(c)] == [],
         )
         failed = crawl_stopped(
             FakeClaude(lambda: made_map.write_text("{}"), returncode=3)
@@ -2730,11 +2978,12 @@ def main() -> int:
             in help_text
             and "They run code from the repo, so pass it only for a repo you trust."
             in help_text
-            and "make, Gradle, Maven, Bazel, MSBuild, bun, deno, the go subcommands "
-            "that run code, go env -w, the go flags that name a program to run, and "
-            "the infrastructure and hosting CLIs (cdk, pulumi, sst, firebase, "
-            "netlify, vercel, terraform, tofu, terragrunt, sam, serverless) are "
-            "denied either way."
+            and "make, Gradle, Maven, Bazel, MSBuild, bun, deno, Python's test "
+            "runners and installers (pytest, tox, nox, pip install, uv run and the "
+            "like), the go subcommands that run code, go env -w, the go flags that "
+            "name a program to run, and the infrastructure and hosting CLIs (cdk, "
+            "pulumi, sst, firebase, netlify, vercel, terraform, tofu, terragrunt, "
+            "sam, serverless) are denied either way."
             in help_text
             and "The flag lifts vld8's deny but grants nothing: the crawl runs in "
             "Claude Code's dontAsk permission mode, so those tools run only if your "
@@ -4263,6 +4512,31 @@ def main() -> int:
                 and "starts the way a line of this list that isn't a path does" in f_err
                 and "or install without a map (`vld8 install` without --crawl)" in f_err
                 for name, (f_rc, f_out, f_err) in forged.items()
+            ),
+        )
+        # A name a hidden character or a blank starts, which prints as it is,
+        # reads as the line it starts with.
+        disguised = {}
+        for name in (
+            "\u200bcomplete: 1 paths",
+            "\ufeffINCOMPLETE",
+            "\u00adERROR: x",
+            "\u00a0listed whole: 0",
+            " \u2060complete: 1 paths",
+        ):
+            (trailer / name).symlink_to(base / "outside")
+            disguised[name] = run_cli_inproc("map", "links", "--repo", str(trailer))
+            (trailer / name).unlink()
+        check(
+            "vld8 map links refuses a path that starts like its own lines once its "
+            "hidden characters and leading blanks are left out",
+            all(
+                (d_rc, d_out) == (1, "")
+                and "starts the way a line of this list that isn't a path does" in d_err
+                for d_rc, d_out, d_err in disguised.values()
+            )
+            and disguised["\u200bcomplete: 1 paths"][2].startswith(
+                "ERROR: \\u200bcomplete: 1 paths in "
             ),
         )
         check(
