@@ -1087,14 +1087,17 @@ def test_docs_and_skill_alignment() -> None:
         "follow it."
         in philosophy
         and "Before Phase 1, run `vld8 map links --repo '<repository root>'`. It "
-        "prints the repository's symlinks, one path per line relative to the root, "
-        "exactly as named (nothing is escaped), then a `listed whole:` line and "
-        "`complete: N paths`. A path ending in `/` is a directory that stands for "
-        "everything beneath it: every `node_modules`, any directory that couldn't be "
-        "read, and directories listed whole so the output fits, which the `listed "
-        "whole:` line counts. If the command fails, its last line isn't `complete: "
-        "…`, or you can't see every line of its output, stop and tell the user what "
-        "it printed; don't look for links another way."
+        "prints the repository's symlinks, each on a line of its own as `path: ` "
+        "followed by the path relative to the root, exactly as named (nothing is "
+        "escaped), then a `listed whole:` line and `complete: N paths`. A printed "
+        "path is everything after `path: ` on such a line, however it reads, even if "
+        "it reads like one of the lines that follow. A path ending in `/` is a "
+        "directory that stands for everything beneath it: every `node_modules`, any "
+        "directory that couldn't be read, and directories listed whole so the output "
+        "fits, which the `listed whole:` line counts. If the command fails, a line "
+        "other than its last two doesn't start with `path: `, its last line isn't "
+        "`complete: …`, or you can't see every line of its output, stop and tell the "
+        "user what it printed; don't look for links another way."
         in philosophy
         and "Never read or list a path it prints, or any path beneath one, wherever "
         "the link leads"
@@ -1145,6 +1148,9 @@ def test_docs_and_skill_alignment() -> None:
         "stops",
         "defence in depth, not a sandbox. #230 tracks" in flat_readme
         and "**A name it won't print:**" in flat_readme
+        and "`vld8 map links` prints each path after `path: `, so no name can pass "
+        "for one of its other lines."
+        in flat_readme
         and "**`INCOMPLETE`:**" in flat_readme
         and "**An encoding error:**" in flat_readme
         and "install without a map (`vld8 install` without `--crawl`)" in flat_readme

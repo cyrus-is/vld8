@@ -389,33 +389,67 @@ COMMAND_RUNNERS = (
 )
 # Rules a prefix can't write, as Claude Code matches them: `*` matches any
 # text, spaces included, or none, and nothing else is special; a rule that
-# starts with a program's name also matches it run by its path, and any
-# variables set before a command are looked past. These catch the commands
-# above, and the skill's other never-runs, spelled with options first or
-# joined: git's `-c` after other options, `submodule foreach` and `bisect run`
-# however git is pointed at the repository, `go env -w` and `-u` (which change
-# the user's Go settings, so the change outlasts the crawl) after `-json`; and
-# python, named with any version, running code from `-c` (also in a cluster,
-# `-Ec '…'`), a `.py` file, or a test runner or installer as a module. A
-# python run another way, such as on a file named without `.py` or reading
-# its code from a pipe, isn't caught: the dontAsk mode (see CRAWL_OPTIONS)
-# runs no python command a rule doesn't allow.
+# starts with a program's name also matches it run by its path, any variables
+# set before a command are looked past, and a command is matched both as
+# written and with its quotes removed. These catch the commands above, and the
+# skill's other never-runs, spelled with options first or joined: git's `-c`
+# after other options, `submodule foreach` and `bisect run` however git is
+# pointed at the repository, and git's `--output`, which writes wherever it
+# names (see also GIT_DENIED_COMMANDS); `go env -w` and `-u` (which change the
+# user's Go settings, so the change outlasts the crawl) after `-json`; and
+# python, named with any version, running code from `-c` (also in a cluster
+# with a quote after it, `-Ec '…'`) or a test runner or installer as a module.
+# A python script isn't denied: a rule naming `.py` would also deny the
+# skill's own commands for a repository whose path or name ends in `.py`,
+# such as `discord.py`, since the path in them is matched without its quotes.
+# Nor is python's code given through a pipe, or joined to an option cluster
+# with no space, as in `-Ic"…"`. The dontAsk mode (see CRAWL_OPTIONS) runs no
+# python command a rule doesn't allow.
 DENIED_PATTERNS = (
     "git * -c *",
     "git *submodule*foreach*",
     "git *bisect*run*",
+    "git *--output*",
     "go env *-w*",
     "go env *-u*",
     "python* -c*",
     "python* -*c '*",
     'python* -*c "*',
-    "python* *.py",
-    "python* *.py *",
     "python* -m pytest*",
     "python* -m pip*",
     "python* -m tox*",
     "python* -m nox*",
     "python* -m uv*",
+)
+# git's commands that run a program an option or setting names, or that set
+# one: difftool's `--extcmd` and mergetool's tools, rebase's `--exec`, grep's
+# `-O`, filter-branch's filters, send-email's `--sendmail-cmd` and send-pack's
+# `--receive-pack`, daemon's `--access-hook`, instaweb's `--httpd`, and config,
+# whose settings (an alias, `core.fsmonitor`) git runs later. Also those that
+# reach a remote, where `--upload-pack`, `--receive-pack` or `--exec`, or
+# clone's and ls-remote's `-u`, names a program to run (archive, clone, fetch,
+# ls-remote, pull, push), and credential, which hands over the user's stored
+# credentials. git takes a long option by any unambiguous prefix, such as
+# `--upl` for `--upload-pack`, so each command is denied by its name anywhere
+# in a git command, which also denies a git command that only mentions one,
+# such as `git log --grep=x`.
+GIT_DENIED_COMMANDS = (
+    "archive",
+    "clone",
+    "config",
+    "credential",
+    "daemon",
+    "difftool",
+    "fetch",
+    "filter-branch",
+    "grep",
+    "instaweb",
+    "ls-remote",
+    "mergetool",
+    "pull",
+    "push",
+    "rebase",
+    "send-",
 )
 # git's flags that name the repository outright, `--git-dir` and `--bare`,
 # which safe.bareRepository (see CRAWL_GIT_CONFIG) lets open a bare one the
@@ -517,6 +551,7 @@ def _crawl_argv(
         denied = BUILD_TOOL_COMMANDS + denied
     rules = [_deny_rule(cmd) for cmd in denied]
     rules += [f"Bash({pattern})" for pattern in DENIED_PATTERNS]
+    rules += [f"Bash(git *{name}*)" for name in GIT_DENIED_COMMANDS]
     allow = [f"Bash({_vld8_command()} map:*)"]
     # As `vld8 map schema` prints it, and as it resolves.
     for schema in dict.fromkeys(
@@ -543,22 +578,52 @@ def _crawl_argv(
     ]
 
 
+# A shell word: unquoted characters, escaped ones, and quoted strings, joined.
+_SHELL_WORD = re.compile(r"""(?:[^\s'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+""", re.S)
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _unquoted(word: str) -> str:
+    """The shell word ``word`` with its quotes removed, as the shell reads it.
+
+    A word :data:`_SHELL_WORD` finds closes every quote it opens and ends in
+    no lone backslash, so shlex reads it whole.
+    """
+    return "".join(shlex.split(word))
+
+
+def _command_forms(command: str) -> set[str]:
+    """The forms of ``command`` Claude Code matches a Bash rule against.
+
+    The command as written and with its quotes removed; each also with the
+    variables set before it left off, and with its program named by the last
+    part of its path, the path taken with its quotes removed.
+    """
+    words = _SHELL_WORD.findall(command)
+    start = 0
+    while start < len(words) and _ASSIGNMENT.match(words[start]):
+        start += 1
+    forms = {command}
+    for shown in (words, [_unquoted(word) for word in words]):
+        forms.add(" ".join(shown))
+        rest = shown[start:]
+        forms.add(" ".join(rest))
+        if rest:
+            program = _unquoted(words[start]).rsplit("/", 1)[-1]
+            forms.add(" ".join([program, *rest[1:]]))
+    return forms
+
+
 def _bash_rule_matches(rule: str, command: str) -> bool:
     """Whether the Bash rule ``Bash(rule)`` matches ``command``, as Claude Code
     matches one (see :data:`DENIED_PATTERNS`).
 
     A rule ending ``:*`` matches the words it names, alone or followed by
     others; any other rule matches the whole command, ``*`` standing for any
-    text. The command is also tried with the variables set before it left
-    off, and with its program named by its last path part, since a rule
-    matches those too.
+    text. Each is tried on every form of the command a rule matches (see
+    :func:`_command_forms`).
     """
-    bare = command.split(" ")
-    while bare and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=\S*", bare[0]):
-        bare.pop(0)
-    forms = {command, " ".join(bare)}
-    if bare:
-        forms.add(" ".join([bare[0].rsplit("/", 1)[-1], *bare[1:]]))
+    forms = _command_forms(command)
     if rule.endswith(":*"):
         prefix = rule[:-2]
         return any(f == prefix or f.startswith(prefix + " ") for f in forms)
@@ -570,18 +635,29 @@ def _skill_commands(target: Path, go: bool) -> list[str]:
     """The commands the skill runs as written, for ``target``.
 
     Its ``vld8 map`` commands, with the paths quoted as the skill quotes them,
-    and its ``go list`` command when ``go`` runs.
+    also with ``--repo-name`` naming the repository by its directory when the
+    skill could pass that name, and its ``go list`` command when ``go`` runs.
     """
     vld8 = _vld8_command()
-    repo = f"'{target}'"
-    location = f"'{target / SERVICEMAP_FILE}'"
+
+    def quoted(path: Path) -> str:
+        # As the skill quotes a path: in single quotes, a `'` written `'\''`.
+        return "'" + str(path).replace("'", "'\\''") + "'"
+
+    repo = quoted(target)
+    location = quoted(target / SERVICEMAP_FILE)
+    hash_map = f"{vld8} map hash --repo {repo} --map {location}"
+    validate = f"{vld8} map validate {location} --check-evidence --repo {repo}"
     commands = [
         f"{vld8} map schema",
         f"{vld8} map links --repo {repo}",
         f"{vld8} map check-path --repo {repo} -- '{SERVICEMAP_FILE}'",
-        f"{vld8} map hash --repo {repo} --map {location}",
-        f"{vld8} map validate {location} --check-evidence --repo {repo}",
+        hash_map,
+        validate,
     ]
+    # The skill passes a name only when it is nothing but these characters.
+    if re.fullmatch(r"[A-Za-z0-9._-]+", target.name):
+        commands += [f"{c} --repo-name '{target.name}'" for c in (hash_map, validate)]
     return [*commands, GO_LIST_COMMAND] if go else commands
 
 
@@ -633,9 +709,10 @@ MAX_WALKED_DIRECTORIES = 500_000
 # links (pnpm spreads them over thousands of directories, a few in each), and a
 # map of the repository needs nothing beneath them.
 COLLAPSED_DIRECTORIES = frozenset({"node_modules"})
-# How `vld8 map links` starts the lines that aren't paths. A path that starts
-# the same way could pass for one, so it is refused.
-LINKS_TRAILERS = ("complete:", "listed whole:", "INCOMPLETE", "ERROR:")
+# What `vld8 map links` starts each path's line with. Its other lines don't
+# start so, and no path can change how its own line starts, so however a name
+# reads, it can't pass for one of them.
+LINKS_PATH_PREFIX = "path: "
 
 
 class Links(NamedTuple):
@@ -706,7 +783,8 @@ def _collapse(found: dict[tuple[str, ...], bool], budget: int) -> tuple[set, boo
     """
 
     def width(parts, is_dir) -> int:
-        return len("/".join(parts)) + (2 if is_dir else 1)
+        line = len(LINKS_PATH_PREFIX) + len("/".join(parts))
+        return line + (2 if is_dir else 1)
 
     total = sum(width(parts, is_dir) for parts, is_dir in found.items())
     # A directory's direct lines' width, and its subdirectories not collapsed.
@@ -748,21 +826,11 @@ def _check_printable(line: str, shown_repo: str, plain: set[str]) -> None:
     """ValueError if ``line``, a path to print, can't be printed as it is.
 
     One of its names may hold a character no printed path may (see
-    :func:`has_unprintable_path_char`), or the line may start, as it shows,
-    the way a line that isn't a path does. ``plain`` holds the names already
+    :func:`has_unprintable_path_char`). ``plain`` holds the names already
     checked. A hidden character a name may hold is printed as it is, as
     ``vld8 map check-path`` prints one: the crawl compares the lines with the
     paths its tools print, which hold it as it is.
     """
-    # Read as it shows: a hidden character or a blank in front of one of those
-    # beginnings would pass for none.
-    shown = "".join(ch for ch in line if not checks.is_hidden_char(ch)).lstrip()
-    if shown.startswith(LINKS_TRAILERS):
-        raise ValueError(
-            f"{_shown_name(line)} in {shown_repo} starts the way a line of this "
-            "list that isn't a path does, so it can't be listed unambiguously; "
-            f"rename it, or {INSTALL_WITHOUT_MAP}"
-        )
     for name in line.rstrip("/").split("/"):
         if name in plain:
             continue
@@ -793,7 +861,8 @@ def list_links(
     isn't followed, or a directory ending in ``/``, which stands for everything
     beneath it. Such a directory is one named in :data:`COLLAPSED_DIRECTORIES`,
     one below the root that can't be listed, or one listed whole so the lines,
-    each with its newline, fit in ``budget`` characters (see :func:`_collapse`).
+    each printed after :data:`LINKS_PATH_PREFIX` and with its newline, fit in
+    ``budget`` characters (see :func:`_collapse`).
     Nothing else is skipped but ``repo``'s own ``.git``. When the lines can't
     be made to fit, more than ``limit`` paths are gathered, or more than
     ``max_dirs`` directories walked, the result holds no lines and isn't
@@ -1402,9 +1471,16 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
             f"crawl finished, but {exc}, so no map was used{drop_left_map(out)}."
         ) from None
     if produced is None:
+        # Nothing there, or a link inside the repository to nothing.
+        shown = checks.safe_error_text(str(out))
+        missing = (
+            f"left {shown} as a symlink to a file that doesn't exist, so no map "
+            f"was used{drop_left_map(out)}"
+            if os.path.lexists(out)
+            else f"{shown} was not produced"
+        )
         raise RuntimeError(
-            f"crawl finished but {checks.safe_error_text(str(out))} was not "
-            f"produced{drop_left_map(out)}. Run `vld8 install` without --crawl to "
+            f"crawl finished but {missing}. Run `vld8 install` without --crawl to "
             "install /vld8-map, run /vld8-map in Claude Code, then re-run with "
             "--service-map servicemap.json --force."
         )

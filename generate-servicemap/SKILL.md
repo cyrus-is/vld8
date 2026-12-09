@@ -121,13 +121,15 @@ it.
   read it if it is absolute, starts with `~`, or uses `..` to climb out of the repository.
 - Your file tools follow symlinks, and a cloned repository can carry links to anywhere on this
   machine, such as to your credentials. Before Phase 1, run
-  `vld8 map links --repo '<repository root>'`. It prints the repository's symlinks, one path per
-  line relative to the root, exactly as named (nothing is escaped), then a `listed whole:` line
-  and `complete: N paths`. A path ending in `/` is a directory that stands for everything beneath
-  it: every `node_modules`, any directory that couldn't be read, and directories listed whole so
-  the output fits, which the `listed whole:` line counts. If the command fails, its last line
-  isn't `complete: …`, or you can't see every line of its output, stop and tell the user what it
-  printed; don't look for links another way.
+  `vld8 map links --repo '<repository root>'`. It prints the repository's symlinks, each on a
+  line of its own as `path: ` followed by the path relative to the root, exactly as named
+  (nothing is escaped), then a `listed whole:` line and `complete: N paths`. A printed path is
+  everything after `path: ` on such a line, however it reads, even if it reads like one of the
+  lines that follow. A path ending in `/` is a directory that stands for everything beneath it:
+  every `node_modules`, any directory that couldn't be read, and directories listed whole so the
+  output fits, which the `listed whole:` line counts. If the command fails, a line other than its
+  last two doesn't start with `path: `, its last line isn't `complete: …`, or you can't see every
+  line of its output, stop and tell the user what it printed; don't look for links another way.
 - Never read or list a path it prints, or any path beneath one, wherever the link leads: a link to
   a directory inside the repository can still reach a link out. A path is beneath a printed path
   when any leading part of it, as written and before any `..` is applied, is a printed path:

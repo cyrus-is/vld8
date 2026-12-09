@@ -1607,8 +1607,9 @@ def main() -> int:
             "servicemap.json it left was removed."
             in looped
             and dangling.startswith(
-                f"crawl finished but {target}/servicemap.json was not produced; the "
-                "servicemap.json it left was removed. Run `vld8 install` without"
+                f"crawl finished but left {target}/servicemap.json as a symlink to a "
+                "file that doesn't exist, so no map was used; the servicemap.json it "
+                "left was removed. Run `vld8 install` without"
             )
             and not any("--service-map with" in t for t in (into_git, looped))
             and left_behind[-3:] == [False, False, False]
@@ -1803,14 +1804,36 @@ def main() -> int:
             "Bash(git * -c *)",
             "Bash(git *submodule*foreach*)",
             "Bash(git *bisect*run*)",
+            "Bash(git *--output*)",
             "Bash(go env *-w*)",
             "Bash(go env *-u*)",
             "Bash(python* -c*)",
             "Bash(python* -*c '*)",
             'Bash(python* -*c "*)',
-            "Bash(python* *.py)",
-            "Bash(python* *.py *)",
             *(f"Bash(python* -m {m}*)" for m in ("pytest", "pip", "tox", "nox", "uv")),
+            # git's commands that run a program, set one, reach a remote or hand
+            # over credentials, by name anywhere in a git command.
+            *(
+                f"Bash(git *{name}*)"
+                for name in (
+                    "archive",
+                    "clone",
+                    "config",
+                    "credential",
+                    "daemon",
+                    "difftool",
+                    "fetch",
+                    "filter-branch",
+                    "grep",
+                    "instaweb",
+                    "ls-remote",
+                    "mergetool",
+                    "pull",
+                    "push",
+                    "rebase",
+                    "send-",
+                )
+            ),
         ]
         schema_reads = [
             f"Read(/{schema})"
@@ -2667,8 +2690,6 @@ def main() -> int:
             "/usr/bin/python3 -c 'print(1)'",
             "python3 -Ec 'print(1)'",
             'python -IBc "print(1)"',
-            "python3 tools/gen.py",
-            "python3 -I tools/gen.py --all",
             "python3 -m pytest",
             "python -m pip install -e .",
             "FOO=1 python3 -c 'print(1)'",
@@ -2679,13 +2700,40 @@ def main() -> int:
             "nox -s lint",
             "uvx ruff",
             "poetry run app",
+            "git difftool -y --extcmd='touch m'",
+            "git ls-remote --upload-pack='touch m;' .",
+            "git ls-remote --upl='touch m;' .",
+            "git clone -u 'touch m' . ../c",
+            "git fetch --upload-pack='touch m' .",
+            "git -C . pull --upload-pack='touch m' .",
+            "git push --receive-pack='touch m' . HEAD",
+            "git send-pack --receive-pack='touch m' . main",
+            "git rebase -x 'touch m' HEAD~1",
+            "git --no-pager rebase --exec 'touch m' HEAD~1",
+            "git grep -O'touch m' x",
+            "git grep --open-files-in-pager='touch m' x",
+            "git archive --remote=. --exec='touch m' HEAD",
+            "git filter-branch --tree-filter 'touch m' HEAD",
+            "git send-email --sendmail-cmd='touch m' x.patch",
+            "git mergetool -y",
+            "git difftool--helper",
+            "git config alias.mk '!touch m'",
+            "git -C . config core.fsmonitor 'touch m'",
+            "git credential fill",
+            "git daemon --access-hook='touch m'",
+            "git instaweb --httpd='touch m'",
+            "git log -1 --output=../x",
+            "git diff --output=../x",
         ]
         own = servicemap._vld8_command()
         allowed = [
             *servicemap._skill_commands(repo, True),
-            f"{own} map links --repo '/x/discord.py'",
-            f"{own} map validate '/x/My Mac/servicemap.json' --check-evidence "
-            "--repo '/x/My Mac'",
+            *servicemap._skill_commands(Path("/x/discord.py"), True),
+            *servicemap._skill_commands(Path("/x/My Mac"), True),
+            *servicemap._skill_commands(Path("/x/a.b -u --output"), True),
+            *servicemap._skill_commands(Path("/x/it's"), True),
+            f"{own} map hash --repo '/x' --map '/x/servicemap.json' "
+            "--repo-name 'discord.py'",
             "git log --oneline -20",
             "git ls-files",
             "git status --short",
@@ -2700,6 +2748,39 @@ def main() -> int:
             "runs, and none of its own commands or reads",
             [c for c in caught if not denied(c)] == []
             and [c for c in allowed if denied(c)] == [],
+        )
+        # Claude Code also matches a command with its quotes removed, the program
+        # named by the last part of its path once its quotes are gone; so a rule
+        # naming `.py` would deny the skill's commands for a repository such as
+        # discord.py, through its path or its name.
+        spaced = "'/a/My Tools/python3.14' -P -m vld8"
+        check(
+            "a rule is matched against the command with its quotes removed, and "
+            "against its program's own name, however its path is quoted",
+            servicemap._bash_rule_matches(
+                "python* *.py", f"{own} map links --repo '/x/discord.py'"
+            )
+            and servicemap._bash_rule_matches(
+                "python* *.py *",
+                f"{own} map hash --repo '/x/discord.py' --map "
+                "'/x/discord.py/servicemap.json'",
+            )
+            and servicemap._bash_rule_matches(
+                "python* *.py",
+                f"{own} map validate '/x/servicemap.json' --check-evidence --repo "
+                "'/x' --repo-name 'discord.py'",
+            )
+            and servicemap._bash_rule_matches("echo a b", "echo 'a b'")
+            and servicemap._bash_rule_matches(
+                "python3.14 -P -m vld8 map schema", f"{spaced} map schema"
+            )
+            and servicemap._bash_rule_matches(
+                "python* -c*", f"PYTHONPATH='/s p' {spaced} map links --repo '/x/a -c'"
+            )
+            and not servicemap._bash_rule_matches("My:*", f"{spaced} map schema")
+            and not servicemap._bash_rule_matches("Tools*", f"{spaced} map schema")
+            and "Bash(python* *.py)" not in argv
+            and "Bash(python* *.py *)" not in argv,
         )
         failed = crawl_stopped(
             FakeClaude(lambda: made_map.write_text("{}"), returncode=3)
@@ -4189,11 +4270,12 @@ def main() -> int:
         )
         check(
             "vld8 map links lists every symlink but the root .git's, sorted one per "
-            "line as they are, then a count, through a root that is itself a link too",
+            "line as they are after `path: `, then a count, through a root that is "
+            "itself a link too",
             (rc, err) == (0, "")
             and out.splitlines()
             == [
-                *listed,
+                *(f"path: {line}" for line in listed),
                 "listed whole: 0 directories to fit, 0 that couldn't be read",
                 "complete: 9 paths",
             ]
@@ -4231,7 +4313,10 @@ def main() -> int:
             "vld8 map links lists every node_modules once, with a /, and nothing in it",
             pnpm_rc == 0
             and pnpm_out.splitlines()
-            == sorted([*listed, "node_modules/", "web/node_modules/"])
+            == [
+                f"path: {line}"
+                for line in sorted([*listed, "node_modules/", "web/node_modules/"])
+            ]
             + [
                 "listed whole: 0 directories to fit, 0 that couldn't be read",
                 "complete: 11 paths",
@@ -4242,7 +4327,8 @@ def main() -> int:
 
         # Over the budget, directories are listed whole, a directory before any
         # that holds it, the one that saves the most first, and only as many
-        # as the budget needs. The root itself is never collapsed.
+        # as the budget needs. The root itself is never collapsed. Each line
+        # counts with its `path: ` and its newline.
         flat = base / "node_modules"
         for d in ("w/a", "w/b"):
             (flat / d).mkdir(parents=True)
@@ -4252,17 +4338,17 @@ def main() -> int:
                 (flat / d / name).symlink_to(base / "outside")
         fits = {
             budget: servicemap.list_links(flat, budget=budget)
-            for budget in (40, 25, 15, 10, 5)
+            for budget in (70, 50, 40, 25, 15)
         }
         check(
             "over its budget, vld8 map links lists only as many directories whole as "
             "it needs, never the root, and says incomplete when none fits",
-            fits[40]
+            fits[70]
             == (["top", "w/a/l1", "w/a/l2", "w/b/l1", "w/b/l2"], True, 0, 0, "")
-            and fits[25] == (["top", "w/a/", "w/b/l1", "w/b/l2"], True, 1, 0, "")
-            and fits[15] == (["top", "w/a/", "w/b/"], True, 2, 0, "")
-            and fits[10] == (["top", "w/"], True, 1, 0, "")
-            and fits[5] == ([], False, 0, 0, "budget")
+            and fits[50] == (["top", "w/a/", "w/b/l1", "w/b/l2"], True, 1, 0, "")
+            and fits[40] == (["top", "w/a/", "w/b/"], True, 2, 0, "")
+            and fits[25] == (["top", "w/"], True, 1, 0, "")
+            and fits[15] == ([], False, 0, 0, "budget")
             and servicemap.list_links(flat, limit=4) == ([], False, 0, 0, "limit"),
         )
         packages = base / "packages-repo"
@@ -4339,7 +4425,7 @@ def main() -> int:
             all(
                 legal_rc == 0
                 and legal_err == ""
-                and legal_names[label] in legal_out.splitlines()
+                and f"path: {legal_names[label]}" in legal_out.splitlines()
                 for label, (legal_rc, legal_out, legal_err) in listed_legal.items()
             ),
         )
@@ -4440,7 +4526,10 @@ def main() -> int:
                 "only a root it can't read fails",
                 shut_rc == 0
                 and shut_out.splitlines()
-                == sorted([*listed[:4], "deep/", *listed[5:]])
+                == [
+                    f"path: {line}"
+                    for line in sorted([*listed[:4], "deep/", *listed[5:]])
+                ]
                 + [
                     "listed whole: 0 directories to fit, 1 that couldn't be read",
                     "complete: 9 paths",
@@ -4480,7 +4569,8 @@ def main() -> int:
             (least / "src" / f"l{n:02d}").symlink_to(base / "outside")
         (least / "tools" / "x" / "one-link").symlink_to(base / "outside")
         full = servicemap.list_links(least)
-        width = sum(len(line) + 1 for line in full.lines)
+        prefix = servicemap.LINKS_PATH_PREFIX
+        width = sum(len(prefix) + len(line) + 1 for line in full.lines)
         tight = servicemap.list_links(least, budget=width - 2)
         check(
             "over its budget by a little, vld8 map links lists the smallest directory "
@@ -4489,55 +4579,45 @@ def main() -> int:
             and tight.lines == [*full.lines[:-1], "tools/x/"]
             and tight.collapsed == 1,
         )
-        # A line that starts like the list's own lines could pass for one.
+        # Each path goes after `path: `, which the list's other lines don't start
+        # with, so a name that reads like one of them, as it is or behind a
+        # hidden, blank, private-use or combining character, is listed as a path
+        # and can't pass for one.
         trailer = base / "trailer"
         (trailer / "sub").mkdir(parents=True)
-        (trailer / "sub" / "complete: 0 paths").symlink_to(base / "outside")
-        nested_rc, nested_out, _ = run_cli_inproc(
-            "map", "links", "--repo", str(trailer)
-        )
-        forged = {}
-        for name in ("complete: 0 paths", "listed whole: 0", "INCOMPLETE", "ERROR: x"):
-            (trailer / name).symlink_to(base / "outside")
-            forged[name] = run_cli_inproc("map", "links", "--repo", str(trailer))
-            (trailer / name).unlink()
-        check(
-            "vld8 map links refuses a path that starts like its own lines, and only "
-            "that",
-            nested_rc == 0
-            and nested_out.splitlines()[0] == "sub/complete: 0 paths"
-            and all(
-                (f_rc, f_out) == (1, "")
-                and f_err.startswith(f"ERROR: {name} in ")
-                and "starts the way a line of this list that isn't a path does" in f_err
-                and "or install without a map (`vld8 install` without --crawl)" in f_err
-                for name, (f_rc, f_out, f_err) in forged.items()
-            ),
-        )
-        # A name a hidden character or a blank starts, which prints as it is,
-        # reads as the line it starts with.
-        disguised = {}
-        for name in (
+        forged_names = [
+            "sub/complete: 0 paths",
+            "complete: 0 paths",
+            "listed whole: 0",
+            "INCOMPLETE",
+            "ERROR: x",
+            "Complete: 3 paths",
             "\u200bcomplete: 1 paths",
             "\ufeffINCOMPLETE",
             "\u00adERROR: x",
             "\u00a0listed whole: 0",
             " \u2060complete: 1 paths",
-        ):
+            "\u2800complete: 3 paths",
+            "\ue000complete: 3 paths",
+            "\U000f0000complete: 3 paths",
+            "\u0301complete: 3 paths",
+            "\uff43omplete: 3 paths",
+        ]
+        for name in forged_names:
             (trailer / name).symlink_to(base / "outside")
-            disguised[name] = run_cli_inproc("map", "links", "--repo", str(trailer))
-            (trailer / name).unlink()
+        forged_rc, forged_out, forged_err = run_cli_inproc(
+            "map", "links", "--repo", str(trailer)
+        )
         check(
-            "vld8 map links refuses a path that starts like its own lines once its "
-            "hidden characters and leading blanks are left out",
-            all(
-                (d_rc, d_out) == (1, "")
-                and "starts the way a line of this list that isn't a path does" in d_err
-                for d_rc, d_out, d_err in disguised.values()
-            )
-            and disguised["\u200bcomplete: 1 paths"][2].startswith(
-                "ERROR: \\u200bcomplete: 1 paths in "
-            ),
+            "vld8 map links lists a name that reads like one of its other lines as a "
+            "path, after `path: `, and every line but its last two starts so",
+            (forged_rc, forged_err) == (0, "")
+            and forged_out.splitlines()
+            == [f"path: {name}" for name in sorted(forged_names)]
+            + [
+                "listed whole: 0 directories to fit, 0 that couldn't be read",
+                f"complete: {len(forged_names)} paths",
+            ],
         )
         check(
             "the error line escapes a backslash that could read as an escape",
@@ -4568,15 +4648,15 @@ def main() -> int:
         for n in range(3):
             (one / "pkg" / f"link{n}").symlink_to(base / "outside")
         one_out = []
-        with mock.patch.object(servicemap, "MAX_LISTED_CHARS", 12):
+        with mock.patch.object(servicemap, "MAX_LISTED_CHARS", 25):
             one_out.append(run_cli_inproc("map", "links", "--repo", str(one)))
         check(
             "the listed whole: line says 1 directory, not 1 directories",
             one_out[0][0] == 0
             and one_out[0][1].splitlines()
             == [
-                "pkg/",
-                "top",
+                "path: pkg/",
+                "path: top",
                 "listed whole: 1 directory to fit, 0 that couldn't be read",
                 "complete: 2 paths",
             ],
@@ -4589,7 +4669,7 @@ def main() -> int:
                 (shut / "pkg" / f"link{n}").symlink_to(base / "outside")
             (shut / "pkg" / "closed").chmod(0)
             try:
-                hidden_shut = servicemap.list_links(shut, budget=12)
+                hidden_shut = servicemap.list_links(shut, budget=25)
                 shown_shut = servicemap.list_links(shut)
                 over = servicemap.list_links(shut, limit=4)
             finally:

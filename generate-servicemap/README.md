@@ -44,15 +44,15 @@ The skill tells the crawl to read only inside the repo, apart from vld8's schema
 an instruction to the model, and defence in depth, not a sandbox. #230 tracks crawling a copy of
 the tree that holds no symlinks, which would make it structural.
 
-`vld8 map links` lists every `node_modules`, and every directory it can't read, as one line
-ending in `/`, without looking inside.
+`vld8 map links` prints each path after `path: `, so no name can pass for one of its other
+lines. It lists every `node_modules`, and every directory it can't read, as one line ending in
+`/`, without looking inside.
 When the repo's links don't fit in its output, it lists as few directories whole as it needs to,
 and counts them. A directory listed whole, other than a `node_modules`, is left out of the map,
 and the crawl's report names each one. The crawl stops, and tells you why, in three cases:
-- **A name it won't print:** the name of a path it would print holds a hidden, control or
-  formatting character, or bytes that aren't text, or the path starts the way one of its other
-  lines does (`complete:`, `listed whole:`, `INCOMPLETE` or `ERROR:`). Rename it, or install
-  without a map (`vld8 install` without `--crawl`).
+- **A name it won't print:** the name of a path it would print holds a control, bidi or tag
+  character, or bytes that aren't text. Rename it, or install without a map (`vld8 install`
+  without `--crawl`).
 - **`INCOMPLETE`:** the links don't fit even with directories listed whole, there are more than
   100,000 of them to list, or more than 500,000 directories to walk. Remove generated trees from
   the checkout, or install without a map.
