@@ -261,20 +261,27 @@ def _excluded_root(here: Path | None) -> Path | None:
 
     The checkout that holds ``here``, as vld8 finds programs; but when that
     checkout is the home directory or holds it, as an accidental ``git init``
-    in the home directory makes it, only ``here``: otherwise every tool
-    installed under the home directory, claude's own installer's included,
-    would be left out.
+    in the home directory makes it, only ``here``; and when ``here`` is the
+    home directory or holds it, none. Otherwise every tool installed under the
+    home directory, claude's own installer's included, would be left out.
+    Empty and relative entries are always left out.
     """
     if here is None:
+        return None
+    try:
+        home: Path | None = Path(
+            os.path.realpath(Path.home(), strict=os.path.ALLOW_MISSING)
+        )
+    except OSError, RuntimeError:
+        home = None
+    if home is not None and home.is_relative_to(here):
         return None
     root = _checkout_root(here)
     if root is None:
         return here
-    try:
-        home = Path(os.path.realpath(Path.home(), strict=os.path.ALLOW_MISSING))
-    except OSError, RuntimeError:
-        return root
-    return here if home.is_relative_to(root) else root
+    if home is not None and home.is_relative_to(root):
+        return here
+    return root
 
 
 # How the sweep runs claude, as vld8's map crawl does (vld8/servicemap.py):
@@ -313,10 +320,9 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
     search = _search_path(excluded)
     claude = shutil.which("claude", path=search)
     if claude is None:
-        where = terminal_safe(str(excluded), 300) if excluded else "the repository"
+        where = f" outside {terminal_safe(str(excluded), 300)}" if excluded else ""
         raise ModelError(
-            "cannot run claude: not found in PATH's absolute directories outside "
-            + where
+            "cannot run claude: not found in PATH's absolute directories" + where
         )
     cmd = [claude, *CLAUDE_OPTIONS, "--tools", "", f"--model={model}"]
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}

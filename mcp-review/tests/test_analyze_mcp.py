@@ -1377,9 +1377,25 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             os.chdir(_rproj / "sub")
             V.run_claude("p")
             _rhome_paths.append(json.loads(_rlog.read_text(encoding="utf-8"))["path"])
+            # From the home directory itself, or a directory that holds it.
             os.environ["PATH"] = str(_rhome_bin)
+            for _rfrom in (_rhome, _rdir):
+                os.chdir(_rfrom)
+                V.run_claude("p")
+                _rhome_paths.append(
+                    json.loads(_rlog.read_text(encoding="utf-8"))["path"]
+                )
+            # Never from the current directory, named or not.
+            _rx = _rhome / "Downloads" / "x"
+            for _rplant in (_rx, _rhome):
+                (_rplant / "claude").write_bytes((_rproj_bin / "claude").read_bytes())
+                (_rplant / "claude").chmod(0o755)
+            os.environ["PATH"] = os.pathsep.join(["", ".", str(_rx)])
+            os.chdir(_rx)
+            _rhome_missing = [_run_error()]
+            os.environ["PATH"] = os.pathsep.join(["", "."])
             os.chdir(_rhome)
-            _rhome_missing = _run_error()
+            _rhome_missing.append(_run_error())
         finally:
             os.chdir(_saved_cwd)
             os.environ["PATH"] = str(_rbin)
@@ -1389,15 +1405,19 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
                 os.environ["HOME"] = _saved_home
         check(
             "validator run: a home directory that is a checkout doesn't hide "
-            "claude installed under it, outside the repositories it holds",
-            _rhome_paths == [str(_rhome_bin), str(_rhome_bin)]
-            and not _planted.exists(),
+            "claude installed under it, outside the repositories it holds, nor "
+            "does running from it or above it",
+            _rhome_paths == [str(_rhome_bin)] * 4 and not _planted.exists(),
         )
         check(
             "validator run: claude is still not taken from the current directory",
             _rhome_missing
-            == "cannot run claude: not found in PATH's absolute directories "
-            f"outside {_rhome.resolve()}",
+            == [
+                "cannot run claude: not found in PATH's absolute directories "
+                f"outside {(_rhome / 'Downloads' / 'x').resolve()}",
+                "cannot run claude: not found in PATH's absolute directories",
+            ]
+            and not _planted.exists(),
         )
 
         _fake_reply(err="\x1b[2Jboom‮\nforged \\x1b", code=3)
