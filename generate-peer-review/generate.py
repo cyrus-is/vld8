@@ -27,6 +27,7 @@ import json
 import os
 import re
 import selectors
+import shutil
 import stat
 import subprocess
 import sys
@@ -54,6 +55,12 @@ MAX_GUIDANCE_BYTES = 10 * 1024 * 1024
 # Linux kernel's tracked tree. An indexed file costs about 0.9 KB, so the
 # index stays near 270 MB at the cap. Skipped directories don't count.
 MAX_INDEXED_FILES = 300_000
+# The bytes of those files' repo-relative paths, which the count alone doesn't
+# bound: a git index prefix-compresses the paths it holds, so a small one can
+# list thousands of 60 KB names. A byte of path costs the index about 9, so
+# this keeps it near the same 270 MB. It allows an average path of over 100
+# bytes at the file cap, about twice a typical tree's.
+MAX_INDEXED_PATH_BYTES = 32 * 1024 * 1024
 # PATH_MAX is 4096 on Linux and 1024 on macOS; anything longer isn't a path.
 MAX_GIT_PATH_BYTES = 64 * 1024
 GIT_TIMEOUT_S = 120
@@ -61,11 +68,24 @@ GIT_TIMEOUT_S = 120
 SELECT_PIPES = os.name != "nt"
 MAX_GLOB_STARS = 8
 
-# Every git command run against the analysed repo starts with this. A hostile
+# Every git command run against the analysed repo passes these first. A hostile
 # repo writes its own .git/config, and `git ls-files` runs the command its
 # core.fsmonitor names, in submodules too. Command-line config outranks every
-# config file and git passes it down to submodules.
-GIT_ARGV = ("git", "-c", "core.fsmonitor=false")
+# config file and git passes it down to submodules. A hooksPath that isn't a
+# directory leaves git no hook files to run, and a fetch would end by running
+# `git maintenance run --auto`.
+GIT_CONFIG_ARGS = (
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    f"core.hooksPath={os.devnull}",
+    "-c",
+    "maintenance.auto=false",
+)
+
+# The first release on each line whose git honours GIT_NO_LAZY_FETCH: the May
+# 2024 security releases. This is vld8's checks._GIT_LAZY_FETCH_FIXES.
+GIT_LAZY_FETCH_FIXES = {39: 4, 40: 2, 41: 1, 42: 2, 43: 4, 44: 1, 45: 1}
 
 # What `git rev-parse --local-env-vars` lists: variables from the calling
 # process that point git at a repository, index or object store other than
@@ -103,9 +123,83 @@ GIT_PATHSPEC_ENV_VARS = frozenset(
 
 
 def _git_env() -> dict[str, str]:
-    """The environment minus variables that aim git elsewhere or reread pathspecs."""
+    """The environment minus variables that aim git elsewhere or reread pathspecs.
+
+    Plus ones that keep git from fetching or prompting. A partial clone
+    fetches any object it lacks from its promisor remote, through whatever
+    transport the repo's config names, its uploadpack command included. A
+    listing never needs that: an ignore or modules file git can't read counts
+    as absent. GIT_NO_LAZY_FETCH turns the fetch off, and an empty
+    GIT_ALLOW_PROTOCOL refuses every transport, which an older git honours
+    too. No fetch, so no credential prompt either: an empty GIT_ASKPASS
+    outranks the repo's core.askPass.
+    """
     dropped = GIT_LOCAL_ENV_VARS | GIT_PATHSPEC_ENV_VARS
-    return {k: v for k, v in os.environ.items() if k not in dropped}
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
+    env.update(
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_ASKPASS="",
+    )
+    return env
+
+
+def _has_lazy_fetch_fixes(version: str) -> bool:
+    """Whether `git version` output names a release that honours GIT_NO_LAZY_FETCH.
+
+    This is vld8's checks._git_has_lazy_fetch_fixes over its _parse_git_version.
+    """
+    match = re.search(r"\bgit version (\d+)\.(\d+)\.(\d+)", version)
+    if match is None:
+        return False
+    major, minor, patch = (int(part) for part in match.groups())
+    if major != 2:
+        return major > 2
+    fixed_patch = GIT_LAZY_FETCH_FIXES.get(minor)
+    return minor > max(GIT_LAZY_FETCH_FIXES) or (
+        fixed_patch is not None and patch >= fixed_patch
+    )
+
+
+@functools.cache
+def _git_honours_no_lazy_fetch(git: str) -> bool:
+    """Whether the git at this path honours GIT_NO_LAZY_FETCH; asked once per git."""
+    try:
+        out = subprocess.run(
+            [git, "version"],
+            env=_git_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        ).stdout
+    except OSError, subprocess.SubprocessError:
+        return False
+    return _has_lazy_fetch_fixes(out.decode("utf-8", "replace"))
+
+
+def _names_promisor(entry: str) -> bool:
+    """True if one `git config --null --list` entry makes the repo a partial clone.
+
+    extensions.partialClone names a promisor remote, a remote's
+    partialCloneFilter makes it one, and so does a remote.<name>.promisor
+    that is true: a key with no value is, an empty value isn't. This reads
+    an entry as vld8's checks.is_partial_clone does.
+    """
+    key, newline, value = entry.partition("\n")
+    section, _, rest = key.partition(".")
+    _, _, var = rest.rpartition(".")
+    if key == "extensions.partialclone" or (
+        section == "remote" and var == "partialclonefilter"
+    ):
+        return True
+    return (
+        section == "remote"
+        and var == "promisor"
+        and (not newline or value.lower() not in ("false", "no", "off", "0", ""))
+    )
 
 
 def _read_pipe(proc: subprocess.Popen, deadline: float) -> Iterator[bytes]:
@@ -281,6 +375,35 @@ def _resolve(path: Path) -> Path:
     dangling link resolves to the path it names.
     """
     return Path(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+
+
+def _inside(entry: str, root: Path) -> bool:
+    """True if the directory entry lies inside root, or can't be resolved.
+
+    This is vld8's servicemap._inside.
+    """
+    try:
+        resolved = _resolve(Path(entry))
+    except OSError:
+        return True
+    return _repo_relative(resolved, root) is not None
+
+
+def _search_path(target: Path | None = None) -> str:
+    """PATH without its empty or relative entries, nor any inside target.
+
+    git runs with -C in the analysed repo, and the generator itself often runs
+    there, so a relative entry such as "" or "." names the repo's own files.
+    An absolute one inside the repo, as a project's virtualenv or direnv can
+    add, is the repo's too. Through either, a `git` the repo ships would run
+    in place of the real one. This is vld8's servicemap._search_path, which a
+    standalone generator can't import.
+    """
+    entries = [d for d in os.get_exec_path() if os.path.isabs(d)]
+    if target is not None:
+        root = target.resolve()
+        entries = [d for d in entries if not _inside(d, root)]
+    return os.pathsep.join(entries)
 
 
 def _output_path(raw: str, repo: Path) -> Path:
@@ -504,9 +627,17 @@ class RepoAnalyzer:
 
         git's listing is read as a stream and skipped paths are dropped as they
         arrive, so a large skipped directory costs time, not memory. Raises
-        ValueError past MAX_INDEXED_FILES kept files, or for a listed path
-        longer than MAX_GIT_PATH_BYTES.
+        ValueError past MAX_INDEXED_FILES kept files or MAX_INDEXED_PATH_BYTES
+        of their paths, or for a listed path longer than MAX_GIT_PATH_BYTES.
+
+        git is looked up only in PATH's absolute entries outside the repo; with
+        none there, the repo is walked, as without git. A git too old to
+        honour GIT_NO_LAZY_FETCH lists nothing in a partial clone, which walks
+        instead, since the listing could start a fetch.
         """
+        git = shutil.which("git", path=_search_path(self.repo_path))
+        if git is None:
+            return None
 
         def run_git(args: list[str], on_entry: Callable[[str], None]) -> int:
             """Pass each NUL-separated entry git prints to on_entry; return how many.
@@ -518,7 +649,7 @@ class RepoAnalyzer:
             count = 0
             deadline = time.monotonic() + GIT_TIMEOUT_S
             with subprocess.Popen(
-                [*GIT_ARGV, "-C", str(self.repo_path), *args],
+                [git, *GIT_CONFIG_ARGS, "-C", str(self.repo_path), *args],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -528,7 +659,8 @@ class RepoAnalyzer:
                     pending = b""
                     for chunk in _read_pipe(proc, deadline):
                         *entries, pending = (pending + chunk).split(b"\0")
-                        if len(pending) > MAX_GIT_PATH_BYTES:
+                        longest = max(map(len, entries), default=0)
+                        if max(longest, len(pending)) > MAX_GIT_PATH_BYTES:
                             raise ValueError(
                                 f"`git {args[0]}` listed a path longer than "
                                 f"{MAX_GIT_PATH_BYTES} bytes in {self.repo_path}"
@@ -552,16 +684,29 @@ class RepoAnalyzer:
 
         untracked_skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
         kept: set[str] = set()
+        kept_bytes = 0
 
         def keep(rel: str, skipped: set[str], top_vendor: bool) -> None:
+            nonlocal kept_bytes
             parts = Path(rel).parts
-            if (top_vendor and len(parts) > 1 and parts[0] == "vendor") or any(
-                p in skipped for p in parts[:-1]
+            if (
+                (top_vendor and len(parts) > 1 and parts[0] == "vendor")
+                or any(p in skipped for p in parts[:-1])
+                or rel in kept
             ):
                 return
             kept.add(rel)
             if len(kept) > MAX_INDEXED_FILES:
                 raise self._too_many_files()
+            kept_bytes += len(os.fsencode(rel))
+            if kept_bytes > MAX_INDEXED_PATH_BYTES:
+                raise self._paths_too_long()
+
+        partial_clone = False
+
+        def note_promisor(entry: str) -> None:
+            nonlocal partial_clone
+            partial_clone = partial_clone or _names_promisor(entry)
 
         prefix = ""
 
@@ -574,6 +719,10 @@ class RepoAnalyzer:
         # costs nothing. The filter in keep() still decides.
         excludes = [f":(exclude,glob)**/{d}/**" for d in sorted(untracked_skip)]
         try:
+            if not _git_honours_no_lazy_fetch(git):
+                run_git(["config", "--null", "--list"], note_promisor)
+                if partial_clone:
+                    return None
             run_git(["rev-parse", "--show-prefix"], set_prefix)
             tracked = run_git(
                 ["ls-files", "-z", "--cached", "--recurse-submodules"],
@@ -604,6 +753,7 @@ class RepoAnalyzer:
         # file, so it can't say what platform the repo is.
         skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
         files = []
+        path_bytes = 0
         for root, dirs, names in os.walk(self.repo_path):
             dirs[:] = sorted(d for d in dirs if d not in skip)
             for name in sorted(names):
@@ -613,11 +763,20 @@ class RepoAnalyzer:
                     files.append(f)
                     if len(files) > MAX_INDEXED_FILES:
                         raise self._too_many_files()
+                    path_bytes += len(os.fsencode(f.relative_to(self.repo_path)))
+                    if path_bytes > MAX_INDEXED_PATH_BYTES:
+                        raise self._paths_too_long()
         return files
 
     def _too_many_files(self) -> ValueError:
         return ValueError(
             f"{self.repo_path} has more than {MAX_INDEXED_FILES} files to index"
+        )
+
+    def _paths_too_long(self) -> ValueError:
+        return ValueError(
+            f"the paths of the files to index in {self.repo_path} add up to more "
+            f"than {MAX_INDEXED_PATH_BYTES} bytes"
         )
 
     def _repo_file(self, f: Path) -> Path | None:

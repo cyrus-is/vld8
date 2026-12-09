@@ -97,10 +97,17 @@ Edit `security_guidance.yaml` to add new platforms or checklist items. Each entr
 --preview MILESTONE Include output behind a milestone's preview flag (e.g. 2.1); repeatable
 ```
 
-Two limits apply to large repos. The file index holds at most 300,000 files, not counting
-skipped directories such as `node_modules/`; a repo with more stops with an error and exit 1.
+Two limits apply to large repos. The file index holds at most 300,000 files, whose paths add
+up to at most 32 MiB, not counting skipped directories such as `node_modules/`; a repo with
+more stops with an error and exit 1.
 For a platform detected by file content, naming the directories that hold it reads at most
 5,000 files, so in a larger repo some of those directories can go unnamed.
+
+The index is git's list of tracked and untracked, unignored files. The generator runs the
+first `git` in PATH's absolute entries outside the repo, so a `git` the repo ships never
+runs; with none there, or outside a git repo, it walks the directory instead. git never
+fetches for it, and on a git older than the May 2024 security releases (2.45.1, or 2.39.4,
+2.40.2, 2.41.1, 2.42.2, 2.43.4 or 2.44.1 on older lines) a partial clone is walked too.
 
 Guidance entries can be gated on a milestone: `preview: "2.1"` keeps an entry only under
 `--preview 2.1`, and `replaced_in: "2.1"` keeps it only without that flag.

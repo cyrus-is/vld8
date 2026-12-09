@@ -39,7 +39,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import vld8  # noqa: E402
-from vld8 import checks, paths  # noqa: E402  (the preview milestone table)
+
+# paths: the preview milestone table.
+from vld8 import checks, paths, servicemap  # noqa: E402
 
 GENERATORS = {
     "peer": ROOT / "generate-peer-review" / "generate.py",
@@ -1072,6 +1074,7 @@ def check_generator_git_hardening() -> None:
 
         # A git that lists without end is read as a stream and killed at the
         # cap, so the fake never finishes; so is one printing a path with no end.
+        # It answers `git version` as a git with the lazy-fetch fixes does.
         fake_bin = base / "fake-bin"
         fake_bin.mkdir()
         finished = base / "fake-git-finished"
@@ -1080,6 +1083,7 @@ def check_generator_git_hardening() -> None:
         fake_git = fake_bin / "git"
         fake_git.write_text(
             "#!/bin/sh\n"
+            'if [ "$1" = version ]; then echo "git version 2.50.0"; exit 0; fi\n'
             'case "$FAKE_GIT" in\n'
             '  many) case "$*" in *rev-parse*) echo; exit 0 ;; esac\n'
             "    seq 1 2000000 | tr '\\n' '\\000' ;;\n"
@@ -1149,11 +1153,13 @@ def index_in_child(
     env: dict[str, str],
     timeout_s="",
     select: bool | None = None,
+    cwd: Path | None = None,
 ) -> tuple[int, list | str]:
     """A generator's file index, built in a child process in its own session.
 
     timeout_s and select override GIT_TIMEOUT_S and SELECT_PIPES; left out,
-    the generator's own values apply. Returns the child's pid, which is also
+    the generator's own values apply. cwd is the child's working directory.
+    Returns the child's pid, which is also
     its process group, and the index, or "timed out" after 30 seconds, so a
     regression fails a check instead of hanging the suite.
     """
@@ -1165,6 +1171,7 @@ def index_in_child(
         stderr=subprocess.DEVNULL,
         text=True,
         env=env,
+        cwd=cwd,
         start_new_session=True,
     )
     try:
@@ -1279,6 +1286,476 @@ def check_git_deadline() -> None:
                 os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
             except OSError:
                 pass
+
+
+def check_generator_git_lookup() -> None:
+    """The generators run git only from PATH's absolute entries outside the repo.
+
+    Each generator's copy of the PATH rule behaves as vld8's
+    servicemap._search_path. A `git` the repo ships, on an empty, relative or
+    in-repo entry, never runs; with no git left on PATH, the index walks, as
+    with no git at all.
+    """
+    real_git = shutil.which("git")
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-git-path-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(
+            base, "repo", {".gitignore": "*.log\n", "main.go": "package main\n"}
+        )
+        (repo / "debug.log").write_text("noise\n")
+        ran = base / "repo-git-ran"
+        for rel in ("git", "bin/git", ".venv/bin/git"):
+            planted = repo / rel
+            planted.parent.mkdir(parents=True, exist_ok=True)
+            planted.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexit 1\n")
+            planted.chmod(0o755)
+        (base / "linked-bin").symlink_to(repo / "bin")
+        (base / "alias").symlink_to(repo)
+        (base / "loop-bin").symlink_to("loop-bin")
+        no_git = base / "no-git"
+        no_git.mkdir()
+        in_repo = [
+            "",
+            ".",
+            "bin",
+            str(repo),
+            str(repo / "bin"),
+            str(repo / ".venv" / "bin"),
+            str(base / "linked-bin"),
+            str(base / "alias" / "bin"),
+            str(base / "loop-bin"),
+        ]
+        outside = [str(no_git), str(base / "absent"), str(Path(real_git).parent)]
+        entries = [*in_repo, str(repo).swapcase(), *outside]
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(entries)}):
+                same = all(
+                    mod._search_path(target) == servicemap._search_path(target)
+                    for target in (repo, base / "alias", base / "absent", None)
+                )
+            with mock.patch.dict(
+                os.environ, {"PATH": os.pathsep.join(in_repo + outside)}
+            ):
+                searched = mod._search_path(repo)
+            check(
+                f"{g}: its PATH rule is vld8's, leaving out entries in the repo",
+                same and searched == os.pathsep.join(outside),
+            )
+
+        # Run from inside the repo, where an empty or relative entry names its files.
+        listing = isolated_env() | {"PATH": os.pathsep.join(in_repo + outside)}
+        repo_only = isolated_env() | {"PATH": os.pathsep.join([*in_repo, str(no_git)])}
+        none = isolated_env() | {"PATH": str(no_git)}
+        walk = [".gitignore", "bin/git", "debug.log", "git", "main.go"]
+        for g, path in GENERATORS.items():
+            _, listed = index_in_child(path, repo, listing, cwd=repo)
+            walked = [
+                index_in_child(path, repo, e, cwd=repo)[1] for e in (repo_only, none)
+            ]
+            check(
+                f"{g}: a git in the repo never runs, and the one outside lists it [{listed}]",
+                listed == [".gitignore", "bin/git", "git", "main.go"]
+                and not ran.exists(),
+            )
+            check(
+                f"{g}: with git only in the repo, the index walks as with no git [{walked}]",
+                [sorted(w) for w in walked] == [walk, walk] and not ran.exists(),
+            )
+
+
+def promisor_source(base: Path, name: str, *, modules: bool) -> Path:
+    """A repo that serves blob-less clones: .gitignore and app.py, and with modules a submodule."""
+    src = make_repo(base, name, {".gitignore": "*.log\n", "app.py": "1\n"})
+    if modules:
+        sub = make_repo(base, f"{name}-sub", {"main.rs": "fn main() {}\n"})
+        _git(
+            src,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "-q",
+            "add",
+            str(sub),
+            "sub",
+        )
+        _git(src, "commit", "-qm", "add submodule")
+    _git(src, "config", "uploadpack.allowFilter", "true")
+    return src
+
+
+def make_partial_clone(base: Path, src: Path, name: str, marker: Path) -> Path:
+    """A blob-less clone of src missing the blob of its skip-worktree .gitignore.
+
+    When src has a submodule, its skip-worktree .gitmodules instead. The
+    remote's uploadpack touches marker, so a fetch git starts shows. The clone
+    ignores *.tmp in info/exclude and holds x.tmp, so a listing by git and a
+    walk come out different.
+    """
+    _git(
+        base,
+        "clone",
+        "-q",
+        "--no-checkout",
+        "--filter=blob:none",
+        f"file://{src}",
+        name,
+    )
+    clone = base / name
+    _git(clone, "read-tree", "HEAD")
+    unread = ".gitmodules" if (src / ".gitmodules").exists() else ".gitignore"
+    _git(clone, "update-index", "--skip-worktree", unread)
+    _git(
+        clone,
+        "config",
+        "remote.origin.uploadpack",
+        f"touch {shlex.quote(str(marker))}; git-upload-pack",
+    )
+    (clone / ".git" / "info").mkdir(exist_ok=True)
+    with open(clone / ".git" / "info" / "exclude", "a", encoding="utf-8") as exclude:
+        exclude.write("*.tmp\n")
+    (clone / "new.py").write_text("print(2)\n")
+    (clone / "x.tmp").write_text("scratch\n")
+    return clone
+
+
+def check_generator_lazy_fetch() -> None:
+    """A partial clone's missing objects start no fetch from the generators' git.
+
+    The fetch would run the repo's own uploadpack. git with the May 2024 fixes
+    is told not to fetch; any git is refused every transport; and a git too old
+    for the first lists nothing in a partial clone, which walks instead. Each
+    run gets fresh clones, so a fetch in one can't change what the next sees.
+    """
+    real_git = shutil.which("git")
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-lazy-fetch-") as tmp:
+        base = Path(tmp)
+        marker = base / "fetched"
+        sources = {
+            variant: promisor_source(base, f"src-{variant}", modules=modules)
+            for variant, modules in (("ignore", False), ("modules", True))
+        }
+
+        def fresh_clones(label: str) -> dict[str, Path]:
+            return {
+                variant: make_partial_clone(base, src, f"{label}-{variant}", marker)
+                for variant, src in sources.items()
+            }
+
+        # The fixture is a real one: unguarded, each listing starts the fetch.
+        unguarded = {}
+        for variant, clone in fresh_clones("control").items():
+            flags = (
+                ["--cached", "--recurse-submodules"]
+                if variant == "modules"
+                else ["--others", "--exclude-standard"]
+            )
+            subprocess.run(
+                ["git", "-C", str(clone), "ls-files", "-z", *flags],
+                env=isolated_env(),
+                capture_output=True,
+            )
+            unguarded[variant] = marker.exists()
+            marker.unlink(missing_ok=True)
+        check(
+            f"an unguarded listing of the partial clones fetches {unguarded}",
+            all(unguarded.values()),
+        )
+
+        for g, path in GENERATORS.items():
+            for variant, clone in fresh_clones(g).items():
+                rels = load_generator(path).RepoAnalyzer(str(clone)).relative_paths()
+                check(
+                    f"{g}: a partial clone's missing {variant} blob starts no fetch, and git lists the repo [{rels}]",
+                    rels == ["new.py"] and not marker.exists(),
+                )
+                marker.unlink(missing_ok=True)
+
+        # A git that ignores GIT_NO_LAZY_FETCH is still refused the transport,
+        # so the listing fails and the index walks.
+        ignoring = base / "ignoring-bin"
+        ignoring.mkdir()
+        (ignoring / "git").write_text(
+            f'#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nexec {shlex.quote(real_git)} "$@"\n'
+        )
+        (ignoring / "git").chmod(0o755)
+        # A git older than the fixes, which logs each command it is given.
+        log = base / "old-git-log"
+        old = base / "old-bin"
+        old.mkdir()
+        (old / "git").write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = version ]; then echo "git version 2.39.3"; exit 0; fi\n'
+            f'echo "$*" >> {shlex.quote(str(log))}\n'
+            f'exec {shlex.quote(real_git)} "$@"\n'
+        )
+        (old / "git").chmod(0o755)
+        promisor = make_repo(base, "promisor", {"main.go": "package main\n"})
+        _git(promisor, "config", "remote.origin.url", str(base / "absent"))
+        _git(promisor, "config", "remote.origin.promisor", "true")
+        plain = make_repo(base, "plain", {"main.go": "package main\n"})
+        for repo_dir in (promisor, plain):
+            with open(
+                repo_dir / ".git" / "info" / "exclude", "a", encoding="utf-8"
+            ) as exclude:
+                exclude.write("*.tmp\n")
+            (repo_dir / "x.tmp").write_text("scratch\n")
+        saved = os.environ["PATH"]
+        try:
+            for g, path in GENERATORS.items():
+                clones = fresh_clones(f"{g}-ignoring")
+                os.environ["PATH"] = f"{ignoring}{os.pathsep}{saved}"
+                mod = load_generator(path)
+                walked = {
+                    v: mod.RepoAnalyzer(str(c)).relative_paths()
+                    for v, c in clones.items()
+                }
+                check(
+                    f"{g}: a git that ignores GIT_NO_LAZY_FETCH is refused the fetch, and the index walks [{walked}]",
+                    walked
+                    == {"ignore": ["new.py", "x.tmp"], "modules": ["new.py", "x.tmp"]}
+                    and not marker.exists(),
+                )
+                marker.unlink(missing_ok=True)
+                os.environ["PATH"] = f"{old}{os.pathsep}{saved}"
+                mod = load_generator(path)
+                log.unlink(missing_ok=True)
+                in_promisor = mod.RepoAnalyzer(str(promisor)).relative_paths()
+                promisor_cmds = log.read_text().splitlines()
+                in_plain = mod.RepoAnalyzer(str(plain)).relative_paths()
+                plain_cmds = log.read_text().splitlines()[len(promisor_cmds) :]
+                check(
+                    f"{g}: an old git lists nothing in a partial clone, which walks [{in_promisor} {promisor_cmds}]",
+                    in_promisor == ["main.go", "x.tmp"]
+                    and len(promisor_cmds) == 1
+                    and promisor_cmds[0].endswith("config --null --list"),
+                )
+                check(
+                    f"{g}: an old git still lists a repo that isn't a partial clone [{in_plain}]",
+                    in_plain == ["main.go"]
+                    and [
+                        c.split(f"{plain.resolve()} ")[-1].split()[0]
+                        for c in plain_cmds
+                    ]
+                    == ["config", "rev-parse", "ls-files", "ls-files"],
+                )
+        finally:
+            os.environ["PATH"] = saved
+
+        # The copies read a version and a config entry as vld8 does.
+        versions = [
+            "git version 1.9.5",
+            "git version 2.39.3",
+            "git version 2.39.5 (Apple Git-154)",
+            "git version 2.40.1",
+            "git version 2.40.2",
+            "git version 2.43.0",
+            "git version 2.43.4",
+            "git version 2.44.1",
+            "git version 2.45.0",
+            "git version 2.45.1",
+            "git version 2.45.2.windows.1",
+            "git version 2.46.0",
+            "git version 3.0.0",
+            "git version 2.x",
+            "",
+        ]
+        configs = {
+            "none": "",
+            "extension": "[extensions]\n\tpartialClone = origin\n",
+            "filter": '[remote "o"]\n\tpartialCloneFilter = blob:none\n',
+            "true": '[remote "o"]\n\tpromisor = true\n',
+            "yes": '[remote "o"]\n\tpromisor = yes\n',
+            "bare key": '[remote "o"]\n\tpromisor\n',
+            "false": '[remote "o"]\n\tpromisor = false\n',
+            "empty": '[remote "o"]\n\tpromisor =\n',
+            "off": '[remote "o"]\n\tpromisor = Off\n',
+            "url only": '[remote "o"]\n\turl = https://example.invalid/r\n',
+        }
+        verdicts = {}
+        for name, text in configs.items():
+            repo_dir = make_repo(
+                base, f"cfg-{name.replace(' ', '-')}", {"a.txt": "a\n"}
+            )
+            with open(repo_dir / ".git" / "config", "a", encoding="utf-8") as config:
+                config.write(text)
+            raw = subprocess.run(
+                ["git", "-C", str(repo_dir), "config", "--null", "--list"],
+                env=isolated_env(),
+                capture_output=True,
+                check=True,
+            ).stdout
+            entries = raw.decode().split("\0")[:-1]
+            verdicts[name] = (
+                entries,
+                checks.is_partial_clone(repo_dir, isolated_env()),
+            )
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            check(
+                f"{g}: it reads `git version` as vld8 does",
+                all(
+                    mod._has_lazy_fetch_fixes(v)
+                    == checks._git_has_lazy_fetch_fixes(checks._parse_git_version(v))
+                    for v in versions
+                ),
+            )
+            differ = [
+                name
+                for name, (entries, partial) in verdicts.items()
+                if any(map(mod._names_promisor, entries)) != partial
+            ]
+            check(
+                f"{g}: it tells a partial clone from its config as vld8 does {differ}",
+                not differ
+                and {name for name, (_, partial) in verdicts.items() if partial}
+                == {"extension", "filter", "true", "yes", "bare key"},
+            )
+
+        # Nothing a listing does needs a credential, so the repo's askPass
+        # program never runs, nor does a terminal prompt.
+        askpass_ran = base / "askpass-ran"
+        askpass = base / "askpass"
+        askpass.write_text(
+            f"#!/bin/sh\ntouch {shlex.quote(str(askpass_ran))}\necho x\n"
+        )
+        askpass.chmod(0o755)
+        prompting = make_repo(base, "askpass-repo", {"main.go": "package main\n"})
+        _git(prompting, "config", "core.askPass", str(askpass))
+        request = "protocol=https\nhost=example.invalid\n\n"
+
+        def credential_fill(git_args, env) -> int:
+            return subprocess.run(
+                [real_git, *git_args, "-C", str(prompting), "credential", "fill"],
+                input=request,
+                env=env,
+                capture_output=True,
+                text=True,
+            ).returncode
+
+        credential_fill((), isolated_env())
+        control = askpass_ran.exists()
+        askpass_ran.unlink(missing_ok=True)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            status = credential_fill(mod.GIT_CONFIG_ARGS, mod._git_env())
+            check(
+                f"{g}: git runs no askPass program and fails a credential prompt",
+                control and status != 0 and not askpass_ran.exists(),
+            )
+            check(
+                f"{g}: git runs with no hook files and no automatic maintenance",
+                f"core.hooksPath={os.devnull}" in mod.GIT_CONFIG_ARGS
+                and "maintenance.auto=false" in mod.GIT_CONFIG_ARGS,
+            )
+
+
+def check_index_path_bytes() -> None:
+    """The index is bounded by the bytes of its paths as well as by their count.
+
+    A git index prefix-compresses its paths, so a small one can list long
+    names that would fill memory. The cap counts kept paths the same way with
+    and without git; skipped directories cost nothing against it, and a path
+    git lists once per conflict stage counts once.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-path-bytes-") as tmp:
+        base = Path(tmp)
+        ten = {f"src/f{i}.py": "x = 1\n" for i in range(10)}  # 9 bytes a path
+        over = make_repo(base, "over", ten)
+        over_walk = make_repo(base, "over-walk", ten, git=False)
+        junk = make_repo(
+            base,
+            "junk",
+            {"main.go": "package main\n"}
+            | {f"node_modules/dep{i}/index.js": "x\n" for i in range(20)},
+        )
+        long_index = base / "long-index"
+        _git(base, "init", "-q", "long-index")
+        blob = (
+            subprocess.run(
+                ["git", "-C", str(long_index), "hash-object", "-w", "--stdin"],
+                input=b"",
+                env=isolated_env(),
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        prefix = ("d" * 99 + "/") * 10
+        info = "".join(f"100644 {blob} 0\t{prefix}f{i:02d}\n" for i in range(20))
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(long_index),
+                "update-index",
+                "--index-version",
+                "4",
+                "--add",
+                "--index-info",
+            ],
+            input=info.encode(),
+            env=isolated_env(),
+            check=True,
+        )
+        conflicted = base / "conflicted"
+        _git(base, "init", "-q", "conflicted")
+        stages = "".join(f"100644 {blob} {n}\tdup.py\n" for n in (1, 2, 3))
+        subprocess.run(
+            ["git", "-C", str(conflicted), "update-index", "--index-info"],
+            input=stages.encode(),
+            env=isolated_env(),
+            check=True,
+        )
+        (conflicted / "dup.py").write_text("x = 1\n")
+        long_name = make_repo(base, "long-name", {"a" * 30 + ".py": "x = 1\n"})
+
+        def outcome(mod, repo_dir: Path) -> list[str] | str:
+            try:
+                return mod.RepoAnalyzer(str(repo_dir)).relative_paths()
+            except ValueError as exc:
+                return str(exc)
+
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            mod.MAX_INDEXED_PATH_BYTES = 89
+            below = [outcome(mod, r) for r in (over, over_walk, long_index)]
+            mod.MAX_INDEXED_PATH_BYTES = 90
+            at_cap = [outcome(mod, r) for r in (over, over_walk)]
+            mod.MAX_INDEXED_PATH_BYTES = len(prefix) * 20 + 60
+            long_ok = outcome(mod, long_index)
+            mod.MAX_INDEXED_PATH_BYTES = len("main.go")
+            junk_rels = outcome(mod, junk)
+            mod.MAX_INDEXED_PATH_BYTES = len("dup.py")
+            dup = outcome(mod, conflicted)
+            check(
+                f"{g}: the index caps the bytes of kept paths the same way with and without git [{below}]",
+                below
+                == [
+                    f"the paths of the files to index in {r.resolve()} add up to more than 89 bytes"
+                    for r in (over, over_walk, long_index)
+                ]
+                and at_cap == [sorted(ten)] * 2
+                and long_ok == []
+                and junk_rels == ["main.go"]
+                and dup == ["dup.py"],
+            )
+            mod.MAX_INDEXED_PATH_BYTES = 89
+            status, err = run_main(mod, str(long_index), "--no-service-map", "-n")
+            check(
+                f"{g}: a repo past the path-bytes cap exits with an error, not a traceback",
+                status == 1
+                and err
+                == f"Error: the paths of the files to index in {long_index.resolve()} add up to more than 89 bytes\n",
+            )
+            # Every listed path is held to the length cap, not only one split
+            # across reads.
+            mod.MAX_GIT_PATH_BYTES = 20
+            check(
+                f"{g}: a listed path longer than the cap is refused even when read whole",
+                "listed a path longer than 20 bytes" in outcome(mod, long_name),
+            )
 
 
 def check_generator_path_hardening() -> None:
@@ -3811,6 +4288,9 @@ def main() -> int:
     check_generator_git_hardening()
     check_git_timeout_with_wrapper()
     check_git_deadline()
+    check_generator_git_lookup()
+    check_generator_lazy_fetch()
+    check_index_path_bytes()
     check_generator_path_hardening()
     check_generator_matching()
     check_generator_input_shapes()
