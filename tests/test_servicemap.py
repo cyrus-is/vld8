@@ -10,8 +10,10 @@ Exits non-zero if any check fails.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
+import hashlib
 import importlib.util
 import io
 import json
@@ -21,12 +23,16 @@ import shlex
 import shutil
 import socket
 import stat
+import string
 import subprocess
 import sys
 import tempfile
 import time
 import tracemalloc
+import uuid
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -554,12 +560,35 @@ def test_schema_v12_valid_and_malformed() -> None:
         and any(".authorization.type" in w for w in ep_res.warnings),
     )
 
-    # Lowercase z with time separator works on 3.14; date-only lowercase z fails.
-    m = _base_v12_map()
-    m["generated_at"] = "2026-11-24T12:00:00z"
-    check("timestamp accepts lowercase z with T", not SM.validate_map(m).errors)
-    m["generated_at"] = "2026-11-24z"
-    check("timestamp rejects date-only lowercase z", bool(SM.validate_map(m).errors))
+    # A lowercase z is refused, with or without a time, as 2.0.1 refused it,
+    # and so is a Z between the date and the time.
+    lower_z = []
+    for version in ("1.1.0", "1.2.0"):
+        for stamp in (
+            "2026-11-24T12:00:00z",
+            "2026-11-24z",
+            "2026-11-24Z12:00:00",
+            "20261124Z1200",
+        ):
+            m = _base_v12_map()
+            m["schema_version"] = version
+            m["generated_at"] = stamp
+            lower_z.append(bool(SM.validate_map(m).errors))
+    check(
+        "a timestamp ending in a lowercase z, or with a Z between the date and the "
+        "time, is refused at every version",
+        all(lower_z),
+    )
+    # 2.0.1 took any other single character there, a lowercase z too.
+    other_sep = []
+    for stamp in ("2026-11-24z12:00:00", "2026-11-24 12:00:00Z"):
+        m = _base_v12_map()
+        m["generated_at"] = stamp
+        other_sep.append(SM.validate_map(m).errors)
+    check(
+        "a timestamp with another character between the date and the time passes",
+        other_sep == [[], []],
+    )
 
 
 def test_findings_warning_and_terminal_escaping() -> None:
@@ -1328,10 +1357,10 @@ def test_phase_1_service_signals() -> None:
     )
     check(
         "Phase 1 writes every component's path in the form vld8 checks requires",
-        "Write `path` relative to the repository root in the form `vld8 checks` "
-        "requires: forward slashes, no leading `./` or `/`, and no `.`, `..` or empty "
-        "segments (`lambda/worker`, not `./lambda/worker` or `infra/../lambda/worker`)"
-        in flat,
+        "Write `path` relative to the repository root, without a leading `./`, in "
+        "the form `vld8 checks` requires: forward slashes, no leading `/`, and no "
+        "`.`, `..` or empty segments (`lambda/worker`, not `/lambda/worker` or "
+        "`infra/../lambda/worker`)" in flat,
     )
     # The skill's examples agree with the check `vld8 checks` applies to a path.
     from vld8 import checks
@@ -2412,15 +2441,13 @@ def test_api_and_cli_edge_cases() -> None:
             (renamed / "src" / "dup.py").write_text("x\ny\nx\ny\nx\n", encoding="utf-8")
             dup_sha = SM.hash_lines(["x"])
             moved_eq, skip_eq = SM._find_moved_range(
-                ["x", "y", "x", "y", "x"], 3, 3, dup_sha, rel_file="src/dup.py"
+                ["x", "y", "x", "y", "x"], 3, 3, dup_sha
             )
             check(
                 "bisect picks equidistant earlier match when tied",
                 skip_eq is None and moved_eq == (3, 3),
             )
-            moved_tie, _ = SM._find_moved_range(
-                ["x", "y", "x"], 2, 2, dup_sha, rel_file="src/dup_tie.py"
-            )
+            moved_tie, _ = SM._find_moved_range(["x", "y", "x"], 2, 2, dup_sha)
             check(
                 "bisect breaks exact distance tie toward lower line number",
                 moved_tie == (1, 1),
@@ -2596,7 +2623,14 @@ def test_component_paths_match_vld8_checks() -> None:
     bad = {
         "absolute": ("/opt/lambda", "starts or ends with '/'"),
         "a '..' path": ("../../services/worker", "has an empty, '.' or '..' segment"),
-        "a leading './'": ("./lambda", "has an empty, '.' or '..' segment"),
+        "'..' after a leading './'": (
+            "./../lambda",
+            "has an empty, '.' or '..' segment",
+        ),
+        "an empty segment after a leading '.'": (
+            ".//lambda",
+            "has an empty, '.' or '..' segment",
+        ),
         "a '..' segment": ("infra/../lambda", "has an empty, '.' or '..' segment"),
         "a backslash": ("lambda\\worker", "has a backslash"),
         "an empty segment": ("lambda//worker", "has an empty, '.' or '..' segment"),
@@ -2627,14 +2661,23 @@ def test_component_paths_match_vld8_checks() -> None:
             and errs[0].startswith("ERROR: component 'svc-api'.path '")
             and f" {reason}; " in errs[0],
         )
+    # A leading "./" names the same path, which 2.0.1's crawls wrote: it is
+    # dropped before the check, however many times it repeats. Every trailing
+    # "/" is stripped, and a path that strips to nothing is skipped.
     good = [
         "services/api",
         "services/api/",
+        "services/api//",
         "  services/api  ",
+        "/",
+        "   ",
         "a" * 1024,
         ".",
         "./",
         "",
+        "./lambda",
+        " ././lambda/worker/ ",
+        "./.",
     ]
     for path in good:
         m = _base_v12_map()
@@ -2646,6 +2689,7 @@ def test_component_paths_match_vld8_checks() -> None:
 
     # The same paths, under each key vld8 checks reads, give the same verdict.
     samples = [p for p, _ in bad.values()] + good + [" ../x ", "x/./y", "x/ "]
+    samples += ["./", "././", "./x/./y", "././../x", "./ x", ".//", "../"]
     samples += ["a" * 1025, "c:/x"]
     # A hidden character inside a path: each end of every ignorable range, a
     # bidi override, NEL and a line separator. If vld8 starts refusing these,
@@ -2663,6 +2707,25 @@ def test_component_paths_match_vld8_checks() -> None:
             if bool(_path_errors(SM.validate_map(m))) != checks_refuses(comp):
                 agree = False
     check("map validate refuses exactly the component paths vld8 checks refuses", agree)
+    check(
+        "map validate drops a leading './' as vld8 checks does, with the same rule",
+        SM.LEADING_DOT_SLASH_RE.pattern == checks._LEADING_DOT_SLASH_RE.pattern
+        and checks._extract_component_prefixes(
+            {
+                "components": [
+                    {"id": "svc-a", "path": "./services/a/"},
+                    {"id": "svc-b", "root_path": " ././services/b"},
+                    {"id": "svc-c", "paths": ["./.", "./c"]},
+                ]
+            }
+        )
+        == [
+            ("services/a", "svc-a"),
+            ("services/b", "svc-b"),
+            ("", "svc-c"),
+            ("c", "svc-c"),
+        ],
+    )
     m = _base_v12_map()
     m["components"][0]["paths"] = ["ok", "../bad"]
     errs = _path_errors(SM.validate_map(m))
@@ -3004,8 +3067,42 @@ def test_credential_warnings() -> None:
         "AWS access key ID": ("AK" + "IA" + "ABCDEFGHIJ234567",),
         "Google API key": ("AI" + "za" + "Sy-abcdefghij",),
         "JSON Web Token": (jwt_sample,),
+        "GitLab token": ("gl" + "pat-" + "Ab1_Cd2-Ef3Gh4Ij5Kl6",),
+        "Stripe secret key": (
+            "sk" + "_live_" + "A1b2C3d4E5f6G7h8",
+            "rk" + "_test_" + "Z9y8X7w6V5",
+        ),
     }
     sk_sample = shape_samples["secret key"][1]
+    hex32 = "0123456789abcdef" * 2
+    # Keys of other shapes, put together at run time.
+    uuid = "123e4567-" + "e89b-12d3-a456-426614174000"
+    b64_slash = "Ab3/dEf7" + "+gH9iJ0kL1mN2oP3"
+    django_key = "django-insecure-" + "k3x(9+z#m2v!q@p8r$w7t%y6u^i5o&e4w3q2"
+    sendgrid = (
+        "SG."
+        + "Zq9Xw8Vu7Ts6Rp5Ab1Cd2E"
+        + "."
+        + "Fg3Hi4Jk5Lm6No7Pq8Rs9Tu0Vw1Xy2Za3Bc4De5Fg6H"
+    )
+    google = "ya29." + "a0AfH6SMBx3jK9Lm2NpQ7rS4tUvW8xYz1A2bC3dE4fG5hI6jK7lM8nO9pQ0"
+    aws_secret = "wJalr" + "XUtnFEMI/K7MDENG/bPxRfiCY" + "EXAMPLEKEY"
+    azure_key = "Zm9y" + "dGVzdHMgb25seQ" * 6 + "=="
+    sas_key = "c2Fz" + "S2V5Rm9yVGVzdHM" * 2 + "="
+    base62_32 = "Q7xK" + "m2Pw9ZtR4vNb8LcY" + "3hJd6FgS1aWe"
+    django_plain = "k3x(9+z#m2v!q@p8" + "r$w7t%y6u^i5o&e4w3q2" + "a=b-c_d1e2f3g4h5"
+    # An Azure SAS signature, escaped as a query string carries it.
+    sas_sig = (
+        (b64_slash + base62_32[:19] + "=")
+        .replace("+", "%2B")
+        .replace("/", "%2F")
+        .replace("=", "%3D")
+    )
+    sas_query = (
+        "sv=2022-11-02&ss=bfqt&srt=sco&sp=rwdlacupiytfx&se=2026-12-31T23:59:59Z"
+        f"&st=2026-01-01T00:00:00Z&spr=https&sig={sas_sig}"
+    )
+    callback = "https://app.example.com/cb"
     # A token right after an attached short option or a percent-escape.
     attached = (
         ("secret key", "-k" + sk_sample),
@@ -3028,6 +3125,172 @@ def test_credential_warnings() -> None:
         ("password setting", f'Server=db.internal;Password="{sample};x";'),
         ("password setting", f'{{"password": "{sample}"}}'),
         ("password setting", f"POSTGRES_PASSWORD: {sample}"),
+        ("password setting", f"password: {sample} for the admin user"),
+        ("secret setting", f"api_key={hex32}"),
+        ("secret setting", f"client_secret: {hex32}"),
+        ("secret setting", f'{{"auth_token": "{hex32}"}}'),
+        ("secret setting", f"X-Api-Key: {hex32}"),
+        ("secret setting", f"aws_secret_access_key={aws_secret}"),
+        # A secret setting passed over can't hide a password setting.
+        ("password setting", "token=password=" + "hun" + "ter"),
+        ("password setting", 'token: "a password=' + "hun" + 'ter"'),
+        ("password setting", 'api_key: "x PASSWORD=' + "change" + 'me"'),
+        ("password setting", "secret: none, password=" + sample),
+        # A setting inside a quoted value passed over is still read.
+        ("password setting", 'password: "${DB_PASSWORD} or password=' + sample + '"'),
+        ("password setting", "pwd: '{{ pwd }} pwd=" + sample + "'"),
+        # A UUID, a short base64 key with a `/`, Django's generated key, and
+        # dotted tokens that read like an accessor (`ya29.…`, `SG.….…`).
+        ("secret setting", f"client_secret={uuid}"),
+        ("secret setting", f"HEROKU_API_KEY={uuid}"),
+        ("bearer token", f"Authorization: Bearer {uuid}"),
+        ("secret setting", f"token: {b64_slash}"),
+        ("secret setting", f"SECRET_KEY = '{django_key}'"),
+        ("secret setting", f"SENDGRID_API_KEY={sendgrid}"),
+        ("secret setting", f"access_token: {google}"),
+        ("bearer token", f"Authorization: Bearer {google}"),
+        ("private key", "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----"),
+        ("bearer token", f"Authorization: Bearer {hex32}"),
+        # Azure's connection-string keys, a key behind a word that is no
+        # secret store's scheme, a UUID in braces or before a dot, a Django key
+        # with no prefix, unquoted too, and a key as a variable's default.
+        (
+            "secret setting",
+            "DefaultEndpointsProtocol=https;AccountName=orders;"
+            f"AccountKey={azure_key};EndpointSuffix=core.windows.net",
+        ),
+        (
+            "secret setting",
+            "Endpoint=sb://orders.servicebus.windows.net/;SharedAccessKeyName="
+            f"RootManageSharedAccessKey;SharedAccessKey={sas_key}",
+        ),
+        ("secret setting", f"client_secret: prod:{base62_32}"),
+        ("secret setting", f"api_key=base64:{azure_key}"),
+        ("secret setting", f"api_key={uuid}."),
+        ("secret setting", f"client_secret: {{{uuid.upper()}}}"),
+        ("secret setting", f"SECRET_KEY = '{django_plain}'"),
+        ("secret setting", f"SECRET_KEY={django_plain}"),
+        ("secret setting", f'token: "${{TOKEN:-{base62_32}}}"'),
+        # A key in a query string, before or after a parameter that holds a URL,
+        # a digest or a store reference: each parameter is judged on its own.
+        (
+            "secret setting",
+            f"https://api.example.com/v1/geocode?api_key={base62_32}"
+            "&callback=https://app.example.com/cb",
+        ),
+        (
+            "secret setting",
+            f"https://maps.example.com/embed?key=x&access_token={base62_32}"
+            "&redirect_uri=https://app.example.com/",
+        ),
+        (
+            "secret setting",
+            f"GET /hooks?token={hex32}&url=http://orders.internal/notify",
+        ),
+        (
+            "secret setting",
+            f"wss://stream.example.com/ws?access_token={base62_32}"
+            "&origin=https://app.example.com",
+        ),
+        (
+            "secret setting",
+            f"https://api.example.com/v1/x?api_key={base62_32}&digest=sha256:abc",
+        ),
+        ("secret setting", f"token=env:API_TOKEN&api_key={base62_32}"),
+        ("secret setting", f"secret=vault:kv/orders&api_key={base62_32}"),
+        (
+            "secret setting",
+            f"token=x&next=https://app.example.com/cb&api_key={base62_32}",
+        ),
+        (
+            "secret setting",
+            "https://api.example.com/v1?client_secret=sha256:abc"
+            f"&access_token={base62_32}",
+        ),
+        (
+            "secret setting",
+            "https://api.example.com/v1?state_token=xyz&redirect="
+            f"https://cb.example.com&access_token={base62_32}",
+        ),
+        # A key in a query string's first parameter, or in a word judged
+        # whole because it isn't one, whatever value follows.
+        *(
+            ("secret setting", text)
+            for text in (
+                f"api_key={base62_32}&&x",
+                f"api_key={base62_32}&amp;callback={callback}",
+                f"api_key={base62_32};callback={callback}",
+                f"api_key={base62_32}#frag",
+                f"api_key={base62_32}#/route?next=https://app.example.com",
+                f"?api_key={base62_32}%26callback%3Dhttps%3A%2F%2Fapp.example.com",
+                f"?api_key={base62_32}%26callback=https://app.example.com",
+                f"?api_key={base62_32}&callback[url]={callback}",
+                f"?api_key={base62_32}&redirect%5Furi={callback}",
+                f"?api_key={base62_32}&$return={callback}",
+                f"?api_key={base62_32}&={callback}",
+                f"?api_key={base62_32}&page[size]=50&next={callback}",
+                f"?api_key={aws_secret}&callback[url]={callback}",
+                f"?token={hex32}&return[to]={callback}",
+                f"AZURE_STORAGE_SAS_TOKEN={sas_query}",
+                f"sas_token: ?{sas_query}",
+                f'sas_token = "{sas_query}"',
+                "ARM_SAS_TOKEN=?sv=2022-11-02&ss=b&srt=co&sp=rl&se=2026-12-31"
+                f"&sig={sas_sig}",
+            )
+        ),
+        (
+            "shared access signature",
+            "servicebus_token: SharedAccessSignature sr=orders.servicebus.windows.net"
+            f"&sig={sas_sig}&se=1767225599&skn=RootManageSharedAccessKey",
+        ),
+        # A key in a later parameter named for a secret, or after a shell's
+        # `&&`; a known prefix, whatever follows it.
+        ("secret setting", f"api_key=$API_KEY&client_secret={base62_32}"),
+        ("secret setting", f"token=abc&page=2&refresh_token={base62_32}"),
+        ("secret setting", f"API_TOKEN=$VAULT_TOKEN&&API_KEY={base62_32}"),
+        ("secret setting", "SECRET_KEY = 'django-insecure-#&x=1'"),
+        # A 50-character Django key that reads as a query string but for an
+        # `=` in a value.
+        (
+            "secret setting",
+            "SECRET_KEY = 'x9k(2m!q&ab=c3=d4e5f6g7h8&cd=i9j0k1l2m3n4o5p6q7r8s'",
+        ),
+        # Symbols of three kinds, `@` among them, with 12 letters and digits.
+        ("secret setting", "client_secret: Kx9@@Rq7!!Zm4##Vb2Lp"),
+        # A shared access signature after `SharedAccessSignature` and `=` or
+        # `:`, and a SAS's own `sig=` under any name.
+        (
+            "shared access signature",
+            "Endpoint=sb://orders.servicebus.windows.net/;"
+            f"SharedAccessSignature=sr=orders&sig={base62_32}",
+        ),
+        (
+            "shared access signature",
+            f"SharedAccessSignature: sr=orders&sig={base62_32}",
+        ),
+        (
+            "shared access signature",
+            "BlobEndpoint=https://orders.blob.core.windows.net/;"
+            f"SharedAccessSignature={sas_query}",
+        ),
+        (
+            "shared access signature",
+            f"https://orders.blob.core.windows.net/exports?{sas_query}",
+        ),
+        ("shared access signature", f"AzureWebJobsStorage=x;sig={sas_sig}"),
+        # Go's and make's `:=`, and make's `?=` and `+=`.
+        ("secret setting", f'apiKey := "{base62_32}"'),
+        ("secret setting", f"API_KEY := {base62_32}"),
+        ("secret setting", f"API_KEY ?= {base62_32}"),
+        ("secret setting", f"API_TOKEN += --token={base62_32}"),
+        ("password setting", 'password := "hunter2"'),
+        ("password setting", "DB_PASSWORD := hunter2"),
+        ("password setting", "PASSWORD ?= hunter2"),
+        ("password setting", "DB_PASSWORD += hunter2"),
+        ("URL with a password", "postgres://app:" + "S3CRETPASS99" + "@db.internal/x"),
+        ("URL with a password", "mysql://root:" + "pass.word" + "@db.internal/x"),
+        ("URL with a password", "redis://app:" + "$ecr3tP4ss" + "@cache.internal"),
+        ("GitHub token", "conn-" + shape_samples["GitHub token"][0]),
         ("private key", "-----BEGIN " + f"OPENSSH PRIVATE KEY-----\n{sample}"),
         *(
             (kind, f"reads {text} at start")
@@ -3044,6 +3307,8 @@ def test_credential_warnings() -> None:
     token_lookalikes = (
         "sk-prod-database and sk-payments-gateway",
         "task-scheduler, --disk-cache-dir and x-eyJa.b.c",
+        "--suite=network_test_integration, disk_test_partitions01 and "
+        "bookmark_live_updates2026",
     )
     lookalikes = (
         "postgres://app:${DB_PASSWORD}@db.internal:5432/orders",
@@ -3065,6 +3330,69 @@ def test_credential_warnings() -> None:
         "postgres://%s:%s@%s/%s",
         "docker://alpine:3.18@sha256:" + "ab12" * 16,
         'password::text, password: ${DB_PASSWORD} and password=""',
+        # Prose after a name, and secrets named rather than given.
+        "password: hashed with bcrypt before it is stored",
+        "pwd: current working directory of the worker",
+        "token: none; secret: managed by the vault agent",
+        "api_key=${STRIPE_API_KEY}, client_secret: CLIENT_SECRET",
+        "auth_token=settings.AUTH_TOKEN and access_key: short-1",
+        "uses Bearer tokens; Authorization: Bearer <token> or Bearer ${TOKEN}",
+        "max_tokens=4096 and token_count: 12",
+        "postgres://USER:PASSWORD@HOST:5432/DB and mysql://app:DB_PASSWORD@db",
+        # Where a secret is kept, as CREDENTIAL_ADVICE asks, is not a key.
+        "client_secret: arn:aws:secretsmanager:us-east-1:123456789012:secret:"
+        "prod/db-AbCdEf",
+        "api_key=arn:aws:ssm:eu-west-1:123456789012:parameter/stripe/key",
+        "secret: projects/123456/secrets/db-password/versions/latest",
+        "secret: k8s-secret/orders-db-v2 and token: vault:secret/data/orders2026",
+        "token: rotated-every-30-days-by-vault",
+        "api_key: v2-2026-rotation, access_key: AKIA-style ID in IAM",
+        "Authorization: Bearer 2026-11-24-session-id",
+        # Secret-store paths and names made of words, a digit among them.
+        "secret: projects/123456789/secrets/StripeApiKey/versions/3",
+        "token: secret/data/ordersService/prod2026",
+        "api_key: prod/Orders/DbPassword2026/Current",
+        "client_secret: OrdersServiceDatabasePassword2, "
+        "access_token=settings.OrdersServiceToken2",
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----",
+        "redis://app:${REDIS_PASSWORD}@cache and redis://app:$REDIS_PASSWORD@cache",
+        # A variable's name inside `${…}` isn't a setting.
+        'POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?required}"',
+        'password: "${DB_PASSWORD:-}"',
+        'password: "${DB_PASSWORD:?}"',
+        'password: "${DB_PASSWORD:-${FALLBACK_PASSWORD}}"',
+        "password: '${DB_PASSWORD:?DB_PASSWORD must be set}'",
+        "${DB_PASSWORD:-}",
+        # Secret-store references, digests and other values of words.
+        "token=sha256:" + "9f86d081" * 8,
+        "client_secret: ssm:/prod/orders/stripe-key, api_key: vault:kv/stripe#key",
+        "secret: https://orders-kv.vault.azure.net/secrets/StripeApiKey/" + hex32,
+        "token: ghcr.io/acme/orders@sha256:" + "9f86d081" * 8,
+        "secret: orders-payments-gateway-api-5d8f9c7b6-x2k4p",
+        "api_key: @Microsoft.KeyVault(VaultName=orders-kv;SecretName=StripeApiKey)",
+        "https://api.example.com/v1/orders?access_token=${TOKEN}&page=2",
+        # `:=` with a value that names where the secret comes from.
+        'password := os.Getenv("DB_PASSWORD")',
+        "API_KEY ?= changeme",
+        "API_KEY ?= $(shell cat .api_key)",
+        "API_TOKEN += --token=$(TOKEN)",
+        "PASSWORD ?= $(DB_PASSWORD)",
+        "apiKey := cfg.Stripe.ApiKey",
+        # A secret's placeholder before an id, a 50-character query string, a
+        # shell's next command, and a pod's name.
+        f"https://api.example.com/v1/orders?token=REDACTED&request_id={uuid}",
+        f"?access_token=$TOKEN&commit={hex32}{hex32[:8]}&page=2",
+        "ClientSecret=${CLIENT_SECRET};TenantId=" + uuid,
+        "SECRET_KEY = 'x9k(2m!q&ab=c3xd4e5f6g7h8&cd=i9j0k1l2m3n4o5p6q7r8s'",
+        "API_TOKEN=$VAULT_TOKEN&&COUNT=$((COUNT+1))",
+        "auth_token: ingress-nginx-controller-7c9f8d6b54-x2k4p",
+        # A `sig=` that is no SAS signature: of one case, short, or a word.
+        "https://orders.blob.core.windows.net/c?sv=2022-11-02&sig=" + "X" * 44,
+        "https://cdn.example.com/a.png?sig=" + hex32 + hex32,
+        f"?sig={base62_32}&se=1767225599",
+        "?sv=2022-11-02&sig=REDACTED",
+        "DB_PASSWORD := $(shell cat /run/secrets/db_password)",
+        'apiKey := os.Getenv("API_KEY")',
         *token_lookalikes,
     )
     check(
@@ -3092,10 +3420,13 @@ def test_credential_warnings() -> None:
     )
     by_kind = dict(SM.TOKEN_SHAPES)
     check(
-        "the sk- and JWT shapes start with the token guard, the same in both copies",
+        "the sk- and JWT shapes start with the token guard, and the Stripe shape "
+        "with the prefix guard, the same in both copies",
         SM.TOKEN_GUARD == analyze._TOKEN_GUARD
+        and SM.PREFIX_GUARD == analyze._PREFIX_GUARD
         and by_kind["secret key"].startswith(SM.TOKEN_GUARD)
-        and by_kind["JSON Web Token"].startswith(SM.TOKEN_GUARD),
+        and by_kind["JSON Web Token"].startswith(SM.TOKEN_GUARD)
+        and by_kind["Stripe secret key"].startswith(SM.PREFIX_GUARD),
     )
 
     # About 256 KB of a token's prefix, over and over, including after an
@@ -3110,12 +3441,49 @@ def test_credential_warnings() -> None:
 
     runs = ("-eyJ", "_eyJ", ".eyJ", "sk-", "-sk-a")
     runs += ("-keyJ", "-k-eyJ", "%41eyJ", "-ksk-", "%20sk-a")
+    runs += ("rk_test_", "-rk_live_", "glpat-")
     check(
         "the token patterns run in linear time, in both copies",
         all(
             cpu_seconds(search, run * (256 * 1024 // len(run))) < 1.0
             for run in runs
             for search in (shapes.search, SM.credential_kind)
+        ),
+    )
+    # The same for the settings, the bearer value and the key test.
+    setting_runs = ("token=", "a_token", "token: x ", "-token", "Bearer ", "a1")
+    setting_runs += ("password=", "pwd: a ", "x/", "a-1", "arn:", "aB", "AB", "+")
+    setting_runs += ('password: "${X} ', "password: '{{x}} ", 'token: "a ')
+    setting_runs += ("0123456789abcdef-", "django-insecure-", "token=django-")
+    setting_runs += ("${token=", "token==", "token=&", "api_key=00", "key-0")
+    setting_runs += ("token=a&", "token=&a", "&a.b-c", "token=a&&", "pwd:=", "x:=")
+    setting_runs += ("token=" + "a!" * 25 + "&", "token=" + "a" * 49)
+    setting_runs += ("token=a&amp;", "token=a;b#", "token=%2F", "pwd?=", "x+=")
+    setting_runs += ("SharedAccessSignature ", "token=&a=b&c=" + "a!" * 22, "&a=")
+    setting_runs += ("SharedAccessSignature=", "SharedAccessSignature :", "sig=")
+    setting_runs += ("sig=a%2F", "sig=aB", "token=a&&b", "token=&&", "a-b2-bcdfg-")
+    setting_runs += ("sig=a_-B", "token=x#", "sig=-")
+    # And one long value of each kind the key test reads.
+    key_values = ("aB", "Ab3/", "0123456789abcdef-", "a.", "Orders", "x:", "a+")
+    key_values += ("!#$", "a(", "00", "key-a", "GOCSPX-", "SG.", "a://", "sha256:")
+    key_values += ("12345678-1234-", "ABcd", "HTTPa", "bcdfgh", "1v2", "AaB1")
+    key_values += ("&a", "&a=", "a&b", "Ab-", "aB+1/", "3abc", "qz", "a!" * 25)
+    key_values += ("%2F", "a%2Fb", "&amp;", "#a=", ";a", "$A&", "https%3A%2F%2F")
+    key_values += ("a=&b=" + "!" * 41, "&a=b&c=" + "a" * 43 + ";")
+    key_values += ("&&a", "a&&", "&sig=a", "&api_key=a", "a-", "a-1", "a-bcdfg-")
+    key_values += ("&a[b]", "&a[", "&a%5B", "%5", "&debug", "#&a", "#a=", "a[b][")
+    key_values += ("&a=b#/", "&a=b#!/L1-")
+    check(
+        "the setting and key tests run in linear time",
+        all(
+            cpu_seconds(SM.credential_kind, run * (256 * 1024 // len(run))) < 1.0
+            for run in setting_runs
+        )
+        and all(
+            cpu_seconds(SM.credential_kind, prefix + run * (256 * 1024 // len(run)))
+            < 1.0
+            for run in key_values
+            for prefix in ("token: ", "Bearer ", 'api_key="')
         ),
     )
 
@@ -3128,13 +3496,59 @@ def test_credential_warnings() -> None:
         "smtp_password": "${SMTP_PASSWORD}",
         "password_hash": sample,
         "requires_password": True,
+        "client_secret": "Ab12Cd34Ef56Gh78",
+        "access_token": google,
+        "auth_secret": "arn:aws:secretsmanager:us-east-1:123456789012:secret:x-AbCd",
+        "stripe_secret": "projects/123456789/secrets/StripeApiKey/versions/3",
+        "db_secret": "prod/Orders/DbPassword2026/Current",
+        "api_key": "STRIPE_API_KEY",
+        "auth_token": "short-1",
+        "secret_name": "prod/orders/db",
     }
     check(
-        "map validate warns about a field named for a password that holds a value",
+        "map validate warns about a field named for a password that holds a value, "
+        "or for a secret that holds a key",
         [w for w in SM.validate_map(fields).warnings if "credential" in w]
         == [
             "WARN: components[0].config.db_password looks like a credential "
-            f"(password field); {SM.CREDENTIAL_ADVICE}"
+            f"(password field); {SM.CREDENTIAL_ADVICE}",
+            "WARN: components[0].config.client_secret looks like a credential "
+            f"(secret field); {SM.CREDENTIAL_ADVICE}",
+            "WARN: components[0].config.access_token looks like a credential "
+            f"(secret field); {SM.CREDENTIAL_ADVICE}",
+        ],
+    )
+
+    # A key in a parameter of a field named for a secret that holds one, and a
+    # SAS signature under any name.
+    fields = _base_v12_map()
+    fields["components"][0]["config"] = {
+        "sas_token": sas_query,
+        "storage_sas_token": "?sv=2022-11-02&ss=b&srt=co&sp=rl&se=2026-12-31&spr=https"
+        f"&sig={sas_sig}",
+        "api_key": f"{base62_32}&callback[url]={callback}",
+        "token": f"v1&sig={base62_32}",
+        "auth_token": f"v1&next={callback}&sig={base62_32}",
+        "client_secret": f"v1&next={callback}&state=xyz",
+    }
+    fields["components"][0]["config"]["url"] = (
+        f"https://orders.blob.core.windows.net/exports?{sas_query}"
+    )
+    check(
+        "map validate warns about a field named for a secret with a key in the "
+        "first parameter or a secret's, and a SAS signature under any name",
+        [w for w in SM.validate_map(fields).warnings if "credential" in w]
+        == [
+            f"WARN: components[0].config.{name} looks like a credential ({kind}); "
+            f"{SM.CREDENTIAL_ADVICE}"
+            for name, kind in (
+                ("sas_token", "shared access signature"),
+                ("storage_sas_token", "shared access signature"),
+                ("api_key", "secret field"),
+                ("token", "secret field"),
+                ("auth_token", "secret field"),
+                ("url", "shared access signature"),
+            )
         ],
     )
 
@@ -3210,11 +3624,15 @@ def test_credential_warnings() -> None:
         ]
 
     at_cap = SM.MAX_MAP_DEPTH
+    deepest = ".".join(["x"] * (at_cap - 1) + ["dsn"])
     check(
-        "map validate checks strings at every depth main() accepts, and no deeper",
+        "map validate checks strings at every depth main() accepts, and no deeper, "
+        "naming a long field path by its start and end",
         not SM._nests_deeper_than(nested(at_cap), at_cap)
+        and len(deepest) > SM.MAX_FIELD_PATH_CHARS
         and warned_paths(nested(at_cap))
-        == ["WARN: " + ".".join(["x"] * (at_cap - 1) + ["dsn"])]
+        == ["WARN: " + SM._clip_middle(deepest, SM.MAX_FIELD_PATH_CHARS)]
+        and warned_paths(nested(at_cap))[0].endswith(".x.x.dsn")
         and warned_paths(nested(at_cap + 1)) == []
         and warned_paths(nested(100_000)) == [],
     )
@@ -3231,6 +3649,749 @@ def test_credential_warnings() -> None:
         "password)"
         in proc.stdout
         and not any(text in proc.stdout + proc.stderr for text in (sample, gh_sample)),
+    )
+
+
+class _KeyStream:
+    """Random draws for the key benchmark that are the same on every Python.
+
+    The `random` module promises the same sequence across versions only for
+    random(), not for choice(), randbytes() or getrandbits(), and CI runs more
+    than one Python. So the benchmark draws from SHA-256 over its seed and a
+    counter, and its numbers, which the README quotes, never move.
+    """
+
+    def __init__(self, seed: str) -> None:
+        self._seed = seed.encode()
+        self._counter = 0
+        self._pool = b""
+
+    def bytes(self, n: int) -> bytes:
+        while len(self._pool) < n:
+            block = self._seed + b"\0" + str(self._counter).encode()
+            self._pool += hashlib.sha256(block).digest()
+            self._counter += 1
+        out, self._pool = self._pool[:n], self._pool[n:]
+        return out
+
+    def below(self, n: int) -> int:
+        """A number from 0 to ``n - 1``, each as likely."""
+        size = (n.bit_length() + 7) // 8 + 1
+        limit = 256**size // n * n
+        while (x := int.from_bytes(self.bytes(size))) >= limit:
+            pass
+        return x % n
+
+    def text(self, alphabet: str, n: int) -> str:
+        return "".join(alphabet[self.below(len(alphabet))] for _ in range(n))
+
+
+def _key_sets() -> tuple[dict, dict, dict, dict]:
+    """The key benchmark's generators: random keys by class, keys of known
+    services' shapes, Azure shared access signatures, which are flagged under
+    any name, and values of secrets that are no key. Each takes a _KeyStream
+    and returns one value."""
+    a62 = string.ascii_letters + string.digits
+    lc36 = string.ascii_lowercase + string.digits
+    url64 = a62 + "-_"
+    std64 = a62 + "+/"
+    # The characters Django's get_random_secret_key() draws from, a password
+    # manager's symbols, and WordPress's salts'.
+    django = lc36 + "!@#$%^&*(-_=+)"
+    symbols = a62 + "!@#$%^&*"
+    wordpress = a62 + "!@#$%^&*()-_ []{}<>~`+=,.;:/?|"
+
+    def b64(r: _KeyStream, n: int) -> str:
+        return base64.b64encode(r.bytes(n)).decode()
+
+    def urlsafe(r: _KeyStream, n: int) -> str:
+        return base64.urlsafe_b64encode(r.bytes(n)).rstrip(b"=").decode()
+
+    def drawn(alphabet: str, n: int):
+        return lambda r: r.text(alphabet, n)
+
+    def sig(r: _KeyStream) -> str:
+        # An Azure SAS signature: base64 of 32 bytes, escaped for a query string.
+        return b64(r, 32).replace("+", "%2B").replace("/", "%2F").replace("=", "%3D")
+
+    # Random keys of 16 or more characters: at most 2% of each class missed.
+    # Keys of one case and letters only, or digits only, aren't among them:
+    # they can't be told from words and numbers.
+    classes = {
+        "16 lower-case letters and digits": drawn(lc36, 16),
+        "32 lower-case letters and digits": drawn(lc36, 32),
+        "16 base62 characters": drawn(a62, 16),
+        "24 base62 characters": drawn(a62, 24),
+        "32 base62 characters": drawn(a62, 32),
+        "32 hex digits": lambda r: r.bytes(16).hex(),
+        "40 hex digits": lambda r: r.bytes(20).hex(),
+        "Mailgun's `key-` keys": lambda r: "key-" + r.text(lc36, 32),
+        "Django's `get_random_secret_key()`": drawn(django, 50),
+        "`secrets.token_urlsafe(16)`": lambda r: urlsafe(r, 16),
+        "`token_urlsafe(32)`": lambda r: urlsafe(r, 32),
+        "Google's `GOCSPX-` secrets": lambda r: "GOCSPX-" + r.text(url64, 28),
+        **{f"{n} url-safe base64 characters": drawn(url64, n) for n in range(16, 22)},
+        **{f"{n} base64 characters": drawn(std64, n) for n in range(16, 22)},
+        "16 base32 characters": drawn(string.ascii_uppercase + "234567", 16),
+        "16 letters of both cases": drawn(string.ascii_letters, 16),
+        "20 characters of PagerDuty's alphabet": drawn(a62 + "_-+", 20),
+        "20 characters of letters, digits and `!@#$%^&*`": drawn(symbols, 20),
+        "32 characters of letters, digits and `!@#$%^&*`": drawn(symbols, 32),
+        "64 characters of the WordPress-salt alphabet": drawn(wordpress, 64),
+    }
+    # Keys of known services' shapes: none missed.
+    shapes = {
+        "npm": lambda r: "npm_" + r.text(a62, 36),
+        "Twilio": lambda r: r.bytes(16).hex(),
+        "SendGrid": lambda r: "SG." + r.text(url64, 22) + "." + r.text(url64, 43),
+        "Google OAuth": lambda r: "ya29." + r.text(url64, 100),
+        "AWS secret access key": lambda r: b64(r, 30),
+        "Okta": lambda r: "00" + r.text(url64, 40),
+        "Shopify": lambda r: "shpat_" + r.bytes(16).hex(),
+        "DigitalOcean": lambda r: "dop_v1_" + r.bytes(32).hex(),
+        "Azure storage key": lambda r: b64(r, 64),
+        "Azure storage account SAS": lambda r: (
+            "sv=2022-11-02&ss=bfqt&srt=sco&sp=rwdlacupiytfx&se=2026-12-31T23:59:59Z"
+            "&st=2026-01-01T00:00:00Z&spr=https&sig=" + sig(r)
+        ),
+        "Azure service SAS": lambda r: (
+            "sp=r&st=2026-01-01T00:00:00Z&se=2026-12-31T23:59:59Z&spr=https"
+            "&sv=2022-11-02&sr=b&sig=" + sig(r)
+        ),
+        "Azure user delegation SAS": lambda r: (
+            "sp=r&st=2026-01-01T00:00:00Z&se=2026-12-31T00:00:00Z"
+            f"&skoid={uuid.UUID(int=0)}&sktid={uuid.UUID(int=0)}"
+            "&skt=2026-01-01T00:00:00Z&ske=2026-12-31T00:00:00Z&sks=b"
+            "&skv=2022-11-02&spr=https&sv=2022-11-02&sr=c&sig=" + sig(r)
+        ),
+        "Azure SAS with a leading `?`": lambda r: (
+            "?sv=2022-11-02&ss=b&srt=co&sp=rl&se=2026-12-31&spr=https&sig=" + sig(r)
+        ),
+        "Azure Service Bus SAS": lambda r: (
+            "SharedAccessSignature sr=orders.servicebus.windows.net&sig="
+            + sig(r)
+            + "&se=1767225599&skn=RootManageSharedAccessKey"
+        ),
+        "Linear": lambda r: "lin_api_" + r.text(a62, 40),
+        "Databricks": lambda r: "dapi" + r.bytes(16).hex(),
+        "Databricks with a `-N` suffix": lambda r: (
+            "dapi" + r.bytes(16).hex() + f"-{1 + r.below(9)}"
+        ),
+        "Discord bot token": lambda r: (
+            base64.b64encode(str(10**17 + r.below(9 * 10**17)).encode())
+            .decode()
+            .rstrip("=")
+            + f".{r.text(url64, 6)}.{r.text(url64, 27)}"
+        ),
+        "UUID": lambda r: str(uuid.UUID(bytes=r.bytes(16), version=4)),
+        "GUID in braces": lambda r: (
+            "{" + str(uuid.UUID(bytes=r.bytes(16), version=4)).upper() + "}"
+        ),
+        "Laravel base64:": lambda r: "base64:" + b64(r, 32),
+        "a key behind a word": lambda r: "prod:" + r.text(a62, 32),
+        "`django-insecure-` and a Django key": lambda r: (
+            "django-insecure-" + r.text(django, 50)
+        ),
+        **{
+            name: classes[name]
+            for name in (
+                "Mailgun's `key-` keys",
+                "Django's `get_random_secret_key()`",
+                "`token_urlsafe(32)`",
+                "Google's `GOCSPX-` secrets",
+            )
+        },
+    }
+
+    def connection_string(r: _KeyStream) -> str:
+        account = r.text(lc36, 12)
+        return (
+            f"BlobEndpoint=https://{account}.blob.core.windows.net/;"
+            f"QueueEndpoint=https://{account}.queue.core.windows.net/;"
+            "SharedAccessSignature=sv=2022-11-02&ss=bq&srt=sco&sp=rl"
+            "&se=2026-12-31T23:59:59Z&spr=https&sig=" + sig(r)
+        )
+
+    # Azure shared access signatures, flagged under any name: none missed.
+    signatures = {
+        "Azure Storage connection string with a SAS": connection_string,
+        "SAS URL under a non-secret name": lambda r: (
+            f"https://{r.text(lc36, 12)}.blob.core.windows.net/exports"
+            "?sv=2022-11-02&ss=b&srt=co&sp=rl&se=2026-12-31T23:59:59Z&spr=https"
+            "&sig=" + sig(r)
+        ),
+        "Logic Apps trigger URL": lambda r: (
+            f"https://prod-{r.below(100):02d}.westus.logic.azure.com:443/workflows/"
+            f"{r.bytes(16).hex()}/triggers/manual/paths/invoke?api-version=2016-10-01"
+            "&sp=%2Ftriggers%2Fmanual%2Frun&sv=1.0&sig=" + urlsafe(r, 32)
+        ),
+    }
+
+    # Values of secrets that are no key: none flagged. A Kubernetes pod's name
+    # ends in its pod template's hash, of up to 10 characters, and 5 more, from
+    # an alphabet with no vowels, nor 0, 1 or 3.
+    pod_alphabet = "bcdfghjklmnpqrstvwxz2456789"
+    deployments = (
+        "coredns",
+        "metrics-server",
+        "cert-manager",
+        "cert-manager-webhook",
+        "cert-manager-cainjector",
+        "ingress-nginx-controller",
+        "aws-load-balancer-controller",
+        "cluster-autoscaler",
+        "external-dns",
+        "argocd-server",
+        "argocd-repo-server",
+        "argocd-redis",
+        "argocd-dex-server",
+        "argocd-applicationset-controller",
+        "argocd-notifications-controller",
+        "kube-state-metrics",
+        "prometheus-operator",
+        "grafana",
+        "keda-operator",
+        "calico-kube-controllers",
+        "cilium-operator",
+        "hubble-relay",
+        "vault-agent-injector",
+        "external-secrets",
+        "external-secrets-webhook",
+        "istiod",
+        "istio-ingressgateway",
+        "traefik",
+        "velero",
+        "local-path-provisioner",
+        "snapshot-controller",
+        "kubernetes-dashboard",
+        "dashboard-metrics-scraper",
+        "ebs-csi-controller",
+        "sealed-secrets-controller",
+        "tigera-operator",
+        "kyverno-admission-controller",
+        "gatekeeper-controller-manager",
+        "loki-gateway",
+        "tempo-distributor",
+        "orders-api",
+        "payments-service",
+        "notification-service",
+        "user-profile-service",
+        "checkout-service",
+        "inventory-service",
+        "recommendation-engine",
+        "payment-gateway-api",
+        "order-processing-worker",
+        "frontend",
+        "web",
+        "auth-service",
+        "email-sender",
+        "search-api",
+        "cart-service",
+    )
+
+    def pod(hash_length: int):
+        return lambda r: (
+            f"{deployments[r.below(len(deployments))]}"
+            f"-{r.text(pod_alphabet, hash_length)}-{r.text(pod_alphabet, 5)}"
+        )
+
+    params = (
+        "q=red+shoes",
+        "page=2",
+        "per_page=50",
+        "sort=price_desc",
+        "limit=100",
+        "offset=200",
+        "order=desc",
+        "format=json",
+        "lang=en",
+        "include=items",
+        "status=open",
+        "fields=id",
+        "region=us-east-1",
+        "v=2",
+        "debug=true",
+        "cb=1702",
+        "ts=1733700000",
+        "$top=10",
+        "$skip=20",
+        "fields=items(id)",
+        "select=*",
+        "q=red%20shoes",
+    )
+
+    def query(r: _KeyStream) -> str:
+        # A query string after `token=`, of exactly a Django key's length.
+        while True:
+            left = list(params)
+            picked = [left.pop(r.below(len(left))) for _ in range(2 + r.below(5))]
+            value = "abc&" + "&".join(picked)
+            if len(value) == 50:
+                return value
+
+    placeholders = (
+        "$TOKEN",
+        "$API_KEY",
+        "REDACTED",
+        "YOUR_API_KEY",
+        "<token>",
+        "xxx",
+        "changeme",
+        "abc",
+        "TOKEN",
+    )
+
+    others = (
+        "page=2",
+        "limit=100",
+        "format=json",
+        "page[number]=2",
+        "filter[status]=open",
+        "q[status_eq]=active",
+        "page%5Bsize%5D=20",
+        "debug",
+        "pretty",
+    )
+    fragments = ("", "", "#step=details", "#tab=billing", "#/orders/12", "#!/home")
+    fragments += ("#L42", "#L10-L20", "#step-2", "#/orders/{uuid}", "#{uuid}")
+    fragments += ("#!/orders/{uuid}/edit", "#/items/{object_id}", "#diff-{sha256}R42")
+
+    def with_id(r: _KeyStream) -> str:
+        # A query string after `token=`: a placeholder, then an id among
+        # other parameters, in any order, some with `[…]`, escaped or not, or
+        # no value, and perhaps a fragment, which may hold an id of its own.
+        name = ("id", "order_id", "request_id", "trace_id", "commit", "etag")[
+            r.below(6)
+        ]
+        if name == "commit":
+            value = r.bytes(20).hex()
+        elif name == "etag":
+            value = r.bytes(16).hex()
+        else:
+            value = str(uuid.UUID(bytes=r.bytes(16), version=4))
+        rest = [f"{name}={value}"]
+        rest += [others[r.below(len(others))] for _ in range(r.below(4))]
+        rest = [rest.pop(r.below(len(rest))) for _ in range(len(rest))]
+        placeholder = placeholders[r.below(len(placeholders))]
+        fragment = fragments[r.below(len(fragments))].format(
+            uuid=uuid.UUID(bytes=r.bytes(16), version=4),
+            object_id=r.bytes(12).hex(),
+            sha256=r.bytes(32).hex(),
+        )
+        return "&".join([placeholder, *rest]) + fragment
+
+    negatives = {
+        "Kubernetes pod names, 9-character hash": pod(9),
+        "Kubernetes pod names, 10-character hash": pod(10),
+        "query strings of 50 characters": query,
+        "query strings with a placeholder and an id": with_id,
+    }
+    return classes, shapes, signatures, negatives
+
+
+def _key_accessors() -> list[str]:
+    """Dotted accessors such as `cfg.Stripe.ApiKey`, which a secret's value
+    names where the secret is read from with."""
+    return [
+        f"{first}.{second}.{field}"
+        for first in (
+            "cfg",
+            "conf",
+            "config",
+            "c",
+            "s.cfg",
+            "app.cfg",
+            "ctx",
+            "opts",
+            "settings",
+            "this.config",
+            "props",
+            "app.Cfg",
+            "c.Cfg",
+            "s.Config",
+        )
+        for second in (
+            "Stripe",
+            "Aws",
+            "AWS",
+            "Github",
+            "GitHub",
+            "Slack",
+            "Auth",
+            "Jwt",
+            "JWT",
+            "Db",
+            "Redis",
+            "OpenAi",
+            "OpenAI",
+            "Twilio",
+            "SendGrid",
+            "Smtp",
+        )
+        for field in (
+            "ApiKey",
+            "APIKey",
+            "SecretKey",
+            "AccessKey",
+            "Token",
+            "ApiToken",
+            "BotToken",
+            "Secret",
+            "ClientSecret",
+            "PrivateKey",
+            "JwtKey",
+            "HmacKey",
+            "AuthToken",
+            "Key",
+        )
+    ]
+
+
+def _key_count(group: dict, label: str, n: int, keys: bool) -> dict[str, int]:
+    """For each generator in ``group``, how many of ``n`` values it draws the
+    key test misses, if ``keys``, or else flags. A signature is judged as text
+    under any name (credential_kind)."""
+    judge = (
+        (lambda value: bool(SM.credential_kind(value)))
+        if label == "signature"
+        else SM._looks_like_key
+    )
+    counts = {}
+    for name, make in group.items():
+        r = _KeyStream(f"{label} {name}")
+        counts[name] = sum(judge(make(r)) is not keys for _ in range(n))
+    return counts
+
+
+def _print_key_benchmark(n: int) -> None:
+    """Print the key benchmark's counts at ``n`` values a generator:
+    `python tests/test_servicemap.py --key-benchmark N`."""
+    classes, shapes, signatures, negatives = _key_sets()
+    for title, group, label, keys in (
+        ("keys missed", classes, "class", True),
+        ("keys of a known shape missed", shapes, "shape", True),
+        ("shared access signatures missed", signatures, "signature", True),
+        ("values that are no key flagged", negatives, "negative", False),
+    ):
+        print(f"{title}, of {n:,} each:")
+        counts = _key_count(group, label, n, keys)
+        for name, count in sorted(counts.items(), key=lambda item: -item[1]):
+            print(f"  {count:>7,} ({100 * count / n:.2f}%)  {name}")
+    accessors = _key_accessors()
+    flagged = sum(map(SM._looks_like_key, accessors))
+    print(f"dotted accessors flagged: {flagged:,} of {len(accessors):,}")
+
+
+def test_key_benchmark() -> None:
+    """The key test's recall, and the values it must pass, measured.
+
+    _looks_like_key decides whether the value of a setting or field named for
+    a secret, token or key, or a bearer token, is a generated key. Its rule was
+    chosen against this benchmark, which holds it to its bar, and
+    generate-servicemap/README.md quotes the numbers it prints. The keys come
+    from _KeyStream, so every run on every Python draws the same ones, and this
+    file holds no key. `--key-benchmark N` prints the counts at N values a
+    generator.
+    """
+    classes, shapes, signatures, negatives = _key_sets()
+    # The bar is a rate, so it is held over enough keys a class that a class
+    # near it, such as the WordPress-salt alphabet's at about 1.6%, can't pass
+    # or fail by the luck of one draw.
+    per_class = 5000
+    missed = _key_count(classes, "class", per_class, keys=True)
+    most = max(missed.values())
+    check(
+        f"the key test misses at most 2% of each class of {per_class:,} random "
+        f"keys (missed: {missed})",
+        most * 50 <= per_class,
+    )
+
+    # Each shape as a setting, a field or a value of the key test.
+    shape_misses = []
+    for name, make in shapes.items():
+        r = _KeyStream(f"shape {name}")
+        for _ in range(500):
+            key = make(r)
+            fields = SM._Validator()
+            SM._check_credentials(fields, {"config": {"api_key": key}})
+            # In a URL, a Django key's `&` and `#` would be written `%26` and
+            # `%23`.
+            in_url = (
+                f"https://api.example.com/v1?api_key={key}&page[size]=20&debug"
+                "#step=details"
+            )
+            if not (
+                SM._looks_like_key(key)
+                and fields.warnings
+                and SM.credential_kind(f"API_KEY={key}")
+                and SM.credential_kind(f'API_KEY="{key}"')
+                and ("&" in key or "#" in key or SM.credential_kind(in_url))
+            ):
+                shape_misses.append(name)
+                break
+    check(
+        f"the key test misses no key of a known service's shape {shape_misses}",
+        not shape_misses,
+    )
+
+    # Each shared access signature as text, a setting and a field, under
+    # names that are no secret's.
+    def signature_flagged(text: str) -> bool:
+        fields = SM._Validator()
+        SM._check_credentials(
+            fields, {"config": {"connection_string": text, "url": text}}
+        )
+        return bool(
+            SM.credential_kind(text)
+            and SM.credential_kind(f"AzureWebJobsStorage={text}")
+            and SM.credential_kind(f'storage_url: "{text}"')
+            and len(fields.warnings) == 2
+        )
+
+    signature_misses = {
+        name: sum(not signature_flagged(make(r)) for _ in range(500))
+        for name, make in signatures.items()
+        for r in (_KeyStream(f"signature {name}"),)
+    }
+    check(
+        f"the SAS check misses no shared access signature under any name "
+        f"{signature_misses}",
+        not any(signature_misses.values()),
+    )
+
+    flagged = _key_count(negatives, "negative", 1000, keys=False)
+    check(
+        f"the key test flags no pod name or query string with no key {flagged}",
+        not any(flagged.values()),
+    )
+    accessors = _key_accessors()
+    accessors_flagged = sum(map(SM._looks_like_key, accessors))
+    check(
+        f"the key test flags at most 3% of dotted accessors ({accessors_flagged} "
+        f"of {len(accessors)})",
+        accessors_flagged * 100 <= 3 * len(accessors),
+    )
+
+    def benchmark(*args: str) -> tuple[int, str, str]:
+        printed, errors = io.StringIO(), io.StringIO()
+        argv = sys.argv
+        sys.argv = [argv[0], "--key-benchmark", *args]
+        try:
+            with (
+                contextlib.redirect_stdout(printed),
+                contextlib.redirect_stderr(errors),
+            ):
+                rc = main()
+        finally:
+            sys.argv = argv
+        return rc, printed.getvalue(), errors.getvalue()
+
+    rc, printed, _ = benchmark("1")
+    check(
+        "--key-benchmark N prints the benchmark's counts at N values a generator",
+        rc == 0
+        and "keys missed, of 1 each:" in printed
+        and "shared access signatures missed, of 1 each:" in printed
+        and "values that are no key flagged, of 1 each:" in printed
+        and f"dotted accessors flagged: {accessors_flagged} of {len(accessors):,}"
+        in printed,
+    )
+    check(
+        "--key-benchmark with no N, or an N that isn't a whole number above 0, "
+        "prints its usage and exits 2",
+        all(
+            benchmark(*args) == (2, "", KEY_BENCHMARK_USAGE + "\n")
+            for args in ((), ("0",), ("00",), ("-1",), ("1.5",), ("ten",), ("1", "2"))
+        ),
+    )
+
+    # Values that name where a secret is kept, or are plainly no key: none
+    # flagged.
+    passes = [
+        "projects/123456789/secrets/StripeApiKey/versions/3",
+        "projects/acme-prod-2026/secrets/stripe-api-key/versions/latest",
+        "secret/data/ordersService/prod2026",
+        "secret/data/k8s/prod/orders-v2",
+        "kv/v2/prod/db",
+        "prod/Orders/DbPassword2026/Current",
+        "us-east-1/prod/OrdersDb",
+        "SecretsManager/OrdersDbV2Credentials",
+        "OrdersServiceDatabaseCredentials/Primary",
+        "OrdersServicePassword2",
+        "/prod/orders/stripe/api-key",
+        "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-AbCdEf",
+        "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "vault:secret/data/orders#token",
+        "ssm:/prod/orders/stripe-key",
+        "op://Production/Stripe/credential",
+        "@Microsoft.KeyVault(VaultName=orders-kv;SecretName=StripeApiKey)",
+        "@Microsoft.KeyVault(SecretUri=https://orders-kv.vault.azure.net/secrets/"
+        "StripeApiKey/" + "0123456789abcdef" * 2 + ")",
+        "${STRIPE_API_KEY}",
+        "${TOKEN:?required}",
+        "${{ secrets.GITHUB_TOKEN }}",
+        "{{ .Values.stripe.apiKey }}",
+        "settings.OrdersServiceToken2",
+        "cfg.Stripe.ApiKey",
+        "os.environ['DJANGO_SECRET_KEY']",
+        "https://vault.example.com/v1/secret/data/orders",
+        "https://orders-kv.vault.azure.net/secrets/StripeApiKey/"
+        + "0123456789abcdef" * 2,
+        "https://secretmanager.googleapis.com/v1/projects/acme/secrets/stripe/"
+        "versions/3:access",
+        "s3://acme-config/prod/9f86d081884c7d659a2feaa0c55ad015/config.json",
+        "s3a://acme-secrets/orders/5d8f9c7b6a4e3d2c1b0a9f8e/key",
+        "h2c://orders-grpc.internal:8443/9f86d081884c7d659a2feaa0c55ad015",
+        "orders-db-credentials-7f9c8d6b5",
+        "orders-db-credentials-g4hk9g2ff8",
+        "orders-payments-gateway-api-5d8f9c7b64-x2k4p",
+        "kubernetes-secrets/orders-api-7c9f8d6b54-x2k4p",
+        "nginx-deployment-66b6c48dd5-4jw2p",
+        "/var/run/secrets/kubernetes.io/serviceaccount/token",
+        "sealed-secrets/v1alpha1/SealedSecret",
+        "v1.24.3-alpine3.19",
+        "2.0.0-rc.1+build.20261124",
+        "ghcr.io/acme/orders-api:v1.2.3",
+        "registry.k8s.io/ingress-nginx/controller:v1.9.4",
+        "123456789012.dkr.ecr.us-east-1.amazonaws.com/orders-api:2026.11.24",
+        "ghcr.io/acme/orders@sha256:" + "9f86d081" * 8,
+        "sha256:" + "9f86d081" * 8,
+        "2026-11-24T10:00:00Z",
+        "2026-11-24-session-id",
+        "rotated-every-30-days-by-vault",
+        "com.example.orders.v2.AuthTokenProvider",
+        "io.k8s.api.core.v1.ServiceAccountToken2",
+        "github.com/acme/orders/v2/internal/auth",
+        "certs/tls/2026/key.pem",
+        "AWS4-HMAC-SHA256",
+        "header X-Api-Key, checked against DynamoDB table ApiKeys2026",
+        "OAuth2 client credentials, RS256, 15m TTL",
+    ]
+    flagged = []
+    for value in passes:
+        fields = SM._Validator()
+        SM._check_credentials(fields, {"config": {"client_secret": value}})
+        if SM._looks_like_key(value) or fields.warnings:
+            flagged.append(value)
+    check(
+        f"the key test passes secret-store references, URLs, names and versions "
+        f"{flagged}",
+        not flagged,
+    )
+    # Query strings and shell lines whose secret settings hold no key, nor any
+    # other credential: a variable, a placeholder, a comparison, and later
+    # parameters that are no secret's.
+    quiet = [
+        "https://api.example.com/search?api_key=$API_KEY&q=hello+world&page=2",
+        "https://api.example.com/search?api_key=${API_KEY}&q=hello+world&page=2",
+        "https://api.example.com/search?api_key=YOUR_API_KEY&q=hello+world&page=2",
+        "https://auth.example.com/authorize?id_token=abc&redirect_uri="
+        "https%3A%2F%2Fapp.example.com%2Fcb&scope=openid",
+        "https://auth.example.com/authorize?id_token=abc"
+        "&scope=read%3Auser%20repo%3Astatus&state=xyz",
+        "https://api.example.com/v1/search?token=abc&q=red+shoes&page=2&per_page=50"
+        "&sort=price_desc",
+        "https://api.example.com/v1/search?token=abc&$top=10&$skip=20"
+        "&fields=items(id)&q=red%20shoe",
+        "GET /v1/orders?access_token=REDACTED&filter=status%3Dopen&sort=-created",
+        "GET /v1/orders?access_token=<token>&include=items,customer&page[size]=50",
+        "https://api.example.com/v1/hooks?api_key=$API_KEY"
+        "&callback[url]=https://app.example.com/cb&debug",
+        "https://app.example.com/orders?api_key=$API_KEY#step=details",
+        "https://app.example.com/orders?api_key=$API_KEY&page=2#/orders/42",
+        "https://app.example.com/orders?api_key=$API_KEY&page=2"
+        "#id=123e4567-e89b-42d3-a456-426614174000",
+        "https://github.com/acme/orders/blob/main/app.py?token=REDACTED&plain=1"
+        "#L10-L20",
+        "curl 'https://api.example.com/x?token=$TOKEN&q=a+b&sort=desc'",
+        "requests.get(url, params='token=' + tok + '&q=a+b')",
+        "?api_key=xxx&query=SELECT+*+FROM+orders&format=json",
+        "token=abc&limit=100&offset=200&sort=created_at&order=desc&fields=id,name",
+        "webhook?secret=$WEBHOOK_SECRET&event=order.created&retry=3"
+        "&backoff=exponential",
+        "API_TOKEN=$VAULT_TOKEN&&COUNT=$((COUNT+1))",
+        "token=$(vault read -field=token secret/orders)&&run",
+        "token==${EXPECTED_TOKEN}&&curl",
+        "if (token===process.env.API_TOKEN_2026)",
+        "x if access_key==AKIA_PLACEHOLDER_KEY_NAME_2026 else y",
+        "token=='abc' and api_key=='def'",
+        "token=>$token",
+    ]
+    loud = []
+    for text in quiet:
+        fields = SM._Validator()
+        SM._check_credentials(fields, {"config": {"notes": text}})
+        if SM.credential_kind(text) or fields.warnings:
+            loud.append(text)
+    check(f"query strings and shell lines with no key pass {loud}", not loud)
+    # A flag makes a query string only beside a `name=value`, so a key of
+    # letters, digits and symbols, which has no `=`, isn't cut at a `&` or `#`.
+    cut = "ab12!cd34@ef56"
+    check(
+        "a flag after `&` or `#` with no `name=value` beside it is judged with "
+        "the rest of its word",
+        not SM._looks_like_key(cut)
+        and SM._looks_like_key(cut + "&debug")
+        and SM._looks_like_key(cut + "#debug")
+        and not SM._looks_like_key(cut + "&page=2&debug"),
+    )
+    # After a query string, a fragment that isn't parameters (`#/orders/42`,
+    # `#L10-L20`) is left out, and one that is parameters is read with it.
+    key = _KeyStream("a key and a fragment").text(
+        string.ascii_letters + string.digits, 32
+    )
+    check(
+        "after a query string, a fragment that isn't parameters is left out, and "
+        "the parameters of one that is are judged",
+        SM._looks_like_key(f"{key}&page=2#/orders/42")
+        and not SM._looks_like_key("$API_KEY&page=2#/orders/42")
+        and SM._looks_like_key(f"state=xyz&code=abc#access_token={key}&expires_in=60"),
+    )
+    # What it flags that is no key, as the README says: a name with digits
+    # between letters or many short pieces, a call with short names, shell
+    # arithmetic, command substitution in an assignment, a hash route with a
+    # query string of its own after a one-parameter query, an address with
+    # `+`, `@` and `=`, a commit hash, base64 of text.
+    check(
+        "the key test flags the lookalikes the README names",
+        all(
+            SM._looks_like_key(value)
+            for value in (
+                "AES256GCMKeyForOrders",
+                "OrdersDB2024Q3RotationKey",
+                "AWSAccessKeyIdForOrders2",
+                "SimpleXMLRPCServer",
+                "base64url(sha256(x))",
+                "RETRIES=$((RETRIES+1))",
+                "export GITHUB_TOKEN=$(cat /run/secrets/x)",
+                "REDACTED#/orders?page=2&sort=desc",
+                "ops+alerts@example.com?x=1",
+                "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3",
+                "dGhpcyBpcyBub3QgYSBzZWNyZXQ=",
+            )
+        ),
+    )
+    readme = " ".join(
+        (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8").split()
+    )
+    check(
+        "the README quotes the benchmark's numbers",
+        f"Of {per_class:,} random keys in each of its {len(classes)} classes, it "
+        f"misses at most {most} ("
+        + " and ".join(name for name, n in missed.items() if n == most)
+        + f"), {sum(missed.values())} in all, and none in "
+        f"{sum(not n for n in missed.values())} of the classes."
+        in readme
+        and f"It misses no key of the {len(shapes)} known shapes" in readme
+        and f"Nor does it miss any of the {len(signatures)} forms of shared access "
+        "signature"
+        in readme
+        and f"flags none of its {len(passes)} secret-store references" in readme
+        and f"nor any of its {len(quiet)} query strings and shell lines" in readme
+        and f"Of the {len(accessors):,} dotted accessors it builds "
+        f"(`cfg.Stripe.ApiKey`), it flags {accessors_flagged} "
+        f"({100 * accessors_flagged / len(accessors):.1f}%)"
+        in readme,
     )
 
 
@@ -3268,9 +4429,10 @@ def test_map_hash() -> None:
         (repo / "src").mkdir(parents=True)
         (repo / ".git").mkdir()
         (repo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
-        # Line breaks a hand-rolled split gets wrong: CRLF, a lone CR, a form
-        # feed, NEL and U+2028, which str.splitlines() all splits on; bytes
-        # that aren't UTF-8; and no newline at the end.
+        # Lines end at LF only, a CR before it dropped, as git, grep -n and
+        # cat -n count them: a lone CR, a form feed, NEL and U+2028, which
+        # str.splitlines() splits on, stay inside their line. Then bytes that
+        # aren't UTF-8, and no newline at the end.
         tricky = (
             b"alpha\r\nbeta\rgamma\x0cdelta\xc2\x85eps\xe2\x80\xa8zeta\n"
             b"bad \xff\xfe bytes\nlast"
@@ -3285,15 +4447,22 @@ def test_map_hash() -> None:
         # A ZWNJ is legal in a path, and is printed escaped.
         (repo / "a\u200cb.py").write_text("zwnj\n", encoding="utf-8")
         (repo / "inner.py").symlink_to("src/a.py")
+        tricky_lines = [
+            "alpha",
+            "beta\rgamma\x0cdelta\x85eps\u2028zeta",
+            "bad \ufffd\ufffd bytes",
+            "last",
+        ]
         check(
-            "the tricky fixture's line breaks are ones a plain split on LF misses",
+            "the tricky fixture's lines are split on LF only, a CR before it "
+            "dropped, though str.splitlines() finds 8",
             len(tricky.decode("utf-8", "replace").splitlines()) == 8
-            and len(tricky.decode("utf-8", "replace").split("\n")) == 4,
+            and SM.split_lines(tricky.decode("utf-8", "replace")) == tricky_lines,
         )
 
         good = _evidence_map(
             [
-                _cite("src/tricky.txt", 1, 8),
+                _cite("src/tricky.txt", 1, 4),
                 _cite("src/tricky.txt", 2, 3),
                 _cite("src/a.py", 1, 2),
                 _cite("src/a:b.py", 2, 2),
@@ -3346,7 +4515,7 @@ def test_map_hash() -> None:
             and [p[1] for p in printed] == labels
             and [p[2] for p in printed]
             == [
-                "src/tricky.txt:1-8",
+                "src/tricky.txt:1-4",
                 "src/tricky.txt:2-3",
                 "src/a.py:1-2",
                 "src/a:b.py:2-2",
@@ -3366,7 +4535,7 @@ def test_map_hash() -> None:
             == SM.hash_lines(["def main():", "    return 1"])
             == digests.get("connections[0].evidence[1]")
             and digests.get("components[0].evidence[1]")
-            == SM.hash_lines(tricky.decode("utf-8", "replace").splitlines()[1:3])
+            == SM.hash_lines(tricky_lines[1:3])
             and map_file.read_bytes() == before,
         )
 
@@ -4009,12 +5178,15 @@ def test_map_hash() -> None:
         and "Use `--repo-name` only when the name is nothing but letters, digits, "
         "`.`, `_` and `-`; otherwise stop and tell the user."
         in phase3
-        and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it "
-        "reports, except drift in a stale component's evidence (see Phase 3), "
-        "rather than shipping a map that only mostly conforms. No valid `sha256` "
-        "on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, "
-        "as Phase 3 says."
+        and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Never ship a "
+        "map that `vld8 map validate` fails: fix every error it reports, or, where "
+        'step 9 of "When an existing servicemap.json is found" says to, stop and '
+        "tell the user. Fix its warnings in the entries this crawl found; leave the "
+        "rest as step 2 says, and report them. A stale component's evidence stays as "
+        "it is, drift included (see Phase 3). No valid `sha256` on an entry `vld8 "
+        "map hash` leaves alone is fixed by deleting that entry, as Phase 3 says."
         in flat_skill
+        and "Fix its warnings too" not in flat_skill
         and "Not updated, not marked stale, not removed, except that an `evidence[]` "
         "entry with no valid `sha256` is deleted and reported, as Phase 3 says."
         in flat_skill
@@ -4026,6 +5198,80 @@ def test_map_hash() -> None:
         "apart from that same deletion of an `evidence[]` entry with no valid "
         "`sha256`."
         in flat_skill
+        and "In every other entry (another repository's, or one of this "
+        "repository's that the crawl marks stale) make only these mechanical fixes:"
+        in flat_skill
+        and "Don't guess any other value in an entry this crawl didn't find: leave it "
+        "as it is, and keep every `manual_override` field. Step 9 sets "
+        "`schema_version`, once the merge has marked this repository's stale entries."
+        in flat_skill
+        # The version is set after the merge, which is when a break left in this
+        # repository's stale entries is known.
+        and flat_skill.index("8. Recompute `metadata.repo_staleness` for all repos.")
+        < flat_skill.index("9. If no break of a 1.2 rule is left in the map")
+        < flat_skill.index("### Staleness reporting")
+        and "9. If no break of a 1.2 rule is left in the map, set `schema_version` to "
+        '`"1.2.0"`, unless the map already declared a later version: keep that one, '
+        "since a crawl never lowers a map's version. A break can be left only where "
+        "step 2 allows mechanical fixes alone: in another repository's entries, or in "
+        "this repository's stale ones."
+        in flat_skill
+        and '- If the map already declared `"1.2.0"` or later, each such break is an '
+        "error, and the map would fail `vld8 map validate`. Stop and tell the user "
+        "which entries hold one, rather than write the map."
+        in flat_skill
+        # An error at every version in such an entry can't be fixed without the
+        # guessing step 2 forbids, so it stops the crawl too.
+        and "- Stop the same way when one of those entries holds an error at every "
+        "schema version, one that no mechanical fix of step 2 mends, such as a "
+        "missing required field: fixing it would mean guessing a value step 2 "
+        "forbids."
+        in flat_skill
+        and "- If you stop only once the map is written, as when `vld8 map validate` "
+        "reports such an error, write back the map exactly as step 1 read it, so the "
+        "crawl leaves it as it found it, and tell the user what you found. Before you "
+        "write it, run the same `vld8 map check-path` command again, as Phase 4 step 7 "
+        "does; if it refuses now, or prints another location, don't write: stop and "
+        "tell the user, as in Before You Start."
+        in flat_skill
+        and "and report it: another repository's entry needs a re-crawl of that "
+        "repository, and one of this repository's stale entries needs the user to "
+        "remove it, since a crawl never removes a stale component."
+        in flat_skill
+        and "While the map stays below 1.2, it can't hold the connection types 1.2 "
+        "added: take every `process`, `ipc` and `file` connection this crawl found "
+        "out of the map, and list each in your report until the map can declare "
+        '`"1.2.0"`.'
+        in flat_skill
+        # Phase 3 records them; step 9 alone decides whether the map can hold them.
+        and "Schema 1.2 added these three types. Record them as usual: if the map "
+        'stays below 1.2, step 9 of "When an existing servicemap.json is found" takes '
+        "them out of the map, and they go in your report."
+        in flat_skill
+        and "leave them out of the map" not in flat_skill
+        and "write a `/./` or `//` inside it as `/` (`infra/./lambda` and "
+        "`infra//lambda` become `infra/lambda`), drop a trailing `/.` "
+        "(`services/api/.` becomes `services/api`)"
+        in flat_skill
+        and "collapse a `..` segment with the one before it (`infra/../lambda` "
+        "becomes `lambda`, and `services/..` becomes `.`, the repository root)"
+        in flat_skill
+        and "Then set `schema_version`" not in flat_skill
+        and "The one other change is step 2's mechanical fixes of a break of a 1.2 "
+        "rule."
+        in flat_skill
+        and "Step 2's mechanical fixes apply to them too." in flat_skill
+        and 'It also makes the mechanical fixes of a break of a 1.2 rule that "When '
+        'an existing servicemap.json is found" lists, and no others.'
+        in flat_skill
+        and "- **Breaks of a 1.2 rule left in the map**: each rule, and where: another "
+        "repository's entries, naming the repository, which needs a re-crawl; or this "
+        "repository's stale entries, naming each, which the user needs to remove."
+        in flat_skill
+        and "- **Connections left out below schema 1.2**: each `process`, `ipc` or "
+        "`file` connection this crawl found while the map stays below 1.2"
+        in flat_skill
+        and "rather than shipping a map that only mostly conforms" not in flat_skill
         and "- **Evidence entries deleted for having no valid `sha256`**: each one's "
         "position, file and range, and for another repository's entry, that the "
         "repository needs a re-crawl (see Phase 3)."
@@ -4050,18 +5296,1033 @@ def test_map_hash() -> None:
     sm_readme = (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8")
     schema_md = (ROOT / "references" / "schema.md").read_text(encoding="utf-8")
     check(
-        "the READMEs list `vld8 map hash --map`, and the schema gives the decode step",
+        "the READMEs list `vld8 map hash --map`, and the schema gives the decode "
+        "and line steps",
         "vld8 map hash --repo DIR --map PATH [--repo-name NAME]" in readme_md
         and "vld8 map hash --repo <repo root> --map <map location>" in sm_readme
         and "An entry left alone with no valid hash has no baseline to keep, so the "
         "skill deletes it and says so."
         in " ".join(sm_readme.split())
-        and '`.decode("utf-8", errors="replace")` and then split with `.splitlines()`'
-        in schema_md,
+        and '`.decode("utf-8", errors="replace")`, split on `"\\n"` only, with a '
+        '`"\\r"` at the end of each line dropped'
+        in schema_md
+        and "splitlines" not in schema_md,
     )
 
 
+def test_origin_lookup_isolation() -> None:
+    """The validator's origin lookup runs git as vld8 does, from a copied rule."""
+    from vld8 import checks, evidence
+
+    check(
+        "the origin lookup drops the GIT_* variables vld8 drops (copy held equal)",
+        SM._GIT_SCRUBBED_ENV_VARS
+        == (checks._GIT_LOCAL_ENV_VARS - checks._GIT_CALLER_CONFIG_VARS)
+        | checks._GIT_PATHSPEC_ENV_VARS,
+    )
+    saved = dict(os.environ)
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-origin-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        repo = tmp_path / "sample-repo"
+        inner = repo / ".venv" / "bin"
+        inner.mkdir(parents=True)
+        outer = tmp_path / "bin"
+        outer.mkdir()
+        (tmp_path / "linked-bin").symlink_to(inner)
+        (tmp_path / "loop-bin").symlink_to("loop-bin")
+        entries = [
+            "",
+            ".",
+            "relative/bin",
+            str(inner),
+            str(tmp_path / "linked-bin"),
+            str(tmp_path / "loop-bin"),
+            str(outer),
+            str(tmp_path / "absent"),
+            str(outer / ".." / "sample-repo" / ".venv" / "bin"),
+            # Another spelling of the repository, on a case-insensitive filesystem.
+            str(inner).swapcase(),
+        ]
+        same = []
+        try:
+            for path in (os.pathsep.join(entries), "", os.pathsep):
+                os.environ["PATH"] = path
+                for target in (repo, None, tmp_path / "no-such-target"):
+                    same.append(SM._search_path(target) == checks._search_path(target))
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        root = repo.resolve()
+        check(
+            "the origin lookup finds git by vld8's PATH rule (copy held equal)",
+            all(same)
+            and [SM._inside(e, root) for e in entries if e]
+            == [checks._inside(e, root) for e in entries if e],
+        )
+
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://example.invalid/a/sample-repo"],
+            cwd=repo,
+            check=True,
+        )
+        other = tmp_path / "other-repo"
+        other.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=other, check=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://example.invalid/a/other-repo"],
+            cwd=other,
+            check=True,
+        )
+        # A git the repository ships, reachable through an empty, relative or
+        # in-repo PATH entry, records that it ran.
+        ran = tmp_path / "planted-ran"
+        for where in (repo, inner):
+            (where / "git").write_text(
+                f"#!/bin/sh\necho ran >> {ran}\nexit 0\n", encoding="utf-8"
+            )
+            (where / "git").chmod(0o755)
+        real_git = shutil.which("git")
+        assert real_git is not None
+        validator_mod = evidence._map_validator()
+        try:
+            os.environ.update(
+                GIT_DIR=str(other / ".git"),
+                GIT_WORK_TREE=str(other),
+                PATH=os.pathsep.join(["", ".", str(inner), os.path.dirname(real_git)]),
+            )
+            os.chdir(repo)
+            named = SM._git_origin_repo_name(repo)
+            hashed = evidence._origin_repo_name(validator_mod, repo)
+            os.environ["PATH"] = os.pathsep.join(["", ".", str(inner)])
+            missing = SM._git_origin_repo_name(repo)
+        finally:
+            os.chdir(ROOT)
+            os.environ.clear()
+            os.environ.update(saved)
+        check(
+            "the validator's origin lookup ignores the caller's GIT_DIR and the "
+            "repository's own git, and agrees with `vld8 map hash`",
+            named == "sample-repo" == hashed and not ran.exists(),
+        )
+        check(
+            "the validator's origin lookup names nothing when only the repository "
+            "has a git",
+            missing is None and not ran.exists(),
+        )
+        seen: list[list[str]] = []
+        real_run = subprocess.run
+
+        def record(argv: list[str], **kwargs: Any) -> Any:
+            seen.append(argv)
+            return real_run(argv, **kwargs)
+
+        with mock.patch.object(SM.subprocess, "run", side_effect=record):
+            SM._git_origin_repo_name(repo)
+        check(
+            "the validator's git never uses a bare repository it wasn't named",
+            len(seen) == 1 and seen[0][1:3] == ["-c", "safe.bareRepository=explicit"],
+        )
+
+
+def _v11_map() -> dict:
+    m = _base_v12_map()
+    m["schema_version"] = "1.1.0"
+    return m
+
+
+def _http_conn(conn_id: str = "conn-api-to-worker", **overrides) -> dict:
+    conn = {
+        "id": conn_id,
+        "source": "svc-api",
+        "target": "app-worker",
+        "type": "http",
+        "async": False,
+        "confidence": 0.9,
+        "discovery_method": "fetch in api/client.py",
+    }
+    conn.update(overrides)
+    return conn
+
+
+def test_maps_from_2_0_1_keep_validating() -> None:
+    """A map 2.0.1's validator accepted still validates (design section 7).
+
+    Below schema 1.2 the rules 1.2 added are warnings that say so; a 1.2 map
+    gets the errors. A leading "./" in a component path is accepted in both.
+    """
+    fixture = ROOT / "tests" / "fixtures" / "servicemap-2.0.1" / "servicemap.json"
+    proc = run_validate_cli(str(fixture))
+    data = json.loads(fixture.read_text(encoding="utf-8"))
+    later = [w for w in SM.validate_map(data).warnings if "schema 1.2" in w]
+    # 2.0.1's crawls wrote "./" paths, and this one repeats a connection id;
+    # 2.0.1's validator passed it with no error or warning.
+    check(
+        "a map 2.0.1 accepted still validates, a leading './' accepted, and the "
+        "one rule 1.2 added that it breaks is a warning",
+        data["schema_version"] == "1.1.0"
+        and sum((c.get("path") or "").startswith("./") for c in data["components"]) >= 5
+        and proc.returncode == 0
+        and "ERROR" not in proc.stdout
+        and later
+        == [
+            "WARN: connection 'conn-api-to-orders-db': duplicate connection ID "
+            "(an error from schema 1.2)"
+        ],
+    )
+    data["schema_version"] = "1.2.0"
+    check(
+        "the same map declared 1.2.0 gets the error, and still none for './'",
+        SM.validate_map(data).errors
+        == ["ERROR: connection 'conn-api-to-orders-db': duplicate connection ID"],
+    )
+
+    def quirk(fn) -> dict:
+        m = _v11_map()
+        fn(m)
+        return m
+
+    comp0 = lambda m: m["components"][0]  # noqa: E731
+    # 2.0.1's `map validate` passed each of these with no error (exit 0), and
+    # each breaks a rule 1.2 added.
+    quirks = {
+        "an absolute path": lambda m: comp0(m).update(path="/srv/app/services/api"),
+        "a backslash path": lambda m: comp0(m).update(path="services\\api"),
+        "a '..' path": lambda m: comp0(m).update(path="services/api/../api"),
+        "a bad root_path": lambda m: comp0(m).update(root_path="/srv/app"),
+        "a bad paths[] entry": lambda m: comp0(m).update(paths=["../x"]),
+        "a duplicate connection id": lambda m: m.update(
+            connections=[_http_conn(), _http_conn()]
+        ),
+        "an empty connection id": lambda m: m.update(connections=[_http_conn("")]),
+        "a null target": lambda m: m.update(connections=[_http_conn(target=None)]),
+        "an empty source": lambda m: m.update(connections=[_http_conn(source="")]),
+        "an empty connection type": lambda m: m.update(
+            connections=[_http_conn(type="")]
+        ),
+        "a null type on every component": lambda m: [
+            c.update(type=None) for c in m["components"]
+        ],
+        "an empty component id": lambda m: comp0(m).update(id=""),
+        "a target that is a blank id": lambda m: (
+            m["components"][1].update(id="   "),
+            m.update(connections=[_http_conn(target="   ")]),
+        ),
+        "a boolean confidence": lambda m: comp0(m).update(confidence=True),
+        "a NaN confidence": lambda m: comp0(m).update(confidence=float("nan")),
+        "a boolean endpoint confidence": lambda m: comp0(m).update(
+            endpoints=[
+                {"method": "GET", "path": "/", "public": False, "confidence": False}
+            ]
+        ),
+        "a number as auth mechanism": lambda m: comp0(m).update(
+            endpoints=[
+                {
+                    "method": "GET",
+                    "path": "/",
+                    "public": False,
+                    "confidence": 0.5,
+                    "authentication": {"mechanism": 5},
+                    "authorization": {"type": False},
+                }
+            ]
+        ),
+        "endpoints as an empty object": lambda m: comp0(m).update(endpoints={}),
+        "a date-only timestamp with Z": lambda m: m.update(generated_at="2026-11-24Z"),
+        "an empty repository name": lambda m: (
+            m["repositories"][0].update(name=""),
+            [c.update(source_repo="") for c in m["components"]],
+            m["metadata"].update(repo_staleness=[]),
+        ),
+        "repo_staleness as an object": lambda m: m["metadata"].update(
+            repo_staleness={}
+        ),
+        "connections as an empty object": lambda m: m.update(connections={}),
+        "components as an empty string": lambda m: m.update(components=""),
+        "an evidence file that isn't a string": lambda m: comp0(m).update(
+            evidence=[
+                {"repo": "sample-repo", "file": 7, "lines": [1, 1], "sha256": "a" * 64}
+            ]
+        ),
+        "an empty http via": lambda m: m.update(connections=[_http_conn(via="")]),
+        "infrastructure mounts not a list": lambda m: m.update(
+            connections=[
+                _http_conn(type="infrastructure", source="infra-box", mounts="x")
+            ]
+        ),
+        "evidence that isn't a list": lambda m: comp0(m).update(evidence="x"),
+        "a version in other digits": lambda m: m.update(schema_version="1.\u0661.0"),
+        "a long version segment": lambda m: m.update(schema_version="1.1." + "0" * 20),
+    }
+    wrong = []
+    for label, fn in quirks.items():
+        res = SM.validate_map(quirk(fn))
+        warned = [w for w in res.warnings if w.endswith("(an error from schema 1.2)")]
+        m12 = quirk(fn)
+        if m12["schema_version"] == "1.1.0":
+            m12["schema_version"] = "1.2.0"
+            errs12 = SM.validate_map(m12).errors
+        else:
+            errs12 = ["(a version, not a rule)"]
+        if res.errors or not warned or not errs12:
+            wrong.append(f"{label}: {res.errors} {warned} {errs12}")
+    check(
+        f"each rule 1.2 added is a warning below 1.2 and an error at 1.2 {wrong}",
+        not wrong,
+    )
+    m = quirk(lambda m: m.update(schema_version="1.\u0661.0"))
+    check(
+        "a version 2.0.1 read in other digits keeps its 1.1 shape",
+        SM._rules_version("1.\u0661.0") == (1, 1, 0)
+        and SM._rules_version("1.\u00b2.0") is None
+        and SM._rules_version("1." + "9" * 5000 + ".0") is None
+        and SM._rules_version("1.\u0662.0") is None
+        and not SM.validate_map(m).errors,
+    )
+
+    v10 = {
+        "schema_version": "",
+        "generated_at": "2026-04-22T12:00:00Z",
+        "repository": {"name": "legacy-app", "monorepo": False},
+        "components": [],
+        "connections": [],
+        "metadata": {
+            "total_components": 0,
+            "total_connections": 0,
+            "total_stubs": 0,
+            "component_counts": {},
+            "low_confidence_components": [],
+            "shared_datastores": [],
+            "unauthenticated_public_endpoints": [],
+            "unmonitored_services": [],
+        },
+    }
+    res = SM.validate_map(v10)
+    check(
+        "an empty schema_version, which 2.0.1 read as 1.0, is a warning",
+        not res.errors
+        and any(
+            w.startswith("WARN: schema_version must be semver")
+            and w.endswith("(an error from schema 1.2)")
+            for w in res.warnings
+        ),
+    )
+    v10["repository"]["name"] = None
+    check(
+        "a 1.0 repository name that isn't a string is a warning below 1.2",
+        not SM.validate_map(v10).errors,
+    )
+
+    # What 2.0.1 refused, or crashed on, stays an error below 1.2.
+    refused = {
+        "an invalid component type": lambda m: comp0(m).update(type="bogus"),
+        "a confidence over 1": lambda m: comp0(m).update(confidence=2),
+        "a component that isn't an object": lambda m: m["components"].append(5),
+        "a target that isn't a component": lambda m: m.update(
+            connections=[_http_conn(target="svc-missing")]
+        ),
+        "a number id with a typed component": lambda m: comp0(m).update(id=5),
+        "a missing repository name": lambda m: m["repositories"][0].pop("name"),
+        "a source_repo not declared": lambda m: comp0(m).update(source_repo="other"),
+        "an unparseable version": lambda m: m.update(schema_version="one"),
+        "an invalid connection type": lambda m: m.update(
+            connections=[_http_conn(type="sdk")]
+        ),
+        "components as a number": lambda m: m.update(components=5),
+        # 2.0.1's report failed to sort a null type beside a named one, and to
+        # list a repository name that isn't a string.
+        "a null type beside a named one": lambda m: comp0(m).update(type=None),
+        "a repository name that isn't a string": lambda m: (
+            m["repositories"][0].update(name=5),
+            [c.update(source_repo=5) for c in m["components"]],
+        ),
+        "a huge confidence": lambda m: comp0(m).update(confidence=10**400),
+        # 2.0.1 refused a repeated id or repository name whatever its form.
+        "a repeated empty component id": lambda m: [
+            c.update(id="") for c in m["components"][:2]
+        ],
+        "ids 0 and false on null-typed components": lambda m: (
+            [c.update(type=None) for c in m["components"]],
+            m["components"][0].update(id=0),
+            m["components"][1].update(id=False),
+        ),
+        "a repeated id 0 on null-typed components": lambda m: (
+            [c.update(type=None) for c in m["components"]],
+            [c.update(id=0) for c in m["components"][:2]],
+        ),
+        "a repeated empty repository name": lambda m: (
+            m["repositories"].append(dict(m["repositories"][0])),
+            [r.update(name="") for r in m["repositories"]],
+            [c.update(source_repo="") for c in m["components"]],
+            m["metadata"].update(repo_staleness=[]),
+        ),
+        # 2.0.1 didn't know the connection types 1.2 added, nor a lowercase z, nor
+        # a Z between the date and the time.
+        "a process connection": lambda m: m.update(connections=[_make_process_conn()]),
+        "an ipc connection": lambda m: m.update(connections=[_make_ipc_conn()]),
+        "a file connection": lambda m: m.update(connections=[_make_file_conn()]),
+        "a lowercase z": lambda m: m.update(generated_at="2026-11-24T12:00:00z"),
+        "a date-only lowercase z": lambda m: m.update(generated_at="2026-11-24z"),
+        "a Z between date and time": lambda m: m.update(
+            generated_at="2026-11-24Z12:00:00"
+        ),
+    }
+    still = [
+        label for label, fn in refused.items() if not SM.validate_map(quirk(fn)).errors
+    ]
+    check(f"what 2.0.1 refused stays an error below 1.2 {still}", not still)
+
+
+def test_huge_confidence() -> None:
+    """A confidence too large for a float is an error, not a traceback, at any
+    schema version: 2.0.1 refused it too."""
+    wrong = []
+    for version in ("1.1.0", "1.2.0"):
+        for value in (10**400, -(10**400)):
+            for where in ("component", "endpoint", "connection"):
+                m = _base_v12_map()
+                m["schema_version"] = version
+                if where == "component":
+                    m["components"][0]["confidence"] = value
+                elif where == "endpoint":
+                    m["components"][0]["endpoints"] = [
+                        {"method": "GET", "path": "/", "public": False}
+                        | {"confidence": value}
+                    ]
+                else:
+                    m["connections"] = [_http_conn(confidence=value)]
+                    m["metadata"]["total_connections"] = 1
+                with tempfile.TemporaryDirectory(prefix="vld8-sm-conf-") as tmp:
+                    map_path = Path(tmp) / "servicemap.json"
+                    map_path.write_text(json.dumps(m), encoding="utf-8")
+                    proc = run_validate_cli(str(map_path))
+                confidence = [ln for ln in proc.stdout.splitlines() if "ERROR:" in ln]
+                if not (
+                    proc.returncode == 1
+                    and "Traceback" not in proc.stderr
+                    and len(confidence) == 1
+                    and "must be 0.0–1.0, got " in confidence[0]
+                ):
+                    wrong.append(f"{version} {where} {value > 0}: {proc.stderr[-200:]}")
+    check(
+        f"a confidence of ±10**400 is an error, exit 1, no traceback {wrong}", not wrong
+    )
+
+
+def test_evidence_line_rule() -> None:
+    """Evidence lines are split on LF only, a CR at a line's end dropped."""
+    cases = {
+        "": [],
+        "\n": [""],
+        "a": ["a"],
+        "a\n": ["a"],
+        "a\r\n": ["a"],
+        "a\r": ["a"],
+        "a\rb\n": ["a\rb"],
+        "a\r\r\n": ["a\r"],
+        "a\n\n": ["a", ""],
+        "a\n\r": ["a", ""],
+        "a\x0cb\x0bc\x1cd\x85e\u2028f\u2029g": ["a\x0cb\x0bc\x1cd\x85e\u2028f\u2029g"],
+    }
+    wrong = {
+        t: SM.split_lines(t) for t, want in cases.items() if SM.split_lines(t) != want
+    }
+    check(f"split_lines numbers lines as git and grep do {wrong}", not wrong)
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-lines-") as tmp:
+        repo = Path(tmp).resolve() / "sample-repo"
+        (repo / "src").mkdir(parents=True)
+        # grep -n puts "line3" on line 3: the form feed and U+2028 don't
+        # break a line.
+        (repo / "src" / "lib.c").write_bytes(
+            'line1\n/* a */\x0cint check(void); s = "a\u2028b";\nline3\n'.encode()
+        )
+        m = _evidence_map([_cite("src/lib.c", 3, 3)])
+        map_file = repo / "servicemap.json"
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        rc, out, err = _run_hash("--repo", str(repo), "--map", str(map_file))
+        digest = out.split("  ")[0]
+        m["components"][0]["evidence"][0]["sha256"] = digest
+        res = SM.validate_map(
+            m, check_evidence=True, repo_path=repo, repo_name="sample-repo", strict=True
+        )
+        check(
+            "`vld8 map hash` and --check-evidence hash the line grep calls line 3",
+            rc == 0
+            and digest == SM.hash_lines(["line3"])
+            and res.evidence_counts["verified"] == 1
+            and not res.errors,
+        )
+
+        # A leading "./" names the same file, for both.
+        m = _evidence_map([_cite("./src/lib.c", 3, 3)])
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        rc, out, err = _run_hash("--repo", str(repo), "--map", str(map_file))
+        m["components"][0]["evidence"][0]["sha256"] = out.split("  ")[0]
+        res = SM.validate_map(
+            m, check_evidence=True, repo_path=repo, repo_name="sample-repo", strict=True
+        )
+        check(
+            "`vld8 map hash` and --check-evidence read an evidence file with a "
+            "leading ./ as the same file",
+            rc == 0
+            and out == f"{digest}  components[0].evidence[0]  src/lib.c:3-3\n"
+            and res.evidence_counts["verified"] == 1
+            and not res.errors
+            and not res.warnings,
+        )
+
+
+def test_evidence_paths_and_reads() -> None:
+    """Evidence files follow the component path rule, and read each file once."""
+    from vld8 import checks
+
+    samples = [
+        "src/a.py",
+        "a" * 1024,
+        "a" * 1025,
+        "src/a\x07.py",
+        "src/a\x1b[31m.py",
+        "src/a\u2028.py",
+        "src/a\u202egnp.py",
+        "src/a\U000e0041.py",
+        json.loads('"src/a\\ud800.py"'),
+        "./src/a.py",
+        "././src/a.py",
+        ".//src/a.py",
+        "./",
+        "src/./a.py",
+        "src/",
+        "",
+        "C:/a.py",
+        "src//a.py",
+        "src/a\u200cb.py",
+    ]
+    disagree = []
+    refused_paths = []
+    for path in samples:
+        m = _base_v12_map()
+        m["components"][0]["evidence"] = [
+            {"repo": "sample-repo", "file": path, "lines": [1, 1], "sha256": "a" * 64}
+        ]
+        refused = any(".file " in e for e in SM.validate_map(m).errors)
+        if refused:
+            refused_paths.append(path)
+        # `vld8 map hash` drops a leading "./" too.
+        try:
+            checks.validate_repo_relative_path(SM.LEADING_DOT_SLASH_RE.sub("", path))
+            hash_refuses = False
+        except checks.ChecksError:
+            hash_refuses = True
+        if refused != hash_refuses:
+            disagree.append(repr(path))
+    check(f"evidence files follow `vld8 map hash`'s path rule {disagree}", not disagree)
+    check(
+        "an evidence file with a leading ./ passes, as a component path does; an "
+        "empty or '.' segment elsewhere is still refused",
+        "./src/a.py" not in refused_paths
+        and "././src/a.py" not in refused_paths
+        and {".//src/a.py", "./", "src/./a.py"} <= set(refused_paths),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-evread-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        repo = tmp_path / "sample-repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / ".git").mkdir()
+        (repo / "sub" / ".git").mkdir(parents=True)
+        (repo / "src" / "a.py").write_text("one\ntwo\n", encoding="utf-8")
+        (tmp_path / "outside.txt").write_text("x\n", encoding="utf-8")
+        (repo / "in.py").symlink_to("src/a.py")
+        (repo / "out.py").symlink_to(tmp_path / "outside.txt")
+        (repo / "outdir").symlink_to(tmp_path)
+        (repo / "gone.py").symlink_to(tmp_path / "nowhere.py")
+        (repo / "dangle.py").symlink_to("nowhere.py")
+        (repo / "loop").symlink_to("loop")
+        (repo / "gitlink").symlink_to(".git")
+        (repo / "src" / "up").symlink_to("..")
+
+        # A lone surrogate or NUL reaching the reader is refused, not raised.
+        surrogate = json.loads('"src/a\\ud800.py"')
+        check(
+            "the evidence reader refuses a lone surrogate or NUL without raising",
+            SM._safe_read_evidence_lines(repo, surrogate, {}) == ("unreadable", None)
+            and SM._safe_read_evidence_lines(repo, "a\x00b", {})
+            == ("unreadable", None),
+        )
+        m = _evidence_map([{**_cite(surrogate, 1, 1), "sha256": "a" * 64}])
+        try:
+            res = SM.validate_map(
+                m, check_evidence=True, repo_path=repo, repo_name="sample-repo"
+            )
+            ok = any(
+                "evidence[0].file has an unpaired UTF-16 surrogate" in e
+                for e in res.errors
+            )
+        except UnicodeError, ValueError:
+            ok = False
+        check("--check-evidence reports a lone surrogate in a file as an error", ok)
+
+        # The reader follows links as vld8's resolve_links and in_repo_tree do.
+        def vld8_verdict(rel: str) -> str:
+            try:
+                resolved = checks.resolve_links(repo / rel)
+            except OSError:
+                return "unreadable"
+            if checks.in_repo_tree(resolved, repo):
+                return "inside"
+            if checks.repo_relative(resolved, repo) is not None:
+                return "gitdir"
+            return "escape"
+
+        rels = [
+            "src/a.py",
+            "in.py",
+            "out.py",
+            "outdir/outside.txt",
+            "gone.py",
+            "dangle.py",
+            "loop",
+            ".git/config",
+            ".GIT/config",
+            "gitlink/config",
+            "sub/.git/HEAD",
+            "src/up/src/a.py",
+            "src/up/.git/x",
+            "src",
+            "missing.py",
+            "src/a.py/x",
+        ]
+        mismatched = []
+        for rel in rels:
+            ours = SM._evidence_target(repo, rel)[0]
+            theirs = vld8_verdict(rel)
+            expected = (
+                {"ok", "missing", "nonregular"} if theirs == "inside" else {theirs}
+            )
+            if theirs == "inside" and rel == "src/a.py/x":
+                expected = {"unreadable"}
+            if ours not in expected:
+                mismatched.append(f"{rel}: {ours} vs {theirs}")
+        check(
+            f"the evidence reader follows links as vld8's helpers do {mismatched}",
+            not mismatched,
+        )
+        check(
+            "the evidence reader's .git test is vld8's, by name and by identity",
+            SM._names_git(repo, "gitlink") is checks._names_git(repo, "gitlink") is True
+            and SM._names_git(repo, ".Git") is True
+            and SM._names_git(repo, "src") is checks._names_git(repo, "src") is False,
+        )
+
+        # Each outcome's message, as --check-evidence reports it.
+        locked = repo / "src" / "locked.py"
+        locked.write_text("x\n", encoding="utf-8")
+        locked.chmod(0)
+        m = _evidence_map(
+            [
+                {**_cite("gitlink/config", 1, 1), "sha256": "a" * 64},
+                {**_cite("src/a.py", 2, 5), "sha256": "a" * 64},
+                {**_cite("src/locked.py", 1, 1), "sha256": "a" * 64},
+                {**_cite("out.py", 1, 1), "sha256": "a" * 64},
+            ]
+            + [
+                {**_cite("src/a.py", 1, 1, repo="other-repo"), "sha256": "a" * 64}
+                for _ in range(SM.MAX_MESSAGES + 3)
+            ]
+        )
+        try:
+            unreadable = not os.access(locked, os.R_OK)
+            res = SM.validate_map(
+                m, check_evidence=True, repo_path=repo, repo_name="sample-repo"
+            )
+            cache: dict = {}
+            first = SM._safe_read_evidence_lines(repo, "src/locked.py", cache)
+            again = SM._safe_read_evidence_lines(repo, "src/locked.py", cache)
+        finally:
+            locked.chmod(0o644)
+        ctx = "component 'svc-api'.evidence"
+        check(
+            "--check-evidence reports a .git file, a short file, an unreadable file "
+            "and a link out, and counts details past MAX_MESSAGES",
+            f"ERROR: {ctx}[0]: path 'gitlink/config' is in a .git directory"
+            in res.errors
+            and f"ERROR: {ctx}[3]: path 'out.py' escapes repository root via symlink"
+            in res.errors
+            and f"WARN: {ctx}[1]: cited range src/a.py:2-5 exceeds file length "
+            "(2 lines)"
+            in res.warnings
+            and (
+                not unreadable
+                or (
+                    f"WARN: {ctx}[2]: cited file 'src/locked.py' is unreadable"
+                    in res.warnings
+                    and first == ("unreadable", None)
+                )
+            )
+            and again == first
+            and len(res.evidence_details) == SM.MAX_MESSAGES
+            and res.details_omitted == 3,
+        )
+
+        # The root is found by identity, as vld8 checks' repo_relative finds it.
+        alias = tmp_path / "alias"
+        alias.symlink_to(repo)
+        pairs = [
+            (alias / "src" / "a.py", repo),
+            (alias / "nowhere" / "x", repo),
+            (tmp_path / "outside.txt", repo),
+            (repo / "src", tmp_path / "missing-root"),
+        ]
+        check(
+            "the evidence reader finds the root by identity, as vld8 checks does",
+            [SM._repo_relative(p, r) for p, r in pairs]
+            == [checks.repo_relative(p, r) for p, r in pairs]
+            == [Path("src/a.py"), Path("nowhere/x"), None, None],
+        )
+
+        # Many paths to one file: it is read once. Of four distinct files, the
+        # lines of one at a time are held, while its citations are checked.
+        bigs = [repo / f"big{n}.txt" for n in range(4)]
+        for big in bigs:
+            big.write_bytes(b"ab\n" * (512 * 1024 // 3))
+        links = [f"link{i}.txt" for i in range(12)]
+        for name in links:
+            (repo / name).symlink_to("big0.txt")
+        digest = SM.hash_lines(["ab"])
+        m = _evidence_map(
+            [{**_cite(name, 1, 1), "sha256": digest} for name in links]
+            + [{**_cite(big.name, 2, 2), "sha256": digest} for big in bigs]
+        )
+        reads: list[object] = []
+        real_read = SM._read_evidence_file
+
+        def counting_read(path, identity):
+            reads.append(path)
+            return real_read(path, identity)
+
+        SM._read_evidence_file = counting_read
+        tracemalloc.start()
+        try:
+            res = SM.validate_map(
+                m, check_evidence=True, repo_path=repo, repo_name="sample-repo"
+            )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+            SM._read_evidence_file = real_read
+        # What one file's lines take, give or take: a run that kept the last
+        # file's lines while it read the next would take nearly twice as much.
+        one_file = len(bigs[0].read_bytes().split(b"\n")) * 64
+        check(
+            "--check-evidence reads a file once however many links cite it, and "
+            "holds one file's lines at a time",
+            res.evidence_counts["verified"] == 16
+            and sorted(p.name for p in reads) == [big.name for big in bigs]
+            and peak < 1.5 * one_file,
+        )
+
+        # A file swapped in between the stat and the open isn't read.
+        swapped = repo / "swapped.txt"
+        swapped.write_text("one\n", encoding="utf-8")
+        status, path, identity = SM._evidence_target(repo, "swapped.txt")
+        replacement = repo / "replacement.txt"
+        replacement.write_text("two\n", encoding="utf-8")
+        os.replace(replacement, swapped)
+        check(
+            "the evidence reader refuses a file swapped in since its stat",
+            status == "ok"
+            and path is not None
+            and identity is not None
+            and SM._read_evidence_file(path, identity) == ("swapped", None)
+            and SM._evidence_report(
+                "component 'svc-api'.evidence[0]",
+                {"file": "swapped.txt", "lines": [1, 1]},
+                "swapped",
+                None,
+                "sample-repo",
+            )
+            == (
+                None,
+                "component 'svc-api'.evidence[0]: cited file 'swapped.txt' changed "
+                "while being read",
+                False,
+            )
+            and SM._read_evidence_file(
+                path, SM._evidence_target(repo, "swapped.txt")[2]
+            )
+            == ("ok", b"two\n"),
+        )
+
+
+def test_message_limits_and_redaction() -> None:
+    """Messages repeat a bounded part of a value, never a credential, and the
+    output keeps at most MAX_MESSAGES of each kind."""
+    long_id = "svc-" + "x" * 100_000
+    m = _base_v12_map()
+    m["components"][0]["id"] = long_id
+    m["components"][0]["endpoints"] = [{} for _ in range(200)]
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-limits-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    errors = [ln for ln in out.splitlines() if "ERROR:" in ln]
+    check(
+        "a long id is clipped in every message, so the output grows with the "
+        "number of errors, not the id's length",
+        rc == 1
+        and len(errors) == 800
+        and "x" * SM.MAX_CLIP_CHARS not in out
+        and len(out) < 800 * 200,
+    )
+
+    m = _base_v12_map()
+    m["connections"] = [
+        _http_conn(f"conn-{i}", target="svc-missing") for i in range(1500)
+    ]
+    m["components"][0]["type"] = "bogus"
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-limits-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    res = SM.validate_map(m)
+    check(
+        "past MAX_MESSAGES errors the rest are counted, not kept or printed",
+        rc == 1
+        and len(res.errors) == SM.MAX_MESSAGES
+        and res.errors_omitted == 1501 - SM.MAX_MESSAGES
+        and "  ERRORS: 1501\n" in out
+        and f"... and {1501 - SM.MAX_MESSAGES} more not shown" in out
+        and out.count("ERROR:") == SM.MAX_MESSAGES,
+    )
+
+    m = _v11_map()
+    m["components"] = [
+        dict(m["components"][1], id=f"app-{i}", path=f"/srv/app-{i}")
+        for i in range(1100)
+    ]
+    res = SM.validate_map(m)
+    check(
+        "past MAX_MESSAGES warnings the rest are counted, not kept",
+        not res.errors
+        and len(res.warnings) == SM.MAX_MESSAGES
+        and res.warnings_omitted > 0,
+    )
+
+    extra = {f"extra_{i}": 1 for i in range(9)}
+    m = _base_v12_map()
+    m["connections"] = [
+        _make_process_conn(passes=extra),
+        _http_conn(
+            "conn-box",
+            type="infrastructure",
+            source="infra-box",
+            mounts=[{"source": "/data", "target": "/mnt/data", **extra}],
+        ),
+    ]
+    unknown = [e for e in SM.validate_map(m).errors if "unknown field" in e]
+    check(
+        "a list of unknown fields names five and counts the rest",
+        len(unknown) == 2
+        and all(
+            e.endswith(
+                "unknown field(s): extra_0, extra_1, extra_2, extra_3, "
+                "extra_4 and 4 more"
+            )
+            for e in unknown
+        ),
+    )
+
+    m = _base_v12_map()
+    for i in range(SM.MAX_SUMMARY_TYPES + 5):
+        comp = dict(m["components"][0], id=f"svc-t{i}", type=f"kind-{i}-" + "y" * 500)
+        m["components"].append(comp)
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-limits-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    summary = out.split("Components:", 1)[1].split("Connections:", 1)[0]
+    check(
+        "the summary lists at most MAX_SUMMARY_TYPES types, each clipped",
+        "y" * SM.MAX_CLIP_CHARS not in summary
+        and "... and 8 more types" in summary
+        and summary.count("\n") <= SM.MAX_SUMMARY_TYPES + 3,
+    )
+
+    # Fake credentials, put together at run time.
+    pw = "s3cr" + "et-Value9"
+    gh = "gh" + "p_" + "A1b2C3d4" * 4
+    key = "Zq9" + "Xw8Vu7Ts6Rp5" * 2
+    dsn = f"postgres://admin:{pw}@db.internal:5432/app"
+    m = _base_v12_map()
+    m["schema_version"] = f"Password={pw}"
+    m["generated_at"] = gh
+    m["components"][0]["id"] = f"svc-{gh}"
+    m["components"][1]["type"] = f"Password={pw}"
+    m["components"][1]["source_repo"] = dsn
+    m["components"][2]["path"] = f"/{gh}"
+    m["components"][0]["endpoints"] = [
+        {
+            "method": "GET",
+            "path": "/",
+            "public": False,
+            "confidence": 0.5,
+            "authentication": {"mechanism": f"api_key={key}"},
+        }
+    ]
+    m["connections"] = [_http_conn(target=dsn, source=gh)]
+    m["metadata"]["component_counts"] = {f"Password={pw}": dsn}
+    m["metadata"]["total_components"] = dsn
+    m["components"][0]["evidence"] = [
+        {"repo": dsn, "file": "src/a.py", "lines": [1, 1], "sha256": "a" * 64}
+    ]
+    res = SM.validate_map(m)
+    every = res.errors + res.warnings
+    leaked = [ln for ln in every if pw in ln or gh in ln or key in ln or "admin:" in ln]
+    check(
+        "no message repeats a credential, each says it was withheld",
+        not leaked
+        and sum(SM.CREDENTIAL_WITHHELD in ln for ln in every) >= 8
+        and any(
+            f"target '{SM.CREDENTIAL_WITHHELD}' does not match" in e for e in res.errors
+        ),
+    )
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-limits-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    check(
+        "the report header repeats no credential",
+        rc == 1
+        and pw not in out
+        and gh not in out
+        and key not in out
+        and "admin:" not in out,
+    )
+
+
+def test_strict_with_stale_components() -> None:
+    """--strict passes a correct incremental map: drift in a stale component's
+    evidence, which the crawl keeps as it was, stays a warning."""
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-stale-") as tmp:
+        repo = Path(tmp).resolve() / "sample-repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "a.py").write_text("one\ntwo\n", encoding="utf-8")
+        good = SM.hash_lines(["one"])
+        m = _evidence_map([{**_cite("src/a.py", 1, 1), "sha256": good}])
+        m["components"][1].update(
+            stale=True,
+            stale_since="2026-11-24T12:00:00Z",
+            evidence=[
+                {**_cite("src/removed.py", 1, 1), "sha256": good},
+                {**_cite("src/a.py", 2, 2), "sha256": SM.hash_lines(["gone"])},
+            ],
+        )
+        map_file = repo / "servicemap.json"
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        proc = run_validate_cli(
+            str(map_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+            "--strict",
+        )
+        stale_warnings = [
+            ln for ln in proc.stdout.splitlines() if "stale component's evidence" in ln
+        ]
+        res = SM.validate_map(
+            m,
+            check_evidence=True,
+            repo_path=repo,
+            repo_name="sample-repo",
+            strict=True,
+        )
+        check(
+            "validate_map(strict=True) warns about a stale component's drift",
+            not res.errors
+            and len([w for w in res.warnings if "stale component's evidence" in w])
+            == 2,
+        )
+        check(
+            "--strict passes when only a stale component's evidence drifted",
+            proc.returncode == 0
+            and "verified=1 moved=0 changed=1 missing=1" in proc.stdout
+            and len(stale_warnings) == 2
+            and all("WARN:" in ln for ln in stale_warnings),
+        )
+        m["components"][1]["stale"] = False
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        proc = run_validate_cli(
+            str(map_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+            "--strict",
+        )
+        check(
+            "--strict still fails the same drift in a component that isn't stale",
+            proc.returncode == 1 and proc.stdout.count("ERROR:") == 2,
+        )
+        # Only `"stale": true` marks a component stale, for --strict and for
+        # `vld8 map hash` alike.
+        m["components"][1]["stale"] = "false"
+        res = SM.validate_map(
+            m,
+            check_evidence=True,
+            repo_path=repo,
+            repo_name="sample-repo",
+            strict=True,
+        )
+        unhashed = json.loads(json.dumps(m))
+        unhashed["components"][1]["evidence"] = [_cite("src/a.py", 2, 2)]
+        map_file.write_text(json.dumps(unhashed), encoding="utf-8")
+        rc, out, err = _run_hash("--repo", str(repo), "--map", str(map_file))
+        check(
+            "a stale value other than true doesn't relax --strict or `map hash`",
+            len([e for e in res.errors if "'app-worker'.evidence" in e]) == 2
+            and rc == 0
+            and f"{SM.hash_lines(['two'])}  components[1].evidence[0]  src/a.py:2-2"
+            in out.splitlines(),
+        )
+        m["components"][1]["stale"] = False
+        # A link out of the repository is an error in any component.
+        (repo / "out.py").symlink_to(Path(tmp) / "outside.py")
+        m["components"][1].update(
+            stale=True, evidence=[{**_cite("out.py", 1, 1), "sha256": good}]
+        )
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        proc = run_validate_cli(
+            str(map_file),
+            "--check-evidence",
+            "--repo",
+            str(repo),
+            "--repo-name",
+            "sample-repo",
+            "--strict",
+        )
+        check(
+            "a stale component's link out of the repository is still an error",
+            proc.returncode == 1 and "escapes repository root" in proc.stdout,
+        )
+
+
+KEY_BENCHMARK_USAGE = (
+    "usage: test_servicemap.py --key-benchmark N, where N is a whole number above 0"
+)
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["--key-benchmark"]:
+        count = sys.argv[2] if len(sys.argv) == 3 else ""
+        if not (re.fullmatch(r"[0-9]+", count) and int(count) > 0):
+            print(KEY_BENCHMARK_USAGE, file=sys.stderr)
+            return 2
+        _print_key_benchmark(int(count))
+        return 0
     # Copy-on-read test of legacy validate(data) global state API
     SM.validate({"bad": True})
     check("legacy validate() populates module errors", bool(SM.errors))
@@ -4072,6 +6333,7 @@ def main() -> int:
     test_schema_v12_valid_and_malformed()
     test_findings_warning_and_terminal_escaping()
     test_credential_warnings()
+    test_key_benchmark()
     test_hidden_characters_and_header_bounds()
     test_component_paths_match_vld8_checks()
     test_offline_drift_and_security()
@@ -4082,6 +6344,13 @@ def main() -> int:
     test_main_bounded_open()
     test_bounded_walks_and_reads()
     test_map_hash()
+    test_origin_lookup_isolation()
+    test_maps_from_2_0_1_keep_validating()
+    test_huge_confidence()
+    test_evidence_line_rule()
+    test_evidence_paths_and_reads()
+    test_message_limits_and_redaction()
+    test_strict_with_stale_components()
 
     for name, ok in _results:
         print(("PASS " if ok else "FAIL ") + name)

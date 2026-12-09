@@ -40,6 +40,28 @@ MAX_CITED_FILE_LINES = 200_000
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 MAX_CACHE_ENTRIES = 10_000
 MAX_TREE_SINGLE_READS = 1_000
+# Entries listed per error bucket; the rest are counted in errorsOmitted.
+MAX_LISTED_ERRORS = 100
+# Characters read in all, across files, to tell whether prior findings' quoted
+# code is still in the reviewed files.
+MAX_PRIOR_SCAN_CHARS = 64 * 1024 * 1024
+# Folder names above --repo remembered, on disk, as leading to it or not; past
+# this many the memory starts over.
+MAX_DISK_STEPS = 10_000
+# Why a run that left changed files out can't approve, by prepare's unruled
+# kind. The file count is reported beside the reason, never inside it.
+FILE_CAP_REASON = (
+    "More than 5k files. Some were not assessed. Consider a secondary review "
+    "source or resize the review"
+)
+UNSAFE_PATH_REASON = (
+    "Some files have names vld8 won't print. They were not assessed. Review them "
+    "another way"
+)
+NOT_ASSESSED_REASONS: dict[str, str] = {
+    "file-cap": FILE_CAP_REASON,
+    "unsafe-path": UNSAFE_PATH_REASON,
+}
 _NOT_FETCHED = (
     "cited file's contents aren't in this partial clone, and vld8 fetches nothing"
 )
@@ -584,13 +606,19 @@ def load_prepare_file(
 
 
 def _split_lines_deterministic(text: str) -> list[str]:
-    """Split text on LF/CRLF/CR only so Unicode line separators stay on-line."""
+    """Split text into lines numbered as git, grep and editors number them.
+
+    Lines split at LF only, and a line's one trailing CR isn't part of it,
+    the last line's included when no LF follows it, so a CRLF file reads like
+    an LF one. Any other CR, a form feed or a Unicode line separator stays
+    inside its line.
+    """
     if not text:
         return []
-    unified = text.replace("\r\n", "\n").replace("\r", "\n")
-    if unified.endswith("\n"):
-        unified = unified[:-1]
-    return unified.split("\n")
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
 def _cat_file(
@@ -684,6 +712,57 @@ def _tree_entries(raw: bytes, oid_bytes: int) -> dict[bytes, tuple[bytes, str]]:
     return entries
 
 
+# A submodule's mode in a tree; the stat module has no name for it.
+_S_IFGITLINK = 0o160000
+
+
+def _mode_type(mode: bytes) -> int | None:
+    """The file type bits of a tree entry's octal mode, None if it isn't one.
+
+    Early git wrote other permission bits, such as 100664, for a regular file.
+    git never writes more than 7 digits.
+    """
+    if not mode or len(mode) > 7 or not mode.isdigit() or b"8" in mode or b"9" in mode:
+        return None
+    return int(mode, 8) & 0o170000
+
+
+def _dirs_above(directory: str) -> list[str]:
+    """``directory`` and each directory above it, the top level (``""``) first."""
+    parts = directory.split("/") if directory else []
+    return ["/".join(parts[:depth]) for depth in range(len(parts) + 1)]
+
+
+def _dir_state(
+    directory: str, listings: dict[str, dict[bytes, tuple[bytes, str]]]
+) -> str:
+    """How the reviewed tree holds ``directory``, given the trees read.
+
+    ``listings`` holds each directory whose tree object was read. Walking down
+    from the top, the state is "listed" when every step is a directory entry
+    whose tree was read; "absent" when the tree names a directory but this
+    clone lacks its tree object, as in a treeless partial clone; "link" when a
+    symlink or submodule stands on the path and "odd" when an entry of a mode
+    git doesn't recognize does, neither of them followed, whatever object it
+    names; and "missing" when nothing or a regular file is there.
+    """
+    if "" not in listings:
+        return "absent"  # The reviewed tree's own object can't be read.
+    parent = ""
+    for child in _dirs_above(directory)[1:]:
+        name = child.rpartition("/")[2]
+        mode, _ = listings[parent].get(name.encode("utf-8"), (b"", ""))
+        kind = _mode_type(mode)
+        if kind != stat.S_IFDIR:
+            if not mode or kind == stat.S_IFREG:
+                return "missing"
+            return "link" if kind in (stat.S_IFLNK, _S_IFGITLINK) else "odd"
+        if child not in listings:
+            return "absent"
+        parent = child
+    return "listed"
+
+
 def _size_chunks(
     items: list[tuple[str, str, int]], limit: int = MAX_CACHE_BYTES
 ) -> list[list[tuple[str, str, int]]]:
@@ -709,14 +788,106 @@ def _tree_in_repo(repo_root: Path, tree_id: str) -> bool:
     return info is not None and info[1] == "tree"
 
 
-def _work_tree_top(repo_root: Path) -> Path:
-    """The top level of the working tree ``repo_root`` is in."""
-    argv, env = checks.git_command(repo_root, "rev-parse", "--show-toplevel")
-    out = checks._run_command(argv, cwd=repo_root, env=env)
-    top = os.fsdecode(out).strip()
-    if not top:
-        raise checks.ChecksError("git rev-parse --show-toplevel printed nothing")
-    return Path(top)
+_GIT_DIR_REPO = (
+    "--repo {} a git directory (a .git directory or a bare repository), not a "
+    "working tree; cited files are read from a working tree on disk, so point "
+    "--repo at one"
+)
+
+# What git takes as HEAD: a symbolic ref under refs/, or an object id. A 64-hex
+# id starts with 40 hex digits, so this covers both lengths.
+_GIT_HEAD_RE = re.compile(rb"ref:[ \t\n\r]*refs/|[0-9a-fA-F]{40}")
+
+
+def _is_git_dir(path: Path) -> bool:
+    """Whether ``path`` is a git directory, as git tells one.
+
+    It has objects/ and refs/, and a HEAD git would take: a symlink into
+    refs/, or a file that starts with a symbolic ref under refs/ or an object
+    id (only its first 255 bytes count, as with git). Nothing is followed: a
+    symlinked objects/ or refs/ counts as there, and HEAD is read only as a
+    regular file, and only once both are there, so a folder that isn't laid
+    out as a git directory has nothing in it opened.
+    """
+    for name in ("objects", "refs"):
+        try:
+            mode = os.lstat(path / name).st_mode
+        except OSError:
+            return False
+        if not (stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+            return False
+    head = path / "HEAD"
+    try:
+        return os.readlink(head).startswith("refs/")
+    except OSError:
+        pass  # Not a symlink.
+    return _GIT_HEAD_RE.match(_file_start(head)) is not None
+
+
+def _file_start(path: Path) -> bytes:
+    """The first 255 bytes of ``path`` if it is a regular file, else nothing.
+
+    Opened without following a symlink or waiting on a FIFO.
+    """
+    try:
+        fd = os.open(
+            path,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+    except OSError:
+        return b""
+    try:
+        return os.read(fd, 255) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+    except OSError:
+        return b""
+    finally:
+        os.close(fd)
+
+
+def _is_parents_git(directory: Path) -> bool:
+    """Whether ``directory`` is its parent's .git, by name or by identity.
+
+    ``directory`` is a resolved path; the parent's .git, if a symlink, isn't
+    followed.
+    """
+    if directory.name.casefold() == ".git":
+        return True
+    try:
+        git = os.lstat(directory.parent / ".git")
+        return os.path.samestat(os.lstat(directory), git)
+    except OSError:
+        return False
+
+
+def _refuse_git_dir(repo_root: Path) -> None:
+    """Raise ChecksError when ``repo_root`` is or is inside a git directory.
+
+    Checked on the filesystem, without running git or following a symlink,
+    from ``repo_root`` up to the nearest folder that holds a ``.git`` entry,
+    the top of its checkout.
+    """
+    # To be unified with checks.checkout_root once that lands.
+    for directory in (repo_root, *repo_root.parents):
+        where = "is" if directory == repo_root else "is inside"
+        if _is_parents_git(directory):
+            raise checks.ChecksError(_GIT_DIR_REPO.format(where))
+        if os.path.lexists(directory / ".git"):
+            return
+        if _is_git_dir(directory):
+            raise checks.ChecksError(_GIT_DIR_REPO.format(where))
+
+
+def _opened_git(dir_fd: int, fd: int) -> bool:
+    """Whether ``fd``, opened from the folder ``dir_fd``, is that folder's .git.
+
+    By identity, so a spelling a filesystem lets reach .git, such as one with
+    a code point HFS+ ignores, counts too. A symlink is never followed.
+    """
+    try:
+        git = os.stat(".git", dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    return os.path.samestat(os.fstat(fd), git)
 
 
 class _RepoFileCache:
@@ -729,15 +900,26 @@ class _RepoFileCache:
     a file read on its own, uncached, costs a few, so at most
     ``MAX_TREE_SINGLE_READS`` are.
 
-    Without it, files are read under ``repo_root`` with a strict symlink
-    policy: every path component inside ``repo_root`` must be a non-symlink,
-    ``O_NOFOLLOW`` is passed when supported, the resolved path must stay
-    relative to ``repo_root``, and the open fd must refer to a regular file
-    within ``MAX_CITED_FILE_BYTES``.
+    Without a tree, files are read under ``repo_root`` with a strict symlink
+    policy. A path with a ``..`` part, or a part named .git however it is
+    cased, is refused before anything is opened. The rest is opened one name
+    at a time from a descriptor on ``repo_root``, each with ``O_NOFOLLOW``,
+    so no symlink is followed and the read stays under ``repo_root``; a name
+    that opens its folder's .git by another spelling is refused too. The
+    file opened must be a regular file within ``MAX_CITED_FILE_BYTES``.
     """
 
+    # A file or quote missing here counts; see _DiskReader for when it doesn't.
+    fallback = False
+
     def __init__(self, repo_root: Path, *, tree_id: str | None = None) -> None:
-        self.repo_root = repo_root.resolve()
+        # Reading a tree runs git there, which is found as it is for --repo
+        # (see checks.resolve_repo_path); the disk is read fully resolved.
+        self.repo_root = (
+            repo_root.resolve()
+            if tree_id is None
+            else checks.resolve_repo_path(repo_root)
+        )
         self.tree_id = tree_id
         self._single_reads_left = MAX_TREE_SINGLE_READS
         self._cache: OrderedDict[str, tuple[str, list[str] | None, str | None, int]] = (
@@ -768,6 +950,8 @@ class _RepoFileCache:
         return (status, lines, reason)
 
     def get_lines(self, rel_file: str) -> tuple[str, list[str] | None, str | None]:
+        """(status, lines, reason): status "ok" with the file's lines, "missing"
+        when no regular file is there, or "error" when it can't be read."""
         if rel_file in self._cache:
             status, lines, reason, size = self._cache.pop(rel_file)
             self._cache[rel_file] = (status, lines, reason, size)
@@ -790,6 +974,19 @@ class _RepoFileCache:
             return entry[:3]
 
         parts = rel_file.split("/")
+        inside_git = f"cited path is inside a .git directory: {rel_file}"
+        # The tree reader can never reach .git; on disk it is refused however
+        # the path spells it: by name here, and by identity as it is opened.
+        if any(part.casefold() == ".git" for part in parts):
+            return self._remember(rel_file, "error", None, inside_git, 0)
+        if ".." in parts:
+            return self._remember(
+                rel_file,
+                "error",
+                None,
+                f"cited path escapes repository root: {rel_file}",
+                0,
+            )
         dir_flags = (
             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         )
@@ -799,18 +996,25 @@ class _RepoFileCache:
         dir_fd = -1
         fd = -1
         try:
+            # Each step opens one name in the folder before it, never through
+            # a symlink, so every read stays under repo_root.
             dir_fd = os.open(str(self.repo_root), dir_flags)
-            cur = self.repo_root
             for part in parts[:-1]:
-                cur = cur / part
                 try:
                     next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
                 except FileNotFoundError:
                     return self._remember(
-                        rel_file, "error", None, f"cited file not found: {rel_file}", 0
+                        rel_file,
+                        "missing",
+                        None,
+                        f"cited file not found: {rel_file}",
+                        0,
                     )
                 except OSError as exc:
-                    if exc.errno == errno.ELOOP:
+                    # macOS says a symlinked folder is not a directory.
+                    if exc.errno == errno.ELOOP or stat.S_ISLNK(
+                        os.stat(part, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                    ):
                         return self._remember(
                             rel_file,
                             "error",
@@ -822,31 +1026,17 @@ class _RepoFileCache:
                     return self._remember(
                         rel_file, "error", None, f"cannot stat {rel_file}: {detail}", 0
                     )
+                is_git = _opened_git(dir_fd, next_fd)
                 os.close(dir_fd)
                 dir_fd = next_fd
-
-            cur = cur / parts[-1]
-            try:
-                resolved = cur.resolve()
-            except (OSError, RuntimeError) as exc:
-                detail = findings._safe_label(str(exc), escape_backslash=False)
-                return self._remember(
-                    rel_file, "error", None, f"cannot resolve {rel_file}: {detail}", 0
-                )
-            if not resolved.is_relative_to(self.repo_root):
-                return self._remember(
-                    rel_file,
-                    "error",
-                    None,
-                    f"cited path escapes repository root: {rel_file}",
-                    0,
-                )
+                if is_git:
+                    return self._remember(rel_file, "error", None, inside_git, 0)
 
             try:
                 fd = os.open(parts[-1], file_flags, dir_fd=dir_fd)
             except FileNotFoundError:
                 return self._remember(
-                    rel_file, "error", None, f"cited file not found: {rel_file}", 0
+                    rel_file, "missing", None, f"cited file not found: {rel_file}", 0
                 )
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
@@ -861,10 +1051,22 @@ class _RepoFileCache:
                 return self._remember(
                     rel_file, "error", None, f"cannot open {rel_file}: {detail}", 0
                 )
+            is_git = _opened_git(dir_fd, fd)
             os.close(dir_fd)
             dir_fd = -1
+            if is_git:
+                return self._remember(rel_file, "error", None, inside_git, 0)
 
             st = os.fstat(fd)
+            if stat.S_ISDIR(st.st_mode):
+                # The cited file was replaced by a directory: it is gone.
+                return self._remember(
+                    rel_file,
+                    "missing",
+                    None,
+                    f"cited path is a directory: {rel_file}",
+                    0,
+                )
             if not stat.S_ISREG(st.st_mode):
                 return self._remember(
                     rel_file,
@@ -918,9 +1120,14 @@ class _RepoFileCache:
     def _read_tree_files(self, rel_files: list[str], tree_id: str) -> None:
         """Cache each of ``rel_files`` as a regular blob at ``tree_id``, or an error.
 
-        The directories are looked up and read as tree objects, then the blobs'
-        sizes and contents are read, each step in one ``git cat-file`` call
-        (contents in runs of at most MAX_CACHE_BYTES).
+        The directories, with every directory above them, are looked up and
+        read as tree objects, then the blobs' sizes and contents are read, each
+        step in one ``git cat-file`` call (contents in runs of at most
+        MAX_CACHE_BYTES). A file is "missing" when the tree holds no regular
+        file at its path: nothing, a directory or a submodule there. A symlink
+        or an entry of a mode git doesn't recognize there or above it, a
+        submodule above it, or a tree object this clone lacks is an error: the
+        file may be there, out of reach.
         """
         done: set[str] = set()
 
@@ -929,7 +1136,9 @@ class _RepoFileCache:
             done.add(rel)
 
         try:
-            dirs = sorted({rel.rpartition("/")[0] for rel in rel_files})
+            dirs = sorted(
+                {d for rel in rel_files for d in _dirs_above(rel.rpartition("/")[0])}
+            )
             infos = _batch_check(
                 self.repo_root, [f"{tree_id}:{d}" if d else tree_id for d in dirs]
             )
@@ -949,15 +1158,59 @@ class _RepoFileCache:
             blobs: dict[str, str] = {}
             for rel in rel_files:
                 d, _, name = rel.rpartition("/")
-                mode, oid = listings.get(d, {}).get(name.encode("utf-8"), (b"", ""))
-                if mode in (b"100644", b"100755"):
-                    blobs[rel] = oid
-                else:
+                state = _dir_state(d, listings)
+                if state == "absent":
+                    fail(rel, f"{_NOT_FETCHED}: {rel}")
+                    continue
+                if state == "link":
                     fail(
                         rel,
-                        "cited file not found, or not a regular file, in the "
+                        "cited path is under a symlink or submodule in the "
                         f"reviewed tree: {rel}",
                     )
+                    continue
+                if state == "odd":
+                    fail(
+                        rel,
+                        "cited path is under a folder with a mode git doesn't "
+                        f"recognize in the reviewed tree: {rel}",
+                    )
+                    continue
+                mode, oid = listings.get(d, {}).get(name.encode("utf-8"), (b"", ""))
+                kind = _mode_type(mode)
+                if kind == stat.S_IFREG:
+                    blobs[rel] = oid
+                elif kind == stat.S_IFLNK:
+                    fail(
+                        rel,
+                        "cited path is a symlink in the reviewed tree; cite the "
+                        f"file it points to: {rel}",
+                    )
+                elif kind in (stat.S_IFDIR, _S_IFGITLINK):
+                    self._remember(
+                        rel,
+                        "missing",
+                        None,
+                        "cited path is a directory or submodule in the reviewed "
+                        f"tree: {rel}",
+                        0,
+                    )
+                    done.add(rel)
+                elif mode:
+                    fail(
+                        rel,
+                        "cited path has a mode git doesn't recognize in the "
+                        f"reviewed tree: {rel}",
+                    )
+                else:
+                    self._remember(
+                        rel,
+                        "missing",
+                        None,
+                        f"cited file not found in the reviewed tree: {rel}",
+                        0,
+                    )
+                    done.add(rel)
             oids = sorted(set(blobs.values()))
             sizes = (
                 dict(zip(oids, _batch_check(self.repo_root, oids), strict=True))
@@ -1098,6 +1351,150 @@ class _RepoFileCache:
                     )
         return failures
 
+    def candidates(self, rel_file: str) -> list[tuple[_RepoFileCache, str]]:
+        """Where a prior finding's code at ``rel_file`` is looked for: there."""
+        return [(self, rel_file)]
+
+
+class _DiskReader:
+    """Cited files on disk under ``repo_root``, for paths from above it too.
+
+    A cited path is read under ``repo_root`` as it is, and also with its first
+    k folders dropped, for each k where those folders, taken from the k-th
+    folder above ``repo_root``, lead down to ``repo_root`` itself: a path from
+    the top of a monorepo, or from an earlier round's ``--repo`` higher up,
+    still finds its file. Each folder is matched by its identity, not its
+    spelling, so case and Unicode form don't matter, and one name at a time
+    in a folder above ``repo_root``, never through a symlink, so no path
+    elsewhere is looked up. Nothing outside ``repo_root`` is read.
+
+    A citation holds when any of those files has its quoted lines. With
+    ``fallback``, a file or quote missing in all of them says nothing: the
+    disk stands in for a reviewed tree that couldn't be read.
+    """
+
+    tree_id = None
+
+    def __init__(self, repo_root: Path, *, fallback: bool) -> None:
+        self.cache = _RepoFileCache(repo_root)
+        self.fallback = fallback
+        # repo_root, then each folder above it, nearest first.
+        self._chain = [self.cache.repo_root, *self.cache.repo_root.parents]
+        self._ids: dict[int, tuple[int, int] | None] = {}
+        # (a folder's index in the chain, a name in it) -> whether that name
+        # is the next folder down the chain; at most MAX_DISK_STEPS of them.
+        self._steps: dict[tuple[int, str], bool] = {}
+
+    def _identity(self, index: int) -> tuple[int, int] | None:
+        if index not in self._ids:
+            try:
+                st = os.stat(self._chain[index])
+            except OSError:
+                self._ids[index] = None
+            else:
+                self._ids[index] = (st.st_dev, st.st_ino)
+        return self._ids[index]
+
+    def _leads_down(self, index: int, name: str) -> bool:
+        key = (index, name)
+        if key not in self._steps:
+            if len(self._steps) >= MAX_DISK_STEPS:
+                self._steps.clear()
+            try:
+                st = os.lstat(self._chain[index] / name)
+            except OSError, ValueError:
+                self._steps[key] = False
+            else:
+                below = self._identity(index - 1)
+                self._steps[key] = (st.st_dev, st.st_ino) == below
+        return self._steps[key]
+
+    def paths(self, rel_file: str) -> list[str]:
+        """The paths under ``repo_root`` that ``rel_file`` may name."""
+        parts = rel_file.split("/")
+        found = [rel_file]
+        for k in range(1, min(len(parts), len(self._chain))):
+            if all(self._leads_down(k - j, parts[j]) for j in range(k)):
+                found.append("/".join(parts[k:]))
+        return found
+
+    def candidates(self, rel_file: str) -> list[tuple[_RepoFileCache, str]]:
+        """Where a prior finding's code at ``rel_file`` is looked for."""
+        return [(self.cache, rel) for rel in self.paths(rel_file)]
+
+    def prefetch(self, rel_files: list[str]) -> None:
+        """Nothing to read ahead: a file on disk is read when it's cited."""
+
+    def read_region(self, rel_file: str, line_start: int, line_end: int) -> str | None:
+        for rel in self.paths(rel_file):
+            region = self.cache.read_region(rel, line_start, line_end)
+            if region is not None:
+                return region
+        return None
+
+    def verify_site_ref(
+        self,
+        site: dict[str, Any],
+        *,
+        require_quote: bool,
+    ) -> str | None:
+        """None when a file the cited path may name has the cited lines.
+
+        Else why not, naming the path as cited: from the first of those files
+        that was read, else the first that couldn't be, else the path itself.
+        """
+        cited = site["file"]
+        failures: list[tuple[int, str]] = []
+        for rel in self.paths(cited):
+            reason = self.cache.verify_site_ref(
+                {**site, "file": rel}, require_quote=require_quote
+            )
+            if reason is None:
+                return None
+            status = self.cache.get_lines(rel)[0]
+            failures.append(
+                ({"ok": 0, "error": 1}.get(status, 2), _as_cited(reason, rel, cited))
+            )
+        return min(failures, key=lambda failure: failure[0])[1]
+
+    # The same walk over a finding's sites, through this class's verify_site_ref.
+    verify_finding_citations = _RepoFileCache.verify_finding_citations
+
+
+_CitationReader = _RepoFileCache | _DiskReader
+
+# The reasons a file read from disk gives that name it, as the text before
+# and after the name: a whole reason when nothing comes after, else its start,
+# with a detail following. Whole reasons are matched first.
+_NAMED_READ_REASONS = (
+    ("cited path is inside a .git directory: ", ""),
+    ("cited path escapes repository root: ", ""),
+    ("cited file not found: ", ""),
+    ("cited path traverses symlink: ", ""),
+    ("cited path is a directory: ", ""),
+    ("cited path is not a regular file: ", ""),
+    ("cannot stat ", ": "),
+    ("cannot open ", ": "),
+    ("cannot read ", ": "),
+    ("cited file ", " exceeds max "),
+)
+
+
+def _as_cited(reason: str, rel: str, cited: str) -> str:
+    """``reason``, given for the file read at ``rel``, naming it as ``cited``.
+
+    Matched against the reasons a disk read gives, with ``rel`` in its place,
+    so a file whose name reads like another part of a reason is still found
+    where the reason names it. A reason that doesn't name it is kept.
+    """
+    if rel == cited:
+        return reason
+    for before, after in _NAMED_READ_REASONS:
+        named = before + rel + after
+        if reason.startswith(named) if after else reason == named:
+            return before + cited + reason[len(before) + len(rel) :]
+    return reason
+
 
 def _split_indent(trimmed_line: str) -> tuple[str, str]:
     """Split a right-trimmed line into leading whitespace and stripped body."""
@@ -1232,7 +1629,8 @@ def _is_blocking(finding: dict[str, Any]) -> bool:
     Under ``code`` lens, only an active ``ISSUE`` with ``blocking=True`` blocks;
     a ``CONCERN`` never triggers ``REQUEST CHANGES`` even if ``blocking=True``.
     Under ``security``/``mcp`` lenses, any active finding with ``blocking=True``
-    triggers ``REQUEST CHANGES``.
+    triggers ``REQUEST CHANGES``. The report sets ``blocking`` on every finding
+    first (_normalize_blocking): every active code-lens ISSUE has it.
     """
     if not _is_active(finding):
         return False
@@ -1241,6 +1639,38 @@ def _is_blocking(finding: dict[str, Any]) -> bool:
     if finding["lens"] == "code":
         return finding["severity"] == "ISSUE"
     return True
+
+
+def _rubric_demotes(finding: dict[str, Any], *, code_backed: bool) -> bool:
+    """True if the rubric's form takes a finding's blocking away.
+
+    A model's ISSUE needs a ``basis``, else it is downgraded to a CONCERN; under
+    the security and mcp lenses a model's blocking finding needs one, else it
+    stops blocking. A code finding's basis is the check that found it, so a
+    ``code_backed`` finding (one a prepare code finding backs, not one that
+    only says ``source: "code"``) is left as it is.
+    """
+    if code_backed or finding.get("basis") is not None:
+        return False
+    if finding["lens"] == "code":
+        return finding["severity"] == "ISSUE"
+    return bool(finding.get("blocking", False))
+
+
+def blocks(finding: dict[str, Any], *, code_backed: bool) -> bool:
+    """Whether a finding makes the verdict REQUEST CHANGES once report's rules apply.
+
+    The one rule ``vld8 review report`` and ``prepare --tier fast`` both use:
+    an inactive finding never blocks; the rubric's form (_rubric_demotes)
+    applies unless a check backs the finding (``code_backed``); then every
+    code-lens ISSUE blocks, and a security or mcp finding blocks when it says
+    so.
+    """
+    if not _is_active(finding) or _rubric_demotes(finding, code_backed=code_backed):
+        return False
+    if finding["lens"] == "code":
+        return finding["severity"] == "ISSUE"
+    return bool(finding.get("blocking", False))
 
 
 def _finding_sort_key(finding: dict[str, Any]) -> tuple[Any, ...]:
@@ -1270,7 +1700,7 @@ def _extract_model_candidate_ids(finding: dict[str, Any]) -> set[str]:
 def _attach_class_proposal(
     finding: dict[str, Any],
     candidates_by_id: dict[str, dict[str, Any]],
-    file_cache: _RepoFileCache | None,
+    file_cache: _CitationReader | None,
 ) -> None:
     """Attach code's candidate classProposal when the finding has no class."""
     if finding.get("class") is not None:
@@ -1320,9 +1750,16 @@ def _merge_pair(
     *,
     merge_errors: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Merge a matched code finding and model/override finding."""
+    """Merge a matched code finding and model/override finding.
+
+    The result is ``both`` only when the model agrees with the code finding: a
+    model entry that disputes, closes or suppresses it leaves it ``code``.
+    """
     merged = copy.deepcopy(mf)
-    merged["source"] = "code" if mf.get("source") == "code" else "both"
+    agrees = mf.get("disposition") not in ("disputed", "closed") and not mf.get(
+        "suppressed", False
+    )
+    merged["source"] = "both" if agrees and mf.get("source") != "code" else "code"
     merged["fingerprint"] = cf["fingerprint"]
 
     if merged.get("category") is None and cf.get("category") is not None:
@@ -1419,14 +1856,20 @@ def _merge_findings(
     model_findings: list[dict[str, Any]],
     model_code_findings: list[dict[str, Any]],
     candidates_by_id: dict[str, dict[str, Any]],
-    file_cache: _RepoFileCache | None,
+    file_cache: _CitationReader | None,
     *,
     has_prepare: bool = False,
-) -> tuple[list[dict[str, Any]], int, int, int, list[str], set[int]]:
+    warnings: list[str] | None = None,
+) -> tuple[list[dict[str, Any]], int, int, int, list[str], set[int], set[int]]:
     """Merge code findings and verified model findings deterministically.
 
+    With ``has_prepare``, a ``source: "code"`` finding in --findings that
+    matches no prepare code finding is model output, whatever it says: it is
+    merged as a ``model`` finding, and ``warnings`` says so.
+
     Returns ``(merged_findings, code_count, model_count, both_count,
-    merge_errors, rejected_input_ids)``.
+    merge_errors, rejected_input_ids, code_backed_ids)``; ``code_backed_ids``
+    holds the id() of each merged finding a prepare code finding backs.
     """
     merge_errors: list[str] = []
     rejected_input_ids: set[int] = set()
@@ -1498,6 +1941,7 @@ def _merge_findings(
         else:
             unmatched_extras.append((orig_id, extra_copy))
 
+    relabeled: list[tuple[int, dict[str, Any]]] = []
     for orig_id, extra_copy in unmatched_extras:
         skey = _site_identity(extra_copy)
         if skey in occupied_code_sites:
@@ -1508,10 +1952,19 @@ def _merge_findings(
                 f"{findings._safe_label(extra_copy['file'])}:"
                 f"{extra_copy['lineStart']}-{extra_copy['lineEnd']}"
             )
+        elif has_prepare:
+            occupied_code_sites.add(skey)
+            extra_copy["source"] = "model"
+            relabeled.append((orig_id, extra_copy))
         else:
             occupied_code_sites.add(skey)
             code_list.append(extra_copy)
             from_prepare.append(False)
+    if relabeled and warnings is not None:
+        warnings.append(
+            f"--findings: {len(relabeled)} finding(s) labelled source 'code' "
+            "match no prepare codeFinding, so they are reported as model findings"
+        )
 
     # Sort code_list along with from_prepare flags consistently.
     paired_code = sorted(
@@ -1522,7 +1975,10 @@ def _merge_findings(
     from_prepare = [pair[1] for pair in paired_code]
 
     model_with_orig_id = sorted(
-        ((id(item), copy.deepcopy(item)) for item in model_findings),
+        [
+            *((id(item), copy.deepcopy(item)) for item in model_findings),
+            *relabeled,
+        ],
         key=lambda pair: _finding_sort_key(pair[1]),
     )
     model_orig_ids = [orig_id for orig_id, _ in model_with_orig_id]
@@ -1613,17 +2069,21 @@ def _merge_findings(
                 pairs.append((ci, mi))
 
     merged_out: list[dict[str, Any]] = []
+    code_backed_ids: set[int] = set()
     for ci, mi in pairs:
-        merged_out.append(
-            _merge_pair(
-                code_list[ci],
-                model_list[mi],
-                merge_errors=merge_errors if from_prepare[ci] else None,
-            )
+        merged = _merge_pair(
+            code_list[ci],
+            model_list[mi],
+            merge_errors=merge_errors if from_prepare[ci] else None,
         )
+        merged_out.append(merged)
+        if from_prepare[ci]:
+            code_backed_ids.add(id(merged))
     for ci, cf in enumerate(code_list):
         if ci not in used_code:
             merged_out.append(cf)
+            if from_prepare[ci]:
+                code_backed_ids.add(id(cf))
     for mi, mf in enumerate(model_list):
         if mi not in used_model:
             if has_prepare and mf.get("source") == "both":
@@ -1652,6 +2112,7 @@ def _merge_findings(
         both_count,
         merge_errors,
         rejected_input_ids,
+        code_backed_ids,
     )
 
 
@@ -1659,7 +2120,12 @@ def _mark_recurring(
     current_findings: list[dict[str, Any]],
     prior_findings: list[dict[str, Any]],
 ) -> None:
-    """Tag current findings as 'recurring' when classFingerprint matches prior."""
+    """Tag new findings 'recurring' when their classFingerprint matches a prior one.
+
+    A finding whose own fingerprint matches a prior finding's isn't new: that
+    finding was never fixed, so it stays open.
+    """
+    prior_fps = {pf["fingerprint"] for pf in prior_findings}
     prior_cfps = {
         pf["classFingerprint"]
         for pf in prior_findings
@@ -1667,15 +2133,105 @@ def _mark_recurring(
     }
     for item in current_findings:
         cfp = item.get("classFingerprint")
-        if cfp is not None and cfp in prior_cfps:
+        if (
+            cfp is not None
+            and cfp in prior_cfps
+            and item["fingerprint"] not in prior_fps
+        ):
             if item.get("disposition") in (None, "open"):
                 item["disposition"] = "recurring"
+
+
+class _PriorCodeCheck:
+    """Tells whether prior findings' quoted code is still in the reviewed files.
+
+    Each file is searched whole, so code that moved down when lines were added
+    above it still counts. Only the last file's indexes are kept, so ask in
+    file order; reads add up to at most MAX_PRIOR_SCAN_CHARS characters.
+    """
+
+    def __init__(self, file_cache: _CitationReader | None) -> None:
+        self.file_cache = file_cache
+        self.budget = MAX_PRIOR_SCAN_CHARS
+        # (id(reader), file) -> that file's index, for the files last asked.
+        self._indexes: dict[
+            tuple[int, str], tuple[list[str], str, dict[str, list[int]]]
+        ] = {}
+
+    def _charge(self, chars: int) -> bool:
+        if chars > self.budget:
+            self.budget = 0
+            return False
+        self.budget -= chars
+        return True
+
+    def still_present(self, prior: dict[str, Any]) -> bool | None:
+        """True if the quote is in the file, False if it or the file is gone.
+
+        None when that can't be told: no reviewed files, a file that can't be
+        read, or the read budget spent. On disk, where a path may name more
+        than one file (see _DiskReader), the quote is there when any of them
+        holds it, and gone only when every one reads cleanly without it. When
+        a miss says nothing (a fallback reader), that is None too: only a
+        quote found counts.
+        """
+        if self.file_cache is None:
+            return None
+        candidates = self.file_cache.candidates(prior["file"])
+        keys = {(id(reader), rel) for reader, rel in candidates}
+        for key in [key for key in self._indexes if key not in keys]:
+            del self._indexes[key]
+        results: list[bool | None] = []
+        for reader, rel in candidates:
+            found = self._search(reader, rel, prior["quote"])
+            if found:
+                return True
+            results.append(found)
+        if None in results or self.file_cache.fallback:
+            return None
+        return False
+
+    def _search(self, file_cache: _RepoFileCache, rel: str, quote: str) -> bool | None:
+        status, lines, _ = file_cache.get_lines(rel)
+        if status == "missing":
+            return False
+        if status != "ok" or lines is None:
+            return None
+        # Each search, and the index it may build, reads the whole file.
+        if not self._charge(sum(map(len, lines)) + len(lines)):
+            return None
+        key = (id(file_cache), rel)
+        if key not in self._indexes:
+            # A quote is normalized with each CR as a line break; so is this.
+            flat = "\n".join(lines).replace("\r", "\n").split("\n")
+            trimmed = [line.rstrip(" \t") for line in flat]
+            by_body: dict[str, list[int]] = {}
+            for idx, line in enumerate(trimmed):
+                by_body.setdefault(line.lstrip(" \t"), []).append(idx)
+            self._indexes[key] = (trimmed, "\n".join(trimmed), by_body)
+        trimmed, joined, by_body = self._indexes[key]
+        # A quote passed validation, so it normalizes to text that isn't blank.
+        norm = findings.normalize_code_region(quote)
+        if norm in joined:
+            return True
+        quote_lines = norm.split("\n")
+        if len(quote_lines) == 1:
+            return False
+        span = len(quote_lines)
+        for start in by_body.get(quote_lines[0].lstrip(" \t"), ()):
+            window = "\n".join(trimmed[start : start + span])
+            if not self._charge(len(window)):
+                return None
+            if findings.normalize_code_region(window) == norm:
+                return True
+        return False
 
 
 def _compute_prior_dispositions(
     current_findings: list[dict[str, Any]],
     prior_findings: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
+    file_cache: _CitationReader | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Summarize each prior finding's status across the current run.
 
     Status rules per prior finding (sorted deterministically):
@@ -1686,13 +2242,23 @@ def _compute_prior_dispositions(
     2. ``"open"`` if an active current finding shares its exact ``fingerprint``.
     3. ``"partly-closed"`` if its exact ``fingerprint`` is gone/inactive, yet an
        active current finding shares its ``classFingerprint``.
-    4. ``"closed"`` otherwise.
+    4. ``"closed"`` if a current finding with its exact ``fingerprint`` rules
+       on it otherwise (closed or suppressed), if it was already inactive, or
+       if its quoted code is gone from the reviewed file.
+    5. ``"still-present"`` if no current finding with its own fingerprint
+       rules on it and its quoted code is still in the file, or
+       ``"unverified"`` if that can't be told. A ruling on its class alone
+       (rule 3, or a closed or suppressed class match) doesn't rule on it.
+
+    Returns ``(dispositions, unruled)``: ``unruled`` lists each prior finding
+    in rule 5 that would still block, which the findings must rule on.
     """
     sorted_prior = sorted(
         (copy.deepcopy(pf) for pf in prior_findings),
         key=_finding_sort_key,
     )
-    dispositions: list[dict[str, Any]] = []
+    statuses: list[tuple[str, str | None, list[str]]] = []
+    to_check: list[int] = []
     for pf in sorted_prior:
         pf_fp = pf["fingerprint"]
         pf_cfp = pf.get("classFingerprint")
@@ -1721,6 +2287,9 @@ def _compute_prior_dispositions(
         elif active_cfp:
             status = "partly-closed"
             matched = sorted({f["fingerprint"] for f in active_cfp})
+            if not fp_matches:
+                # Others in its class are open; this one may not be fixed.
+                to_check.append(len(statuses))
         elif disputed_cfp:
             status = "disputed"
             reason = disputed_cfp[0].get("reason")
@@ -1729,50 +2298,104 @@ def _compute_prior_dispositions(
             status = "disputed"
             reason = pf.get("reason")
             matched = []
-        else:
+        elif fp_matches or not _is_active(pf):
             status = "closed"
             matched = []
+        else:
+            # Nothing in this run rules on it, its class at most: closed only
+            # if its code is gone.
+            status = "closed"
+            matched = []
+            to_check.append(len(statuses))
+        statuses.append((status, reason, matched))
 
+    checker = _PriorCodeCheck(file_cache)
+    unruled: list[dict[str, Any]] = []
+    for idx in sorted(to_check, key=lambda i: (sorted_prior[i]["file"], i)):
+        present = checker.still_present(sorted_prior[idx])
+        if present is False:
+            continue
+        status = "still-present" if present else "unverified"
+        statuses[idx] = (status, None, statuses[idx][2])
+
+    dispositions: list[dict[str, Any]] = []
+    for pf, (status, reason, matched) in zip(sorted_prior, statuses, strict=True):
         entry: dict[str, Any] = {
-            "fingerprint": pf_fp,
-            "classFingerprint": pf_cfp,
+            "fingerprint": pf["fingerprint"],
+            "classFingerprint": pf.get("classFingerprint"),
             "checkId": pf["checkId"],
             "file": pf["file"],
             "lineStart": pf["lineStart"],
             "lineEnd": pf["lineEnd"],
-            "priorDisposition": pf_disp,
+            "priorDisposition": pf.get("disposition"),
             "disposition": status,
             "matchedFingerprints": matched,
         }
         if reason is not None:
             entry["reason"] = reason
         dispositions.append(entry)
+        # A prior file's code label can't be checked; trusting it here asks
+        # for more rulings, not fewer.
+        backed = pf.get("source") in ("code", "both")
+        if status in ("still-present", "unverified") and blocks(pf, code_backed=backed):
+            unruled.append(
+                {
+                    "fingerprint": pf["fingerprint"],
+                    "checkId": pf["checkId"],
+                    "file": pf["file"],
+                    "lineStart": pf["lineStart"],
+                    "lineEnd": pf["lineEnd"],
+                    "reason": (
+                        "its quoted code is still in the file"
+                        if status == "still-present"
+                        else "vld8 can't tell whether its quoted code is still "
+                        "in the file"
+                    ),
+                }
+            )
 
-    return dispositions
+    return dispositions, unruled
+
+
+_ISSUE_DOWNGRADE_REASON = (
+    "ISSUE has no evidence basis; downgraded to CONCERN per rubric rule"
+)
+_BLOCKING_DOWNGRADE_REASON = (
+    "blocking finding has no evidence basis; made non-blocking per rubric rule"
+)
 
 
 def _apply_rubric_downgrades(
     findings_list: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], set[int]]:
-    """Downgrade ISSUEs lacking a rubric basis to CONCERN (blocking=False)."""
-    downgraded_ids: set[int] = set()
+    code_backed_ids: set[int],
+) -> tuple[list[dict[str, Any]], dict[int, str]]:
+    """Apply the rubric's form (_rubric_demotes) to findings no check backs.
+
+    A code-lens ISSUE becomes a non-blocking CONCERN; a security or mcp
+    finding keeps its severity and stops blocking. ``code_backed_ids`` holds
+    the id() of each finding a prepare code finding backs. Returns the
+    findings and, for each one changed, its from-severity, keyed by id().
+    """
+    downgraded: dict[int, str] = {}
     for item in findings_list:
-        if item["severity"] == "ISSUE" and item.get("basis") is None:
-            item["severity"] = "CONCERN"
+        if _rubric_demotes(item, code_backed=id(item) in code_backed_ids):
+            downgraded[id(item)] = item["severity"]
+            if item["lens"] == "code":
+                item["severity"] = "CONCERN"
             item["blocking"] = False
-            downgraded_ids.add(id(item))
-    return findings_list, downgraded_ids
+    return findings_list, downgraded
 
 
 def _build_downgrade_records(
     sorted_findings: list[dict[str, Any]],
-    downgraded_ids: set[int],
+    downgraded: dict[int, str],
 ) -> tuple[list[dict[str, Any]], set[int]]:
     records: list[dict[str, Any]] = []
     downgraded_numbers: set[int] = set()
     for idx, item in enumerate(sorted_findings, start=1):
-        if id(item) in downgraded_ids:
+        if id(item) in downgraded:
             downgraded_numbers.add(idx)
+            from_severity = downgraded[id(item)]
             records.append(
                 {
                     "findingNumber": idx,
@@ -1781,29 +2404,53 @@ def _build_downgrade_records(
                     "file": item["file"],
                     "lineStart": item["lineStart"],
                     "lineEnd": item["lineEnd"],
-                    "fromSeverity": "ISSUE",
-                    "toSeverity": "CONCERN",
+                    "fromSeverity": from_severity,
+                    "toSeverity": item["severity"],
                     "toBlocking": False,
                     "reason": (
-                        "ISSUE has no evidence basis; downgraded to CONCERN "
-                        "per rubric rule"
+                        _ISSUE_DOWNGRADE_REASON
+                        if from_severity != item["severity"]
+                        else _BLOCKING_DOWNGRADE_REASON
                     ),
                 }
             )
     return records, downgraded_numbers
 
 
+def _downgrade_note(record: dict[str, Any]) -> str:
+    """The rendered note for a downgraded finding, from its downgrade record."""
+    if record["fromSeverity"] != record["toSeverity"]:
+        return (
+            f"Original rating was {record['fromSeverity']} without basis; "
+            f"downgraded to {record['toSeverity']} (non-blocking)."
+        )
+    return "Marked blocking without a basis; made non-blocking."
+
+
 def _compute_lens_assessment(
     sorted_findings: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Compute the 8-row Lens Assessment table citing only Finding numbers or '—'."""
+    """The code lens's assessment table, citing only Finding numbers or '—'.
+
+    One row per code category, then an "Uncategorized" row when an active
+    code-lens finding names no category of the eight, so the table cites every
+    active code-lens finding. Findings of other lenses aren't rated here.
+    """
+    slugs = {slug for slug, _ in LENS_CATEGORIES}
+    active = [
+        (idx, item)
+        for idx, item in enumerate(sorted_findings, start=1)
+        if _is_active(item) and item["lens"] == "code"
+    ]
+    groups: list[tuple[str | None, str, list[tuple[int, dict[str, Any]]]]] = [
+        (slug, name, [(i, f) for i, f in active if f.get("category") == slug])
+        for slug, name in LENS_CATEGORIES
+    ]
+    uncategorized = [(i, f) for i, f in active if f.get("category") not in slugs]
+    if uncategorized:
+        groups.append((None, "Uncategorized", uncategorized))
     rows: list[dict[str, Any]] = []
-    for slug, display_name in LENS_CATEGORIES:
-        active_items: list[tuple[int, dict[str, Any]]] = [
-            (idx, item)
-            for idx, item in enumerate(sorted_findings, start=1)
-            if _is_active(item) and item.get("category") == slug
-        ]
+    for slug, display_name, active_items in groups:
         if any(
             item["severity"] in {"ISSUE", "CRITICAL", "HIGH"}
             for _, item in active_items
@@ -1838,22 +2485,55 @@ def _has_errors(errors: dict[str, list[Any]]) -> bool:
     return any(bool(items) for items in errors.values())
 
 
-def _unsafe_paths_left_out(unruled: list[Any]) -> int | None:
-    """Files prepare left out for their names, or None when it left out none.
+def not_assessed(unruled: list[Any]) -> list[dict[str, Any]]:
+    """The changed files prepare left out, by unruled kind, with the reason.
 
-    prepare.json records them as ``unsafe-path`` unruled entries.
+    prepare.json records them as ``file-cap`` entries (past the scoped-file
+    cap) and ``unsafe-path`` entries (names vld8 won't print). A file nobody
+    reviewed can't be approved, so each kind found here makes the report exit 2.
+    Returns ``[{kind, reason, omittedCount}]`` sorted by kind.
     """
-    entries = [
-        item
-        for item in unruled
-        if isinstance(item, dict) and item.get("kind") == "unsafe-path"
+    totals: dict[str, int] = {}
+    for item in unruled:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        if kind not in NOT_ASSESSED_REASONS:
+            continue
+        count = item.get("omittedCount")
+        totals[kind] = totals.get(kind, 0) + (
+            count if findings._is_strict_int(count) and count > 0 else 0
+        )
+    return [
+        {"kind": kind, "reason": NOT_ASSESSED_REASONS[kind], "omittedCount": total}
+        for kind, total in sorted(totals.items())
     ]
-    if not entries:
+
+
+def _context_cut_warning(unruled: list[Any]) -> str | None:
+    """A warning naming the context prepare cut from the packet, if it cut any.
+
+    Budget and size cuts to the context packet, and truncated evidence, leave
+    every changed file in scope, so the run can still approve; the reviewer
+    saw less context than the change has.
+    """
+    cut = [
+        item["kind"]
+        for item in unruled
+        if isinstance(item, dict)
+        and isinstance(item.get("kind"), str)
+        and (
+            item["kind"].startswith("packet-")
+            or (item["kind"].startswith("evidence-") and item["kind"].endswith("-cap"))
+        )
+    ]
+    if not cut:
         return None
-    return sum(
-        item["omittedCount"]
-        for item in entries
-        if findings._is_strict_int(item.get("omittedCount"))
+    kinds = ", ".join(findings._safe_label(kind) for kind in sorted(set(cut)))
+    return (
+        f"partial run: prepare cut {len(cut)} item(s) of context to fit its "
+        f"budget and limits ({kinds}); the reviewer saw less context than the "
+        "change has"
     )
 
 
@@ -1861,23 +2541,23 @@ def _compute_verdict_and_exit(
     sorted_findings: list[dict[str, Any]],
     errors: dict[str, list[Any]],
     *,
-    unsafe_left_out: int | None = None,
+    left_out: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int, str | None]:
-    """The verdict, the exit code, and why APPROVE was withheld, if it was."""
+    """The verdict, the exit code, and the reason files went unassessed, if any.
+
+    Changed files left out of the review (``left_out``, see not_assessed) exit
+    2 whatever else applies, as errors do: 2 wins over 1. A blocking finding
+    still makes the verdict REQUEST CHANGES; otherwise it is INCOMPLETE. The
+    reason is the first kind's.
+    """
     has_blocking = any(_is_blocking(item) for item in sorted_findings)
     has_err = _has_errors(errors)
-    reason: str | None = None
+    # A file nobody reviewed can't be approved.
+    reason = left_out[0]["reason"] if left_out else None
     if has_blocking:
         verdict = "REQUEST CHANGES"
-    elif has_err:
+    elif has_err or reason is not None:
         verdict = "INCOMPLETE"
-    elif unsafe_left_out is not None:
-        # A file nobody reviewed can't be approved.
-        verdict = "INCOMPLETE"
-        reason = (
-            f"{unsafe_left_out} file(s) with a name vld8 won't print were left "
-            "out of the review, so it can't approve"
-        )
     else:
         verdict = "APPROVE"
 
@@ -1895,35 +2575,46 @@ def _citation_reader(
     tree_id: Any,
     errors: dict[str, list[Any]],
     warnings: list[str],
-) -> _RepoFileCache | None:
+) -> _CitationReader | None:
     """The reader for citations under ``--prepare``: its tree, else the disk.
 
     The reviewed tree is read when ``--repo`` has it. When git reports it
-    missing, or ``tree_id`` isn't a git object id, the files on disk under the
-    working tree's top level are read instead, with a warning. When git itself
-    fails, that's an input error and None is returned.
+    missing, or ``tree_id`` isn't a git object id, the files on disk are read
+    instead (see _DiskReader), with a warning, and only a quote found there
+    counts. When git itself fails, or ``--repo`` is a git directory, that's an
+    input error and None is returned. ``repo_root`` is ``--repo`` as
+    checks.resolve_repo_path gives it, where git is found as for any command;
+    the disk is read at it fully resolved.
     """
-    if not isinstance(tree_id, str) or not checks._GIT_OID_RE.match(tree_id):
-        warnings.append(
-            "--prepare names no git tree; citations were checked against the "
-            "files on disk under --repo"
+    if isinstance(tree_id, str) and checks._GIT_OID_RE.match(tree_id):
+        try:
+            if _tree_in_repo(repo_root, tree_id):
+                return _RepoFileCache(repo_root, tree_id=tree_id)
+        except checks.ChecksError as exc:
+            detail = checks.safe_error_text(str(exc), escape_backslash=False)
+            errors["inputErrors"].append(
+                f"--repo: cannot look up the reviewed tree {tree_id}: {detail}"
+            )
+            return None
+        note = (
+            f"the reviewed tree {tree_id} isn't in --repo; citations were checked "
+            "against the files on disk"
         )
-        return _RepoFileCache(repo_root)
+    else:
+        note = (
+            "--prepare names no git tree; citations were checked against the "
+            "files on disk"
+        )
+    disk_root = repo_root.resolve()
     try:
-        if _tree_in_repo(repo_root, tree_id):
-            return _RepoFileCache(repo_root, tree_id=tree_id)
-        top = _work_tree_top(repo_root)
+        _refuse_git_dir(disk_root)
     except checks.ChecksError as exc:
-        detail = checks.safe_error_text(str(exc), escape_backslash=False)
         errors["inputErrors"].append(
-            f"--repo: cannot look up the reviewed tree {tree_id}: {detail}"
+            checks.safe_error_text(str(exc), escape_backslash=False)
         )
         return None
-    warnings.append(
-        f"the reviewed tree {tree_id} isn't in --repo; citations were checked "
-        "against the files on disk"
-    )
-    return _RepoFileCache(top)
+    warnings.append(note)
+    return _DiskReader(disk_root, fallback=True)
 
 
 def _cited_files(
@@ -1947,6 +2638,53 @@ def _cited_files(
     return sorted(paths)
 
 
+def _lens_mismatches(
+    doc: dict[str, Any], prep_lens: str, label: str, errors: list[str]
+) -> set[int]:
+    """Indices of ``doc``'s findings whose lens isn't ``prep_lens``, each flagged.
+
+    A document whose own lens differs is flagged once, and all its findings
+    are returned.
+    """
+    doc_lens = doc.get("lens")
+    if doc_lens is not None:
+        if doc_lens == prep_lens:
+            return set()
+        errors.append(
+            f"lens mismatch: --prepare has {prep_lens!r}, {label} has {doc_lens!r}"
+        )
+        return set(range(len(doc["findings"])))
+    bad: set[int] = set()
+    for idx, item in enumerate(doc["findings"]):
+        if item["lens"] != prep_lens:
+            bad.add(idx)
+            errors.append(
+                f"{label}: findings[{idx}].lens: expected {prep_lens!r} to match "
+                f"--prepare's lens, got {item['lens']!r}"
+            )
+    return bad
+
+
+def load_prior_file(path: str | Path) -> dict[str, Any]:
+    """Load ``--prior``: a findings file, or the JSON of an earlier report.
+
+    A report's JSON (it has ``verdict`` and ``exitCode``) is read for its
+    ``findings``, ``lens`` and ``treeId``, which must form a valid findings
+    document; the rest of it is that run's own accounting, not checked here.
+    """
+    data = findings.load_findings_file(path, validate=False)
+    if "verdict" in data and "exitCode" in data:
+        data = {
+            key: data[key]
+            for key in ("schemaVersion", "lens", "treeId", "findings")
+            if key in data
+        }
+    errors = findings.validate_findings_doc(data)
+    if errors:
+        raise findings.FindingsValidationError(errors)
+    return data
+
+
 def build_report(
     *,
     findings_path: str | Path | None,
@@ -1962,6 +2700,7 @@ def build_report(
         "unaccountedCandidates": [],
         "conflictingCandidates": [],
         "unknownCandidates": [],
+        "unruledPriorFindings": [],
     }
 
     # 1. Load --prepare independently so codeFindings survive --findings errors.
@@ -2000,25 +2739,35 @@ def build_report(
         except findings.FindingsError as exc:
             errors["inputErrors"].append(f"--findings: {exc}")
 
-    # 3. Load --prior independently.
+    # 3. Load --prior independently: a findings file, or an earlier report.
     prior_doc: dict[str, Any] | None = None
     if prior_path is not None:
         try:
-            prior_doc = findings.load_findings_file(prior_path)
+            prior_doc = load_prior_file(prior_path)
         except findings.FindingsValidationError as exc:
             errors["validationErrors"].extend(f"--prior: {err}" for err in exc.errors)
         except findings.FindingsError as exc:
             errors["inputErrors"].append(f"--prior: {exc}")
 
-    # 4. Cross-document consistency checks when both prepare and findings loaded.
+    # 4. Cross-document consistency checks against --prepare. A finding of
+    # another lens than --prepare's is refused and left out.
+    off_lens: set[int] = set()
+    prior_findings: list[dict[str, Any]] = (
+        list(prior_doc["findings"]) if prior_doc is not None else []
+    )
+    prep_lens = prepare_doc.get("lens") if prepare_doc is not None else None
+    if prep_lens is not None and model_doc is not None:
+        off_lens = _lens_mismatches(
+            model_doc, prep_lens, "--findings", errors["validationErrors"]
+        )
+    if prep_lens is not None and prior_doc is not None:
+        off_prior = _lens_mismatches(
+            prior_doc, prep_lens, "--prior", errors["validationErrors"]
+        )
+        prior_findings = [
+            item for idx, item in enumerate(prior_findings) if idx not in off_prior
+        ]
     if prepare_doc is not None and model_doc is not None:
-        prep_lens = prepare_doc.get("lens")
-        mod_lens = model_doc.get("lens")
-        if prep_lens is not None and mod_lens is not None and prep_lens != mod_lens:
-            errors["validationErrors"].append(
-                f"lens mismatch: --prepare has {prep_lens!r}, "
-                f"--findings has {mod_lens!r}"
-            )
         prep_tree = prepare_doc.get("treeId")
         mod_tree = model_doc.get("treeId")
         if prep_tree is not None and mod_tree is not None and prep_tree != mod_tree:
@@ -2026,9 +2775,14 @@ def build_report(
                 f"treeId mismatch: --prepare has {prep_tree!r}, "
                 f"--findings has {mod_tree!r}"
             )
+    model_items = [
+        (idx, item)
+        for idx, item in enumerate(model_doc.get("findings", []) if model_doc else [])
+        if idx not in off_lens
+    ]
 
     # 5. Validate --repo directory & verify ALL citations from --findings.
-    file_cache: _RepoFileCache | None = None
+    file_cache: _CitationReader | None = None
     repo_valid = False
     unavailable = "cannot verify citation: --repo is unavailable"
     warnings: list[str] = []
@@ -2042,11 +2796,21 @@ def build_report(
                 f"--repo is not an existing directory: {findings._safe_label(repo_str)}"
             )
         elif prepare_doc is None:
-            file_cache = _RepoFileCache(resolved_repo)
-            repo_valid = True
+            try:
+                _refuse_git_dir(resolved_repo)
+            except checks.ChecksError as exc:
+                errors["inputErrors"].append(
+                    checks.safe_error_text(str(exc), escape_backslash=False)
+                )
+            else:
+                file_cache = _DiskReader(resolved_repo, fallback=False)
+                repo_valid = True
         else:
             file_cache = _citation_reader(
-                resolved_repo, prepare_doc.get("treeId"), errors, warnings
+                checks.resolve_repo_path(Path(repo_str)),
+                prepare_doc.get("treeId"),
+                errors,
+                warnings,
             )
             if file_cache is None:
                 unavailable = (
@@ -2055,11 +2819,14 @@ def build_report(
                 )
             else:
                 file_cache.prefetch(
-                    _cited_files(
-                        model_doc.get("findings", []) if model_doc else [],
-                        prepare_code_findings,
-                        candidates_by_id,
-                    )
+                    [
+                        *_cited_files(
+                            [item for _, item in model_items],
+                            prepare_code_findings,
+                            candidates_by_id,
+                        ),
+                        *(item["file"] for item in prior_findings),
+                    ]
                 )
                 repo_valid = True
     except (OSError, ValueError, TypeError) as exc:
@@ -2077,7 +2844,7 @@ def build_report(
             (copy.deepcopy(d) for d in model_doc.get("dismissals", [])),
             key=lambda d: (d["candidateId"], d["reason"]),
         )
-        for idx, item in enumerate(model_doc.get("findings", [])):
+        for idx, item in model_items:
             if not repo_valid or file_cache is None:
                 errors["badCitations"].append(
                     {
@@ -2120,6 +2887,7 @@ def build_report(
         both_count,
         merge_errors,
         rejected_finding_ids,
+        code_backed_ids,
     ) = _merge_findings(
         prepare_code_findings,
         verified_model_findings,
@@ -2127,6 +2895,7 @@ def build_report(
         candidates_by_id,
         file_cache,
         has_prepare=prepare_doc is not None,
+        warnings=warnings,
     )
     errors["validationErrors"].extend(merge_errors)
 
@@ -2145,26 +2914,43 @@ def build_report(
         )
 
     if prior_doc is not None:
-        _mark_recurring(merged_findings, prior_doc["findings"])
+        _mark_recurring(merged_findings, prior_findings)
 
-    merged_findings, downgraded_ids = _apply_rubric_downgrades(merged_findings)
+    merged_findings, downgraded = _apply_rubric_downgrades(
+        merged_findings, code_backed_ids
+    )
     _normalize_blocking(merged_findings)
     sorted_findings = sorted(merged_findings, key=_finding_sort_key)
     downgrades, downgraded_numbers = _build_downgrade_records(
-        sorted_findings, downgraded_ids
+        sorted_findings, downgraded
     )
 
+    prior_dispositions: list[dict[str, Any]] = []
     if prior_doc is not None:
-        prior_dispositions = _compute_prior_dispositions(
-            sorted_findings, prior_doc["findings"]
+        prior_dispositions, unruled_prior = _compute_prior_dispositions(
+            sorted_findings,
+            prior_findings,
+            file_cache if repo_valid else None,
         )
-    else:
-        prior_dispositions = []
+        # The findings must rule on a prior finding whose code is still there.
+        if model_doc is not None:
+            errors["unruledPriorFindings"] = unruled_prior
 
-    lens_assessment = _compute_lens_assessment(sorted_findings)
-    verdict, exit_code, verdict_reason = _compute_verdict_and_exit(
-        sorted_findings, errors, unsafe_left_out=_unsafe_paths_left_out(unruled)
-    )
+    left_out = not_assessed(unruled)
+    cut_warning = _context_cut_warning(unruled)
+    if cut_warning is not None:
+        warnings.append(cut_warning)
+    elif partial and not left_out:
+        warnings.append(
+            "partial run: --prepare marks the run partial without saying what "
+            "was left out"
+        )
+
+    errors_omitted: dict[str, int] = {}
+    for key, items in errors.items():
+        if len(items) > MAX_LISTED_ERRORS:
+            errors_omitted[key] = len(items) - MAX_LISTED_ERRORS
+            del items[MAX_LISTED_ERRORS:]
 
     doc_lens = (
         model_doc.get("lens")
@@ -2177,12 +2963,23 @@ def build_report(
         else (prepare_doc.get("treeId") if prepare_doc is not None else None)
     )
 
+    # The table rates the code lens's categories; a security or mcp report
+    # has none of them.
+    rates_code = doc_lens == "code" or (
+        doc_lens is None and all(item["lens"] == "code" for item in sorted_findings)
+    )
+    lens_assessment = _compute_lens_assessment(sorted_findings) if rates_code else []
+    verdict, exit_code, verdict_reason = _compute_verdict_and_exit(
+        sorted_findings, errors, left_out=left_out
+    )
+
     report: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
         "lens": doc_lens,
         "treeId": doc_tree_id,
         "verdict": verdict,
         "verdictReason": verdict_reason,
+        "notAssessed": left_out,
         "exitCode": exit_code,
         "findings": sorted_findings,
         "codeFindingsCount": code_count,
@@ -2193,6 +2990,8 @@ def build_report(
         "priorDispositions": prior_dispositions,
         "lensAssessment": lens_assessment,
         "errors": errors,
+        "errorsOmitted": errors_omitted,
+        "warnings": warnings,
         "partial": partial,
         "unruled": unruled,
         "coverage": coverage,
@@ -2200,7 +2999,6 @@ def build_report(
             "hasPrior": prior_doc is not None,
             "hasPrepare": prepare_doc is not None,
             "downgradedNumbers": sorted(downgraded_numbers),
-            "warnings": warnings,
         },
     }
     return report
@@ -2239,13 +3037,27 @@ def render_json(report: dict[str, Any]) -> str:
     )
 
 
-def _error_messages(errors: dict[str, list[Any]]) -> list[str]:
-    """Flatten structured error buckets into sanitized diagnostic strings."""
+def _error_messages(
+    errors: dict[str, list[Any]], omitted: dict[str, int] | None = None
+) -> list[str]:
+    """Flatten structured error buckets into sanitized diagnostic strings.
+
+    ``omitted`` counts the entries past MAX_LISTED_ERRORS in each bucket
+    (the report's errorsOmitted); each bucket with some ends in a "+N more".
+    """
+    omitted = omitted or {}
     msgs: list[str] = []
+
+    def more(bucket: str, what: str) -> None:
+        if omitted.get(bucket):
+            msgs.append(f"+{omitted[bucket]} more {what} not listed")
+
     for err in errors.get("inputErrors", []):
         msgs.append(_sanitize_text(err))
+    more("inputErrors", "input errors")
     for err in errors.get("validationErrors", []):
         msgs.append(_sanitize_text(err))
+    more("validationErrors", "validation errors")
     for cit in errors.get("badCitations", []):
         msgs.append(
             "bad citation at findings"
@@ -2253,15 +3065,37 @@ def _error_messages(errors: dict[str, list[Any]]) -> list[str]:
             f"{_sanitize_text(cit['location'])} {_sanitize_text(cit['file'])}:"
             f"{cit['lineStart']}-{cit['lineEnd']}): {_sanitize_text(cit['reason'])}"
         )
+    more("badCitations", "bad citations")
     for cid in errors.get("unaccountedCandidates", []):
         msgs.append(f"unaccounted candidate: {_sanitize_text(cid)}")
+    more("unaccountedCandidates", "unaccounted candidates")
     for cid in errors.get("conflictingCandidates", []):
         msgs.append(
             f"conflicting candidate (both ruled and dismissed): {_sanitize_text(cid)}"
         )
+    more("conflictingCandidates", "conflicting candidates")
     for cid in errors.get("unknownCandidates", []):
         msgs.append(f"unknown candidate (not in --prepare): {_sanitize_text(cid)}")
+    more("unknownCandidates", "unknown candidates")
+    for prior in errors.get("unruledPriorFindings", []):
+        msgs.append(
+            f"unruled prior finding ({_sanitize_text(prior['checkId'])}, "
+            f"{_sanitize_text(prior['file'])}:"
+            f"{prior['lineStart']}-{prior['lineEnd']}): {prior['reason']}; "
+            "--findings must repeat, dispute or close it"
+        )
+    more("unruledPriorFindings", "unruled prior findings")
     return msgs
+
+
+def _not_assessed_lines(report: dict[str, Any]) -> list[str]:
+    """Which changed files weren't assessed and why: per kind, its reason,
+    then its file count on a line of its own."""
+    lines: list[str] = []
+    for entry in report.get("notAssessed", []):
+        lines.append(entry["reason"])
+        lines.append(f"{entry['omittedCount']} file(s) not assessed ({entry['kind']})")
+    return lines
 
 
 def _format_site_range(site: dict[str, Any]) -> str:
@@ -2273,7 +3107,7 @@ def _format_site_range(site: dict[str, Any]) -> str:
 def render_markdown(report: dict[str, Any]) -> str:
     """Render report as escaped, GitHub-safe Markdown."""
     meta = report.get("_meta", {})
-    downgraded_nums = set(meta.get("downgradedNumbers", []))
+    downgrades = {record["findingNumber"]: record for record in report["downgrades"]}
     errors = report["errors"]
     findings_list = report["findings"]
     active_count = sum(1 for f in findings_list if _is_active(f))
@@ -2291,10 +3125,29 @@ def render_markdown(report: dict[str, Any]) -> str:
         ),
         "",
     ]
+    if report.get("notAssessed"):
+        for entry in report["notAssessed"]:
+            if entry["reason"] != report.get("verdictReason"):
+                lines.append(
+                    f"- **Not assessed:** {_md_escape_inline(entry['reason'])}"
+                )
+            lines.append(
+                f"- **Files not assessed ({_md_code_span(entry['kind'])}):** "
+                f"{entry['omittedCount']}"
+            )
+        lines.append("")
+
+    if report.get("warnings"):
+        lines.extend(["### Warnings", ""])
+        for msg in report["warnings"]:
+            # Warnings are built from escaped pieces, like error messages.
+            text = _md_escape_inline(msg, escape_backslash=False)
+            lines.append(f"- {_md_list_text(text)}")
+        lines.append("")
 
     if _has_errors(errors):
         lines.extend(["### Errors", ""])
-        for msg in _error_messages(errors):
+        for msg in _error_messages(errors, report.get("errorsOmitted")):
             lines.append(f"- {_md_escape_inline(msg, escape_backslash=False)}")
         lines.append("")
 
@@ -2312,7 +3165,19 @@ def render_markdown(report: dict[str, Any]) -> str:
         ]
     )
     if report["partial"]:
-        lines.append("- **Coverage status:** partial (candidates capped by budget)")
+        kinds = sorted(
+            {
+                str(u["kind"])
+                for u in report["unruled"]
+                if isinstance(u, dict) and isinstance(u.get("kind"), str)
+            }
+        )
+        detail = (
+            " (" + ", ".join(_md_code_span(kind) for kind in kinds) + ")"
+            if kinds
+            else ""
+        )
+        lines.append(f"- **Coverage status:** partial{detail}")
     lines.append("")
 
     lines.extend(["### Findings", ""])
@@ -2340,11 +3205,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- **Basis:** {item.get('basis') or 'none'}")
             lines.append(f"- **Blocking:** {'yes' if item['blocking'] else 'no'}")
             lines.append(f"- **Disposition:** {_md_escape_inline(disp)}")
-            if idx in downgraded_nums:
-                lines.append(
-                    "- **Downgrade:** Original rating was ISSUE without basis; "
-                    "downgraded to CONCERN (non-blocking)."
-                )
+            if idx in downgrades:
+                lines.append(f"- **Downgrade:** {_downgrade_note(downgrades[idx])}")
             if item.get("reason") is not None:
                 lines.append(f"- **Reason:** {_md_escape_inline(item['reason'])}")
             lines.append(f"- **Claim:** {_md_escape_inline(item['claim'])}")
@@ -2411,16 +3273,17 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.append(f"| {site} | {chk} | {prior_d} | {status} | {note} |")
         lines.append("")
 
-    lines.extend(["### Lens Assessment", ""])
-    lines.append("| Lens | Rating | Notes |")
-    lines.append("|---|---|---|")
-    for row in report["lensAssessment"]:
-        lines.append(
-            f"| {_md_escape_cell(row['lens'])} | "
-            f"{_md_escape_cell(row['rating'])} | "
-            f"{_md_escape_cell(row['notes'])} |"
-        )
-    lines.append("")
+    if report["lensAssessment"]:
+        lines.extend(["### Lens Assessment", ""])
+        lines.append("| Lens | Rating | Notes |")
+        lines.append("|---|---|---|")
+        for row in report["lensAssessment"]:
+            lines.append(
+                f"| {_md_escape_cell(row['lens'])} | "
+                f"{_md_escape_cell(row['rating'])} | "
+                f"{_md_escape_cell(row['notes'])} |"
+            )
+        lines.append("")
 
     if report["partial"] or report["unruled"] or report["coverage"] is not None:
         lines.extend(["### Check Performance", ""])
@@ -2451,6 +3314,9 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def _sarif_level(finding: dict[str, Any]) -> str:
+    """An active finding's level by severity; an inactive one is a note."""
+    if not _is_active(finding):
+        return "note"
     if _is_blocking(finding) or finding["severity"] in {
         "ISSUE",
         "CRITICAL",
@@ -2462,10 +3328,36 @@ def _sarif_level(finding: dict[str, Any]) -> str:
     return "note"
 
 
+def _sarif_plain(value: Any) -> str:
+    """Sanitized plain text for SARIF, with every ``](`` broken as ``] (``.
+
+    A plain text message reads ``[text](target)`` as an embedded link (SARIF
+    2.1.0, 3.11.6), and a link needs ``](`` with nothing between, so none can
+    form. Square brackets and backslashes elsewhere are literal there, so they
+    are left as they are.
+    """
+    return _sanitize_text(value).replace("](", "] (")
+
+
+def _sarif_text(value: Any) -> str:
+    """_sarif_plain for a message object's text, with its braces doubled.
+
+    A message string reads ``{0}`` as a placeholder, so a literal brace is
+    written twice (SARIF 2.1.0, 3.11.5). A rule's shortDescription is a
+    multiformatMessageString with no ``arguments`` and nothing that
+    substitutes into it, unlike a ``messageStrings`` template (3.49.11), so
+    it takes _sarif_plain alone and keeps its braces single.
+    """
+    return _sarif_plain(value).replace("{", "{{").replace("}", "}}")
+
+
 def render_sarif(report: dict[str, Any]) -> str:
-    """Render report as SARIF 2.1.0 JSON with safe control-char sanitization."""
-    meta = report.get("_meta", {})
-    downgraded_nums = set(meta.get("downgradedNumbers", []))
+    """Render report as SARIF 2.1.0 JSON with safe control-char sanitization.
+
+    A closed finding is a ``pass`` result; a disputed or suppressed one
+    carries a suppression with its reason. Neither is raised as an alert.
+    """
+    downgrades = {record["findingNumber"]: record for record in report["downgrades"]}
     findings_list = report["findings"]
 
     rules: list[dict[str, Any]] = []
@@ -2478,7 +3370,7 @@ def render_sarif(report: dict[str, Any]) -> str:
         rules.append(
             {
                 "id": cid,
-                "shortDescription": {"text": _sanitize_text(item["claim"])},
+                "shortDescription": {"text": _sarif_plain(item["claim"])},
                 "properties": {"lens": item["lens"]},
             }
         )
@@ -2486,10 +3378,8 @@ def render_sarif(report: dict[str, Any]) -> str:
     results: list[dict[str, Any]] = []
     for idx, item in enumerate(findings_list, start=1):
         msg_parts = [_sanitize_text(item["claim"])]
-        if idx in downgraded_nums:
-            msg_parts.append(
-                "Note: Original rating was ISSUE without basis; downgraded to CONCERN."
-            )
+        if idx in downgrades:
+            msg_parts.append(f"Note: {_downgrade_note(downgrades[idx])}")
         msg_parts.append(f"Evidence: {_sanitize_text(item['evidence'])}")
         if item.get("recommendation") is not None:
             msg_parts.append(
@@ -2507,39 +3397,48 @@ def render_sarif(report: dict[str, Any]) -> str:
             "blocking": item["blocking"],
             "disposition": item.get("disposition"),
         }
-        if idx in downgraded_nums:
-            props["downgradedFrom"] = "ISSUE"
+        if idx in downgrades:
+            props["downgradedFrom"] = downgrades[idx]["fromSeverity"]
         if item.get("reason") is not None:
             props["reason"] = _sanitize_text(item["reason"])
 
+        closed = item.get("disposition") == "closed"
         result_obj: dict[str, Any] = {
             "ruleId": item["checkId"],
             "ruleIndex": rule_index_by_id[item["checkId"]],
-            "level": _sarif_level(item),
-            "message": {"text": " ".join(msg_parts)},
-            "locations": [
-                {
-                    "physicalLocation": {
-                        "artifactLocation": {
-                            "uri": urllib.parse.quote(item["file"], safe="/"),
-                            "uriBaseId": "%SRCROOT%",
-                        },
-                        "region": {
-                            "startLine": item["lineStart"],
-                            "endLine": item["lineEnd"],
-                            "snippet": {
-                                "text": _sanitize_text(
-                                    item["quote"], allow_newlines=True
-                                )
-                            },
-                        },
-                    }
-                }
-            ],
-            "partialFingerprints": partial_fps,
-            "properties": props,
         }
-        if item.get("suppressed"):
+        if closed:
+            result_obj["kind"] = "pass"
+        result_obj.update(
+            {
+                "level": "none" if closed else _sarif_level(item),
+                "message": {"text": _sarif_text(" ".join(msg_parts))},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {
+                                "uri": urllib.parse.quote(item["file"], safe="/"),
+                                "uriBaseId": "%SRCROOT%",
+                            },
+                            "region": {
+                                "startLine": item["lineStart"],
+                                "endLine": item["lineEnd"],
+                                "snippet": {
+                                    "text": _sanitize_text(
+                                        item["quote"], allow_newlines=True
+                                    )
+                                },
+                            },
+                        }
+                    }
+                ],
+                "partialFingerprints": partial_fps,
+                "properties": props,
+            }
+        )
+        if not closed and (
+            item.get("suppressed") or item.get("disposition") == "disputed"
+        ):
             result_obj["suppressions"] = [
                 {
                     "kind": "external",
@@ -2548,10 +3447,26 @@ def render_sarif(report: dict[str, Any]) -> str:
             ]
         results.append(result_obj)
 
-    notifications = [
-        {"level": "error", "message": {"text": msg}}
-        for msg in _error_messages(report["errors"])
+    # Files left out always exit 2 (verdictReason is set whenever they are).
+    notifications: list[dict[str, Any]] = [
+        {
+            "level": "error",
+            "message": {"text": _sarif_text(entry["reason"])},
+            "properties": {
+                "kind": entry["kind"],
+                "omittedCount": entry["omittedCount"],
+            },
+        }
+        for entry in report.get("notAssessed", [])
     ]
+    notifications.extend(
+        {"level": "warning", "message": {"text": _sarif_text(msg)}}
+        for msg in report.get("warnings", [])
+    )
+    notifications.extend(
+        {"level": "error", "message": {"text": _sarif_text(msg)}}
+        for msg in _error_messages(report["errors"], report.get("errorsOmitted"))
+    )
     has_err = _has_errors(report["errors"])
 
     sarif_doc = {
@@ -2575,6 +3490,8 @@ def render_sarif(report: dict[str, Any]) -> str:
                 ],
                 "properties": {
                     "verdict": report["verdict"],
+                    "verdictReason": report.get("verdictReason"),
+                    "notAssessed": report.get("notAssessed", []),
                     "exitCode": report["exitCode"],
                 },
             }
@@ -2594,6 +3511,81 @@ def render_report(report: dict[str, Any], fmt: str) -> str:
     raise ValueError(f"unsupported format: {fmt!r}")
 
 
+def print_line(stream: Any, line: str) -> None:
+    """Print a line, escaping what the stream's encoding can't hold.
+
+    A None stream, as Python gives for a closed stderr, takes nothing: print
+    would write to stdout instead.
+    """
+    if stream is None:
+        return
+    try:
+        print(line, file=stream)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        print(line.encode(encoding, "backslashreplace").decode(encoding), file=stream)
+
+
+def print_error(stream: Any, line: str) -> None:
+    """Print a line to stderr, or, when its reader is gone, silence the stream."""
+    try:
+        print_line(stream, line)
+    except OSError:
+        silence_stream(stream)
+
+
+def write_output(stream: Any, text: str) -> None:
+    """Write the rendered report to ``stream`` as UTF-8, whatever its encoding.
+
+    Raises OSError when it can't, including for a None stream, as Python gives
+    for a closed stdout.
+    """
+    if stream is None:
+        raise OSError(errno.EBADF, "stdout is closed")
+    buffer = getattr(stream, "buffer", None)
+    if buffer is not None:
+        stream.flush()
+        buffer.write(text.encode("utf-8"))
+        buffer.flush()
+    else:
+        stream.write(text)
+        if hasattr(stream, "flush"):
+            stream.flush()
+
+
+def silence_stream(stream: Any) -> None:
+    """Point a stream whose reader went away at the null device.
+
+    Python flushes stdout and stderr once more at exit; into a closed pipe
+    that would print a traceback and exit 120.
+    """
+    try:
+        fd = stream.fileno()
+    except AttributeError, OSError, ValueError:
+        return
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull, fd)
+    finally:
+        os.close(devnull)
+
+
+def _whole_label(value: str, *, escape_backslash: bool = True) -> str:
+    """findings._safe_label's escaping, without its length cap."""
+    return findings._safe_label(
+        value, max_len=10 * len(value) + 3, escape_backslash=escape_backslash
+    )
+
+
+def _write_error_text(exc: OSError | ValueError) -> str:
+    """Why writing --out failed, escaped once and whole."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return _whole_label(exc.strerror)
+    # atomic_write_bytes's ValueError, like an OSError's str, already escapes
+    # the names it quotes.
+    return _whole_label(str(exc), escape_backslash=False)
+
+
 def run_report(
     *,
     findings_path: str | Path | None,
@@ -2605,15 +3597,54 @@ def run_report(
     stdout: Any = None,
     stderr: Any = None,
 ) -> int:
-    """Execute ``vld8 review report`` end-to-end and return exit code (0/1/2)."""
+    """Execute ``vld8 review report`` end-to-end and return exit code (0/1/2).
+
+    Exit 1 means blocking findings, so any failure, an unexpected one or a
+    reader that stops reading the output, exits 2.
+    """
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
+    try:
+        return _run_report(
+            findings_path=findings_path,
+            prepare_path=prepare_path,
+            prior_path=prior_path,
+            repo_path=repo_path,
+            fmt=fmt,
+            out_path=out_path,
+            out_stream=out_stream,
+            err_stream=err_stream,
+        )
+    except BrokenPipeError:
+        # Either stream's reader may be gone; Python flushes both at exit.
+        silence_stream(out_stream)
+        silence_stream(err_stream)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - exit 1 means blocking findings
+        print_error(
+            err_stream,
+            f"ERROR: internal error ({type(exc).__name__}): "
+            f"{checks.safe_error_text(str(exc))}",
+        )
+        return 2
 
+
+def _run_report(
+    *,
+    findings_path: str | Path | None,
+    prepare_path: str | Path | None,
+    prior_path: str | Path | None,
+    repo_path: str | Path,
+    fmt: str,
+    out_path: str | Path | None,
+    out_stream: Any,
+    err_stream: Any,
+) -> int:
     if fmt not in VALID_FORMATS:
-        print(
+        print_line(
+            err_stream,
             f"ERROR: unsupported --format {findings._safe_label(fmt)}; "
             "expected md, json, or sarif",
-            file=err_stream,
         )
         return 2
 
@@ -2629,22 +3660,33 @@ def run_report(
         try:
             checks.atomic_write_bytes(Path(out_path), rendered.encode("utf-8"))
         except (OSError, ValueError) as exc:
-            detail = findings._safe_label(getattr(exc, "strerror", None) or str(exc))
-            print(
-                f"ERROR: cannot write report to "
-                f"{findings._safe_label(str(out_path))}: {detail}",
-                file=err_stream,
+            print_line(
+                err_stream,
+                f"ERROR: cannot write report to {_whole_label(os.fspath(out_path))}: "
+                f"{_write_error_text(exc)}",
             )
             return 2
     else:
-        out_stream.write(rendered)
-        if hasattr(out_stream, "flush"):
-            out_stream.flush()
+        try:
+            write_output(out_stream, rendered)
+        except BrokenPipeError:
+            raise
+        except OSError as exc:
+            # Python flushes stdout again at exit; don't let that fail too.
+            silence_stream(out_stream)
+            print_error(
+                err_stream,
+                "ERROR: cannot write the report: "
+                f"{checks.safe_error_text(exc.strerror or str(exc))}",
+            )
+            return 2
 
-    for msg in report["_meta"]["warnings"]:
-        print(f"WARNING: {_sanitize_text(msg)}", file=err_stream)
+    for line in _not_assessed_lines(report):
+        print_line(err_stream, f"INCOMPLETE: {_sanitize_text(line)}")
+    for msg in report["warnings"]:
+        print_line(err_stream, f"WARNING: {_sanitize_text(msg)}")
     if report["exitCode"] == 2:
-        for msg in _error_messages(report["errors"]):
-            print(f"ERROR: {msg}", file=err_stream)
+        for msg in _error_messages(report["errors"], report.get("errorsOmitted")):
+            print_line(err_stream, f"ERROR: {msg}")
 
     return int(report["exitCode"])
