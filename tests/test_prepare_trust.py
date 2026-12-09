@@ -91,6 +91,161 @@ def _make_code_finding(
     }
 
 
+def test_tmp_refs_are_swept_and_unsafe_evidence_names_skipped() -> None:
+    """Stale temporary refs are deleted; a refused name skips one finding."""
+    with tempfile.TemporaryDirectory(prefix="vld8-trust-tmpref-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        head = _commit_files(repo, {"app.py": "x = 1\n"}, "init")
+        now = 2_000_000_000
+        names = {
+            "old": f"{trust.TMP_REF_PREFIX}pr-7-{now - 4000}-{'a' * 16}",
+            "fresh": f"{trust.TMP_REF_PREFIX}pr-7-{now - 60}-{'b' * 16}",
+            "base": f"{trust.TMP_REF_PREFIX}base-{now - 10}-{'c' * 16}",
+            "unstamped": f"{trust.TMP_REF_PREFIX}leftover",
+            "future": f"{trust.TMP_REF_PREFIX}base-{now + 4000}-{'d' * 16}",
+            "nested": f"{trust.TMP_REF_PREFIX}x/base-{now}-{'e' * 16}",
+        }
+        for name in names.values():
+            _git(repo, "update-ref", name, head)
+        _git(repo, "update-ref", "refs/vld8/keep", head)
+        trust.sweep_stale_tmp_refs(repo, now=now)
+        left = set(
+            _git(repo, "for-each-ref", "--format=%(refname)", "refs/vld8/").split()
+        )
+        check(
+            "the sweep deletes stale, unstamped and future refs, keeping fresh ones",
+            left == {names["fresh"], names["base"], "refs/vld8/keep"},
+        )
+        # A symbolic ref there is left alone, and so is the branch it names;
+        # deleting one by name deletes only the symbolic ref.
+        link = f"{trust.TMP_REF_PREFIX}leftover-link"
+        _git(repo, "symbolic-ref", link, "refs/heads/main")
+        trust.sweep_stale_tmp_refs(repo, now=now)
+        swept_link = _git(repo, "symbolic-ref", link)
+        checks.register_temporary_ref(repo, link)
+        trust.delete_tmp_ref(link)
+        check(
+            "the sweep skips a symbolic ref, and deleting one keeps its branch",
+            swept_link == "refs/heads/main"
+            and _git(repo, "rev-parse", "refs/heads/main") == head
+            and link not in _git(repo, "for-each-ref", "--format=%(refname)")
+            and link not in checks._temporary_refs,
+        )
+        made = trust.new_tmp_ref(repo, "pr-12")
+        recorded = checks._temporary_refs.get(made)
+        _git(repo, "update-ref", made, head)
+        trust.delete_tmp_ref(made)
+        trust.delete_tmp_ref(made)
+        check(
+            "a new temporary ref's name carries the time it is made, and is "
+            "recorded until it's deleted",
+            made.startswith(f"{trust.TMP_REF_PREFIX}pr-12-")
+            and trust._TMP_REF_RE.match(made.removeprefix(trust.TMP_REF_PREFIX))
+            is not None
+            and recorded is not None
+            and recorded[0] == repo
+            and made not in checks._temporary_refs
+            and made not in _git(repo, "for-each-ref", "--format=%(refname)"),
+        )
+        with mock.patch.object(trust, "_run_git", side_effect=trust.TrustError("x")):
+            trust.sweep_stale_tmp_refs(repo, now=now + 10_000)
+        with mock.patch.object(
+            checks, "_run_command", side_effect=checks.ChecksError("locked")
+        ):
+            trust.sweep_stale_tmp_refs(repo, now=now + 10_000)
+        check(
+            "a sweep that can't list or delete refs leaves them for the next run",
+            set(_git(repo, "for-each-ref", "--format=%(refname)", "refs/vld8/").split())
+            == left,
+        )
+        trust.sweep_stale_tmp_refs(repo)
+        check(
+            "with no time given, the sweep reads the clock",
+            _git(repo, "for-each-ref", "--format=%(refname)", "refs/vld8/")
+            == "refs/vld8/keep",
+        )
+        trust.sweep_stale_tmp_refs(repo)
+
+        tree_id = trust.compute_tree_id(repo, head)
+
+        def load(items: list[Any]) -> dict[str, Any]:
+            path = root / "ev.json"
+            path.write_text(
+                json.dumps(
+                    {"schemaVersion": "1.0", "treeId": tree_id, "findings": items}
+                ),
+                encoding="utf-8",
+            )
+            return trust.load_evidence(path, expected_tree_id=tree_id)
+
+        security = {
+            **_make_code_finding(file="b\tc.py"),
+            "lens": "security",
+            "severity": "HIGH",
+        }
+        cls_site = _make_code_finding(file="app.py")
+        cls_site["class"] = {
+            "rule": "One rule.",
+            "sites": [
+                {"file": "app.py", "lineStart": 1, "lineEnd": 1},
+                {"file": "C:/x.py", "lineStart": 1, "lineEnd": 1},
+            ],
+            "fixSite": {"file": "app.py", "lineStart": 1, "lineEnd": 1},
+            "closes": {"closed": 2, "total": 2},
+        }
+        cls_site["classFingerprint"] = findings.compute_class_fingerprint(
+            "ruff-s101", "app.py", "x = 1"
+        )
+        res = load(
+            [
+                _make_code_finding(),
+                _make_code_finding(file="/abs/app.py"),
+                _make_code_finding(file="a\u202eb.py"),
+                security,
+                cls_site,
+            ]
+        )
+        check(
+            "findings citing refused names are left out and counted by lens",
+            res["accepted"] is True
+            and [f["file"] for f in res["findings"]] == ["app.py"]
+            and res["unsafePathFindings"] == {"code": 3, "security": 1}
+            and res["unsafePathNames"]
+            == {
+                "code": frozenset({"/abs/app.py", "a\u202eb.py", "C:/x.py"}),
+                "security": frozenset({"b\tc.py"}),
+            }
+            and "relative" in (res["unsafePathReason"] or ""),
+        )
+        clean = load([_make_code_finding()])
+        check(
+            "evidence with no refused name skips nothing",
+            clean["unsafePathFindings"] == {}
+            and clean["unsafePathNames"] == {}
+            and clean["unsafePathReason"] is None,
+        )
+        bad_other = _make_code_finding(file="/abs/app.py")
+        del bad_other["claim"]
+        _expect_error(
+            "a finding wrong in more than its file name still fails the file",
+            load,
+            [bad_other],
+            needle="claim",
+        )
+        _expect_error(
+            "a model finding with a refused name still fails the file",
+            load,
+            [_make_code_finding(file="/abs/app.py", source="model")],
+        )
+        _expect_error(
+            "a finding with an empty file name fails the file, not skipped",
+            load,
+            [_make_code_finding(), _make_code_finding(file="")],
+        )
+
+
 def test_state_dir_run_dir_and_atomic_writes() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-trust-state-") as tmp:
         root = Path(tmp)
@@ -199,14 +354,14 @@ def test_state_dir_run_dir_and_atomic_writes() -> None:
             needle="symlink",
         )
 
-        # Atomic JSON/text writes leave no temp files on success or failure.
+        # Atomic text writes leave no temp files on success or failure.
         out_json = run_dir / "prepare.json"
-        trust.atomic_write_json(out_json, {"b": 2, "a": 1})
-        written = json.loads(out_json.read_text(encoding="utf-8"))
+        trust.atomic_write_text(out_json, trust.render_json({"b": 2, "a": 1}))
         leftover_tmps = list(run_dir.glob(".vld8-tmp-*"))
         check(
-            "atomic_write_json writes sorted UTF-8 JSON with no leftover tempfiles",
-            written == {"a": 1, "b": 2} and not leftover_tmps,
+            "render_json sorts keys, and atomic_write_text leaves no tempfiles",
+            out_json.read_text(encoding="utf-8") == '{\n  "a": 1,\n  "b": 2\n}\n'
+            and not leftover_tmps,
         )
         _expect_error(
             "atomic_write_text rejects surrogates cleanly",
@@ -431,10 +586,6 @@ def test_config_evidence_and_trusted_execution() -> None:
             {"pyproject.toml": "[tool.ruff]\nline-length = 88\n"},
             "base config",
         )
-        # Symlinked config in git tree must be ignored by extract_base_tool_config.
-        (repo / "link.toml").symlink_to("pyproject.toml")
-        _git(repo, "add", "link.toml")
-        _git(repo, "commit", "-qm", "add symlink config")
         _git(repo, "checkout", "-qb", "pr-branch")
         _commit_files(
             repo,
@@ -467,32 +618,6 @@ def test_config_evidence_and_trusted_execution() -> None:
             trust.load_trusted_config,
             repo,
             external_config=sym_ext,
-        )
-
-        # extract_base_tool_config extracts base_ref config into external dest only.
-        out_cfg_dir = root / "extracted"
-        extracted = trust.extract_base_tool_config(
-            repo, base_oid, "pyproject.toml", out_cfg_dir
-        )
-        check(
-            "extract_base_tool_config extracts base-ref file without PR changes",
-            extracted is not None
-            and extracted.read_text(encoding="utf-8")
-            == "[tool.ruff]\nline-length = 88\n"
-            and not extracted.is_relative_to(repo.resolve()),
-        )
-        check(
-            "extract_base_tool_config ignores symlinked config in git tree",
-            trust.extract_base_tool_config(repo, "HEAD", "link.toml", out_cfg_dir)
-            is None,
-        )
-        _expect_error(
-            "extract_base_tool_config rejects dest inside repo",
-            trust.extract_base_tool_config,
-            repo,
-            base_oid,
-            "pyproject.toml",
-            repo / "out",
         )
 
         # --evidence validation (vld8 format + SARIF 2.1.0 + treeId matching).
@@ -622,27 +747,9 @@ def test_config_evidence_and_trusted_execution() -> None:
             expected_tree_id=tree_id,
         )
 
-        # Trusted command execution guard.
         check(
             "can_run_repo_tools matches bool",
             trust.can_run_repo_tools(False) is False,
-        )
-        _expect_error(
-            "run_trusted_command refuses untrusted PR execution",
-            trust.run_trusted_command,
-            ["git", "status"],
-            cwd=repo,
-            trusted=False,
-            needle="untrusted PR",
-        )
-        cmd_out = trust.run_trusted_command(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=repo,
-            trusted=True,
-        )
-        check(
-            "run_trusted_command executes cleanly when trusted=True",
-            cmd_out.strip() == b"true",
         )
 
 
@@ -697,13 +804,11 @@ def test_extended_trust_and_edge_branches() -> None:
             trusted=True,
             untrusted_reasons=(),
         )
-        as_dict = valid_meta.to_dict()
         check(
-            "PRMetadata.to_dict uses camelCase keys",
-            as_dict["schemaVersion"] == "1.0"
-            and as_dict["headRefOid"] == head_oid
-            and as_dict["isCrossRepository"] is False
-            and as_dict["untrustedReasons"] == [],
+            "PRMetadata holds what it is given",
+            valid_meta.head_ref_oid == head_oid
+            and valid_meta.is_cross_repository is False
+            and valid_meta.untrusted_reasons == (),
         )
 
         with mock.patch(
@@ -997,14 +1102,6 @@ def test_extended_trust_and_edge_branches() -> None:
                 expected_tree_id=tree_id,
             )
 
-        _expect_error(
-            "run_trusted_command wraps ChecksError into TrustError",
-            trust.run_trusted_command,
-            ["git", "rev-parse", "--verify", "nonexistent-ref"],
-            cwd=repo,
-            trusted=True,
-        )
-
         # Hardening assertions (#128).
         cred_url_payload = json.dumps(
             {
@@ -1060,9 +1157,8 @@ def test_extended_trust_and_edge_branches() -> None:
         )
 
         _expect_error(
-            "atomic_write_json rejects NaN",
-            trust.atomic_write_json,
-            root / "nan.json",
+            "render_json rejects NaN",
+            trust.render_json,
             {"val": float("nan")},
         )
 
@@ -1117,20 +1213,6 @@ def test_extended_trust_and_edge_branches() -> None:
             trust.can_run_repo_tools("false") is False
             and trust.can_run_repo_tools(1) is False
             and trust.can_run_repo_tools(True) is True,
-        )
-        _expect_error(
-            "run_trusted_command rejects bare string argv",
-            trust.run_trusted_command,
-            "git",  # type: ignore[arg-type]
-            cwd=repo,
-            trusted=True,
-        )
-        _expect_error(
-            "run_trusted_command rejects non-bool truthy trusted arg",
-            trust.run_trusted_command,
-            ["git", "--version"],
-            cwd=repo,
-            trusted="false",  # type: ignore[arg-type]
         )
 
         # SARIF executionSuccessful=false & malformed invocations / fields.
@@ -1238,36 +1320,6 @@ def test_extended_trust_and_edge_branches() -> None:
                 "\x1b" not in msg and "(+1 more)" in msg,
             )
 
-        # Allow <git-common-dir>/vld8/runs/... on standard clones.
-        std_state_dir = trust.resolve_state_dir(repo)
-        std_run_dir = trust.prepare_run_dir(std_state_dir, tree_id, run_id="std1")
-        _commit_files(repo, {"pyproject.toml": "[tool.x]\nv = 1\n"}, "add toolcfg")
-        std_cfg = trust.extract_base_tool_config(
-            repo, "HEAD", "pyproject.toml", std_run_dir / "toolcfg"
-        )
-        check(
-            "extract_base_tool_config allows <git-common-dir>/vld8/runs/... on clones",
-            std_cfg is not None and std_cfg.is_file(),
-        )
-        _expect_error(
-            "extract_base_tool_config still rejects .git/hooks",
-            trust.extract_base_tool_config,
-            repo,
-            "HEAD",
-            "pyproject.toml",
-            repo / ".git" / "hooks",
-        )
-        sym_to_runs = repo / "sym_to_runs"
-        sym_to_runs.symlink_to(std_run_dir)
-        _expect_error(
-            "extract_base_tool_config rejects repo symlink into .git/vld8/runs",
-            trust.extract_base_tool_config,
-            repo,
-            "HEAD",
-            "pyproject.toml",
-            sym_to_runs / "toolcfg",
-        )
-
         # prepare_run_dir state_dir validation + deep RecursionError guards.
         _expect_error(
             "prepare_run_dir rejects blank state_dir",
@@ -1291,16 +1343,14 @@ def test_extended_trust_and_edge_branches() -> None:
         cyclic: dict[str, Any] = {}
         cyclic["self"] = cyclic
         _expect_error(
-            "atomic_write_json wraps cyclic JSON error into TrustError",
-            trust.atomic_write_json,
-            root / "cyclic.json",
+            "render_json wraps cyclic JSON error into TrustError",
+            trust.render_json,
             cyclic,
         )
         with mock.patch("vld8.trust.json.dumps", side_effect=RecursionError("depth")):
             _expect_error(
-                "atomic_write_json wraps JSON RecursionError into TrustError",
-                trust.atomic_write_json,
-                root / "deep_json.json",
+                "render_json wraps JSON RecursionError into TrustError",
+                trust.render_json,
                 {"a": 1},
             )
 
@@ -1366,13 +1416,12 @@ def test_extended_trust_and_edge_branches() -> None:
             ).encode("utf-8"),
         ):
             san_meta = trust.fetch_pr_metadata(repo, 12)
-            san_dict = san_meta.to_dict()
             check(
                 "fetch_pr_metadata escapes ANSI/controls in body and keeps newlines",
-                "\x1b" not in san_dict["body"]
-                and "\x07" not in san_dict["body"]
-                and "\\x07" in san_dict["body"]
-                and "\n\tLine 2" in san_dict["body"],
+                "\x1b" not in san_meta.body
+                and "\x07" not in san_meta.body
+                and "\\x07" in san_meta.body
+                and "\n\tLine 2" in san_meta.body,
             )
 
         # GIT_DIR override in env must not hijack resolve_state_dir / compute_tree_id.
@@ -1386,11 +1435,7 @@ def test_extended_trust_and_edge_branches() -> None:
             env_state = trust.resolve_state_dir(repo)
             env_tree = trust.compute_tree_id(repo, "HEAD")
             env_git_dir = Path(
-                trust.run_trusted_command(
-                    ["git", "rev-parse", "--path-format=absolute", "--git-dir"],
-                    cwd=repo,
-                    trusted=True,
-                )
+                trust._run_git(repo, "rev-parse", "--path-format=absolute", "--git-dir")
                 .decode("utf-8")
                 .strip()
             ).resolve()
@@ -1421,7 +1466,7 @@ def test_extended_trust_and_edge_branches() -> None:
                 trust._resolve_gh_repo_url(repo)
 
             check(
-                "git, gh, and run_trusted_command scrub caller GIT_DIR override",
+                "git and gh scrub caller GIT_DIR override",
                 env_state == (repo.resolve() / ".git" / "vld8")
                 and env_tree == expected_cur_tree
                 and env_git_dir == (repo.resolve() / ".git")
@@ -1433,40 +1478,6 @@ def test_extended_trust_and_edge_branches() -> None:
                 os.environ.pop("GIT_DIR", None)
             else:
                 os.environ["GIT_DIR"] = prev_git_dir
-
-        # Round 2 review regression tests (#157 / #128).
-        real_parent = root / "real_parent"
-        real_parent.mkdir()
-        sub_repo = real_parent / "r"
-        _init_git_repo(sub_repo)
-        _commit_files(sub_repo, {"pyproject.toml": "[tool.z]\nv = 9\n"}, "init sub")
-        alias_parent = root / "alias_parent"
-        alias_parent.symlink_to(real_parent)
-        sub_tree = trust.compute_tree_id(sub_repo, "HEAD")
-        alias_dest = alias_parent / "r" / ".git" / "vld8" / "runs" / sub_tree / "r1"
-        alias_cfg = trust.extract_base_tool_config(
-            sub_repo.resolve(),
-            "HEAD",
-            "pyproject.toml",
-            alias_dest / "toolcfg",
-        )
-        check(
-            "extract_base_tool_config handles resolved repo + parent symlink dest",
-            alias_cfg is not None and alias_cfg.is_file(),
-        )
-
-        sym_run_target = std_state_dir / "runs" / tree_id / "target_run"
-        sym_run_target.mkdir(parents=True, exist_ok=True)
-        sym_run_link = std_state_dir / "runs" / tree_id / "sym_run"
-        sym_run_link.symlink_to(sym_run_target)
-        _expect_error(
-            "extract_base_tool_config rejects intermediate symlink inside runs dir",
-            trust.extract_base_tool_config,
-            repo,
-            "HEAD",
-            "pyproject.toml",
-            sym_run_link / "toolcfg",
-        )
 
         for label, bad_ev_arg in [("nul", "bad\x00ev.json"), ("blank", "   ")]:
             try:
@@ -1523,7 +1534,7 @@ def test_outside_repo_checks_follow_the_path_as_walked() -> None:
         root = Path(tmp)
         repo = root / "repo"
         _init_git_repo(repo)
-        head_oid = _commit_files(repo, {"pyproject.toml": "[x]\nv = 1\n"}, "init")
+        _commit_files(repo, {"pyproject.toml": "[x]\nv = 1\n"}, "init")
         far = root / "far" / "a" / "b"
         far.mkdir(parents=True)
         (root / "cfg.toml").write_text("[ok]\nx = 1\n", encoding="utf-8")
@@ -1547,15 +1558,6 @@ def test_outside_repo_checks_follow_the_path_as_walked() -> None:
             trust.load_trusted_config,
             repo,
             external_config=through_link / "cfg.toml",
-            needle="outside",
-        )
-        _expect_error(
-            "a dest dir with .. after an in-repo symlink is refused",
-            trust.extract_base_tool_config,
-            repo,
-            head_oid,
-            "pyproject.toml",
-            through_link / "dest",
             needle="outside",
         )
         _expect_error(
@@ -1754,26 +1756,6 @@ def test_outside_repo_checks_follow_the_path_as_walked() -> None:
                 "_path_reaches_repo fails closed when an in-repo entry can't be read",
                 trust._path_reaches_repo(through_link / "cfg.toml", repo) is True,
             )
-        std_runs = trust.prepare_run_dir(trust.resolve_state_dir(repo), "a" * 40, "r")
-        real_walk = trust._follows_repo_symlink
-
-        def _denied_dest_walk(candidate: Path, identity: Any) -> bool:
-            if "dest" in candidate.parts:
-                raise PermissionError("denied")
-            return real_walk(candidate, identity)
-
-        with mock.patch(
-            "vld8.trust._follows_repo_symlink", side_effect=_denied_dest_walk
-        ):
-            _expect_error(
-                "a dest dir in the runs dir is refused when its path can't be walked",
-                trust.extract_base_tool_config,
-                repo,
-                head_oid,
-                "pyproject.toml",
-                std_runs / "dest",
-                needle="vld8/runs",
-            )
 
 
 def test_state_in_a_worktree_nested_in_the_git_dir() -> None:
@@ -1807,12 +1789,8 @@ def test_state_in_a_worktree_nested_in_the_git_dir() -> None:
 
         # A worktree that is, or sits in, the state dir or its runs dir would
         # receive run directories, the default state dir's included.
-        layouts = (
-            ("vld8", "vld8/runs/x"),
-            ("vld8/runs", "vld8/runs/x"),
-            ("vld8/runs/wt", "vld8/runs/wt/x"),
-        )
-        for idx, (layout, dest) in enumerate(layouts):
+        layouts = ("vld8", "vld8/runs", "vld8/runs/wt")
+        for idx, layout in enumerate(layouts):
             layout_bare = root / f"layout{idx}.git"
             _git(root, "clone", "-q", "--bare", str(src), str(layout_bare))
             wt = layout_bare / layout
@@ -1830,14 +1808,6 @@ def test_state_in_a_worktree_nested_in_the_git_dir() -> None:
                 wt,
                 layout_bare / "vld8",
                 needle="runs dir",
-            )
-            _expect_error(
-                f"a dest dir at <common>/{dest} is refused for a worktree at {layout}",
-                trust.extract_base_tool_config,
-                wt,
-                "HEAD",
-                "a.py",
-                layout_bare / dest,
             )
             check(
                 f"an external --state-dir still works for a worktree at {layout}",
@@ -1877,6 +1847,7 @@ def main() -> int:
     test_outside_repo_checks_follow_the_path_as_walked()
     test_state_in_a_worktree_nested_in_the_git_dir()
     test_unreadable_repo_config_fails_closed()
+    test_tmp_refs_are_swept_and_unsafe_evidence_names_skipped()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

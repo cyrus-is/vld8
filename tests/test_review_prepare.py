@@ -8,6 +8,7 @@ Dependency-free (no pytest, no network, no sleeps): run from the repo root with
 
 import contextlib
 import hashlib
+import inspect
 import io
 import itertools
 import json
@@ -15,6 +16,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -429,6 +431,41 @@ def test_pr_mode_trust_and_evidence() -> None:
                 spec_path=clone_repo / "SPEC.md",
             )
         fk_prompt = (fk_res.prompt_path or Path()).read_text(encoding="utf-8")
+        many_ev = root / "many.json"
+        many_ev.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": "1.0",
+                    "treeId": pr_tree_id,
+                    "tools": ["ruff"],
+                    "exclusions": [f"ruff:X{i:03d}" for i in range(31)],
+                    "findings": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch(
+            "vld8.checks._run_command",
+            side_effect=_make_gh_mock(
+                cross_repo=True, author_obj={"login": "bob", "is_bot": False}
+            ),
+        ):
+            many_res = prepare.prepare_review(
+                repo=clone_repo,
+                pr_number=9,
+                state_dir=state_dir,
+                run_id="pr-fork-many",
+                evidence_paths=[many_ev],
+            )
+        many_prompt = (many_res.prompt_path or Path()).read_text(encoding="utf-8")
+        check(
+            "the prompt tells the reviewer not to report what an exclusion covers",
+            "`ruff:F401`" in fk_prompt
+            and "don't report a finding that one of them covers." in fk_prompt
+            and "`ruff:X030`" not in many_prompt
+            and "*(+1 more in `prepare.json`)*" in many_prompt
+            and "covers, including those listed only in `prepare.json`." in many_prompt,
+        )
         check(
             "fork PR marks untrusted read-only and accepts only matching-tree evidence",
             fk_res.trusted is False
@@ -1746,7 +1783,12 @@ def test_unsafe_paths_are_counted_not_fatal() -> None:
         )
         check(
             "an unsafe deleted name is never marked deleted",
-            prepare._deleted_paths(repo, f"{base}..HEAD", env=trust._scrubbed_git_env())
+            prepare._deleted_paths(
+                repo,
+                f"{base}..HEAD",
+                env=trust._scrubbed_git_env(),
+                among=set(diff["coverage"]["scopedPaths"]),
+            )
             == set(),
         )
         check(
@@ -2731,6 +2773,13 @@ def test_git_takes_names_as_given() -> None:
                 ),
                 "ls-tree",
             ),
+            "content routing's blob ids": run(
+                lambda: checks._tree_blobs(repo, fetched, ["a b.py"]), "ls-tree"
+            ),
+            "a component's tracked files": run(
+                lambda: prepare._list_tracked_scope(repo, fetched, ["a b.py"], env=env),
+                "ls-tree",
+            ),
             "the PR base fetch": (fetched, fetches),
             "resolving a ref": run(
                 lambda: checks.resolve_commit(up, nfd), "for-each-ref"
@@ -2740,7 +2789,9 @@ def test_git_takes_names_as_given() -> None:
             "an NFD base branch fetches and resolves as itself, not its NFC twin",
             fetched == real
             and checks.resolve_commit(up, nfd).oid == real
-            and readers["checks' file reads"][0] == b"REAL\n",
+            and readers["checks' file reads"][0] == b"REAL\n"
+            and list(readers["content routing's blob ids"][0]) == ["a b.py"]
+            and readers["a component's tracked files"][0].paths == ["a b.py"],
             json.dumps([fetched, real, decoy]),
         )
         for label, (_, argvs) in readers.items():
@@ -4428,6 +4479,648 @@ def test_fast_tier_status_agrees_with_report() -> None:
         )
 
 
+def test_tracked_listing_is_bounded() -> None:
+    """S7a: --deep and --component read the listing as it comes, and cap it."""
+    scope = prepare._TrackedScope([""], 3)
+    over_long = b"d/" + b"n" * checks.MAX_NAME_BYTES
+    names = [b"z.py", b"b.py", b"tab\there.py", over_long, b"vendor/v.py"]
+    names += [b"a.py", b"a.py", b"node_modules/m.js", b"c.py", b"y.py"]
+    stream = b"\x00".join(names) + b"\x00last.py"
+    most = 0
+    for at in range(len(stream)):
+        scope.feed(stream[at : at + 1])
+        most = max(most, len(scope.paths), len(scope._records._record))
+    scope.finish()
+    check(
+        "names split across chunks are counted in full, and the first few kept",
+        scope.paths == ["a.py", "b.py", "c.py"]
+        and scope.total == 6
+        and scope.unsafe == 2
+        and scope.vendored == 2
+        and most <= checks._MAX_RECORD_BYTES + 1,
+        f"{scope.paths} {scope.total} {scope.unsafe} {scope.vendored} {most}",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-big-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        state_dir = root / "state"
+        _init_git_repo(repo)
+        _commit_files(repo, {"src/a.py": "A = 1\n"})
+        blob = _git(repo, "hash-object", "-w", "src/a.py")
+        # More names than one command's output may hold, in one tree.
+        count = 110_000
+        stem = "d" * 90
+        names_in = [f"{stem}{i:06d}.py" for i in range(count)]
+        listing = sum(len(name) + 1 for name in names_in)
+        big_tree = (
+            subprocess.run(
+                ["git", "mktree", "-z"],
+                cwd=repo,
+                env=trust._scrubbed_git_env(),
+                input=b"".join(
+                    f"100644 blob {blob}\t{name}".encode() + b"\x00"
+                    for name in names_in
+                ),
+                check=True,
+                capture_output=True,
+            )
+            .stdout.decode("ascii")
+            .strip()
+        )
+        top = (
+            subprocess.run(
+                ["git", "mktree"],
+                cwd=repo,
+                env=trust._scrubbed_git_env(),
+                input=(
+                    f"040000 tree {big_tree}\tbig\n"
+                    f"040000 tree {_git(repo, 'rev-parse', 'HEAD:src')}\tsrc\n"
+                ).encode(),
+                check=True,
+                capture_output=True,
+            )
+            .stdout.decode("ascii")
+            .strip()
+        )
+        commit = _git(repo, "commit-tree", top, "-p", "HEAD", "-m", "big")
+        _git(repo, "update-ref", "refs/heads/main", commit)
+        _git(repo, "read-tree", "HEAD")
+        with mock.patch.object(prepare, "MAX_SCOPED_FILES", 3):
+            res = prepare.prepare_review(
+                repo=repo, deep=True, tier="fast", state_dir=state_dir, run_id="big"
+            )
+        sizing = res.prepare_doc["coverage"]["sizing"]
+        check(
+            "a listing past the output cap is read in full, and capped as a diff is",
+            listing > checks.MAX_COMMAND_STDOUT_BYTES
+            and sizing["filesTotal"] == count + 1
+            and sizing["scopedFiles"] == 3
+            and res.exit_code == 2
+            and res.summary["notAssessed"]
+            == [
+                {
+                    "kind": "file-cap",
+                    "reason": report.FILE_CAP_REASON,
+                    "omittedCount": count + 1 - 3,
+                }
+            ],
+            json.dumps(sizing),
+        )
+        # The same files, as a change: its listings are read as they come too.
+        prior = _git(repo, "rev-parse", "HEAD~1")
+        with mock.patch.object(prepare, "MAX_SCOPED_FILES", 3):
+            diff_res = prepare.prepare_review(
+                repo=repo,
+                diff_range=f"{prior}..HEAD",
+                tier="fast",
+                state_dir=state_dir,
+                run_id="big-diff",
+            )
+        diff_sizing = diff_res.prepare_doc["coverage"]["sizing"]
+        check(
+            "a diff listing past the output cap is read in full, and capped",
+            diff_sizing["filesTotal"] == count
+            and diff_sizing["scopedFiles"] == 3
+            and diff_sizing["listedFiles"] == count
+            and diff_sizing["additions"] == count
+            and diff_sizing["commits"] == 1
+            and diff_res.exit_code == 2
+            and diff_res.summary["notAssessed"]
+            == [
+                {
+                    "kind": "file-cap",
+                    "reason": report.FILE_CAP_REASON,
+                    "omittedCount": count - 3,
+                }
+            ],
+            json.dumps(diff_sizing),
+        )
+        try:
+            checks.size_review(diff_range=f"{prior}..HEAD", repo=repo)
+            size_err = ""
+        except checks.ChecksError as exc:
+            size_err = str(exc)
+        check(
+            "review size names the listing it can't read whole, and what to do",
+            "git diff --numstat lists more changed files than vld8 reads" in size_err
+            and "narrow the range" in size_err,
+            size_err,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-spec-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        state_dir = root / "state"
+        _init_git_repo(repo)
+        _commit_files(
+            repo,
+            {
+                "app/a.py": "A = 1\n",
+                "app/node_modules/m.js": "m\n",
+                "apple/b.py": "B = 1\n",
+                "docs/c.md": "c\n",
+                paths.SERVICEMAP_FILE: json.dumps(
+                    {"components": [{"name": "app", "path": "app"}]}
+                ),
+            },
+        )
+        listed: list[list[str]] = []
+        orig_git_command = checks.git_command
+
+        def spy(repo_arg: Path, *args: str, **kwargs: Any) -> Any:
+            if "ls-tree" in args and "--name-only" in args:
+                listed.append(list(args))
+            return orig_git_command(repo_arg, *args, **kwargs)
+
+        results = []
+        for cap in (checks.MAX_PATHSPEC_CHARS, 1):
+            with (
+                mock.patch.object(checks, "git_command", side_effect=spy),
+                mock.patch.object(checks, "MAX_PATHSPEC_CHARS", cap),
+            ):
+                results.append(
+                    prepare.prepare_review(
+                        repo=repo,
+                        component="app",
+                        state_dir=state_dir,
+                        run_id=f"spec-{cap}",
+                    )
+                )
+        check(
+            "a component lists only its own paths, with or without pathspecs",
+            [r.prepare_doc["coverage"]["scopedPaths"] for r in results]
+            == [["app/a.py"], ["app/a.py"]]
+            and [r.prepare_doc["coverage"]["skippedVendoredFiles"] for r in results]
+            == [1, 1]
+            and [argv[argv.index("--") + 1 :] for argv in listed]
+            == [[":(literal)app"], []],
+            json.dumps(listed),
+        )
+        _expect_error(
+            "a listing git can't make is an error",
+            prepare._list_tracked_scope,
+            repo,
+            "0" * 40,
+            [""],
+            env=trust._scrubbed_git_env(),
+        )
+
+
+def test_working_tree_scope_is_the_saved_tree() -> None:
+    """S7b: a single-ref --diff takes its scope from the tree it saved."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-snap-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        base = _commit_files(
+            repo,
+            {"a.py": "A = 1\n", "b.py": "B = 1\n", "c.py": "C = 1\n", "d.py": "D\n"},
+        )
+        (repo / "a.py").write_text("A = 2\nA2 = 2\n", encoding="utf-8")
+        (repo / "d.py").unlink()
+        index = repo / ".git" / "index"
+        before = (index.read_bytes(), index.stat().st_mtime_ns)
+        orig_tree_id = prepare._working_tree_id
+        saved: list[str] = []
+
+        def save_then_edit(repo_root: Path, env: dict[str, str]) -> str:
+            tree = orig_tree_id(repo_root, env)
+            saved.append(tree)
+            # Edits made while vld8 runs, after the tree is saved.
+            (repo / "b.py").write_text("B = 2\n", encoding="utf-8")
+            (repo / "c.py").unlink()
+            return tree
+
+        with mock.patch.object(prepare, "_working_tree_id", save_then_edit):
+            res = prepare.prepare_review(
+                repo=repo,
+                diff_range=base,
+                state_dir=root / "state",
+                run_id="snap",
+            )
+        cov = res.prepare_doc["coverage"]
+        check(
+            "the scope, stats and deletions are those of the saved tree",
+            saved == [res.tree_id]
+            and cov["scopedPaths"] == ["a.py", "d.py"]
+            and cov["deletedPaths"] == ["d.py"]
+            and cov["sizing"]["additions"] == 2
+            and cov["sizing"]["deletions"] == 2
+            and cov["sizing"]["commits"] == 0,
+            json.dumps(cov["sizing"]) + json.dumps(cov["scopedPaths"]),
+        )
+        check(
+            "the snapshot's diffs leave the user's index as it was",
+            (index.read_bytes(), index.stat().st_mtime_ns) == before,
+        )
+
+
+# Runs prepare_review --pr in a child process with gh faked, and sends it a
+# SIGTERM at the step argv[4] names.
+_SIGTERM_CHILD = r"""
+import json, os, signal, sys
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, sys.argv[1])
+from vld8 import checks, prepare, trust
+
+repo, state, step, pr_oid, pid_file = (
+    Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6]
+)
+# Stands in for a fetch that hangs: SIGTERM vld8, then wait for good.
+HANG = (
+    "import os, signal, sys\n"
+    "open(sys.argv[1], 'w').write(str(os.getpid()))\n"
+    "os.kill(os.getppid(), signal.SIGTERM)\n"
+    "while True: signal.pause()\n"
+)
+orig_run = checks._run_command
+orig_write = trust.atomic_write_text
+
+
+def run(argv, **kwargs):
+    if argv[:2] == ["gh", "pr"]:
+        return json.dumps({
+            "number": 7, "title": "t", "body": "", "author": {"login": "eve"},
+            "url": "https://github.com/org/repo/pull/7",
+            "headRefName": "feat", "headRefOid": pr_oid, "baseRefName": "main",
+            "isCrossRepository": True,
+        }).encode()
+    if argv[:1] == ["gh"]:
+        raise checks.ChecksError("no network in tests")
+    spec = next((a for a in argv if ":refs/vld8/tmp/" in a), "")
+    if step == "pr-fetch" and "refs/pull/" in spec:
+        # The fetch has written its ref when it's killed.
+        ref_argv, ref_env = checks.git_command(
+            repo, "update-ref", spec.split(":", 1)[1], pr_oid
+        )
+        orig_run(ref_argv, cwd=repo, env=ref_env)
+        return orig_run([sys.executable, "-c", HANG, pid_file], **kwargs)
+    out = orig_run(argv, **kwargs)
+    if (step == "after-pr-fetch" and "refs/pull/" in spec) or (
+        step == "after-base-fetch" and "refs/heads/" in spec
+    ):
+        os.kill(os.getpid(), signal.SIGTERM)
+    return out
+
+
+def write(path, text):
+    if step == "write" and Path(path).name == "prompt.md":
+        os.kill(os.getpid(), signal.SIGTERM)
+    return orig_write(path, text)
+
+
+with (
+    mock.patch.object(checks, "_run_command", side_effect=run),
+    mock.patch.object(trust, "atomic_write_text", side_effect=write),
+):
+    prepare.prepare_review(repo=repo, pr_number=7, state_dir=state, run_id=step)
+print("finished")
+"""
+
+
+def test_sigterm_cleans_up_pr_runs() -> None:
+    """S7c: SIGTERM deletes temporary refs and run dirs, and ends fetches."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-term-") as tmp:
+        root = Path(tmp)
+        upstream = root / "upstream.git"
+        work = root / "work"
+        clone = root / "clone"
+        state_dir = root / "state"
+        _git(root, "init", "--bare", "-q", "-b", "main", str(upstream))
+        _init_git_repo(work)
+        _git(work, "remote", "add", "origin", str(upstream))
+        _commit_files(work, {"api/app.py": "def ok():\n    return 1\n"})
+        _git(work, "push", "-q", "origin", "main")
+        _git(work, "checkout", "-qb", "feat")
+        pr_oid = _commit_files(work, {"api/new.py": "NEW = 1\n"}, "pr")
+        _git(work, "push", "-q", "origin", f"{pr_oid}:refs/pull/7/head")
+        _git(root, "clone", "-q", str(upstream), str(clone))
+
+        def tmp_refs() -> list[str]:
+            out = _git(clone, "for-each-ref", "--format=%(refname)", "refs/vld8/")
+            return out.split()
+
+        def run(step: str) -> tuple[int, str, int | None]:
+            pid_file = root / f"{step}.pid"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    _SIGTERM_CHILD,
+                    str(ROOT),
+                    str(clone),
+                    str(state_dir),
+                    step,
+                    pr_oid,
+                    str(pid_file),
+                ],
+                cwd=ROOT,
+                env=trust._scrubbed_git_env(),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            pid = (
+                int(pid_file.read_text(encoding="utf-8")) if pid_file.exists() else None
+            )
+            return proc.returncode, proc.stdout + proc.stderr, pid
+
+        stamp = int(trust.time.time())
+        old = f"{trust.TMP_REF_PREFIX}pr-7-{stamp - 7200}-{'a' * 16}"
+        held = f"{trust.TMP_REF_PREFIX}pr-7-{stamp}-{'b' * 16}"
+        _git(clone, "update-ref", old, pr_oid)
+        _git(clone, "update-ref", held, pr_oid)
+        rc, out, _ = run("none")
+        check(
+            "a --pr run sweeps refs a killed run left, not one a run still holds",
+            rc == 0 and "finished" in out and tmp_refs() == [held],
+            f"{rc} {out[-400:]} {tmp_refs()}",
+        )
+        _git(clone, "update-ref", "-d", held)
+
+        def alive(pid: int | None) -> bool:
+            if pid is None:
+                return False
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            os.kill(pid, signal.SIGKILL)
+            return True
+
+        outcomes = {}
+        for step in ("pr-fetch", "after-pr-fetch", "after-base-fetch", "write"):
+            rc, out, pid = run(step)
+            outcomes[step] = (
+                rc == -signal.SIGTERM,
+                "finished" not in out and "Traceback" not in out,
+                tmp_refs() == [],
+                not (state_dir / "runs").exists()
+                or not any((state_dir / "runs").glob(f"*/{step}")),
+                (pid is not None) == (step == "pr-fetch") and not alive(pid),
+            )
+        check(
+            "SIGTERM ends a --pr run by SIGTERM, its refs, run dir and fetch gone",
+            all(all(flags) for flags in outcomes.values()),
+            json.dumps(outcomes),
+        )
+
+
+def test_interrupted_or_oversized_output_leaves_no_run_dir() -> None:
+    """S7d, S7e: an interrupted write is undone; a prepare.json too big is refused."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-int-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        state_dir = root / "state"
+        _init_git_repo(repo)
+        _commit_files(repo, {"src/a.py": "A = 1\n"})
+        orig_write = trust.atomic_write_text
+
+        def interrupted(path: Path, text: str) -> None:
+            if path.name == "prompt.md":
+                raise KeyboardInterrupt
+            orig_write(path, text)
+
+        with mock.patch.object(trust, "atomic_write_text", interrupted):
+            try:
+                prepare.prepare_review(
+                    repo=repo, deep=True, state_dir=state_dir, run_id="again"
+                )
+                raised = False
+            except KeyboardInterrupt:
+                raised = True
+        runs = state_dir / "runs"
+        left = list(runs.glob("*/again"))
+        retry = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=state_dir, run_id="again"
+        )
+        check(
+            "an interrupted write leaves no run dir, and the same --run-id works",
+            raised
+            and left == []
+            and retry.prepare_path.is_file()
+            and retry.prompt_path is not None
+            and retry.prompt_path.is_file(),
+        )
+
+        # Ctrl-C while the run dir is made waits until it's named, and then
+        # removes it.
+        orig_make = trust.prepare_run_dir
+
+        def make_then_interrupt(*args: Any, **kwargs: Any) -> Path:
+            made = orig_make(*args, **kwargs)
+            os.kill(os.getpid(), signal.SIGINT)
+            sum(range(1000))
+            return made
+
+        # Python ignores Ctrl-C in a job started in the background.
+        prior_int = signal.signal(signal.SIGINT, signal.default_int_handler)
+        with mock.patch.object(trust, "prepare_run_dir", make_then_interrupt):
+            try:
+                prepare.prepare_review(
+                    repo=repo, deep=True, state_dir=state_dir, run_id="mkdir-int"
+                )
+                raised = False
+            except KeyboardInterrupt:
+                raised = True
+        restored = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, prior_int)
+        check(
+            "a Ctrl-C as the run dir is made leaves none",
+            raised
+            and list(runs.glob("*/mkdir-int")) == []
+            and restored is signal.default_int_handler,
+        )
+
+        # A second Ctrl-C, taken as the removal begins, before its hold.
+        def taken_at_start(run_dir: Path) -> None:
+            raise KeyboardInterrupt
+
+        with (
+            mock.patch.object(trust, "atomic_write_text", interrupted),
+            mock.patch.object(prepare, "_remove_run_dir", taken_at_start),
+        ):
+            try:
+                prepare.prepare_review(
+                    repo=repo, deep=True, state_dir=state_dir, run_id="rm-int"
+                )
+                raised = False
+            except KeyboardInterrupt:
+                raised = True
+        check(
+            "a Ctrl-C as the run dir's removal begins leaves none",
+            raised and list(runs.glob("*/rm-int")) == [],
+        )
+
+        # Files past the content-read cap are still reviewed; the guidance
+        # they'd select may be missing, which prepare says.
+        with mock.patch.object(checks, "MAX_CONTENT_READ_FILES", 0):
+            capped = prepare.prepare_review(
+                repo=repo, deep=True, state_dir=state_dir, run_id="cap", lens="security"
+            )
+        uncapped = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=state_dir, run_id="no-cap", lens="security"
+        )
+        # Reported as files over 1 MiB are, beside them: the reason and the
+        # count, in the warnings, the summary and coverage.checks, and as an
+        # unruled entry.
+        cap_lines = [
+            prepare.CONTENT_CAP_REASON,
+            "1 file(s) not scanned for content (content-cap)",
+        ]
+        cap_checks = capped.prepare_doc["coverage"]["checks"]
+        check(
+            "prepare reports files past the content-read cap as it reports files "
+            "too large to scan",
+            all(w in capped.prepare_doc["coverage"]["warnings"] for w in cap_lines)
+            and capped.summary["warnings"] == cap_lines
+            and f"- {prepare.CONTENT_CAP_REASON}\n" in (capped.prompt_markdown or "")
+            and cap_checks["contentCapPathsCount"] == 1
+            and len(cap_checks["contentCapPathsSample"]) == 1
+            and cap_checks["contentCapPathsTruncated"] is False
+            and cap_checks["oversizedPathsCount"] == 0
+            and {
+                "kind": "content-cap",
+                "reason": prepare.CONTENT_CAP_REASON,
+                "omittedCount": 1,
+            }
+            in capped.prepare_doc["unruled"]
+            and capped.prepare_doc["partial"] is False
+            and capped.summary["notAssessed"] == []
+            and "10,000 files read in a run" in prepare.CONTENT_CAP_REASON
+            and not any(
+                "content-cap" in json.dumps(item)
+                for item in uncapped.prepare_doc["unruled"]
+            )
+            and uncapped.summary["warnings"] == []
+            and uncapped.prepare_doc["coverage"]["checks"]["contentCapPathsCount"] == 0,
+            json.dumps(capped.summary["warnings"]),
+        )
+
+        check(
+            "report reads every prepare.json prepare may write",
+            inspect.signature(report.load_prepare_file).parameters["max_bytes"].default
+            == report.MAX_PREPARE_BYTES,
+        )
+        with mock.patch.object(report, "MAX_PREPARE_BYTES", 1000):
+            _expect_error(
+                "a prepare.json report couldn't read is refused, saying what to do",
+                prepare.prepare_review,
+                repo=repo,
+                deep=True,
+                state_dir=state_dir,
+                run_id="too-big",
+                needle="more than the 1000 that vld8 review report reads; review a",
+            )
+            _expect_error(
+                "fewer --evidence files are suggested when they gave findings",
+                prepare._render_prepare_json,
+                {"codeFindings": [{"file": "a.py"}], "pad": "x" * 1000},
+                needle="it holds 1 code finding(s) from --evidence: give fewer",
+            )
+            err = io.StringIO()
+            with (
+                contextlib.redirect_stderr(err),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                rc = prepare.run_prepare(
+                    repo=repo, deep=True, state_dir=state_dir, run_id="too-big-cli"
+                )
+        check(
+            "a refused prepare.json writes no run dir, and the CLI exits 2",
+            rc == 2
+            and "review a smaller part of the change" in err.getvalue()
+            and "--evidence" not in err.getvalue()
+            and list(runs.glob("*/too-big*")) == [],
+            err.getvalue(),
+        )
+        _expect_error(
+            "a document JSON can't hold is refused",
+            prepare._render_prepare_json,
+            {"codeFindings": [], "x": float("nan")},
+            needle="cannot serialize",
+        )
+
+
+def test_unsafe_evidence_names_are_left_out() -> None:
+    """S7f: a refused name leaves one finding out, and its file not assessed."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-evname-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        state_dir = root / "state"
+        _init_git_repo(repo)
+        _commit_files(repo, {"src/app.py": "x = 1\n"})
+        tree = _git(repo, "rev-parse", "HEAD^{tree}")
+        ev = root / "ev.json"
+        ev.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": "1.0",
+                    "treeId": tree,
+                    "findings": [
+                        _make_finding(blocking=False, severity="CONCERN"),
+                        _make_finding(file="/abs/app.py", seed="2"),
+                        _make_finding(file="src\\app.py", seed="3"),
+                        _make_finding(
+                            file="a\u202eb.py",
+                            lens="security",
+                            severity="HIGH",
+                            seed="4",
+                        ),
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = {
+            lens: prepare.prepare_review(
+                repo=repo,
+                deep=True,
+                lens=lens,
+                tier="fast",
+                state_dir=state_dir,
+                run_id=f"ev-{lens}",
+                evidence_paths=[ev],
+            )
+            for lens in ("code", "security")
+        }
+        code = res["code"]
+        doc = code.prepare_doc
+        entry = {
+            "kind": "evidence-unsafe-path",
+            "reason": report.EVIDENCE_UNSAFE_PATH_REASON,
+            "omittedCount": 2,
+        }
+        warnings = doc["coverage"]["warnings"]
+        code_report = _report_on(code.prepare_path, root, repo)
+        check(
+            "the rest of the evidence is kept, and the left-out files not assessed",
+            [f["file"] for f in doc["codeFindings"]] == ["src/app.py"]
+            and entry in doc["unruled"]
+            and doc["partial"] is True
+            and code.summary["notAssessed"] == [entry]
+            and code.summary["evidenceAccepted"] == 1
+            and code.exit_code == 2
+            and report.EVIDENCE_UNSAFE_PATH_REASON in warnings
+            and "2 file(s) not assessed (evidence-unsafe-path)" in warnings
+            and any("left out 2 code finding(s)" in w for w in warnings)
+            and any("left out 1 security finding(s)" in w for w in warnings)
+            and not any("/abs/" in w or "\u202e" in w for w in warnings)
+            and code_report["exitCode"] == 2
+            and code_report["verdict"] == "INCOMPLETE"
+            and code_report["verdictReason"] == report.EVIDENCE_UNSAFE_PATH_REASON,
+            json.dumps([doc["unruled"], warnings, code_report["verdict"]]),
+        )
+        check(
+            "each lens counts only its own left-out findings",
+            [e["omittedCount"] for e in res["security"].summary["notAssessed"]] == [1],
+            json.dumps(res["security"].summary["notAssessed"]),
+        )
+
+
 def test_prepare_output_failures_exit_2() -> None:
     """S6: the summary goes out as UTF-8; output that can't be written exits 2."""
     with tempfile.TemporaryDirectory(prefix="vld8-prep-out-") as tmp:
@@ -4629,6 +5322,11 @@ def main() -> int:
     test_user_filters_still_apply()
     test_fast_tier_status_agrees_with_report()
     test_prepare_output_failures_exit_2()
+    test_tracked_listing_is_bounded()
+    test_working_tree_scope_is_the_saved_tree()
+    test_sigterm_cleans_up_pr_runs()
+    test_interrupted_or_oversized_output_leaves_no_run_dir()
+    test_unsafe_evidence_names_are_left_out()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

@@ -21,12 +21,12 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unicodedata
-from collections import OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -46,8 +46,13 @@ MAX_COMMAND_STDERR_BYTES = 1024 * 1024
 MAX_PR_API_BYTES = 50 * 1024 * 1024
 MAX_PR_LISTED_FILES = 3500
 MAX_CONTENT_FILE_BYTES = 1024 * 1024
-MAX_TEXT_CACHE_BYTES = 64 * 1024 * 1024
-MAX_TEXT_CACHE_ENTRIES = 10_000
+# Content routing reads at most this many bytes, and this many files, in one
+# run; the files past either are listed in contentCapPaths, unscanned.
+MAX_CONTENT_READ_BYTES = 64 * 1024 * 1024
+MAX_CONTENT_READ_FILES = 10_000
+# Names given to one git command as pathspecs, at most this many characters
+# in all, so its command line stays short.
+MAX_PATHSPEC_CHARS = 64 * 1024
 # A service map's size and nesting caps: those of `vld8 map validate`
 # (MAX_MAP_BYTES, MAX_MAP_DEPTH), which the generators hold too, so every
 # command reads the maps the validator reads. tests/test_servicemap.py holds
@@ -122,6 +127,10 @@ _GIT_OID_RE = re.compile(r"^[0-9a-f]{40,64}\Z")
 
 class ChecksError(ValueError):
     """Raised when check selection or diff sizing input or execution fails."""
+
+
+class OutputTooLargeError(ChecksError):
+    """A command wrote more than the output vld8 reads from it."""
 
 
 class OversizedFileError(ChecksError):
@@ -420,6 +429,22 @@ def _read_pipe_capped(
                 return
 
 
+def _read_pipe_into(
+    pipe: IO[bytes], sink: Callable[[bytes], None], failed: list[Exception]
+) -> None:
+    """Hand ``pipe``'s output to ``sink`` a chunk at a time, to EOF.
+
+    What ``sink`` raises ends the read and is kept in ``failed`` for the
+    thread that waits for this one. The pipe is closed either way.
+    """
+    with pipe:
+        try:
+            while chunk := pipe.read1(_PIPE_READ_CHUNK):
+                sink(chunk)
+        except Exception as exc:  # noqa: BLE001 - raised again by the waiter
+            failed.append(exc)
+
+
 def _write_stdin(pipe: IO[bytes], data: bytes) -> None:
     try:
         pipe.write(data)
@@ -439,28 +464,25 @@ def _run_bounded(
     timeout: float,
     max_stdout_bytes: int,
     max_stderr_bytes: int,
+    stdout_sink: Callable[[bytes], None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run ``argv``, holding at most ``max + 1`` bytes of each output stream.
 
     Output is read as it arrives. Once stdout passes its cap the command is
     killed and the call returns, so a command that prints without end costs
     neither memory nor the whole timeout; stderr past its cap is read and
-    dropped. Raises what Popen raises, RuntimeError when a reader thread can't
-    start, and TimeoutExpired when the command or its output outlasts
-    ``timeout``. Whatever is raised, the command is killed and reaped first. A
-    pipe a lingering child still holds open is left to its thread, which
-    closes it when that child is done.
+    dropped. With ``stdout_sink``, stdout is handed to it as it arrives, in
+    chunks, and none is held here: the sink bounds what it keeps, and
+    ``timeout`` how long the command runs. Raises what Popen raises, what the
+    sink raises, RuntimeError when a reader thread can't start, and
+    TimeoutExpired when the command or its output outlasts ``timeout``.
+    Whatever is raised, the command is killed and reaped first. A pipe a
+    lingering child still holds open is left to its thread, which closes it
+    when that child is done. A SIGTERM whose raise was lost ends the run
+    before the command starts (see :func:`_raise_if_terminated`).
     """
+    _raise_if_terminated()
     deadline = time.monotonic() + timeout
-    proc = subprocess.Popen(
-        argv,
-        cwd=str(cwd),
-        env=env,
-        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    assert proc.stdout is not None and proc.stderr is not None
     out, err = bytearray(), bytearray()
     # (pipe, thread) pairs; a thread that never started holds its pipe open.
     jobs: list[tuple[IO[bytes], threading.Thread]] = []
@@ -468,7 +490,22 @@ def _run_bounded(
     def left() -> float:
         return max(deadline - time.monotonic(), 0.0)
 
+    sink_failed: list[Exception] = []
+    proc: subprocess.Popen[bytes] | None = None
+
     try:
+        # A SIGTERM or Ctrl-C waits until Popen has returned, so a command it
+        # started is always here to be killed.
+        with _sigterm_held():
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd),
+                env=env,
+                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+        assert proc.stdout is not None and proc.stderr is not None
         jobs.append(
             (
                 proc.stdout,
@@ -476,6 +513,12 @@ def _run_bounded(
                     target=_read_pipe_capped,
                     args=(proc.stdout, max_stdout_bytes, out),
                     kwargs={"stop_at_cap": True},
+                    daemon=True,
+                )
+                if stdout_sink is None
+                else threading.Thread(
+                    target=_read_pipe_into,
+                    args=(proc.stdout, stdout_sink, sink_failed),
                     daemon=True,
                 ),
             )
@@ -509,6 +552,8 @@ def _run_bounded(
                 thread.start()
         reader = jobs[0][1]
         reader.join(left())
+        if sink_failed:
+            raise sink_failed[0]
         if len(out) > max_stdout_bytes:
             # Over the cap: the result is an error whatever else is written,
             # so nothing waits for the other streams.
@@ -521,8 +566,16 @@ def _run_bounded(
                 raise subprocess.TimeoutExpired(argv, timeout)
             returncode = proc.wait(left())
     except BaseException:
-        proc.kill()
-        proc.wait()
+        if proc is not None:
+            started = proc
+            try:
+                _run_held(lambda: (started.kill(), started.wait()))
+            except _Terminated, KeyboardInterrupt:
+                # Taken at _run_held's own start, before its hold, if the
+                # command is still running; killing it again does nothing.
+                started.kill()
+                started.wait()
+                raise
         raise
     finally:
         for pipe, thread in jobs:
@@ -541,12 +594,15 @@ def _run_command(
     max_stderr_bytes: int = MAX_COMMAND_STDERR_BYTES,
     env: dict[str, str] | None = None,
     stdin: bytes | None = None,
+    stdout_sink: Callable[[bytes], None] | None = None,
 ) -> bytes:
     """Run a subprocess with list argv only, bounded output, and safe errors.
 
     ``stdin`` is written to the command's standard input; without it the
     command reads an empty one, so a config file naming /dev/stdin can't stall
-    it. git asks for credentials on the terminal, not on stdin; git_command()
+    it. With ``stdout_sink``, the output is handed to it as it arrives instead
+    of returned (see :func:`_run_bounded`), and ``max_stdout_bytes`` doesn't
+    apply. git asks for credentials on the terminal, not on stdin; git_command()
     turns git's terminal prompts and askpass programs off, while ssh's own
     prompts still apply.
 
@@ -586,6 +642,7 @@ def _run_command(
             timeout=timeout,
             max_stdout_bytes=max_stdout_bytes,
             max_stderr_bytes=max_stderr_bytes,
+            stdout_sink=stdout_sink,
         )
     except FileNotFoundError as exc:
         raise ChecksError(f"required command not found: {cmd_name}") from exc
@@ -599,7 +656,9 @@ def _run_command(
     stderr = _as_bytes(proc.stderr)
     # Checked first: a command killed for its output exits with a signal.
     if len(stdout) > max_stdout_bytes:
-        raise ChecksError(f"{cmd_name} output exceeds max {max_stdout_bytes} bytes")
+        raise OutputTooLargeError(
+            f"{cmd_name} output exceeds max {max_stdout_bytes} bytes"
+        )
     if proc.returncode != 0:
         err_slice = stderr[:max_stderr_bytes].decode("utf-8", "replace").strip()
         detail = safe_error_text(err_slice, max_len=240) if err_slice else ""
@@ -1454,14 +1513,14 @@ def index_copy(
             yield copy, copied
         finally:
             if tmp is not None:
+                removed = tmp
                 try:
-                    with _sigterm_held():
-                        shutil.rmtree(tmp, ignore_errors=True)
-                except _Terminated:
-                    # Taken as the hold began, or kept for its end. No later
-                    # SIGTERM raises, so what is left is removed in full.
-                    if os.path.lexists(tmp):
-                        shutil.rmtree(tmp, ignore_errors=True)
+                    _run_held(lambda: shutil.rmtree(removed, ignore_errors=True))
+                except _Terminated, KeyboardInterrupt:
+                    # Still there if the signal was taken at _run_held's own
+                    # start, before its hold.
+                    if os.path.lexists(removed):
+                        shutil.rmtree(removed, ignore_errors=True)
                     raise
 
 
@@ -1535,8 +1594,14 @@ def _cleanup_on_sigterm() -> Iterator[None]:
     short; once the stack has unwound, vld8 ends by SIGTERM as before. Only
     where SIGTERM has its default handling, in the main thread, where Python
     takes signals: a handler someone else set, or an ignored SIGTERM, is kept.
-    Cleanup that must not be cut short by a first SIGTERM runs under
-    :func:`_sigterm_held`.
+    Cleanup that must not be cut short by a first SIGTERM, or by Ctrl-C, runs
+    under :func:`_sigterm_held`; where Ctrl-C has Python's default handling,
+    it is held there too. Temporary refs (see :func:`register_temporary_ref`)
+    that the run didn't delete itself are deleted as this ends.
+
+    A raise Python can't pass on, as from a ``__del__`` method, which it only
+    prints, isn't lost: the next command vld8 would start raises it instead
+    (see :func:`_raise_if_terminated`).
 
     Python drops a SIGTERM that the system hands to a thread other than the
     main one, if it takes it only as the default handling is put back.
@@ -1545,6 +1610,7 @@ def _cleanup_on_sigterm() -> Iterator[None]:
     default handling is put back and takes effect after. A thread something
     else started can still take one then, and it is lost.
     """
+    global _sigterm_lost
     if (
         threading.current_thread() is not threading.main_thread()
         or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
@@ -1552,50 +1618,87 @@ def _cleanup_on_sigterm() -> Iterator[None]:
         yield
         return
     received = False
+    # Set as the cleanup at the end begins: a signal then only records itself.
+    ending = False
+    interrupted_late = False
+    hold_sigint = signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    prior_hook = sys.unraisablehook
 
     def terminate(signum: int, frame: object) -> None:
         global _sigterm_waiting
         nonlocal received
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         received = True
+        if ending:
+            return
         if _sigterm_holds:
             _sigterm_waiting = True
             return
         raise _Terminated
 
+    def unraisable(info: Any) -> None:
+        global _sigterm_lost
+        if isinstance(info.exc_value, _Terminated):
+            _sigterm_lost = True
+        else:
+            prior_hook(info)
+
+    def interrupt(signum: int, frame: object) -> None:
+        global _sigint_waiting
+        nonlocal interrupted_late
+        if ending:
+            interrupted_late = True
+            return
+        if _sigterm_holds:
+            _sigint_waiting = True
+            return
+        raise KeyboardInterrupt
+
     try:
+        sys.unraisablehook = unraisable
         signal.signal(signal.SIGTERM, terminate)
+        if hold_sigint:
+            signal.signal(signal.SIGINT, interrupt)
         yield
     finally:
-        # Setting a handler first runs a pending one, which may raise.
-        while True:
-            try:
-                with _sigterm_blocked():
-                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                break
-            except _Terminated:
-                pass
+        # From here a SIGTERM or Ctrl-C only records itself, so nothing below
+        # is cut short, and each is passed on at the end.
+        ending = True
+        _delete_temporary_refs(threading.get_ident())
+        sys.unraisablehook = prior_hook
+        _sigterm_lost = False
+        with _sigterm_blocked():
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            if hold_sigint:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
         if received:
             os.kill(os.getpid(), signal.SIGTERM)
+        if interrupted_late:
+            raise KeyboardInterrupt
 
 
 # While a _sigterm_held() block runs in the main thread, a SIGTERM that
-# _cleanup_on_sigterm() takes is kept for the block's end. SIGTERM isn't
-# blocked there meanwhile: the system would hand it to another thread that
-# doesn't block it, which Python can take too late (see _cleanup_on_sigterm).
+# _cleanup_on_sigterm() takes is kept for the block's end, as is a Ctrl-C.
+# SIGTERM isn't blocked there meanwhile: the system would hand it to another
+# thread that doesn't block it, which Python can take too late (see
+# _cleanup_on_sigterm).
 _sigterm_holds = 0
 _sigterm_waiting = False
+_sigint_waiting = False
+# Set when the raise a SIGTERM made was lost, as Python only prints one from
+# a __del__ method; the next _raise_if_terminated() raises it again.
+_sigterm_lost = False
 
 
 @contextmanager
 def _sigterm_held() -> Iterator[None]:
-    """A SIGTERM that arrives while the block runs takes effect when it ends.
+    """A SIGTERM or Ctrl-C that arrives while the block runs takes effect at its end.
 
-    That holds only in the main thread, where Python runs signal handlers. In
-    another thread the block does nothing, and a SIGTERM takes effect in the
-    main thread at once.
+    That holds only in the main thread, where Python runs signal handlers,
+    and only under :func:`_cleanup_on_sigterm`. In another thread the block
+    does nothing, and a SIGTERM takes effect in the main thread at once.
     """
-    global _sigterm_holds, _sigterm_waiting
+    global _sigterm_holds, _sigterm_waiting, _sigint_waiting, _sigterm_lost
     main = threading.current_thread() is threading.main_thread()
     if main:
         _sigterm_holds += 1
@@ -1604,9 +1707,126 @@ def _sigterm_held() -> Iterator[None]:
     finally:
         if main:
             _sigterm_holds -= 1
-            if not _sigterm_holds and _sigterm_waiting:
+            if not _sigterm_holds and (_sigterm_waiting or _sigterm_lost):
                 _sigterm_waiting = False
+                _sigint_waiting = False
+                _sigterm_lost = False
                 raise _Terminated
+            if not _sigterm_holds and _sigint_waiting:
+                _sigint_waiting = False
+                raise KeyboardInterrupt
+
+
+def _run_held(action: Callable[[], object]) -> None:
+    """Run ``action`` under _sigterm_held to its end; then pass a signal on.
+
+    A SIGTERM or Ctrl-C taken as the hold began stops ``action`` before it
+    starts, so it runs again; one kept for the hold's end is raised once it
+    has run. A SIGTERM wins over a Ctrl-C. ``action`` must be safe to run
+    again after it has run.
+    """
+    done = False
+    pending: BaseException | None = None
+    while not done:
+        try:
+            with _sigterm_held():
+                action()
+                done = True
+        except (_Terminated, KeyboardInterrupt) as exc:
+            if pending is None or isinstance(exc, _Terminated):
+                pending = exc
+    if pending is not None:
+        raise pending
+
+
+def _raise_if_terminated() -> None:
+    """Raise _Terminated again if its first raise was lost.
+
+    A SIGTERM that arrives while Python runs a ``__del__`` method raises
+    there, and Python only reports that (sys.unraisablehook, which
+    _cleanup_on_sigterm notes it in). Checked before each command vld8 starts
+    and as a run's output is written, the run ends there instead; at the end
+    of a _sigterm_held block, if one was running.
+    """
+    global _sigterm_lost
+    if (
+        _sigterm_lost
+        and not _sigterm_holds
+        and threading.current_thread() is threading.main_thread()
+    ):
+        _sigterm_lost = False
+        raise _Terminated
+
+
+# Temporary refs a command may write, by name, with the repository and git
+# environment each is in and the thread that made it (register_temporary_ref).
+_temporary_refs: dict[str, tuple[Path, Mapping[str, str] | None, int]] = {}
+
+
+def register_temporary_ref(
+    repo: Path, name: str, *, env: Mapping[str, str] | None = None
+) -> str:
+    """Record ``name``, a ref a command is about to write, and return it.
+
+    Recorded before the command starts, so a run that ends before deleting it
+    with :func:`delete_temporary_ref`, at whatever moment a SIGTERM or Ctrl-C
+    lands, still deletes it as :func:`_cleanup_on_sigterm` ends.
+    """
+    _temporary_refs[name] = (repo, env, threading.get_ident())
+    return name
+
+
+def delete_temporary_ref(name: str) -> None:
+    """Delete a ref register_temporary_ref recorded, if it exists, and forget it.
+
+    A SIGTERM or Ctrl-C can't cut it short (see :func:`_run_held`). If git
+    doesn't delete it, as when a signal sent to vld8's whole process group
+    ends git, it stays recorded, and :func:`_cleanup_on_sigterm` tries again
+    as it ends; a ref that still isn't deleted is one a later ``--pr`` run
+    sweeps.
+    """
+
+    def delete() -> None:
+        entry = _temporary_refs.get(name)
+        if entry is not None and _delete_ref_quietly(entry[0], name, entry[1]):
+            _temporary_refs.pop(name, None)
+
+    _run_held(delete)
+
+
+def _delete_temporary_refs(thread: int) -> None:
+    """Delete the temporary refs ``thread`` recorded and didn't delete."""
+    for name, (repo, env, owner) in list(_temporary_refs.items()):
+        if owner == thread:
+            # Forgotten even if it fails: this is the last try.
+            _delete_ref_quietly(repo, name, env)
+            _temporary_refs.pop(name, None)
+
+
+def _delete_ref_quietly(repo: Path, name: str, env: Mapping[str, str] | None) -> bool:
+    """``git update-ref --no-deref -d name``; whether git deleted it, or found none.
+
+    --no-deref: were the ref a symbolic one, the ref itself is deleted, never
+    the branch it names. git runs in a process group of its own, so a Ctrl-C
+    at the terminal, or a signal sent to vld8's group, doesn't end it.
+    """
+    try:
+        argv, git_env = git_command(
+            repo, "update-ref", "--no-deref", "-d", name, env=env
+        )
+        done = subprocess.run(
+            argv,
+            cwd=str(repo),
+            env=git_env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=MAX_COMMAND_TIMEOUT_S,
+            process_group=0,
+        )
+    except OSError, subprocess.SubprocessError, ChecksError:
+        return False
+    return done.returncode == 0
 
 
 @contextmanager
@@ -2326,6 +2546,25 @@ def _resolve_commit(
     return resolve_commit(repo_root, ref, env=env).oid
 
 
+def _resolve_tree(
+    repo_root: Path, ref: str, *, env: dict[str, str] | None = None
+) -> str:
+    """The tree id ``ref`` (a commit or a tree) names now, as _resolve_commit."""
+    # prepare, the one caller outside tests, passes an object id, never a name.
+    _validate_diff_range(ref)
+    argv, git_env = git_command(
+        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}", env=env
+    )
+    try:
+        out = _run_command(argv, cwd=repo_root, env=git_env)
+    except ChecksError as exc:
+        raise ChecksError(f"cannot resolve {safe_error_text(ref)} to a tree") from exc
+    oid = out.decode("ascii", "replace").strip()
+    if not _GIT_OID_RE.match(oid):
+        raise ChecksError(f"unexpected tree id for {safe_error_text(ref)}")
+    return oid
+
+
 def _pin_diff_range(
     repo_root: Path, diff_range: str, *, env: dict[str, str] | None = None
 ) -> tuple[str, str | None]:
@@ -2448,66 +2687,279 @@ def _regular_blob(
     return _run_command(argv, cwd=repo_root, max_stdout_bytes=max_bytes, env=git_env)
 
 
-class _BoundedTextCache:
-    """Bounded LRU text cache for working-tree or git-tree content reads."""
+def _tree_blobs(
+    repo_root: Path,
+    tree_ref: str,
+    rels: list[str],
+    *,
+    env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """The regular, non-symlink files among ``rels`` at ``tree_ref``.
+
+    Maps each to its blob's id. As in _git_tree_entry, ls-tree runs without
+    -r, so a path that is a directory at ``tree_ref`` lists as one tree
+    entry; it runs once for each group of names that fits in
+    MAX_PATHSPEC_CHARS. It reads trees only, without -l: in a partial clone,
+    a blob's size would be fetched, one blob at a time.
+    """
+    wanted = set(rels)
+    blobs: dict[str, str] = {}
+
+    def list_group(specs: list[str]) -> None:
+        argv, git_env = git_command(
+            repo_root, "ls-tree", "--full-tree", "-z", tree_ref, "--", *specs, env=env
+        )
+        out = _run_command(names_as_given(argv), cwd=repo_root, env=git_env)
+        for rec in out.split(b"\x00"):
+            meta, sep, path_bytes = rec.partition(b"\t")
+            entry_path = path_bytes.decode("utf-8", "surrogateescape")
+            if not sep or entry_path not in wanted:
+                continue
+            parts = meta.decode("ascii", "replace").split()
+            if (
+                len(parts) == 3
+                and parts[0] in ("100644", "100755")
+                and parts[1] == "blob"
+                and _GIT_OID_RE.match(parts[2])
+            ):
+                blobs[entry_path] = parts[2]
+
+    group: list[str] = []
+    group_chars = 0
+    for rel in rels:
+        validate_repo_relative_path(rel)
+        spec = f":(literal){rel}"
+        if group and group_chars + len(spec) > MAX_PATHSPEC_CHARS:
+            list_group(group)
+            group, group_chars = [], 0
+        group.append(spec)
+        group_chars += len(spec)
+    if group:
+        list_group(group)
+    return blobs
+
+
+class _BatchBlobs:
+    """``git cat-file --batch`` output, parsed as it arrives.
+
+    Hands each object to ``on_blob`` once it's whole, holding no more than
+    one at a time; each must be one of ``oids``, in order. One larger than
+    ``max_size`` goes to ``on_oversized`` instead, and its bytes are passed
+    over unheld. An object git reports missing is an error, as a failed
+    ``git cat-file blob`` is.
+    """
 
     def __init__(
         self,
-        repo_root: Path,
-        *,
-        tree_ref: str | None = None,
-        env: dict[str, str] | None = None,
+        oids: list[str],
+        max_size: int,
+        on_blob: Callable[[str, bytes], None],
+        on_oversized: Callable[[str], None],
     ) -> None:
-        self.repo_root = resolve_repo_path(repo_root)
-        self.tree_ref = tree_ref
-        self.env = env
-        self._cache: OrderedDict[str, tuple[str | None, int]] = OrderedDict()
-        self._cached_bytes = 0
-        # Paths whose content was over MAX_CONTENT_FILE_BYTES, so never scanned.
-        self.oversized: set[str] = set()
+        self._oids = iter(oids)
+        self._max_size = max_size
+        self._on_blob = on_blob
+        self._on_oversized = on_oversized
+        self._buf = bytearray()
+        self._object: tuple[str, int] | None = None
+        self._skip = 0  # Bytes of an oversized object, and its newline, left.
 
-    def get_text(self, rel_path: str) -> str | None:
-        if rel_path in self._cache:
-            text, size = self._cache.pop(rel_path)
-            self._cache[rel_path] = (text, size)
-            return text
-        try:
-            if self.tree_ref is not None:
-                raw = _read_git_tree_regular_file(
-                    self.repo_root,
-                    self.tree_ref,
-                    rel_path,
-                    max_bytes=MAX_CONTENT_FILE_BYTES,
-                    raise_on_oversized=True,
-                    env=self.env,
-                )
-            else:
-                raw = _read_repo_regular_file(
-                    self.repo_root,
-                    rel_path,
-                    max_bytes=MAX_CONTENT_FILE_BYTES,
-                    raise_on_oversized=True,
-                )
-        except OversizedFileError:
-            # Reported, not fatal: a large lock file is common in a diff.
-            self.oversized.add(rel_path)
-            raw = None
-        if raw is None:
-            text: str | None = None
-            size = 0
-        else:
-            text = raw.decode("utf-8", errors="ignore")
-            size = len(raw)
-        while self._cache and (
-            len(self._cache) >= MAX_TEXT_CACHE_ENTRIES
-            or self._cached_bytes + size > MAX_TEXT_CACHE_BYTES
+    def feed(self, chunk: bytes) -> None:
+        self._buf += chunk
+        while True:
+            if self._skip:
+                passed = min(self._skip, len(self._buf))
+                del self._buf[:passed]
+                self._skip -= passed
+                if self._skip:
+                    return
+            if self._object is None:
+                end = self._buf.find(b"\n")
+                if end < 0:
+                    if len(self._buf) > 256:
+                        raise ChecksError("unexpected git cat-file --batch output")
+                    return
+                header = bytes(self._buf[:end]).split(b" ")
+                del self._buf[: end + 1]
+                oid = next(self._oids, None)
+                if oid is None or header[0] != oid.encode("ascii"):
+                    raise ChecksError("unexpected git cat-file --batch output")
+                if len(header) == 2 and header[1] == b"missing":
+                    raise ChecksError("cannot read a changed file's contents from git")
+                if len(header) != 3 or header[1] != b"blob" or not header[2].isdigit():
+                    raise ChecksError("unexpected git cat-file --batch output")
+                if int(header[2]) > self._max_size:
+                    self._on_oversized(oid)
+                    self._skip = int(header[2]) + 1
+                    continue
+                self._object = (oid, int(header[2]))
+            oid, size = self._object
+            if len(self._buf) < size + 1:
+                return
+            data = bytes(self._buf[:size])
+            del self._buf[: size + 1]
+            self._object = None
+            self._on_blob(oid, data)
+
+    def finish(self) -> None:
+        if (
+            self._object is not None
+            or self._skip
+            or self._buf
+            or next(self._oids, None)
         ):
-            _, (_, evicted_size) = self._cache.popitem(last=False)
-            self._cached_bytes -= evicted_size
-        if size <= MAX_TEXT_CACHE_BYTES:
-            self._cache[rel_path] = (text, size)
-            self._cached_bytes += size
-        return text
+            raise ChecksError("truncated git cat-file --batch output")
+
+
+class _ContentCapReached(Exception):
+    """Raised by a reader of file contents once the content-read cap is met."""
+
+
+def _read_tree_blobs(
+    repo_root: Path,
+    oids: list[str],
+    on_blob: Callable[[str, bytes], None],
+    on_oversized: Callable[[str], None],
+    *,
+    env: dict[str, str] | None = None,
+) -> None:
+    """Hand each blob in ``oids`` to ``on_blob``, read by one git process.
+
+    A blob over MAX_CONTENT_FILE_BYTES goes to ``on_oversized`` instead, and
+    the output is parsed as it arrives (see _BatchBlobs). In a partial clone
+    git fetches each missing blob in turn, so the command gets
+    MAX_COMMAND_TIMEOUT_S for each blob, as one command per file would.
+    """
+    if not oids:
+        return
+    batch = _BatchBlobs(oids, MAX_CONTENT_FILE_BYTES, on_blob, on_oversized)
+    argv, git_env = git_command(repo_root, "cat-file", "--batch", env=env)
+    _run_command(
+        argv,
+        cwd=repo_root,
+        timeout=MAX_COMMAND_TIMEOUT_S * len(oids),
+        env=git_env,
+        stdin="".join(f"{oid}\n" for oid in oids).encode("ascii"),
+        stdout_sink=batch.feed,
+    )
+    batch.finish()
+
+
+@dataclass
+class _BlockPlan:
+    """One guidance block, matched against the changed paths in two steps.
+
+    _plan_block matches its globs and names the files whose contents it
+    needs; _scan_contents reads each such file once, for every block, and
+    _finish_block decides the match.
+    """
+
+    lens: str
+    category: str
+    key: str
+    data: dict[str, Any]
+    globs: list[str]
+    mode: str
+    glob_matched: list[str]
+    patterns: list[tuple[str, re.Pattern[str]]]
+    candidates: list[str]
+    content_matches: set[tuple[str, str]]
+
+
+def _scan_contents(
+    repo_root: Path,
+    plans: list[_BlockPlan],
+    *,
+    tree_ref: str | None,
+    env: dict[str, str] | None,
+) -> tuple[set[str], list[str]]:
+    """Match each block's detect_content patterns, reading each file once.
+
+    Files are read from ``tree_ref`` when given, else from the working tree,
+    in sorted order. Returns the files too large to scan (over
+    MAX_CONTENT_FILE_BYTES) and those past the content-read cap: after
+    MAX_CONTENT_READ_FILES files or MAX_CONTENT_READ_BYTES bytes, no more are
+    read.
+    """
+    wanted: dict[str, list[_BlockPlan]] = {}
+    for plan in plans:
+        for rel in plan.candidates:
+            wanted.setdefault(rel, []).append(plan)
+
+    def scan(rel: str, raw: bytes) -> None:
+        text = raw.decode("utf-8", errors="ignore")
+        if not text:
+            return
+        for plan in wanted[rel]:
+            for pat, regex in plan.patterns:
+                if regex.search(text):
+                    plan.content_matches.add((rel, pat))
+
+    oversized: set[str] = set()
+    capped: list[str] = []
+    files_read = bytes_read = 0
+
+    def under_cap() -> bool:
+        return (
+            files_read < MAX_CONTENT_READ_FILES and bytes_read < MAX_CONTENT_READ_BYTES
+        )
+
+    order = sorted(wanted)
+    if tree_ref is None:
+        for rel in order:
+            if not under_cap():
+                capped.append(rel)
+                continue
+            try:
+                raw = _read_repo_regular_file(
+                    repo_root,
+                    rel,
+                    max_bytes=MAX_CONTENT_FILE_BYTES,
+                    raise_on_oversized=True,
+                )
+            except OversizedFileError:
+                # Reported, not fatal: a large lock file is common in a diff.
+                oversized.add(rel)
+                continue
+            if raw is not None:
+                files_read += 1
+                bytes_read += len(raw)
+                scan(rel, raw)
+        return oversized, capped
+
+    blobs = _tree_blobs(repo_root, tree_ref, order, env=env)
+    by_oid: dict[str, list[str]] = {}
+    for rel in order:
+        if rel in blobs:
+            by_oid.setdefault(blobs[rel], []).append(rel)
+    # Read in full before any is scanned, so the time scanning takes doesn't
+    # count against git's timeout; the cap bounds what is held. Once it's
+    # met, git is stopped: the rest isn't read.
+    contents: dict[str, bytes] = {}
+    too_large: set[str] = set()
+
+    def take(oid: str, raw: bytes) -> None:
+        nonlocal files_read, bytes_read
+        if not under_cap():
+            raise _ContentCapReached
+        files_read += len(by_oid[oid])
+        bytes_read += len(raw) * len(by_oid[oid])
+        contents[oid] = raw
+
+    try:
+        _read_tree_blobs(repo_root, list(by_oid), take, too_large.add, env=env)
+    except _ContentCapReached:
+        pass
+    for oid, rels in by_oid.items():
+        if oid in too_large:
+            oversized.update(rels)
+        elif oid not in contents:
+            capped.extend(rels)
+        else:
+            raw = contents.pop(oid)
+            for rel in rels:
+                scan(rel, raw)
+    return oversized, sorted(capped)
 
 
 def _normalize_code_checks(items: Any) -> list[dict[str, Any]]:
@@ -2590,16 +3042,15 @@ def _normalize_security_checks(items: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _evaluate_block(
+def _plan_block(
     *,
     lens: str,
     category: str,
     key: str,
     data: dict[str, Any],
     changed_paths: list[str],
-    text_cache: _BoundedTextCache,
-) -> dict[str, Any] | None:
-    """Match one platform guidance block against ``changed_paths``.
+) -> _BlockPlan:
+    """Match one platform guidance block's globs, and name the files to scan.
 
     Follows ``generate.py``'s ``detect_mode`` semantics:
     - ``files`` (default): ``detect_files`` decides when non-empty;
@@ -2626,19 +3077,32 @@ def _evaluate_block(
     else:
         content_candidates = changed_paths if not globs else []
 
-    content_matches: set[tuple[str, str]] = set()
-    if content_candidates:
-        compiled = [(pat, re.compile(pat, re.MULTILINE)) for pat in contents]
-        for rel in content_candidates:
-            if PurePosixPath(rel).suffix.lower() not in exts:
-                continue
-            text = text_cache.get_text(rel)
-            if not text:
-                continue
-            for pat, regex in compiled:
-                if regex.search(text):
-                    content_matches.add((rel, pat))
+    candidates = [
+        rel for rel in content_candidates if PurePosixPath(rel).suffix.lower() in exts
+    ]
+    patterns = (
+        [(pat, re.compile(pat, re.MULTILINE)) for pat in contents]
+        if content_candidates
+        else []
+    )
+    return _BlockPlan(
+        lens=lens,
+        category=category,
+        key=key,
+        data=data,
+        globs=globs,
+        mode=mode,
+        glob_matched=glob_matched,
+        patterns=patterns,
+        candidates=candidates,
+        content_matches=set(),
+    )
 
+
+def _finish_block(plan: _BlockPlan) -> dict[str, Any] | None:
+    """The block, once _scan_contents has matched its patterns, or None."""
+    globs, mode = plan.globs, plan.mode
+    glob_matched, content_matches = plan.glob_matched, plan.content_matches
     content_paths = {rel for rel, _ in content_matches}
     if mode == "all":
         hit = bool(globs) and bool(glob_matched) and bool(content_matches)
@@ -2656,18 +3120,19 @@ def _evaluate_block(
     if not hit:
         return None
 
+    data = plan.data
     matched_content = [
         {"path": rel, "pattern": pat} for rel, pat in sorted(content_matches)
     ]
     block: dict[str, Any] = {
-        "lens": lens,
-        "category": category,
-        "key": key,
-        "name": data.get("name", key),
+        "lens": plan.lens,
+        "category": plan.category,
+        "key": plan.key,
+        "name": data.get("name", plan.key),
         "matchedPaths": matched_paths,
         "matchedContent": matched_content,
     }
-    if lens == "code":
+    if plan.lens == "code":
         block["checks"] = _normalize_code_checks(data.get("preflight_checks"))
         block["focusAreas"] = _normalize_focus_areas(data.get("focus_areas"))
         block["changeTypeSignals"] = _normalize_change_type_signals(
@@ -2678,37 +3143,270 @@ def _evaluate_block(
     return block
 
 
+# A file name of more bytes than this has more than findings.MAX_PATH_LENGTH
+# characters however it's encoded, so the path rule refuses it; a listing
+# keeps only its start.
+MAX_NAME_BYTES = 4 * findings.MAX_PATH_LENGTH
+# Room for a --numstat record's counts and tabs before its name.
+_MAX_RECORD_BYTES = MAX_NAME_BYTES + 64
+
+
+class _NulRecords:
+    """Split output that ends each record with NUL, as git's ``-z`` writes it.
+
+    Fed a chunk at a time, it hands each record to ``on_record`` as it ends.
+    A record is kept only up to ``_MAX_RECORD_BYTES + 1`` bytes, so one past
+    that length reaches ``on_record`` cut short, and longer than the limit.
+    """
+
+    def __init__(self, on_record: Callable[[bytes], None]) -> None:
+        self._on_record = on_record
+        self._record = bytearray()
+
+    def feed(self, chunk: bytes) -> None:
+        *ended, rest = chunk.split(b"\x00")
+        for part in ended:
+            self._add(part)
+            raw = bytes(self._record)
+            self._record.clear()
+            self._on_record(raw)
+        self._add(rest)
+
+    def finish(self) -> None:
+        """Hand on a last record that no NUL ended."""
+        if self._record:
+            raw = bytes(self._record)
+            self._record.clear()
+            self._on_record(raw)
+
+    def _add(self, part: bytes) -> None:
+        room = _MAX_RECORD_BYTES + 1 - len(self._record)
+        if room > 0:
+            self._record += part[:room]
+
+
+def _safe_listed_name(raw: bytes) -> str | None:
+    """A listed file name, or None for one _is_safe_repo_path refuses."""
+    if len(raw) > MAX_NAME_BYTES:
+        return None
+    rel = raw.decode("utf-8", "surrogateescape")
+    return rel if _is_safe_repo_path(rel) else None
+
+
+class _ChangedNames:
+    """A diff's changed file names, from ``git diff --name-only -z``.
+
+    Names _is_safe_repo_path accepts are counted in ``total`` and kept,
+    sorted, in ``paths``: all of them, or with ``keep``, only the first
+    ``keep``, so a diff of any size costs bounded memory. Refused names are
+    only counted, in ``unsafe``. git lists a name once, in sorted order; one
+    listed twice in a row counts once.
+    """
+
+    def __init__(self, keep: int | None = None) -> None:
+        self.keep = keep
+        self.paths: list[str] = []
+        self.total = 0
+        self.unsafe = 0
+        self._last: bytes | None = None
+        self._records = _NulRecords(self._add)
+
+    def feed(self, chunk: bytes) -> None:
+        self._records.feed(chunk)
+
+    def finish(self) -> None:
+        self._records.finish()
+        self._trim()
+
+    def _add(self, raw: bytes) -> None:
+        if not raw or raw == self._last:
+            return
+        # A name cut short may match the one before it, and is another name.
+        self._last = raw if len(raw) <= MAX_NAME_BYTES else None
+        rel = _safe_listed_name(raw)
+        if rel is None:
+            self.unsafe += 1
+            return
+        self.total += 1
+        self.paths.append(rel)
+        if self.keep is not None and len(self.paths) >= 2 * max(self.keep, 1):
+            self._trim()
+
+    def _trim(self) -> None:
+        self.paths = sorted(set(self.paths))[: self.keep]
+
+
+class _DiffStats:
+    """Per-file line counts, from ``git diff --numstat -z``.
+
+    Files whose (new) names _is_safe_repo_path accepts are counted in
+    ``total``, their lines in ``additions`` and ``deletions``, and listed in
+    ``entries``: all of them, in git's order, or with ``keep``, only the
+    first ``keep`` by name. A file with a refused name isn't listed; it is
+    counted, with its lines, in ``unsafe``.
+    """
+
+    def __init__(self, keep: int | None = None) -> None:
+        self.keep = keep
+        self.entries: list[_FileStat] = []
+        self.total = 0
+        self.additions = 0
+        self.deletions = 0
+        self.unsafe = _UnsafeStats()
+        # A rename or copy's counts, while its two names are read.
+        self._rename: tuple[bytes, bytes] | None = None
+        self._names: list[bytes] = []
+        self._records = _NulRecords(self._add)
+
+    def feed(self, chunk: bytes) -> None:
+        self._records.feed(chunk)
+
+    def finish(self) -> None:
+        self._records.finish()
+        if self._rename is not None:
+            raise ChecksError("truncated rename record in git diff --numstat -z")
+        self._trim()
+
+    def _add(self, raw: bytes) -> None:
+        if self._rename is not None:
+            self._names.append(raw)
+            if len(self._names) == 2:
+                # The old name of a rename or copy is never shown.
+                (add_tok, del_tok), new_name = self._rename, self._names[1]
+                self._rename = None
+                self._names = []
+                self._entry(add_tok, del_tok, new_name)
+            return
+        parts = raw.split(b"\t", 2)
+        if len(parts) != 3:
+            raise ChecksError("malformed git diff --numstat -z record")
+        add_tok, del_tok, name = parts
+        if name == b"":
+            self._rename = (add_tok, del_tok)
+        else:
+            self._entry(add_tok, del_tok, name)
+
+    def _entry(self, add_tok: bytes, del_tok: bytes, name: bytes) -> None:
+        rel = _safe_listed_name(name)
+        hint = rel if rel is not None else "a path with an unsafe name"
+        if add_tok == b"-" and del_tok == b"-":
+            additions, deletions, binary = 0, 0, True
+        else:
+            additions = _parse_numstat_int(add_tok, path_hint=hint)
+            deletions = _parse_numstat_int(del_tok, path_hint=hint)
+            binary = False
+        if rel is None:
+            self.unsafe = _UnsafeStats(
+                files=self.unsafe.files + 1,
+                additions=self.unsafe.additions + additions,
+                deletions=self.unsafe.deletions + deletions,
+                binary=self.unsafe.binary + binary,
+            )
+            return
+        self.total += 1
+        self.additions += additions
+        self.deletions += deletions
+        self.entries.append(
+            _FileStat(path=rel, additions=additions, deletions=deletions, binary=binary)
+        )
+        if self.keep is not None and len(self.entries) >= 2 * max(self.keep, 1):
+            self._trim()
+
+    def _trim(self) -> None:
+        if self.keep is not None:
+            by_path = {entry.path: entry for entry in self.entries}
+            self.entries = [by_path[rel] for rel in sorted(by_path)[: self.keep]]
+
+
+def _git_diff_listing(
+    repo_root: Path,
+    diff_range: str,
+    option: str,
+    sink: _ChangedNames | _DiffStats,
+    *,
+    env: dict[str, str] | None,
+    snapshot: str | None,
+) -> None:
+    """Feed ``git diff <option> -z`` for ``diff_range`` to ``sink``.
+
+    With ``keep``, the sink bounds what it holds, so git's output is read as
+    it comes, of any size; without, it's read whole, and a listing past
+    MAX_COMMAND_STDOUT_BYTES is refused, naming the command, as too large.
+    ``snapshot``: see :func:`_snapshot_revs`.
+    """
+    revs = _snapshot_revs(diff_range, snapshot)
+    with _index_for_diff(repo_root, revs, env) as index:
+        argv, git_env = git_command(
+            repo_root, "diff", option, "-z", *revs, "--", env=env, index_file=index
+        )
+        if sink.keep is not None:
+            _run_command(argv, cwd=repo_root, env=git_env, stdout_sink=sink.feed)
+        else:
+            try:
+                sink.feed(_run_command(argv, cwd=repo_root, env=git_env))
+            except OutputTooLargeError as exc:
+                raise ChecksError(
+                    f"git diff {option} lists more changed files than vld8 reads "
+                    f"({MAX_COMMAND_STDOUT_BYTES} bytes of names); narrow the range, "
+                    "or review it with vld8 review prepare, which caps the files "
+                    "it reviews"
+                ) from exc
+    sink.finish()
+
+
+def _snapshot_revs(diff_range: str, snapshot: str | None) -> list[str]:
+    """The revisions ``git diff`` compares: ``diff_range``, or it and a tree.
+
+    ``snapshot`` is a tree that saved the working tree, for a single ref to be
+    diffed against in place of the working tree itself; such a diff never
+    reads the index or the working tree.
+    """
+    _validate_diff_range(diff_range)
+    if snapshot is None:
+        return [diff_range]
+    if ".." in diff_range or not _GIT_OID_RE.match(snapshot):
+        raise ChecksError("a snapshot is a tree id, diffed against a single ref")
+    return [diff_range, snapshot]
+
+
+def _index_for_diff(
+    repo_root: Path, revs: list[str], env: Mapping[str, str] | None
+) -> contextlib.AbstractContextManager[Path | None]:
+    """index_copy_for_diff for a diff of ``revs``; none for a tree's diff."""
+    if len(revs) > 1:
+        return contextlib.nullcontext(None)
+    return index_copy_for_diff(repo_root, revs[0], env)
+
+
 def _git_changed_paths(
     repo_root: Path,
     diff_range: str,
     *,
     env: dict[str, str] | None = None,
+    snapshot: str | None = None,
 ) -> tuple[list[str], int]:
-    """The paths the diff changes, and how many it left out (_is_safe_repo_path)."""
-    _validate_diff_range(diff_range)
-    with index_copy_for_diff(repo_root, diff_range, env) as index:
-        argv, git_env = git_command(
-            repo_root,
-            "diff",
-            "--name-only",
-            "-z",
-            diff_range,
-            "--",
-            env=env,
-            index_file=index,
-        )
-        raw = _run_command(argv, cwd=repo_root, env=git_env)
-    safe: set[str] = set()
-    unsafe = 0
-    for tok in raw.split(b"\x00"):
-        if not tok:
-            continue
-        rel = tok.decode("utf-8", "surrogateescape")
-        if _is_safe_repo_path(rel):
-            safe.add(rel)
-        else:
-            unsafe += 1
-    return sorted(safe), unsafe
+    """The paths the diff changes, and how many it left out (_is_safe_repo_path).
+
+    ``snapshot``: see :func:`_snapshot_revs`.
+    """
+    names = _git_changed_names(repo_root, diff_range, env=env, snapshot=snapshot)
+    return names.paths, names.unsafe
+
+
+def _git_changed_names(
+    repo_root: Path,
+    diff_range: str,
+    *,
+    keep: int | None = None,
+    env: dict[str, str] | None = None,
+    snapshot: str | None = None,
+) -> _ChangedNames:
+    """The files the diff changes, as _ChangedNames counts and keeps them."""
+    names = _ChangedNames(keep)
+    _git_diff_listing(
+        repo_root, diff_range, "--name-only", names, env=env, snapshot=snapshot
+    )
+    return names
 
 
 def select_checks(
@@ -2720,7 +3418,11 @@ def select_checks(
     tree_ref: str | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Select applicable peer-review and/or security guidance blocks."""
+    """Select applicable peer-review and/or security guidance blocks.
+
+    ``changed`` files are read from ``tree_ref``, a commit or a tree, when
+    given, else from the working tree.
+    """
     if (changed is None) == (diff_range is None):
         raise ChecksError("exactly one of changed or diff_range must be provided")
     if lens not in VALID_LENSES:
@@ -2738,9 +3440,9 @@ def select_checks(
             raise ChecksError("changed must include at least one path")
         mode = "changed"
         changed_paths = sorted({validate_repo_relative_path(p) for p in changed})
-        # Pinned once, so every file is read from the same commit.
+        # Pinned once, so every file is read from the same tree.
         effective_tree_ref = (
-            None if tree_ref is None else _resolve_commit(repo_root, tree_ref, env=env)
+            None if tree_ref is None else _resolve_tree(repo_root, tree_ref, env=env)
         )
     else:
         assert diff_range is not None
@@ -2756,10 +3458,7 @@ def select_checks(
     if lens in ("security", "both"):
         guidance_sources.append(("security", paths.SECURITY_GUIDANCE))
 
-    text_cache = _BoundedTextCache(repo_root, tree_ref=effective_tree_ref, env=env)
-    blocks: list[dict[str, Any]] = []
-    all_matched: set[str] = set()
-
+    plans: list[_BlockPlan] = []
     for active_lens, guidance_path in guidance_sources:
         guidance = _load_guidance(guidance_path)
         for category, platforms in guidance.items():
@@ -2768,17 +3467,26 @@ def select_checks(
             for key, pdata in platforms.items():
                 if not isinstance(pdata, dict):
                     continue
-                block = _evaluate_block(
-                    lens=active_lens,
-                    category=category,
-                    key=key,
-                    data=pdata,
-                    changed_paths=changed_paths,
-                    text_cache=text_cache,
+                plans.append(
+                    _plan_block(
+                        lens=active_lens,
+                        category=category,
+                        key=key,
+                        data=pdata,
+                        changed_paths=changed_paths,
+                    )
                 )
-                if block is not None:
-                    blocks.append(block)
-                    all_matched.update(block["matchedPaths"])
+    # Each file is read once, for every block that scans it.
+    oversized, capped = _scan_contents(
+        repo_root, plans, tree_ref=effective_tree_ref, env=env
+    )
+    blocks: list[dict[str, Any]] = []
+    all_matched: set[str] = set()
+    for plan in plans:
+        block = _finish_block(plan)
+        if block is not None:
+            blocks.append(block)
+            all_matched.update(block["matchedPaths"])
 
     blocks.sort(key=lambda b: (b["lens"], b["category"], b["key"]))
     unmatched_paths = sorted(p for p in changed_paths if p not in all_matched)
@@ -2793,7 +3501,9 @@ def select_checks(
         # Changed paths left out because their names aren't safe to print.
         "unsafePathCount": unsafe_paths,
         # Changed files too large to scan for detect_content patterns.
-        "oversizedPaths": sorted(text_cache.oversized),
+        "oversizedPaths": sorted(oversized),
+        # Changed files past the content-read cap, so not scanned either.
+        "contentCapPaths": capped,
         "blocks": blocks,
     }
 
@@ -2818,53 +3528,10 @@ def _parse_git_numstat_z(raw: bytes) -> tuple[list[_FileStat], _UnsafeStats]:
     A file whose (new) name _is_safe_repo_path refuses isn't listed; it is
     counted, with its lines, in the second value.
     """
-    unsafe = _UnsafeStats()
-    if not raw:
-        return [], unsafe
-    tokens = raw.split(b"\x00")
-    if tokens and tokens[-1] == b"":
-        tokens = tokens[:-1]
-
-    entries: list[_FileStat] = []
-    idx = 0
-    total = len(tokens)
-    while idx < total:
-        rec = tokens[idx]
-        parts = rec.split(b"\t", 2)
-        if len(parts) != 3:
-            raise ChecksError("malformed git diff --numstat -z record")
-        add_tok, del_tok, path_tok = parts
-        if path_tok == b"":
-            if idx + 2 >= total:
-                raise ChecksError("truncated rename record in git diff --numstat -z")
-            # The old name of a rename or copy is never shown.
-            rel_path = tokens[idx + 2].decode("utf-8", "surrogateescape")
-            idx += 3
-        else:
-            rel_path = path_tok.decode("utf-8", "surrogateescape")
-            idx += 1
-        safe = _is_safe_repo_path(rel_path)
-        hint = rel_path if safe else "a path with an unsafe name"
-
-        if add_tok == b"-" and del_tok == b"-":
-            stat_entry = _FileStat(path=rel_path, additions=0, deletions=0, binary=True)
-        else:
-            stat_entry = _FileStat(
-                path=rel_path,
-                additions=_parse_numstat_int(add_tok, path_hint=hint),
-                deletions=_parse_numstat_int(del_tok, path_hint=hint),
-                binary=False,
-            )
-        if safe:
-            entries.append(stat_entry)
-        else:
-            unsafe = _UnsafeStats(
-                files=unsafe.files + 1,
-                additions=unsafe.additions + stat_entry.additions,
-                deletions=unsafe.deletions + stat_entry.deletions,
-                binary=unsafe.binary + stat_entry.binary,
-            )
-    return entries, unsafe
+    stats = _DiffStats()
+    stats.feed(raw)
+    stats.finish()
+    return stats.entries, stats.unsafe
 
 
 def _git_diff_stats(
@@ -2872,26 +3539,37 @@ def _git_diff_stats(
     diff_range: str,
     *,
     env: dict[str, str] | None = None,
+    snapshot: str | None = None,
 ) -> tuple[list[_FileStat], int, _UnsafeStats]:
-    """Per-file stats, the commit count, and the files left out as unsafe."""
-    _validate_diff_range(diff_range)
+    """Per-file stats, the commit count, and the files left out as unsafe.
+
+    ``snapshot``: see :func:`_snapshot_revs`.
+    """
+    stats, commits = _git_diff_counts(repo_root, diff_range, env=env, snapshot=snapshot)
+    return stats.entries, commits, stats.unsafe
+
+
+def _git_diff_counts(
+    repo_root: Path,
+    diff_range: str,
+    *,
+    keep: int | None = None,
+    env: dict[str, str] | None = None,
+    snapshot: str | None = None,
+) -> tuple[_DiffStats, int]:
+    """The diff's line counts, as _DiffStats keeps them, and its commit count.
+
+    ``snapshot``: see :func:`_snapshot_revs`.
+    """
+    _snapshot_revs(diff_range, snapshot)
     single_ref = ".." not in diff_range
     # A single ref diffs the working tree; its commits are counted up to the
     # HEAD of this moment, which can't move between the two commands.
     head = _resolve_commit(repo_root, "HEAD", env=env) if single_ref else None
-    with index_copy_for_diff(repo_root, diff_range, env) as index:
-        argv, git_env = git_command(
-            repo_root,
-            "diff",
-            "--numstat",
-            "-z",
-            diff_range,
-            "--",
-            env=env,
-            index_file=index,
-        )
-        numstat_raw = _run_command(argv, cwd=repo_root, env=git_env)
-    entries, unsafe = _parse_git_numstat_z(numstat_raw)
+    stats = _DiffStats(keep)
+    _git_diff_listing(
+        repo_root, diff_range, "--numstat", stats, env=env, snapshot=snapshot
+    )
 
     if "..." in diff_range:
         rev_args = ["--right-only", diff_range, "--"]
@@ -2910,7 +3588,7 @@ def _git_diff_stats(
         ) from exc
     if commits < 0:
         raise ChecksError("git rev-list returned negative commit count")
-    return entries, commits, unsafe
+    return stats, commits
 
 
 # Duplicate keys and NaN or Infinity are refused, as findings files refuse them.

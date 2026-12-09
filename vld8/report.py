@@ -58,10 +58,19 @@ UNSAFE_PATH_REASON = (
     "Some files have names vld8 won't print. They were not assessed. Review them "
     "another way"
 )
+EVIDENCE_UNSAFE_PATH_REASON = (
+    "Some evidence findings cite files by names vld8 won't print, or not as "
+    "paths from the repository's top level. They were left out. Review them "
+    "another way"
+)
 NOT_ASSESSED_REASONS: dict[str, str] = {
     "file-cap": FILE_CAP_REASON,
     "unsafe-path": UNSAFE_PATH_REASON,
+    "evidence-unsafe-path": EVIDENCE_UNSAFE_PATH_REASON,
 }
+# The largest prepare.json --prepare reads; vld8 review prepare writes none
+# larger.
+MAX_PREPARE_BYTES = findings.MAX_FINDINGS_BYTES
 _NOT_FETCHED = (
     "cited file's contents aren't in this partial clone, and vld8 fetches nothing"
 )
@@ -595,7 +604,7 @@ def validate_prepare_doc(data: Any) -> list[str]:
 def load_prepare_file(
     path: str | Path,
     *,
-    max_bytes: int = findings.MAX_FINDINGS_BYTES,
+    max_bytes: int = MAX_PREPARE_BYTES,
 ) -> dict[str, Any]:
     """Safely load and validate a prepare.json file."""
     data = _read_bounded_json_dict(path, label="prepare", max_bytes=max_bytes)
@@ -2489,9 +2498,11 @@ def not_assessed(unruled: list[Any]) -> list[dict[str, Any]]:
     """The changed files prepare left out, by unruled kind, with the reason.
 
     prepare.json records them as ``file-cap`` entries (past the scoped-file
-    cap) and ``unsafe-path`` entries (names vld8 won't print). A file nobody
-    reviewed can't be approved, so each kind found here makes the report exit 2.
-    Returns ``[{kind, reason, omittedCount}]`` sorted by kind.
+    cap) and ``unsafe-path`` entries (names vld8 won't print), and the files
+    whose evidence findings it left out for their names as
+    ``evidence-unsafe-path`` entries. A file nobody reviewed can't be
+    approved, so each kind found here makes the report exit 2. Returns
+    ``[{kind, reason, omittedCount}]`` sorted by kind.
     """
     totals: dict[str, int] = {}
     for item in unruled:

@@ -2,11 +2,12 @@
 
 Implements design §6 (``<git-common-dir>/vld8`` state directory), §9/§10
 (fetching a PR's ``headRefOid`` as git objects, fork/bot detection,
-base-ref/external TOML config loading, ``--evidence`` tree-id enforcement, and
-trusted command guard) using the Python 3.14 standard library plus
+base-ref/external TOML config loading, and ``--evidence`` tree-id enforcement)
+using the Python 3.14 standard library plus
 :mod:`vld8.checks` and :mod:`vld8.findings`.
 """
 
+import copy
 import errno
 import json
 import os
@@ -14,7 +15,9 @@ import re
 import secrets
 import stat
 import subprocess
+import time
 import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +43,14 @@ _EVIDENCE_DOC_KEYS = frozenset(
     {"schemaVersion", "treeId", "tools", "exclusions", "findings"}
 )
 
+# Where fetches land for the moment it takes to check them (see new_tmp_ref).
+TMP_REF_PREFIX = "refs/vld8/tmp/"
+# A run holds its temporary ref for one fetch and one check, each bounded by
+# checks.MAX_COMMAND_TIMEOUT_S. One stamped this far from now was left by a
+# run that ended before it could delete it.
+TMP_REF_STALE_AFTER_S = 3600
+_TMP_REF_RE = re.compile(r"(?:pr-[0-9]+|base)-([0-9]{1,12})-[0-9a-f]{16}\Z", re.ASCII)
+
 
 class TrustError(ValueError):
     """Raised when a trust, state-dir, PR fetch, config, or evidence check fails."""
@@ -61,24 +72,6 @@ class PRMetadata:
     is_cross_repository: bool
     trusted: bool
     untrusted_reasons: tuple[str, ...]
-
-    def to_dict(self) -> dict[str, Any]:
-        """Serialize metadata with camelCase JSON keys."""
-        return {
-            "schemaVersion": SCHEMA_VERSION,
-            "number": self.number,
-            "title": self.title,
-            "body": self.body,
-            "url": self.url,
-            "authorLogin": self.author_login,
-            "authorIsBot": self.author_is_bot,
-            "headRefName": self.head_ref_name,
-            "headRefOid": self.head_ref_oid,
-            "baseRefName": self.base_ref_name,
-            "isCrossRepository": self.is_cross_repository,
-            "trusted": self.trusted,
-            "untrustedReasons": list(self.untrusted_reasons),
-        }
 
 
 def _scrubbed_git_env() -> dict[str, str]:
@@ -378,10 +371,10 @@ def atomic_write_text(out_path: Path, text: str) -> None:
     _atomic_write_bytes(out_path, text.encode("utf-8"))
 
 
-def atomic_write_json(out_path: Path, data: Any) -> None:
-    """Atomically write deterministic formatted camelCase JSON to ``out_path``."""
+def render_json(data: Any) -> str:
+    """``data`` as deterministic, formatted camelCase JSON, for a file."""
     try:
-        rendered = (
+        return (
             json.dumps(
                 data,
                 indent=2,
@@ -395,7 +388,6 @@ def atomic_write_json(out_path: Path, data: Any) -> None:
         raise TrustError(
             f"cannot serialize JSON output: {checks.safe_error_text(exc)}"
         ) from exc
-    atomic_write_text(out_path, rendered)
 
 
 def _git_common_dir(resolved_repo: Path) -> Path:
@@ -752,7 +744,7 @@ def _try_fetch_pr_ref(
     # A private, per-run ref instead of FETCH_HEAD, which a concurrent fetch in
     # the same repo can overwrite; --refmap= keeps a configured refs/pull/*
     # refspec from also moving the user's remote-tracking refs.
-    tmp_ref = f"refs/vld8/tmp/pr-{pr_number}-{secrets.token_hex(8)}"
+    tmp_ref = new_tmp_ref(repo_root, f"pr-{pr_number}")
     try:
         _run_git(
             repo_root,
@@ -767,7 +759,7 @@ def _try_fetch_pr_ref(
     except TrustError as exc:
         return False, str(exc)
     finally:
-        _run_git_quietly(repo_root, "update-ref", "-d", tmp_ref)
+        delete_tmp_ref(tmp_ref)
     fetched_oid = out.decode("utf-8", errors="replace").strip()
     if fetched_oid != expected_oid:
         return (
@@ -776,6 +768,80 @@ def _try_fetch_pr_ref(
             f"did not match headRefOid ({expected_oid})",
         )
     return True, None
+
+
+def new_tmp_ref(
+    repo_root: Path, kind: str, *, env: Mapping[str, str] | None = None
+) -> str:
+    """A new temporary ref's name, stamped with the time it's made.
+
+    ``kind`` is ``base`` or ``pr-<number>``. The stamp tells
+    sweep_stale_tmp_refs a ref a run left behind from one a run still holds.
+    The name is recorded before any fetch can write it (see
+    checks.register_temporary_ref), so the ref is deleted as the run ends,
+    on SIGTERM or Ctrl-C too, with one more try if git doesn't delete it
+    the first time. One SIGKILL or a failed delete leaves is swept by a
+    later run (see sweep_stale_tmp_refs).
+    """
+    name = f"{TMP_REF_PREFIX}{kind}-{int(time.time())}-{secrets.token_hex(8)}"
+    return checks.register_temporary_ref(repo_root, name, env=env)
+
+
+def delete_tmp_ref(tmp_ref: str) -> None:
+    """Delete a ref new_tmp_ref named; a SIGTERM or Ctrl-C waits until it's gone.
+
+    The ref keeps what was fetched reachable, a fork's commits included, and
+    a ``git push --mirror`` would push it. A failure is ignored: the next
+    ``--pr`` run sweeps the ref (see sweep_stale_tmp_refs).
+    """
+    checks.delete_temporary_ref(tmp_ref)
+
+
+def sweep_stale_tmp_refs(repo_root: Path, *, now: float | None = None) -> None:
+    """Delete the temporary refs runs left behind, as SIGKILL or a crash can.
+
+    A ref under TMP_REF_PREFIX is stale when its stamp is more than
+    TMP_REF_STALE_AFTER_S from ``now`` (default: the time now), or when it has
+    none: only vld8 writes there. A ref a concurrent run still holds is newer,
+    and stays. A symbolic ref is left alone: vld8 makes none, and deleting
+    one could reach the branch it names. Best effort: a failure leaves the
+    refs for the next run.
+    """
+    now = time.time() if now is None else now
+    try:
+        out = _run_git(
+            repo_root, "for-each-ref", "--format=%(refname)%00%(symref)", TMP_REF_PREFIX
+        )
+    except TrustError:
+        return
+    stale: list[bytes] = []
+    for line in out.splitlines():
+        raw, _, symref = line.partition(b"\0")
+        if symref:
+            continue
+        name = raw.decode("utf-8", "surrogateescape")
+        stamp = _TMP_REF_RE.match(name.removeprefix(TMP_REF_PREFIX))
+        if stamp is None or abs(now - int(stamp.group(1))) > TMP_REF_STALE_AFTER_S:
+            stale.append(raw)
+    if not stale:
+        return
+    # One transaction, with no old value: a ref that is already gone, as a
+    # concurrent sweep can leave it, is deleted without error. --no-deref:
+    # the ref itself, never a branch it names, should it have become a
+    # symbolic ref since it was listed.
+    with checks._sigterm_held():
+        try:
+            argv, env = checks.git_command(
+                repo_root, "update-ref", "--no-deref", "--stdin", "-z"
+            )
+            checks._run_command(
+                argv,
+                cwd=repo_root,
+                env=env,
+                stdin=b"".join(b"delete " + name + b"\0\0" for name in stale),
+            )
+        except checks.ChecksError:
+            pass
 
 
 def _resolve_gh_repo_url(repo_root: Path) -> str | None:
@@ -941,82 +1007,6 @@ def load_trusted_config(
     return _parse_toml_bytes(raw, source_label=source_label), prov
 
 
-def _validate_dest_dir(dest_dir: str | Path, resolved_repo: Path) -> Path:
-    """Allow external dest dirs or ones in ``<git-common-dir>/vld8/runs``.
-
-    A dest dir that reaches the repository must be in the runs dir, compared by
-    identity once it exists, and pass the same rule as a state dir in the git
-    common dir, so files written there can't land in ``.git/hooks`` or the
-    worktree.
-    """
-    raw = _validate_path_string(dest_dir, label="dest-dir")
-    dest_path = Path(raw)
-    _reject_symlink(dest_path, label="dest-dir")
-    resolved_dest = _safe_resolve(dest_path, label="dest-dir")
-    if not _path_reaches_repo(dest_path, resolved_repo):
-        return resolved_dest
-
-    runs_dir = resolve_state_dir(resolved_repo, state_dir=None) / "runs"
-    _reject_symlink(runs_dir, label="runs-dir")
-    try:
-        try:
-            in_runs = (
-                _ancestor_with_identity(resolved_dest, _dir_identity(runs_dir))
-                is not None
-            )
-        except FileNotFoundError:
-            # No runs dir yet, so nothing to compare with but its spelling.
-            in_runs = resolved_dest.is_relative_to(runs_dir.resolve())
-        allowed = in_runs and _in_git_dir_outside_worktree(
-            dest_path, resolved_dest, resolved_repo
-        )
-    except OSError, RuntimeError, TrustError:
-        allowed = False
-    if not allowed:
-        raise TrustError(
-            "dest-dir must reside outside repo_root or under <git-common-dir>/vld8/runs"
-        )
-    return resolved_dest
-
-
-def extract_base_tool_config(
-    repo_root: str | Path,
-    base_ref: str,
-    config_rel_path: str,
-    dest_dir: str | Path,
-) -> Path | None:
-    """Extract a linter/analyzer config strictly from ``base_ref`` into ``dest_dir``."""
-    try:
-        resolved_repo, _ = checks.resolve_repo_root(repo_root)
-        clean_rel = checks.validate_repo_relative_path(config_rel_path)
-    except checks.ChecksError as exc:
-        raise TrustError(str(exc)) from exc
-    clean_base = _validate_single_git_ref(base_ref, label="baseRef")
-    resolved_dest = _validate_dest_dir(dest_dir, resolved_repo)
-
-    try:
-        raw = checks._read_git_tree_regular_file(
-            resolved_repo,
-            clean_base,
-            clean_rel,
-            max_bytes=MAX_CONFIG_BYTES,
-            raise_on_oversized=True,
-            env=_scrubbed_git_env(),
-        )
-    except checks.ChecksError as exc:
-        raise TrustError(str(exc)) from exc
-    if raw is None:
-        return None
-
-    parts = clean_rel.split("/")
-    parent_dir = _ensure_safe_dir_tree(
-        resolved_dest, tuple(parts[:-1]), label="dest-dir"
-    )
-    out_file = parent_dir / parts[-1]
-    _atomic_write_bytes(out_file, raw)
-    return out_file
-
-
 def _parse_sarif_evidence(
     data: dict[str, Any],
 ) -> tuple[Any, list[str], list[Any], bool]:
@@ -1173,6 +1163,9 @@ def load_evidence(
         raise TrustError(str(exc)) from exc
 
     data = _loads_strict_json_object(raw, source_label="evidence file")
+    skipped_findings: dict[str, int] = {}
+    skipped_names: dict[str, set[str]] = {}
+    skipped_reason: str | None = None
 
     if "runs" in data:
         fmt = "sarif"
@@ -1207,7 +1200,21 @@ def load_evidence(
 
         ev_findings = []
         for idx, item in enumerate(findings_raw):
-            errs = findings.validate_finding(item, prefix=f"evidence.findings[{idx}]")
+            prefix = f"evidence.findings[{idx}]"
+            errs = findings.validate_finding(item, prefix=prefix)
+            unsafe = _unsafe_finding_paths(item) if errs else []
+            if (
+                unsafe
+                and not findings.validate_finding(_with_safe_paths(item), prefix=prefix)
+                and item["source"] == "code"
+            ):
+                # Only its file names are refused: leave this finding out, as
+                # listings leave such a name out, and count its files.
+                lens = item["lens"]
+                skipped_findings[lens] = skipped_findings.get(lens, 0) + 1
+                skipped_names.setdefault(lens, set()).update(unsafe)
+                skipped_reason = skipped_reason or errs[0]
+                continue
             if errs:
                 preview = "; ".join(errs[:3])
                 extra = f" (+{len(errs) - 3} more)" if len(errs) > 3 else ""
@@ -1274,42 +1281,55 @@ def load_evidence(
         "findings": ev_findings,
         "sarifResults": sarif_results,
         "reason": None,
+        # Findings left out for a file name the path rule refuses, by lens,
+        # the names they cite by lens (to be counted, never shown), and the
+        # rule's reason for the first.
+        "unsafePathFindings": skipped_findings,
+        "unsafePathNames": {
+            lens: frozenset(names) for lens, names in skipped_names.items()
+        },
+        "unsafePathReason": skipped_reason,
     }
+
+
+def _finding_path_slots(item: Any) -> list[tuple[dict[str, Any], str]]:
+    """Where a finding names a file: its own ``file``, and its class's sites."""
+    if not isinstance(item, dict):
+        return []
+    slots: list[dict[str, Any]] = [item]
+    cls = item.get("class")
+    if isinstance(cls, dict):
+        sites = cls.get("sites")
+        if isinstance(sites, list):
+            slots.extend(site for site in sites if isinstance(site, dict))
+        if isinstance(cls.get("fixSite"), dict):
+            slots.append(cls["fixSite"])
+    return [(slot, "file") for slot in slots if isinstance(slot.get("file"), str)]
+
+
+def _is_refused_name(value: str) -> bool:
+    """A file name checks._is_safe_repo_path refuses; an empty one names none."""
+    return bool(value) and not checks._is_safe_repo_path(value)
+
+
+def _unsafe_finding_paths(item: Any) -> list[str]:
+    """The file names in ``item`` that checks._is_safe_repo_path refuses."""
+    return [
+        slot[key]
+        for slot, key in _finding_path_slots(item)
+        if _is_refused_name(slot[key])
+    ]
+
+
+def _with_safe_paths(item: dict[str, Any]) -> dict[str, Any]:
+    """A copy of ``item`` with each refused file name replaced by a safe one."""
+    clean = copy.deepcopy(item)
+    for slot, key in _finding_path_slots(clean):
+        if _is_refused_name(slot[key]):
+            slot[key] = "x"
+    return clean
 
 
 def can_run_repo_tools(trusted: Any) -> bool:
     """Return True only when execution against the reviewed PR/repo is permitted."""
     return trusted is True
-
-
-def run_trusted_command(
-    argv: list[str],
-    *,
-    cwd: Path,
-    trusted: bool,
-    timeout: float = checks.MAX_COMMAND_TIMEOUT_S,
-    max_stdout_bytes: int = checks.MAX_COMMAND_STDOUT_BYTES,
-    max_stderr_bytes: int = checks.MAX_COMMAND_STDERR_BYTES,
-) -> bytes:
-    """Execute a tool/linter command only when ``trusted`` is True."""
-    if not can_run_repo_tools(trusted):
-        raise TrustError(
-            "refusing to run repo tools or linters on untrusted PR (fork or bot)"
-        )
-    if (
-        not isinstance(argv, list)
-        or not argv
-        or not all(isinstance(arg, str) for arg in argv)
-    ):
-        raise TrustError("command argv must be a non-empty list of strings")
-    try:
-        return checks._run_command(
-            argv,
-            cwd=cwd,
-            timeout=timeout,
-            max_stdout_bytes=max_stdout_bytes,
-            max_stderr_bytes=max_stderr_bytes,
-            env=_scrubbed_git_env(),
-        )
-    except checks.ChecksError as exc:
-        raise TrustError(str(exc)) from exc
