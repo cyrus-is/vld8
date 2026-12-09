@@ -109,7 +109,8 @@ runs; with none there, or outside a git repo, it walks the directory instead. gi
 fetches for it. In a partial clone, an ignore or modules file whose contents the clone lacks
 counts as absent; a git older than the May 2024 security releases (2.45.1, or 2.39.4,
 2.40.2, 2.41.1, 2.42.2, 2.43.4 or 2.44.1 on older lines) is refused that fetch instead and
-fails, and the directory is walked.
+fails, and the directory is walked. On git 2.38 or later, a directory the repo tracks that
+is laid out as a bare repository is never read as one.
 
 Guidance entries can be gated on a milestone: `preview: "2.1"` keeps an entry only under
 `--preview 2.1`, and `replaced_in: "2.1"` keeps it only without that flag.

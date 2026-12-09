@@ -73,7 +73,11 @@ MAX_GLOB_STARS = 8
 # core.fsmonitor names, in submodules too. Command-line config outranks every
 # config file and git passes it down to submodules. A hooksPath that isn't a
 # directory leaves git no hook files to run, and a fetch would end by running
-# `git maintenance run --auto`.
+# `git maintenance run --auto`. A directory the repo tracks can be laid out as
+# a bare repository, whose own config git would obey when pointed inside it;
+# safe.bareRepository=explicit (git 2.38 and later) makes git refuse one it
+# finds that way, while a .git directory, a linked worktree and a submodule are
+# found as before.
 GIT_CONFIG_ARGS = (
     "-c",
     "core.fsmonitor=false",
@@ -81,6 +85,8 @@ GIT_CONFIG_ARGS = (
     f"core.hooksPath={os.devnull}",
     "-c",
     "maintenance.auto=false",
+    "-c",
+    "safe.bareRepository=explicit",
 )
 
 # What `git rev-parse --local-env-vars` lists: variables from the calling

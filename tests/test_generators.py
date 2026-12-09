@@ -1535,6 +1535,102 @@ def check_generator_lazy_fetch() -> None:
             )
 
 
+def check_generator_bare_layout() -> None:
+    """A tracked directory laid out as a bare repository never steers the generators' git.
+
+    Run inside such a directory, git takes it for a repository and obeys its
+    config: here a work tree, index and exclude list of its own, and an
+    fsmonitor command. safe.bareRepository=explicit makes git refuse it, so a
+    generator pointed there walks the directory, while a repo that holds one,
+    its submodule and a linked worktree list as they did without the setting.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-bare-") as tmp:
+        base = Path(tmp)
+        ran = base / "fsmonitor-ran"
+        holder = make_repo(
+            base, "holder", {".gitignore": "*.log\n", "main.go": "package main\n"}
+        )
+        layout = holder / "layout"
+        _write_files(
+            layout,
+            {
+                "HEAD": "ref: refs/heads/main\n",
+                "objects/info/keep": "",
+                "refs/heads/keep": "",
+                "info/exclude": "*\n",
+                "planted.go": "package planted\n",
+                "config": "[core]\n\trepositoryformatversion = 0\n"
+                "\tbare = false\n\tworktree = .\n",
+            },
+        )
+        subprocess.run(
+            ["git", "update-index", "--add", "planted.go"],
+            cwd=layout,
+            env=isolated_env() | {"GIT_DIR": str(layout), "GIT_WORK_TREE": str(layout)},
+            capture_output=True,
+            check=True,
+        )
+        with open(layout / "config", "a", encoding="utf-8") as config:
+            config.write(f"\tfsmonitor = touch {shlex.quote(str(ran))}; false\n")
+        sub = make_repo(base, "sub", {"lib.rs": "pub fn f() {}\n"})
+        _git(
+            holder,
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "-q",
+            "add",
+            str(sub),
+            "crates/sub",
+        )
+        _git(holder, "add", "-A")
+        _git(holder, "commit", "-qm", "a directory laid out as a bare repository")
+        linked = base / "linked"
+        _git(holder, "worktree", "add", "-q", str(linked))
+        for tree in (holder, linked):
+            (tree / "debug.log").write_text("noise\n")
+        walk = sorted(
+            str(Path(root, name).relative_to(layout))
+            for root, _, names in os.walk(layout)
+            for name in names
+        )
+        dirs = {"layout": layout, "holder": holder, "linked": linked}
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            strict = {
+                k: mod.RepoAnalyzer(str(d)).relative_paths() for k, d in dirs.items()
+            }
+            pairs = zip(
+                mod.GIT_CONFIG_ARGS[::2], mod.GIT_CONFIG_ARGS[1::2], strict=True
+            )
+            mod.GIT_CONFIG_ARGS = tuple(
+                arg
+                for pair in pairs
+                if pair[1] != "safe.bareRepository=explicit"
+                for arg in pair
+            )
+            lax = {
+                k: mod.RepoAnalyzer(str(d)).relative_paths() for k, d in dirs.items()
+            }
+            check(
+                f"{g}: a directory laid out as a bare repository is walked, its config unread [{strict['layout']}]",
+                sorted(strict["layout"]) == walk
+                and "HEAD" in walk
+                and lax["layout"] == ["planted.go"]
+                and not ran.exists(),
+            )
+            check(
+                f"{g}: a repo holding one, its submodule and a linked worktree list as before [{strict['holder']}]",
+                strict["holder"] == lax["holder"]
+                and {"layout/config", "crates/sub/lib.rs", "main.go"}
+                <= set(strict["holder"])
+                and "debug.log" not in strict["holder"]
+                and strict["linked"] == lax["linked"]
+                and "main.go" in strict["linked"]
+                and "debug.log" not in strict["linked"],
+            )
+
+
 def check_index_path_bytes() -> None:
     """The index is bounded by the bytes of its paths as well as by their count.
 
@@ -4175,6 +4271,7 @@ def main() -> int:
     check_git_deadline()
     check_generator_git_lookup()
     check_generator_lazy_fetch()
+    check_generator_bare_layout()
     check_index_path_bytes()
     check_generator_path_hardening()
     check_generator_matching()
