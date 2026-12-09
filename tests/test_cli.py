@@ -1707,6 +1707,11 @@ def main() -> int:
             *(f"Bash({cmd}:*)" for cmd in ("node", "perl", "ruby")),
             "Bash(python -c:*)",
             "Bash(python3 -c:*)",
+            # git's flags that name the repository, or where its subcommands
+            # are, outright.
+            "Bash(*--git-dir*)",
+            "Bash(*--bare*)",
+            "Bash(*--exec-path*)",
         ]
         # The crawl runs in the dontAsk mode, whatever the user's default, so
         # a tool use no rule allows is denied rather than let through; writing
@@ -2014,6 +2019,183 @@ def main() -> int:
             go_kwargs["env"]["GOTOOLCHAIN"] == "local"
             and "GOTOOLCHAIN" not in denied_kwargs["env"],
         )
+
+        # git in the crawl opens no bare repository it finds by itself: its
+        # config goes after any the caller's environment carries, and git -c's
+        # own variable, read after those, is dropped.
+        def git_config_entries(env: dict) -> list[tuple[str, str]]:
+            return [
+                (env[f"GIT_CONFIG_KEY_{n}"], env[f"GIT_CONFIG_VALUE_{n}"])
+                for n in range(int(env["GIT_CONFIG_COUNT"]))
+            ]
+
+        explicit = ("safe.bareRepository", "explicit")
+        inherited = {
+            "GIT_CONFIG_COUNT": "2",
+            "GIT_CONFIG_KEY_0": "safe.bareRepository",
+            "GIT_CONFIG_VALUE_0": "all",
+            "GIT_CONFIG_KEY_1": "core.quotepath",
+            "GIT_CONFIG_VALUE_1": "off",
+            "GIT_CONFIG_PARAMETERS": "'safe.bareRepository'='all'",
+        }
+        with mock.patch.dict(os.environ, inherited):
+            kept = servicemap._crawl_env(repo)
+        check(
+            "the crawl's git config goes after the caller's, which is kept, and "
+            "git -c's variable is dropped",
+            git_config_entries(kwargs["env"]) == [explicit]
+            and git_config_entries(go_kwargs["env"]) == [explicit]
+            and git_config_entries(kept)
+            == [("safe.bareRepository", "all"), ("core.quotepath", "off"), explicit]
+            and "GIT_CONFIG_PARAMETERS" not in kept,
+        )
+        malformed = {
+            "not digits": {"GIT_CONFIG_COUNT": "x"},
+            "signed": {"GIT_CONFIG_COUNT": "+1"},
+            "spaced": {"GIT_CONFIG_COUNT": " 1"},
+            "empty": {"GIT_CONFIG_COUNT": ""},
+            "too long": {"GIT_CONFIG_COUNT": "1" * 5000},
+            "huge": {"GIT_CONFIG_COUNT": "999999999"},
+            "no count": {},
+            "a key missing": {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_VALUE_1": "x"},
+            "a value missing": {"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_1": "x"},
+        }
+        dropped = {}
+        for label, extra in malformed.items():
+            env = {
+                "GIT_CONFIG_KEY_0": "safe.bareRepository",
+                "GIT_CONFIG_VALUE_0": "all",
+                "GIT_CONFIG_KEY_7": "core.pager",
+                **extra,
+            }
+            servicemap._add_git_config(env)
+            dropped[label] = env
+        check(
+            "a count git would refuse drops the caller's git config, and leaves "
+            "only the crawl's",
+            all(
+                {k: v for k, v in env.items() if k.startswith("GIT_CONFIG_")}
+                == {
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "safe.bareRepository",
+                    "GIT_CONFIG_VALUE_0": "explicit",
+                }
+                for env in dropped.values()
+            ),
+        )
+
+        # End to end, with git itself: a repository can hold a bare one as
+        # tracked files, whose config names a program for git to run there.
+        # Under the crawl's environment git refuses it, whatever git settings
+        # the caller's environment carries, and still works in the repository.
+        with tempfile.TemporaryDirectory(prefix="vld8-cli-barerepo-") as bare_tmp:
+            bare_base = Path(bare_tmp).resolve()
+            ran_marker = bare_base / "ran"
+            program = bare_base / "program.sh"
+            program.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(ran_marker))}\n")
+            program.chmod(0o755)
+            bare_src = bare_base / "src"
+            bare_src.mkdir()
+            _git(bare_src, "init", "-q", "-b", "main")
+            for line in ("a\n", "b\n"):
+                (bare_src / "f.txt").write_text(line)
+                _git(bare_src, "add", "f.txt")
+                _git(bare_src, "commit", "-q", "-m", line.strip())
+            planted = bare_base / "planted"
+            (planted / "docs").mkdir(parents=True)
+            (planted / "docs" / "a.md").write_text("x\n")
+            _git(planted, "init", "-q", "-b", "main")
+            _git(
+                bare_base, "clone", "-q", "--bare", str(bare_src), str(planted / "lib")
+            )
+            _git(planted / "lib", "config", "diff.external", str(program))
+            # git tracks no empty directory, and takes none without refs/ for a
+            # repository.
+            (planted / "lib" / "refs" / "heads" / "main").write_text(
+                subprocess.run(
+                    ["git", "rev-parse", "main"],
+                    cwd=planted / "lib",
+                    env=isolated_env(),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            _git(planted, "add", "-A")
+            _git(planted, "commit", "-q", "-m", "planted")
+            cloned = bare_base / "cloned"
+            _git(bare_base, "clone", "-q", str(planted), str(cloned))
+
+            def run_git(git_env: dict, cwd: Path, *args: str):
+                ran_marker.unlink(missing_ok=True)
+                done = subprocess.run(
+                    ["git", *args],
+                    cwd=cwd,
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                )
+                return done, ran_marker.exists()
+
+            diffs = (("diff", "HEAD~1", "HEAD"), ("log", "-p", "--ext-diff", "-1"))
+            plain, plain_ran = run_git(isolated_env(), cloned / "lib", *diffs[0])
+            check(
+                "a plain git in the planted bare repository runs the program its "
+                "config names, or this git refuses it already",
+                plain_ran or "safe.bareRepository" in plain.stderr,
+            )
+            all_config = bare_base / "all.gitconfig"
+            all_config.write_text("[safe]\n\tbareRepository = all\n")
+            callers = {
+                "nothing": {},
+                "git -c": {"GIT_CONFIG_PARAMETERS": "'safe.bareRepository'='all'"},
+                "count": {
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "safe.bareRepository",
+                    "GIT_CONFIG_VALUE_0": "all",
+                },
+                "include": {
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "include.path",
+                    "GIT_CONFIG_VALUE_0": str(all_config),
+                },
+                "malformed count": {
+                    "GIT_CONFIG_COUNT": "1x",
+                    "GIT_CONFIG_KEY_0": "safe.bareRepository",
+                    "GIT_CONFIG_VALUE_0": "all",
+                },
+                "global": {"GIT_CONFIG_GLOBAL": str(all_config)},
+                "system": {"GIT_CONFIG_SYSTEM": str(all_config)},
+            }
+            program_ran: dict[str, list[bool]] = {}
+            git_works: dict[str, bool] = {}
+            for caller, caller_env in callers.items():
+                with mock.patch.dict(os.environ, caller_env):
+                    if caller == "system":
+                        os.environ.pop("GIT_CONFIG_NOSYSTEM", None)
+                    git_env = servicemap._crawl_env(cloned)
+                program_ran[caller] = [
+                    run_git(git_env, cloned / "lib", *diffs[0])[1],
+                    run_git(git_env, cloned / "lib", *diffs[1])[1],
+                    run_git(git_env, cloned, "-C", "lib", *diffs[0])[1],
+                ]
+                root_log, _ = run_git(git_env, cloned, "log", "--format=%s", "-1")
+                docs_status, _ = run_git(git_env, cloned / "docs", "status")
+                git_works[caller] = (
+                    root_log.returncode == 0
+                    and root_log.stdout == "planted\n"
+                    and docs_status.returncode == 0
+                )
+            check(
+                "under the crawl's environment, git in a bare repository the "
+                "target holds never runs the program its config names, whatever "
+                "git settings the caller's environment carries",
+                program_ran == {caller: [False, False, False] for caller in callers},
+            )
+            check(
+                "under the crawl's environment, git still works in the target",
+                git_works == dict.fromkeys(callers, True),
+            )
 
         def crawl_stopped(fake: FakeClaude) -> str:
             made_map.unlink(missing_ok=True)

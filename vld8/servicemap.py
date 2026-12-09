@@ -374,6 +374,13 @@ COMMAND_RUNNERS = (
     "python -c",
     "python3 -c",
 )
+# git's flags that name the repository outright, `--git-dir` and `--bare`,
+# which safe.bareRepository (see CRAWL_GIT_CONFIG) lets open a bare one the
+# repository holds, and `--exec-path`, which would find git's subcommands in
+# it. Each is denied anywhere in a command. A rule such as `Bash(git:*)`
+# allows them; it allows no command with GIT_DIR or another variable set
+# before it, which the dontAsk mode then denies.
+GIT_REPO_FLAGS = ("--git-dir", "--bare", "--exec-path")
 RUN_BUILD_TOOLS_ARG = "--run-build-tools"
 
 # A deep crawl of a large repo can take an hour or more. One still running
@@ -442,7 +449,7 @@ def _crawl_argv(
     ``deny_go`` denies ``go`` itself, for a ``go`` on PATH that can't be
     trusted (see :func:`_crawl_go`).
     """
-    denied = NEVER_RUN_COMMANDS + NEVER_RUN_FLAGS + COMMAND_RUNNERS
+    denied = NEVER_RUN_COMMANDS + NEVER_RUN_FLAGS + COMMAND_RUNNERS + GIT_REPO_FLAGS
     if not run_build_tools:
         denied = BUILD_TOOL_COMMANDS + denied
     if deny_go:
@@ -923,21 +930,61 @@ def _crawl_prompt(run_build_tools: bool = False, target: Path | None = None) -> 
 CRAWL_STOP_GRACE_SECONDS = 30
 
 
+# Git config the crawl's git, and claude's own, runs with: git opens no bare
+# repository it finds by itself, only one named with --git-dir, --bare or
+# GIT_DIR, which the crawl denies (see GIT_REPO_FLAGS). A repository can hold
+# a bare one as ordinary tracked files, and git run inside it would read that
+# one's config, which can name programs for git to run.
+CRAWL_GIT_CONFIG = (("safe.bareRepository", "explicit"),)
+_GIT_CONFIG_ENTRY = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+")
+
+
+def _add_git_config(env: dict) -> None:
+    """Add :data:`CRAWL_GIT_CONFIG` to ``env``, after anything that could undo it.
+
+    Git reads the system and global files first, so GIT_CONFIG_SYSTEM and
+    GIT_CONFIG_GLOBAL can't undo these. Then it reads the GIT_CONFIG_COUNT
+    entries, in order, then GIT_CONFIG_PARAMETERS, which ``git -c`` hands on,
+    and the last value read wins. So these go after the entries ``env``
+    carries, and GIT_CONFIG_PARAMETERS is dropped. A count git would refuse,
+    or one naming an entry ``env`` lacks, fails every git command, so then the
+    entries ``env`` carries are dropped instead.
+    """
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    raw = env.get("GIT_CONFIG_COUNT", "")
+    count = int(raw) if re.fullmatch(r"[0-9]{1,9}", raw) else -1
+    # A count past env's size names an entry env lacks.
+    if count < 0 or not all(
+        f"GIT_CONFIG_KEY_{n}" in env and f"GIT_CONFIG_VALUE_{n}" in env
+        for n in range(min(count, len(env) + 1))
+    ):
+        for name in [k for k in env if _GIT_CONFIG_ENTRY.fullmatch(k)]:
+            del env[name]
+        count = 0
+    for key, value in CRAWL_GIT_CONFIG:
+        env[f"GIT_CONFIG_KEY_{count}"] = key
+        env[f"GIT_CONFIG_VALUE_{count}"] = value
+        count += 1
+    env["GIT_CONFIG_COUNT"] = str(count)
+
+
 def _crawl_env(target: Path | None = None, go_dir: str | None = None) -> dict:
     """The crawl's environment: :func:`_search_path`, and no PYTHONPATH.
 
     ``go_dir``, the real ``go``'s directory (see :func:`_crawl_go`), goes
     first in PATH, ahead of any version manager's shim, and GOTOOLCHAIN is
     ``local``, so a ``go`` run without the skill's settings still runs that Go
-    and no toolchain a ``go.mod`` names. A shell profile can add PYTHONPATH
-    back, so the vld8 commands don't rest on this: an installed vld8 runs with
-    ``-E``, and a clone sets its own.
+    and no toolchain a ``go.mod`` names. Git runs with
+    :data:`CRAWL_GIT_CONFIG` (see :func:`_add_git_config`). A shell profile
+    can add PYTHONPATH back, so the vld8 commands don't rest on this: an
+    installed vld8 runs with ``-E``, and a clone sets its own.
     """
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     search = _search_path(target)
     env["PATH"] = os.pathsep.join(filter(None, (go_dir, search)))
     if go_dir is not None:
         env["GOTOOLCHAIN"] = "local"
+    _add_git_config(env)
     return env
 
 
