@@ -5114,7 +5114,7 @@ def test_disk_reads_map_paths_onto_repo() -> None:
 
         # Unicode forms: on a filesystem that doesn't tell them apart, the
         # folders match whichever form is cited.
-        nfc, nfd = "café", "café"
+        nfc, nfd = "caf\u00e9", "cafe\u0301"
         uni = root / "uni"
         _committed_repo(uni, {f"{nfc}/a.py": "bad = 1\n"})
         if (uni / nfd).exists():
@@ -5145,6 +5145,7 @@ def test_disk_reads_map_paths_onto_repo() -> None:
             "folders above --repo match one name at a time, never through a "
             "symlink or by a name that isn't there",
             reader.paths("services/foo/b.py") == ["services/foo/b.py", "b.py"]
+            # Asked again, the answer comes from what the reader remembers.
             and reader.paths("services/foo/b.py") == ["services/foo/b.py", "b.py"]
             and reader.paths("foo/x/b.py") == ["foo/x/b.py", "x/b.py"]
             and reader.paths("README.md") == ["README.md"]
@@ -5161,9 +5162,38 @@ def test_disk_reads_map_paths_onto_repo() -> None:
             and reader.verify_site_ref(
                 cite("services/foo/c.py", quote="ok = 1"), require_quote=True
             )
-            == "cited path traverses symlink: c.py"
+            == "cited path traverses symlink: services/foo/c.py"
             and reader.verify_site_ref(cite("zz.py"), require_quote=True)
             == "cited file not found: zz.py",
+        )
+
+        cited_as = [
+            ("cannot stat b.py: Not a directory", "b.py", "s/b.py"),
+            ("cited file b.py exceeds max 5 bytes", "b.py", "s/b.py"),
+            ("cited file not found: not", "not", "s/not"),
+            ("quote not found in cited lines 1-1", "b.py", "s/b.py"),
+            ("cited file not found: b.py", "b.py", "b.py"),
+        ]
+        check(
+            "a reason for a file read under another path names it as cited",
+            [report._as_cited(*args) for args in cited_as]
+            == [
+                "cannot stat s/b.py: Not a directory",
+                "cited file s/b.py exceeds max 5 bytes",
+                "cited file not found: s/not",
+                "quote not found in cited lines 1-1",
+                "cited file not found: b.py",
+            ],
+        )
+        bounded = report._DiskReader(foo, fallback=False)
+        with mock.patch.object(report, "MAX_DISK_STEPS", 2):
+            for name in ("n1", "n2", "n3", "services"):
+                bounded.paths(f"{name}/foo/b.py")
+        check(
+            "the names remembered above --repo start over past MAX_DISK_STEPS",
+            len(bounded._steps) <= 2
+            and bounded.paths("services/foo/b.py") == ["services/foo/b.py", "b.py"],
+            repr(bounded._steps),
         )
 
         # What git takes as HEAD makes a folder a git directory.
@@ -5204,6 +5234,12 @@ def test_disk_reads_map_paths_onto_repo() -> None:
             heads["unreadable"] = report._is_git_dir(git_dir)
         (git_dir / "refs").rmdir()
         heads["no refs folder"] = report._is_git_dir(git_dir)
+        # A symlinked refs folder counts, wherever it points; a file doesn't.
+        (git_dir / "refs").symlink_to(root / "nowhere")
+        heads["a symlinked refs folder"] = report._is_git_dir(git_dir)
+        (git_dir / "objects").rmdir()
+        _write_repo_file(git_dir, "objects", "x\n")
+        heads["an objects file"] = report._is_git_dir(git_dir)
         check(
             "a folder is a git directory when git would take its HEAD",
             [label for label, found in heads.items() if found]
@@ -5214,6 +5250,7 @@ def test_disk_reads_map_paths_onto_repo() -> None:
                 "a SHA-256 id",
                 "a long ref",
                 "a symlink into refs",
+                "a symlinked refs folder",
             ],
             json.dumps(heads),
         )
@@ -5814,11 +5851,21 @@ def test_disk_citations_refuse_git_dirs_and_number_lines_by_lf() -> None:
         repo.mkdir()
         _write_repo_file(repo, ".git/config", "[core]\n")
         _write_repo_file(repo, "sub/.git/HEAD", "ref: x\n")
+        # A submodule's .git file, and another name for that same file.
+        _write_repo_file(repo, "mod/.git", "gitdir: x\n")
+        os.link(repo / "mod" / ".git", repo / "mod" / "linked")
+        outside = root / "outside"
+        _write_repo_file(outside, "x.py", "bad = 1\n")
+        (repo / "lnk").symlink_to(outside)
+        (repo / "final.py").symlink_to(outside / "x.py")
         _write_repo_file(repo, "lines.py", "a\rb\nc\r\nd\x0ce\u2028f\ng\n")
         cited = [
             _make_finding(file=".git/config", quote="[core]"),
             _make_finding(file=".GIT/config", quote="[core]"),
             _make_finding(file="sub/.git/HEAD", quote="ref: x"),
+            _make_finding(file="mod/linked", quote="gitdir: x"),
+            _make_finding(file="lnk/x.py", quote="bad = 1"),
+            _make_finding(file="final.py", quote="bad = 1"),
             _make_finding(file="lines.py", line_start=4, line_end=4, quote="g"),
             _make_finding(file="lines.py", line_start=2, line_end=2, quote="c"),
         ]
@@ -5834,8 +5881,27 @@ def test_disk_citations_refuse_git_dirs_and_number_lines_by_lf() -> None:
                 ".git/config": "cited path is inside a .git directory: .git/config",
                 ".GIT/config": "cited path is inside a .git directory: .GIT/config",
                 "sub/.git/HEAD": "cited path is inside a .git directory: sub/.git/HEAD",
+                "mod/linked": "cited path is inside a .git directory: mod/linked",
+                "lnk/x.py": "cited path traverses symlink: lnk/x.py",
+                "final.py": "cited path traverses symlink: final.py",
             },
             json.dumps(reasons),
+        )
+        # A folder that is its parent's .git by identity alone takes a
+        # filesystem that ignores more of a name, as HFS+ does.
+        with mock.patch.object(report, "_opened_git", lambda dir_fd, fd: True):
+            by_identity = report._RepoFileCache(repo).get_lines("sub/x.py")
+        check(
+            "a folder that is its parent's .git is refused, and a path can't "
+            "climb out of --repo",
+            by_identity
+            == ("error", None, "cited path is inside a .git directory: sub/x.py")
+            and report._RepoFileCache(repo).get_lines("sub/../lines.py")
+            == (
+                "error",
+                None,
+                "cited path escapes repository root: sub/../lines.py",
+            ),
         )
         check(
             "a lone CR, a form feed and U+2028 stay inside their line",

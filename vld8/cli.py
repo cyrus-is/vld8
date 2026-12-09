@@ -892,7 +892,8 @@ def _open_stderr() -> Any:
     print(file=None), as argparse's usage does, writes to stdout instead,
     which may be a program's input. An open fd 2 is written as it is. A
     closed one is pointed at the null device, for the scripts and commands
-    run from here too, and when even that can't be opened, errors go nowhere.
+    run from here too. When even that can't be opened, errors go nowhere, and
+    fd 2 stays closed for the scripts _run_script starts.
     """
     try:
         os.fstat(2)

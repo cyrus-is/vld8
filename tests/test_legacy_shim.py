@@ -4,11 +4,13 @@ It must forward every old command to vld8, keep stdout clean (skills read it),
 and require a vld8 version this repo actually builds. Dependency-free.
 """
 
+import io
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 LEGACY = ROOT / "legacy" / "scrutineer"
@@ -34,6 +36,30 @@ def run_shim(*args: str, close_stderr: bool = False) -> subprocess.CompletedProc
         env=env,
         cwd=ROOT,
     )
+
+
+def run_unread(module: str, stderr: str, *args: str) -> tuple[int, str]:
+    """``python -m module args`` with a stderr nothing can be written to:
+    /dev/null opened for reading ("read-only"), or a pipe with no reader
+    ("no reader"). Returns the exit status and stdout."""
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(LEGACY), str(ROOT)]))
+    if stderr == "read-only":
+        err = os.open(os.devnull, os.O_RDONLY)
+    else:
+        read_end, err = os.pipe()
+        os.close(read_end)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", module, *args],
+            stdout=subprocess.PIPE,
+            stderr=err,
+            text=True,
+            env=env,
+            cwd=ROOT,
+        )
+    finally:
+        os.close(err)
+    return proc.returncode, proc.stdout
 
 
 def version_of(pyproject: Path) -> str:
@@ -70,6 +96,50 @@ def main() -> int:
     check(
         "with stderr closed, `scrutineer servicemap schema` prints only the path",
         proc.returncode == 0 and Path(out).is_file() and "\n" not in out,
+    )
+
+    unread: dict[str, object] = {}
+    for stderr in ("read-only", "no reader"):
+        code, out = run_unread("scrutineer", stderr, "servicemap", "schema")
+        unread[f"schema, {stderr}"] = (code, Path(out.strip()).is_file())
+        unread[f"report, {stderr}"] = (
+            run_unread("scrutineer", stderr, "review", "report")[0],
+            run_unread("vld8", stderr, "review", "report")[0],
+        )
+    check(
+        "with a stderr nothing can be written to, the shim exits as vld8 does",
+        unread
+        == {
+            "schema, read-only": (0, True),
+            "report, read-only": (2, 2),
+            "schema, no reader": (0, True),
+            "report, no reader": (2, 2),
+        },
+    )
+
+    class Failing(io.StringIO):
+        def write(self, text: str) -> int:
+            raise OSError(5, "Input/output error")
+
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    pipe = open(write_end, "w", encoding="utf-8")
+    try:
+        notices = []
+        with (
+            mock.patch.object(sys, "stderr", pipe),
+            mock.patch.object(os, "open", side_effect=PermissionError(13, "denied")),
+        ):
+            notices.append(shim._print_notice())
+        for stream in (None, Failing(), pipe):
+            with mock.patch.object(sys, "stderr", stream):
+                notices.append(shim._print_notice())
+        to_null = os.path.samestat(os.fstat(write_end), os.stat(os.devnull))
+    finally:
+        pipe.close()
+    check(
+        "in process, a notice nothing can read is dropped, its stream silenced",
+        notices == [None, None, None, None] and to_null,
     )
 
     proc = run_shim("mcp", "analyze", "--help")

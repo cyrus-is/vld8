@@ -45,6 +45,9 @@ MAX_LISTED_ERRORS = 100
 # Characters read in all, across files, to tell whether prior findings' quoted
 # code is still in the reviewed files.
 MAX_PRIOR_SCAN_CHARS = 64 * 1024 * 1024
+# Folder names above --repo remembered, on disk, as leading to it or not; past
+# this many the memory starts over.
+MAX_DISK_STEPS = 10_000
 # Why a run that left changed files out can't approve, by prepare's unruled
 # kind. The file count is reported beside the reason, never inside it.
 FILE_CAP_REASON = (
@@ -799,48 +802,94 @@ _GIT_HEAD_RE = re.compile(rb"ref:[ \t\n\r]*refs/|[0-9a-fA-F]{40}")
 def _is_git_dir(path: Path) -> bool:
     """Whether ``path`` is a git directory, as git tells one.
 
-    It has objects/ and refs/, and a HEAD git would take: a symlink into
-    refs/, or a file that starts with a symbolic ref under refs/ or an
-    object id. Only the first 255 bytes of HEAD count, as with git.
+    It has a HEAD git would take, a symlink into refs/ or a file that starts
+    with a symbolic ref under refs/ or an object id (only its first 255
+    bytes count, as with git), and objects/ and refs/. Nothing is followed:
+    HEAD is read only as a regular file, and a symlinked objects/ or refs/
+    counts as there.
     """
-    if not ((path / "objects").is_dir() and (path / "refs").is_dir()):
-        return False
     head = path / "HEAD"
     try:
-        return os.readlink(head).startswith("refs/")
+        if not os.readlink(head).startswith("refs/"):
+            return False
     except OSError:
-        pass  # Not a symlink.
+        # Not a symlink.
+        if _GIT_HEAD_RE.match(_file_start(head)) is None:
+            return False
+    for name in ("objects", "refs"):
+        try:
+            mode = os.lstat(path / name).st_mode
+        except OSError:
+            return False
+        if not (stat.S_ISDIR(mode) or stat.S_ISLNK(mode)):
+            return False
+    return True
+
+
+def _file_start(path: Path) -> bytes:
+    """The first 255 bytes of ``path`` if it is a regular file, else nothing.
+
+    Opened without following a symlink or waiting on a FIFO.
+    """
     try:
         fd = os.open(
-            head,
+            path,
             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
         )
     except OSError:
-        return False
+        return b""
     try:
-        start = os.read(fd, 255) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+        return os.read(fd, 255) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
     except OSError:
-        start = b""
+        return b""
     finally:
         os.close(fd)
-    return _GIT_HEAD_RE.match(start) is not None
+
+
+def _is_parents_git(directory: Path) -> bool:
+    """Whether ``directory`` is its parent's .git, by name or by identity.
+
+    ``directory`` is a resolved path; the parent's .git, if a symlink, isn't
+    followed.
+    """
+    if directory.name.casefold() == ".git":
+        return True
+    try:
+        git = os.lstat(directory.parent / ".git")
+        return os.path.samestat(os.lstat(directory), git)
+    except OSError:
+        return False
 
 
 def _refuse_git_dir(repo_root: Path) -> None:
     """Raise ChecksError when ``repo_root`` is or is inside a git directory.
 
-    Checked on the filesystem, without running git, from ``repo_root`` up to
-    the nearest folder that holds a ``.git`` entry, the top of its checkout.
+    Checked on the filesystem, without running git or following a symlink,
+    from ``repo_root`` up to the nearest folder that holds a ``.git`` entry,
+    the top of its checkout.
     """
     # To be unified with checks.checkout_root once that lands.
     for directory in (repo_root, *repo_root.parents):
         where = "is" if directory == repo_root else "is inside"
-        if checks._names_git(directory.parent, directory.name):
+        if _is_parents_git(directory):
             raise checks.ChecksError(_GIT_DIR_REPO.format(where))
         if os.path.lexists(directory / ".git"):
             return
         if _is_git_dir(directory):
             raise checks.ChecksError(_GIT_DIR_REPO.format(where))
+
+
+def _opened_git(dir_fd: int, fd: int) -> bool:
+    """Whether ``fd``, opened from the folder ``dir_fd``, is that folder's .git.
+
+    By identity, so a spelling a filesystem lets reach .git, such as one with
+    a code point HFS+ ignores, counts too. A symlink is never followed.
+    """
+    try:
+        git = os.stat(".git", dir_fd=dir_fd, follow_symlinks=False)
+    except OSError:
+        return False
+    return os.path.samestat(os.fstat(fd), git)
 
 
 class _RepoFileCache:
@@ -920,19 +969,19 @@ class _RepoFileCache:
             return entry[:3]
 
         parts = rel_file.split("/")
-        parent = self.repo_root
-        for part in parts:
-            # The tree reader can never reach .git; on disk it is refused
-            # however the path spells it.
-            if checks._names_git(parent, part):
-                return self._remember(
-                    rel_file,
-                    "error",
-                    None,
-                    f"cited path is inside a .git directory: {rel_file}",
-                    0,
-                )
-            parent = parent / part
+        inside_git = f"cited path is inside a .git directory: {rel_file}"
+        # The tree reader can never reach .git; on disk it is refused however
+        # the path spells it: by name here, and by identity as it is opened.
+        if any(part.casefold() == ".git" for part in parts):
+            return self._remember(rel_file, "error", None, inside_git, 0)
+        if ".." in parts:
+            return self._remember(
+                rel_file,
+                "error",
+                None,
+                f"cited path escapes repository root: {rel_file}",
+                0,
+            )
         dir_flags = (
             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         )
@@ -942,10 +991,10 @@ class _RepoFileCache:
         dir_fd = -1
         fd = -1
         try:
+            # Each step opens one name in the folder before it, never through
+            # a symlink, so every read stays under repo_root.
             dir_fd = os.open(str(self.repo_root), dir_flags)
-            cur = self.repo_root
             for part in parts[:-1]:
-                cur = cur / part
                 try:
                     next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
                 except FileNotFoundError:
@@ -957,7 +1006,10 @@ class _RepoFileCache:
                         0,
                     )
                 except OSError as exc:
-                    if exc.errno == errno.ELOOP:
+                    # macOS says a symlinked folder is not a directory.
+                    if exc.errno == errno.ELOOP or stat.S_ISLNK(
+                        os.stat(part, dir_fd=dir_fd, follow_symlinks=False).st_mode
+                    ):
                         return self._remember(
                             rel_file,
                             "error",
@@ -969,25 +1021,11 @@ class _RepoFileCache:
                     return self._remember(
                         rel_file, "error", None, f"cannot stat {rel_file}: {detail}", 0
                     )
+                is_git = _opened_git(dir_fd, next_fd)
                 os.close(dir_fd)
                 dir_fd = next_fd
-
-            cur = cur / parts[-1]
-            try:
-                resolved = cur.resolve()
-            except (OSError, RuntimeError) as exc:
-                detail = findings._safe_label(str(exc), escape_backslash=False)
-                return self._remember(
-                    rel_file, "error", None, f"cannot resolve {rel_file}: {detail}", 0
-                )
-            if not resolved.is_relative_to(self.repo_root):
-                return self._remember(
-                    rel_file,
-                    "error",
-                    None,
-                    f"cited path escapes repository root: {rel_file}",
-                    0,
-                )
+                if is_git:
+                    return self._remember(rel_file, "error", None, inside_git, 0)
 
             try:
                 fd = os.open(parts[-1], file_flags, dir_fd=dir_fd)
@@ -1008,8 +1046,11 @@ class _RepoFileCache:
                 return self._remember(
                     rel_file, "error", None, f"cannot open {rel_file}: {detail}", 0
                 )
+            is_git = _opened_git(dir_fd, fd)
             os.close(dir_fd)
             dir_fd = -1
+            if is_git:
+                return self._remember(rel_file, "error", None, inside_git, 0)
 
             st = os.fstat(fd)
             if stat.S_ISDIR(st.st_mode):
@@ -1336,7 +1377,7 @@ class _DiskReader:
         self._chain = [self.cache.repo_root, *self.cache.repo_root.parents]
         self._ids: dict[int, tuple[int, int] | None] = {}
         # (a folder's index in the chain, a name in it) -> whether that name
-        # is the next folder down the chain.
+        # is the next folder down the chain; at most MAX_DISK_STEPS of them.
         self._steps: dict[tuple[int, str], bool] = {}
 
     def _identity(self, index: int) -> tuple[int, int] | None:
@@ -1352,6 +1393,8 @@ class _DiskReader:
     def _leads_down(self, index: int, name: str) -> bool:
         key = (index, name)
         if key not in self._steps:
+            if len(self._steps) >= MAX_DISK_STEPS:
+                self._steps.clear()
             try:
                 st = os.lstat(self._chain[index] / name)
             except OSError, ValueError:
@@ -1392,18 +1435,21 @@ class _DiskReader:
     ) -> str | None:
         """None when a file the cited path may name has the cited lines.
 
-        Else why not: from the first of those files that was read, else the
-        first that couldn't be, else the path as cited.
+        Else why not, naming the path as cited: from the first of those files
+        that was read, else the first that couldn't be, else the path itself.
         """
+        cited = site["file"]
         failures: list[tuple[int, str]] = []
-        for rel in self.paths(site["file"]):
+        for rel in self.paths(cited):
             reason = self.cache.verify_site_ref(
                 {**site, "file": rel}, require_quote=require_quote
             )
             if reason is None:
                 return None
             status = self.cache.get_lines(rel)[0]
-            failures.append(({"ok": 0, "error": 1}.get(status, 2), reason))
+            failures.append(
+                ({"ok": 0, "error": 1}.get(status, 2), _as_cited(reason, rel, cited))
+            )
         return min(failures, key=lambda failure: failure[0])[1]
 
     # The same walk over a finding's sites, through this class's verify_site_ref.
@@ -1411,6 +1457,26 @@ class _DiskReader:
 
 
 _CitationReader = _RepoFileCache | _DiskReader
+
+# How a reason for a file read from disk opens when it names the file first.
+_READ_REASON_OPENINGS = ("cannot stat ", "cannot open ", "cannot read ", "cited file ")
+
+
+def _as_cited(reason: str, rel: str, cited: str) -> str:
+    """``reason``, given for the file read at ``rel``, naming it as ``cited``.
+
+    A reason names the file once: at its end, after ": ", or right after one
+    of _READ_REASON_OPENINGS. A reason that doesn't name it is kept.
+    """
+    if rel == cited:
+        return reason
+    if reason.endswith(f": {rel}"):
+        return reason[: len(reason) - len(rel)] + cited
+    for opening in _READ_REASON_OPENINGS:
+        rest = reason[len(opening) + len(rel) :]
+        if reason.startswith(opening + rel) and rest[:1] in (":", " "):
+            return opening + cited + rest
+    return reason
 
 
 def _split_indent(trimmed_line: str) -> tuple[str, str]:
