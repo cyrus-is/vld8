@@ -91,14 +91,19 @@ jobs:
         run: |
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
-          python -m build --wheel --no-isolation --outdir "$work/dist" .
-          python -m build --wheel --no-isolation --outdir "$work/dist" legacy/scrutineer
+          # Built as publish.yml builds them: the sdist, then the wheel from that
+          # sdist, so a file the sdist leaves out fails here, not in a release.
+          python -m build --no-isolation --outdir "$work/dist" .
+          python -m build --no-isolation --outdir "$work/dist" legacy/scrutineer
+          # publish.yml refuses a tag unless both files carry its version.
+          pkg_version=$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')
+          test -f "$work/dist/vld8-$pkg_version.tar.gz"
+          test -f "$work/dist/vld8-$pkg_version-py3-none-any.whl"
           python -m pip wheel --require-hashes --no-build-isolation --no-deps --wheel-dir "$work/dist" pyyaml
           python -m venv "$work/wheel-venv"
           # Both wheels at once, so the forwarding package's vld8 requirement
           # resolves to the wheel just built rather than to PyPI.
           PIP_CONSTRAINT= "$work/wheel-venv/bin/pip" install --no-index --find-links "$work/dist" "$work/dist"/vld8-*.whl "$work/dist"/scrutineer-*.whl
-          pkg_version=$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')
           mkdir "$work/target" && cd "$work/target" && git init -q && echo 'export const x = 1;' > index.ts
           mkdir -p .claude/commands
           printf -- '---\nname: scrutineer-mcp\n---\n' > .claude/commands/scrutineer-mcp.md

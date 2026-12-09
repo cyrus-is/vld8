@@ -10,11 +10,14 @@ Reachable two ways, both running the same shared core:
 """
 
 import argparse
+import io
 import json
+import os
 import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import (
     __version__,
@@ -533,6 +536,25 @@ def _add_checks_parser(sub: argparse._SubParsersAction) -> None:
     p.set_defaults(func=_cmd_checks)
 
 
+def _print_json(payload: dict[str, Any]) -> int:
+    """Print ``payload`` as JSON: 0, or 1 when stdout can't take it."""
+    try:
+        report.write_output(
+            sys.stdout,
+            json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        )
+    except OSError as exc:
+        # Python flushes stdout again at exit; don't let that fail too.
+        report.silence_stream(sys.stdout)
+        report.print_error(
+            sys.stderr,
+            "ERROR: cannot write the output: "
+            f"{checks.safe_error_text(exc.strerror or str(exc))}",
+        )
+        return 1
+    return 0
+
+
 def _cmd_checks(args: argparse.Namespace) -> int:
     try:
         payload = checks.select_checks(
@@ -544,10 +566,9 @@ def _cmd_checks(args: argparse.Namespace) -> int:
     except checks.ChecksError as exc:
         # The message's parts are already escaped; don't double their escapes.
         msg = checks.safe_error_text(str(exc), escape_backslash=False)
-        print(f"ERROR: {msg}", file=sys.stderr)
+        report.print_error(sys.stderr, f"ERROR: {msg}")
         return 1
-    print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
-    return 0
+    return _print_json(payload)
 
 
 def _add_review_parser(sub: argparse._SubParsersAction) -> None:
@@ -748,8 +769,9 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         metavar="PATH",
         default=None,
         help=(
-            "Optional prior findings JSON file for re-review dispositions; "
-            "not a symlink."
+            "Optional previous round's findings JSON file, or its `vld8 review "
+            "report --format json` output, for re-review dispositions; not a "
+            "symlink."
         ),
     )
     rep.add_argument(
@@ -775,7 +797,8 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         help=(
             "Write rendered report atomically to FILE instead of stdout. FILE "
             "must not be a symlink or a directory, or contain control "
-            "characters; an existing FILE keeps its mode."
+            "characters; an existing FILE keeps its permission bits, never a "
+            "setuid, setgid or sticky bit."
         ),
     )
     rep.set_defaults(func=_cmd_review_report)
@@ -814,10 +837,9 @@ def _cmd_review_size(args: argparse.Namespace) -> int:
     except checks.ChecksError as exc:
         # The message's parts are already escaped; don't double their escapes.
         msg = checks.safe_error_text(str(exc), escape_backslash=False)
-        print(f"ERROR: {msg}", file=sys.stderr)
+        report.print_error(sys.stderr, f"ERROR: {msg}")
         return 1
-    print(json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False))
-    return 0
+    return _print_json(payload)
 
 
 def _cmd_review_report(args: argparse.Namespace) -> int:
@@ -864,13 +886,49 @@ def _passthrough(argv: list[str]) -> int | None:
     return None
 
 
+def _open_stderr() -> Any:
+    """A stderr for when Python gives None, as it does for a closed fd 2.
+
+    print(file=None), as argparse's usage does, writes to stdout instead,
+    which may be a program's input. An open fd 2 is written as it is. A
+    closed one is pointed at the null device, for the scripts and commands
+    run from here too. When even that can't be opened, errors go nowhere, and
+    fd 2 stays closed for the scripts _run_script starts.
+    """
+    try:
+        os.fstat(2)
+    except OSError:
+        try:
+            null = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            return io.StringIO()
+        if null != 2:
+            os.dup2(null, 2)
+            os.close(null)
+        os.set_inheritable(2, True)
+    return open(2, "w", encoding="utf-8", errors="backslashreplace", closefd=False)
+
+
 def main(argv: list[str] | None = None) -> int:
+    if sys.stderr is None:
+        sys.stderr = _open_stderr()
     argv = sys.argv[1:] if argv is None else argv
     code = _passthrough(argv)
     if code is not None:
         return code
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        # argparse has written usage or help; if a reader went away, keep its
+        # exit status rather than a failed exit-time flush's 120.
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                if stream is not None:
+                    stream.flush()
+            except OSError:
+                report.silence_stream(stream)
+        raise
     # One command reads each repository's git config once.
     with checks.git_config_cache():
         return args.func(args)
