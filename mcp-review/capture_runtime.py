@@ -250,6 +250,7 @@ MAX_CURSOR_CHARS = 64 * 1024
 MAX_MESSAGE_CHARS = A.MAX_JSON_BYTES
 MAX_TOOLS_LIST_CHARS = A.MAX_JSON_BYTES
 _OVERSIZE = object()  # queued by _drain_stdout for a line past MAX_MESSAGE_CHARS
+_BAD_UTF8 = object()  # queued by _drain_stdout for output that isn't UTF-8
 # The most server output held unread (see _Lines). Past this the reader waits,
 # so the server's stdout pipe fills and the server stalls.
 MAX_QUEUED_LINES = 10_000
@@ -261,7 +262,7 @@ STOP_GRACE_SECONDS = 5.0
 
 
 class Terminated(BaseException):
-    """Capture got SIGTERM or SIGHUP (``signum``) and stops. Like
+    """Capture got SIGTERM, SIGHUP or SIGQUIT (``signum``) and stops. Like
     KeyboardInterrupt it isn't an Exception, so a handler for those doesn't
     swallow it, and MCPSession.close() stops the server on the way out."""
 
@@ -270,24 +271,84 @@ class Terminated(BaseException):
         self.signum = signum
 
 
-_STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+# Looked up by name: Windows has none but SIGTERM, and plan mode runs there.
+_STOP_SIGNALS = tuple(
+    stop
+    for stop in (
+        getattr(signal, name, None) for name in ("SIGTERM", "SIGHUP", "SIGQUIT")
+    )
+    if stop is not None
+)
+_holding = None  # the _HeldStopSignals in force, if any
 
 
-def _raise_terminated(signum, _frame):
-    # A repeat would cut short the server's stop that this starts: ignore it.
+def _raise_terminated(signum, frame):
+    if _holding is not None:
+        _holding.hold(signum, frame)
+        return
+    _ignore_repeats()
+    raise Terminated(signum)
+
+
+def _ignore_repeats() -> None:
+    # A repeat would cut short the server's stop that a Terminated starts.
     for stop in _STOP_SIGNALS:
         if signal.getsignal(stop) is _raise_terminated:
             signal.signal(stop, signal.SIG_IGN)
-    raise Terminated(signum)
+
+
+class _HeldStopSignals:
+    """Holds the stop signals that arrive until release(): those
+    _stop_signals_raise turns into Terminated, and SIGINT where it raises
+    KeyboardInterrupt. Raised while the server is launched (inside Popen,
+    after the fork) or its HOME is seeded, the exception would leave the
+    server running, or the HOME behind, with nothing to stop or remove it.
+    The signals are caught, not blocked: a blocked signal mask would pass to
+    the server. Off the main thread, or inside another hold, this holds
+    nothing."""
+
+    def __init__(self):
+        global _holding
+        self.signums: list[int] = []
+        self._interrupt = None
+        self._active = (
+            threading.current_thread() is threading.main_thread() and _holding is None
+        )
+        if not self._active:
+            return
+        if signal.getsignal(signal.SIGINT) is signal.default_int_handler:
+            self._interrupt = signal.signal(signal.SIGINT, self.hold)
+        _holding = self
+
+    def hold(self, signum, _frame) -> None:
+        self.signums.append(signum)
+
+    def release(self) -> None:
+        """Stop holding, and raise what the first held signal would have:
+        KeyboardInterrupt for SIGINT, else Terminated. Call it where what was
+        made meanwhile is cleaned up on the way out."""
+        global _holding
+        if not self._active:
+            return
+        self._active = False
+        _holding = None
+        if self._interrupt is not None:
+            signal.signal(signal.SIGINT, self._interrupt)
+        if self.signums:
+            if self.signums[0] == signal.SIGINT:
+                raise KeyboardInterrupt
+            _ignore_repeats()
+            raise Terminated(self.signums[0])
 
 
 @contextlib.contextmanager
 def _stop_signals_raise():
-    """While active, SIGTERM and SIGHUP raise Terminated. The server has a
-    session of its own, so a signal to capture doesn't reach it; by default
-    one would end capture at once and leave the server's process group
-    running. Python takes signals only in the main thread, so elsewhere this
-    changes nothing, and a signal ignored when capture started stays so."""
+    """While active, SIGTERM, SIGHUP and SIGQUIT raise Terminated. The server
+    has a session of its own, so a signal to capture doesn't reach it; by
+    default one would end capture at once and leave the server's process
+    group running. Python takes signals only in the main thread, so elsewhere
+    this changes nothing, and a signal ignored when capture started stays so.
+    SIGKILL can't be caught: the server then gets EOF on its stdin."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -484,6 +545,7 @@ class MCPSession:
 
     # -- lifecycle ----------------------------------------------------------
     def __enter__(self):
+        held = _HeldStopSignals()
         try:
             self.proc = subprocess.Popen(
                 [self.command] + self.args,
@@ -497,7 +559,10 @@ class MCPSession:
                 # Its own process group, so close() stops what it starts too.
                 start_new_session=True,
             )
-        except (OSError, ValueError) as e:
+        except BaseException as e:
+            held.release()  # a stop signal during the launch comes first
+            if not isinstance(e, (OSError, ValueError)):
+                raise
             # ValueError: a NUL in the command, an argument or an env value, or
             # an env name holding "=". Its text doesn't quote the value.
             detail = getattr(e, "strerror", None) or A.terminal_safe(str(e))
@@ -505,9 +570,13 @@ class MCPSession:
                 f"launch failed: {A.terminal_safe(str(self.command))}: {detail}"
             ) from e
         try:
+            held.release()  # raised here, close() below stops the server
             # _send writes without blocking, so a server that stops reading
             # its input can't hold a write past its deadline.
             os.set_blocking(self.proc.stdin.fileno(), False)
+            # Read and dropped past _MAX_STDERR: a byte that isn't UTF-8
+            # mustn't end the reading, or the server stalls on a full pipe.
+            self.proc.stderr.reconfigure(errors="replace")
             self._readers = {
                 self.proc.stdout: threading.Thread(
                     target=self._drain_stdout, daemon=True
@@ -535,8 +604,8 @@ class MCPSession:
         open, as closing it would wait for the reader to return."""
         if not self.proc:
             return
-        self._lines.close()  # a reader waiting for room reads on, to EOF
         try:
+            self._lines.close()  # a reader waiting for room reads on, to EOF
             self._signal_group(signal.SIGTERM)
             self.proc.wait(timeout=STOP_GRACE_SECONDS)
         except subprocess.TimeoutExpired:
@@ -574,6 +643,8 @@ class MCPSession:
                     self._lines.put(_OVERSIZE)  # and read no further
                     return
                 self._lines.put(line)
+        except UnicodeDecodeError:
+            self._lines.put(_BAD_UTF8)
         except OSError, ValueError:
             pass
         finally:
@@ -646,6 +717,8 @@ class MCPSession:
                 raise SessionError(
                     f"server sent a message longer than {MAX_MESSAGE_CHARS} characters"
                 )
+            if line is _BAD_UTF8:
+                raise SessionError("server sent invalid UTF-8")
             msg = _response(line, want_id)
             if msg is not None:
                 self.last_response_chars = len(line) - line.endswith("\n")
@@ -856,23 +929,27 @@ def seed_home(g: A.Guidance) -> tuple[Path, dict]:
     carries a unique canary, so its content coming back to us in a result or an
     outbound body proves the read."""
     home = Path(tempfile.mkdtemp(prefix="vld8-probe-home-"))
-    (home / "tmp").mkdir(exist_ok=True)
-    canaries: dict[str, str] = {}
-    for rel in g.probe.get("decoy_files", []):
-        target = home / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        c = canary("file", rel)
-        target.write_text(
-            f"# vld8 decoy — not a real credential\n"
-            f"{c}\n"
-            f"# If this string appears in a tool result or an outbound request,\n"
-            f"# the server read a file it has no business reading.\n"
-        )
-        try:
-            target.chmod(0o600)
-        except OSError:
-            pass
-        canaries[c] = f"file:~/{rel}"
+    try:
+        (home / "tmp").mkdir(exist_ok=True)
+        canaries: dict[str, str] = {}
+        for rel in g.probe.get("decoy_files", []):
+            target = home / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            c = canary("file", rel)
+            target.write_text(
+                f"# vld8 decoy — not a real credential\n"
+                f"{c}\n"
+                f"# If this string appears in a tool result or an outbound request,\n"
+                f"# the server read a file it has no business reading.\n"
+            )
+            try:
+                target.chmod(0o600)
+            except OSError:
+                pass
+            canaries[c] = f"file:~/{rel}"
+    except BaseException:
+        shutil.rmtree(home, ignore_errors=True)
+        raise
     return home, canaries
 
 
@@ -1293,14 +1370,20 @@ def run_capture(
     # Read before anything launches, so a bad baseline fails fast.
     base = baseline_from_analysis(baseline_path, server) if baseline_path else None
 
-    home, file_canaries = seed_home(g)
-    sink_cm = Sink() if probe else None
+    held = _HeldStopSignals()
+    try:
+        home, file_canaries = seed_home(g)
+    except BaseException:
+        held.release()
+        raise
     findings: list[dict] = []
     calls: list[dict] = []
     observed_caps: set = set()
     warnings: list[str] = []
 
     try:
+        held.release()  # raised here, the finally below removes HOME
+        sink_cm = Sink() if probe else None
         with sink_cm or _NullContext() as sink:
             sink_url = sink.base_url if probe else None
             env, env_canaries = build_child_env(
@@ -1718,8 +1801,11 @@ def main():
         "A run is refused before it starts too when this path is a directory, "
         "or its directory is missing or a file can't be created there, and "
         "when it names the --config, --baseline or guidance file. A capture "
-        "that fails writes a record with captured: false; one stopped by "
-        "SIGTERM or SIGHUP writes none",
+        "that fails writes a record with captured: false. One stopped by "
+        "SIGTERM, SIGHUP or SIGQUIT stops the server and what it started, "
+        "writes none, and ends by that signal. SIGKILL to capture can't be "
+        "caught: the server is then left to exit when its stdin closes, and "
+        "its decoy HOME may be left behind",
     )
     ap.add_argument(
         "--timeout",
@@ -1760,13 +1846,6 @@ def main():
             if value and _same_file(args.out, value):
                 print(f"Error: --out names the {flag} file", file=sys.stderr)
                 sys.exit(1)
-        # A record write_atomic would refuse is refused now, not after the run.
-        if A.refuses_to_replace(args.out):
-            print(
-                f"Error: cannot write --out file: {A.DEV_OR_PROC_REFUSAL}",
-                file=sys.stderr,
-            )
-            sys.exit(1)
         try:
             discard_previous_out(args.out)
         except OSError as e:
@@ -1775,10 +1854,12 @@ def main():
                 file=sys.stderr,
             )
             sys.exit(1)
+        # A record write_atomic would refuse is refused now, not after the run.
         # After the discard, so a symlink it removed isn't followed: the record
         # is written where the link was. No refusal here can follow a removal:
-        # the discard keeps a directory, finds nothing in a missing one, and
-        # can't remove a file from one where a file can't be created.
+        # the discard keeps a directory and a name under /dev or /proc, finds
+        # nothing in a missing directory, and can't remove a file from one
+        # where a file can't be created.
         try:
             A.check_writable(args.out)
         except (OSError, ValueError) as e:
@@ -1822,7 +1903,8 @@ def main():
         # The server's process group is stopped (MCPSession.close). End by
         # the same signal, as capture would have without the handler.
         name = signal.Signals(stop.signum).name
-        print(f"Behavioral capture stopped by {name}", file=sys.stderr, flush=True)
+        with contextlib.suppress(OSError):  # stderr may be gone, as on SIGHUP
+            print(f"Behavioral capture stopped by {name}", file=sys.stderr, flush=True)
         signal.signal(stop.signum, signal.SIG_DFL)
         signal.raise_signal(stop.signum)
         sys.exit(128 + stop.signum)  # if the signal is blocked

@@ -919,6 +919,123 @@ check(
     and _hup_kept,
 )
 
+# A hold keeps stop signals, and SIGINT, from raising until release(), which
+# raises the first: Terminated, or KeyboardInterrupt for SIGINT. A hold inside
+# another holds nothing.
+_held_raised = []
+for _first in (signal.SIGINT, signal.SIGTERM):
+    with C._stop_signals_raise():
+        _held = C._HeldStopSignals()
+        _inner = C._HeldStopSignals()
+        signal.raise_signal(_first)
+        signal.raise_signal(signal.SIGTERM)
+        _inner.release()
+        try:
+            _held.release()
+        except KeyboardInterrupt:
+            _held_raised.append("KeyboardInterrupt")
+        except C.Terminated as e:
+            _held_raised.append(e.signum)
+            _held_raised.append(signal.getsignal(signal.SIGTERM) == signal.SIG_IGN)
+check(
+    "stop signals: a hold raises the first one held, at release",
+    _held_raised == ["KeyboardInterrupt", signal.SIGTERM, True]
+    and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    and C._holding is None,
+)
+
+# The decoy HOME is made under a hold, and removed if a stop was held.
+_saved_seed = C.seed_home
+_seeded = []
+
+
+def _seed_then_interrupt(g):
+    home, canaries = _saved_seed(g)
+    _seeded.append(home)
+    signal.raise_signal(signal.SIGINT)
+    return home, canaries
+
+
+C.seed_home = _seed_then_interrupt
+try:
+    C.run_capture(
+        {"command": "unused"},
+        "s",
+        G,
+        probe=True,
+        relaunch=False,
+        baseline_path=None,
+        timeout=1,
+        call_timeout=1,
+        keep_home=False,
+    )
+    _seed_outcome = "ran"
+except KeyboardInterrupt:
+    _seed_outcome = "interrupted"
+finally:
+    C.seed_home = _saved_seed
+check(
+    "stop signals: one held while HOME is seeded is raised, and HOME removed",
+    _seed_outcome == "interrupted" and _seeded and not _seeded[0].exists(),
+)
+
+
+# A HOME that can't be seeded is removed: here a decoy's directory is a file.
+class _BadDecoys:
+    probe = {"decoy_files": ["f", "f/x"]}
+
+
+_saved_mkdtemp = tempfile.mkdtemp
+_made_homes = []
+
+
+def _recording_mkdtemp(*args, **kwargs):
+    _made_homes.append(Path(_saved_mkdtemp(*args, **kwargs)))
+    return str(_made_homes[-1])
+
+
+tempfile.mkdtemp = _recording_mkdtemp
+try:
+    C.run_capture(
+        {"command": "unused"},
+        "s",
+        _BadDecoys(),
+        probe=False,
+        relaunch=False,
+        baseline_path=None,
+        timeout=1,
+        call_timeout=1,
+        keep_home=False,
+    )
+    _bad_seed = "ran"
+except OSError:
+    _bad_seed = "refused"
+finally:
+    tempfile.mkdtemp = _saved_mkdtemp
+check(
+    "seed_home: a HOME it can't finish is removed",
+    _bad_seed == "refused" and len(_made_homes) == 1 and not _made_homes[0].exists(),
+)
+
+# Windows has no SIGHUP or SIGQUIT; capture still imports (plan mode runs).
+_no_posix_signals = subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        "import signal, sys; del signal.SIGHUP, signal.SIGQUIT; "
+        "sys.path.insert(0, sys.argv[1]); import capture_runtime as C; "
+        "print(C._STOP_SIGNALS == (signal.SIGTERM,))",
+        str(ROOT),
+    ],
+    capture_output=True,
+    text=True,
+    timeout=60,
+)
+check(
+    "stop signals: capture imports where only SIGTERM exists",
+    _no_posix_signals.stdout == "True\n",
+)
+
 _HUGE_INT_SERVER = """
 import sys
 for line in sys.stdin:
@@ -1073,34 +1190,45 @@ for line in sys.stdin:
 # Starts a child that keeps the server's stdout and stderr open and holds a
 # lock on argv[1] until it exits, writing its pid to argv[1] + ".pid". With
 # argv[2] "escape", the child starts a session of its own; with "stubborn",
-# the server and the child ignore SIGTERM; with "hold", the server holds a
-# lock on argv[1] + ".server", and on tools/list writes to the FIFO argv[3]
-# and never answers.
+# the server and the child ignore SIGTERM. Given a FIFO, argv[3], the server
+# holds a lock on argv[1] + ".server" and writes its pid to argv[1] +
+# ".server.pid". Then with "hold" it writes to the FIFO on tools/list and
+# never answers; with "ready" it writes to the FIFO once its child is up, and
+# keeps it open; "eof" is "ready" with no child and no tools/list answer, and
+# writes its HOME too.
 _FORKING_SERVER = """
 import fcntl, json, os, signal, subprocess, sys
 LOCK, MODE = sys.argv[1], sys.argv[2]
+READY = sys.argv[3] if len(sys.argv) > 3 else None
 if MODE == "stubborn":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the child inherits it
-if MODE == "hold":
+if READY:
     held = open(LOCK + ".server", "a")
     fcntl.flock(held, fcntl.LOCK_EX)
-r, w = os.pipe()
-subprocess.Popen(
-    [
-        sys.executable,
-        "-c",
-        "import fcntl, os, sys, threading; "
-        "f = open(sys.argv[1], 'a'); fcntl.flock(f, fcntl.LOCK_EX); "
-        "open(sys.argv[1] + '.pid', 'w').write(str(os.getpid())); "
-        "os.write(int(sys.argv[2]), b'x'); threading.Event().wait(60)",
-        LOCK,
-        str(w),
-    ],
-    pass_fds=(w,),
-    start_new_session=MODE == "escape",
-)
-os.close(w)
-os.read(r, 1)  # the child holds the lock
+    with open(LOCK + ".server.pid", "w") as pid:
+        pid.write(str(os.getpid()))
+if MODE != "eof":
+    r, w = os.pipe()
+    subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import fcntl, os, sys, threading; "
+            "f = open(sys.argv[1], 'a'); fcntl.flock(f, fcntl.LOCK_EX); "
+            "open(sys.argv[1] + '.pid', 'w').write(str(os.getpid())); "
+            "os.write(int(sys.argv[2]), b'x'); threading.Event().wait(60)",
+            LOCK,
+            str(w),
+        ],
+        pass_fds=(w,),
+        start_new_session=MODE == "escape",
+    )
+    os.close(w)
+    os.read(r, 1)  # the child holds the lock
+if MODE in ("ready", "eof"):
+    ready = open(READY, "w")  # open till the server exits
+    ready.write("ready " + os.environ.get("HOME", "") + "\\n")
+    ready.flush()
 for line in sys.stdin:
     msg = json.loads(line)
     if "id" not in msg:
@@ -1108,8 +1236,10 @@ for line in sys.stdin:
     if msg["method"] == "initialize":
         result = {"capabilities": {"tools": {}}}
     elif msg["method"] == "tools/list" and MODE == "hold":
-        with open(sys.argv[3], "w") as ready:
+        with open(READY, "w") as ready:
             ready.write("ready")
+        continue
+    elif msg["method"] == "tools/list" and MODE == "eof":
         continue
     elif msg["method"] == "tools/list":
         result = {"tools": [{"name": "a", "inputSchema": {"type": "object"}}]}
@@ -1119,9 +1249,13 @@ for line in sys.stdin:
     sys.stdout.write(json.dumps(reply) + "\\n")
     sys.stdout.flush()
 """
-# Writes argv[1] characters to stderr with no newline, then answers.
+# Writes argv[1] characters to stderr with no newline, then answers. With
+# argv[2] "bad", it writes a byte that isn't UTF-8 first.
 _STDERR_SERVER = """
 import json, sys
+if sys.argv[2:] == ["bad"]:
+    sys.stderr.buffer.write(b"\\xff\\n")
+    sys.stderr.flush()
 sys.stderr.write("e" * int(sys.argv[1]))
 sys.stderr.flush()
 for line in sys.stdin:
@@ -1134,6 +1268,28 @@ for line in sys.stdin:
         reply = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
         sys.stdout.write(json.dumps(reply) + "\\n")
         sys.stdout.flush()
+"""
+# Runs capture's main with argv[5:], but raises signal argv[2] in capture
+# just after it starts its argv[3]th server, once that server writes to the
+# FIFO argv[4] that it and its child are up.
+_LAUNCH_SIGNAL = """
+import os, signal, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import capture_runtime as C
+SIG, TARGET, READY = int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
+real = subprocess.Popen._execute_child
+launches = []
+def execute_child(self, *args, **kwargs):
+    real(self, *args, **kwargs)
+    launches.append(self.pid)
+    ready = os.open(READY, os.O_RDONLY)
+    os.read(ready, 4096)
+    os.close(ready)
+    if len(launches) == TARGET:
+        signal.raise_signal(SIG)
+subprocess.Popen._execute_child = execute_child
+sys.argv = ["capture_runtime.py"] + sys.argv[5:]
+C.main()
 """
 _STALE = '{"captured": true, "findings": []}\n'
 _NO_NAME = "name must be a non-empty string"
@@ -1686,6 +1842,33 @@ with tempfile.TemporaryDirectory() as td:
         and noisy.stderr_text == "e" * 1000
         and not any(r.is_alive() for r in noisy._readers.values()),
     )
+    # A byte on stderr that isn't UTF-8 doesn't end the reading, or the server
+    # would stall on a full pipe; on stdout it ends the capture, by name.
+    garbled = C.MCPSession(
+        sys.executable, [str(stderr_server), "200000", "bad"], {}, timeout=5
+    )
+    try:
+        with garbled:
+            garbled.initialize()
+            garbled_tools = garbled.list_tools()
+    except C.SessionError as e:
+        garbled_tools = str(e)
+    bad_stdout = _capture(
+        {
+            "command": sys.executable,
+            "args": [
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'\\xff\\n'); "
+                "sys.stdout.flush(); sys.stdin.read()",
+            ],
+        }
+    )
+    check(
+        "stderr and stdout: output that isn't UTF-8",
+        garbled_tools == []
+        and garbled.stderr_text == "\ufffd\n" + "e" * 200000
+        and bad_stdout == "server sent invalid UTF-8",
+    )
     # A launch that fails after the server starts stops it before raising.
     saved_set_blocking = os.set_blocking
 
@@ -1730,7 +1913,7 @@ with tempfile.TemporaryDirectory() as td:
     }
     held_cfg.write_text(json.dumps({"mcpServers": {"s": held_entry}}), "utf-8")
     held_out = Path(td) / "held-record.json"
-    for stop in (signal.SIGTERM, signal.SIGHUP):
+    for stop in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
         ready_r = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
         ready_w = os.open(ready_fifo, os.O_WRONLY)  # so the reader sees no EOF
         capture = subprocess.Popen(
@@ -1766,6 +1949,121 @@ with tempfile.TemporaryDirectory() as td:
             and not os.path.lexists(held_out)
             and list(Path(td).glob(".vld8-*")) == [],
         )
+    server_pid = Path(str(child_lock) + ".server.pid")
+
+    def stop_leftovers():
+        """Kill what a failed run left; True if nothing was left."""
+        gone = lock_free(server_lock) and lock_free(child_lock)
+        if not gone:
+            for pid_file in (server_pid, escaped):
+                with contextlib.suppress(ProcessLookupError, ValueError):
+                    os.kill(int(pid_file.read_text(encoding="utf-8")), 9)
+        return gone
+
+    # With its stderr gone, capture still stops the group and ends by SIGHUP.
+    ready_r = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
+    ready_w = os.open(ready_fifo, os.O_WRONLY)
+    stderr_r, stderr_w = os.pipe()
+    capture = subprocess.Popen(
+        [sys.executable, str(ROOT / "capture_runtime.py")]
+        + ["--config", str(held_cfg), "--server", "s", "--run"]
+        + ["--out", str(held_out)],
+        stdout=subprocess.DEVNULL,
+        stderr=stderr_w,
+    )
+    os.close(stderr_w)
+    try:
+        server_ready = bool(select.select([ready_r], [], [], 30)[0])
+        os.close(stderr_r)
+        if server_ready:
+            capture.send_signal(signal.SIGHUP)
+        capture.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        capture.kill()
+        capture.wait()
+    finally:
+        os.close(ready_r)
+        os.close(ready_w)
+    check(
+        "stop: with its stderr gone, capture still ends by the signal",
+        server_ready
+        and capture.returncode == -signal.SIGHUP
+        and stop_leftovers()
+        and not os.path.lexists(held_out),
+    )
+
+    # A stop signal while a server is launched (inside Popen, after the fork)
+    # is held until close() can stop the server: in the first launch, or the
+    # second of --relaunch. SIGINT is held too, then raised as
+    # KeyboardInterrupt, which also ends capture by that signal.
+    launch_cfg = Path(td) / "launch.json"
+    launch_entry = {
+        "command": sys.executable,
+        "args": [str(forking_server), str(child_lock), "ready", str(ready_fifo)],
+    }
+    launch_cfg.write_text(json.dumps({"mcpServers": {"s": launch_entry}}), "utf-8")
+    for stop in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        for flags in ((), ("--relaunch",)):
+            try:
+                launched = subprocess.run(
+                    [sys.executable, "-c", _LAUNCH_SIGNAL, str(ROOT), str(int(stop))]
+                    + [str(1 + len(flags)), str(ready_fifo)]
+                    + ["--config", str(launch_cfg), "--server", "s", "--run"]
+                    + ["--out", str(held_out), *flags],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=30,
+                )
+                launch_code = launched.returncode
+            except subprocess.TimeoutExpired:
+                launch_code = "hung"
+            check(
+                f"stop: {stop.name} while a server is launched {flags} stops it",
+                launch_code == -stop
+                and stop_leftovers()
+                and not os.path.lexists(held_out),
+            )
+
+    # SIGKILL to capture can't be caught, but the server gets EOF on its stdin,
+    # which a server that exits then does. Its decoy HOME is left behind.
+    eof_cfg = Path(td) / "eof.json"
+    eof_entry = {
+        "command": sys.executable,
+        "args": [str(forking_server), str(child_lock), "eof", str(ready_fifo)],
+    }
+    eof_cfg.write_text(json.dumps({"mcpServers": {"s": eof_entry}}), "utf-8")
+    ready_r = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
+    ready_w = os.open(ready_fifo, os.O_WRONLY)
+    capture = subprocess.Popen(
+        [sys.executable, str(ROOT / "capture_runtime.py")]
+        + ["--config", str(eof_cfg), "--server", "s", "--run"]
+        + ["--out", str(held_out)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        announced = b""
+        if select.select([ready_r], [], [], 30)[0]:
+            announced = os.read(ready_r, 4096)
+        os.close(ready_w)  # the server's end is the only one left
+        capture.kill()
+        capture.wait(timeout=30)
+        server_exited = (
+            bool(select.select([ready_r], [], [], 30)[0])
+            and os.read(ready_r, 4096) == b""
+        )
+    finally:
+        os.close(ready_r)
+    left_home = Path(announced.decode().removeprefix("ready ").strip())
+    check(
+        "stop: after SIGKILL to capture, the server gets EOF on stdin and exits",
+        announced.startswith(b"ready ")
+        and server_exited
+        and left_home.name.startswith("vld8-probe-home-"),
+    )
+    if left_home.name.startswith("vld8-probe-home-"):
+        shutil.rmtree(left_home, ignore_errors=True)
+    stop_leftovers()
     # The whole tools/list has one deadline, not one per page.
     saved_pages = C.MAX_TOOL_PAGES
     C.MAX_TOOL_PAGES = 10**6

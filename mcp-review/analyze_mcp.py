@@ -386,18 +386,6 @@ def _written_in_place(path: str, st: os.stat_result | None) -> bool:
     )
 
 
-def refuses_to_replace(path: str) -> bool:
-    """True if write_atomic would refuse ``path`` with DEV_OR_PROC_REFUSAL, so
-    a caller can refuse it before doing work whose output would be lost."""
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        st = None
-    except OSError, ValueError:
-        return False  # write_atomic will raise that error instead
-    return not _written_in_place(path, st) and in_dev_or_proc(path)
-
-
 def _write_target(path: str) -> tuple[Path | None, os.stat_result | None]:
     """Where write_atomic puts ``path``'s text: (None, stat) to write the
     path in place, or (the file to replace, stat) otherwise, with stat None
@@ -441,8 +429,20 @@ def check_writable(path: str) -> None:
             raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR))
         return
     tmp = _temp_beside(target)
-    os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
-    os.unlink(tmp)
+    ours = True
+    try:
+        os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+    except FileExistsError:
+        ours = False
+        raise
+    finally:
+        # Even if a signal's exception lands just after the create. If the
+        # create failed, there is nothing to remove and the error is ignored.
+        if ours:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def write_atomic(path: str, text: str) -> None:

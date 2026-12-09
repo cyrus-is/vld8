@@ -1269,13 +1269,13 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             "validator run: the prompt goes in on stdin", _rcall["stdin"] == _big_prompt
         )
 
-        _fake_reply(err="\x1b[2Jboom‮\nforged \\x1b", code=3)
+        _fake_reply(err="\x1b[2Jboom\u202e\nforged \\x1b", code=3)
         _rerr = _run_error() or ""
         check(
             "validator run: a failure's stderr is escaped onto one line",
             _rerr.startswith("claude -p failed (exit 3): ")
             and "\\x1b[2Jboom\\u202e\\nforged \\\\x1b" in _rerr
-            and not any(ch in _rerr for ch in "\x1b‮\n"),
+            and not any(ch in _rerr for ch in "\x1b\u202e\n"),
         )
         _fake_reply(out="no json here \x07")
         check(
@@ -2488,12 +2488,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         _wdev_result = e.strerror
     check(
         "write_atomic refuses a symlink that names nothing in /dev, and keeps it",
-        _wdev_result == A.DEV_OR_PROC_REFUSAL
-        and _wdev_link.is_symlink()
-        and A.refuses_to_replace(str(_wdev_link))
-        and not A.refuses_to_replace("/dev/null")  # a device is written to
-        and not A.refuses_to_replace(str(_sdir / "x.json"))
-        and not A.refuses_to_replace(f"{_sdir}\0"),
+        _wdev_result == A.DEV_OR_PROC_REFUSAL and _wdev_link.is_symlink(),
     )
     _darwin = sys.platform == "darwin"
     # /DEV is /dev on a case-insensitive root, such as macOS's by default.
@@ -2585,9 +2580,40 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         "dev link": A.DEV_OR_PROC_REFUSAL,
         "nul": "ValueError",
     }
+    # An exception just after the temp file is made, as from a signal, still
+    # removes it.
+    _saved_close = os.close
+
+    def _close_then_stop(fd):
+        _saved_close(fd)
+        raise KeyboardInterrupt
+
+    os.close = _close_then_stop
+    try:
+        A.check_writable(str(_sdir / "stopped.json"))
+        _wstopped = "ran"
+    except KeyboardInterrupt:
+        _wstopped = "stopped"
+    finally:
+        os.close = _saved_close
+    _wchecks["stopped"] = _wstopped
+    _wexpect["stopped"] = "stopped"
+    # A temp name that is taken isn't its to remove.
+    _wtaken = _sdir / "taken.tmp"
+    _wtaken.write_text("kept", encoding="utf-8")
+    _saved_temp = A._temp_beside
+    A._temp_beside = lambda target: _wtaken
+    try:
+        _wchecks["taken"] = _writable(_sdir / "new.json")
+    finally:
+        A._temp_beside = _saved_temp
+    _wexpect["taken"] = os.strerror(errno.EEXIST)
+    _wtaken_kept = _wtaken.read_text(encoding="utf-8") == "kept"
+    _wtaken.unlink()
     check(
         "check_writable: refuses what write_atomic would, leaving nothing behind",
         _wchecks == _wexpect
+        and _wtaken_kept
         and sorted(os.listdir(_sdir)) == _wbefore
         and os.listdir(_wro) == [],
     )
