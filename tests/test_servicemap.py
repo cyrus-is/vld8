@@ -27,6 +27,8 @@ import tempfile
 import time
 import tracemalloc
 from pathlib import Path
+from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -4160,6 +4162,19 @@ def test_origin_lookup_isolation() -> None:
             "the validator's origin lookup names nothing when only the repository "
             "has a git",
             missing is None and not ran.exists(),
+        )
+        seen: list[list[str]] = []
+        real_run = subprocess.run
+
+        def record(argv: list[str], **kwargs: Any) -> Any:
+            seen.append(argv)
+            return real_run(argv, **kwargs)
+
+        with mock.patch.object(SM.subprocess, "run", side_effect=record):
+            SM._git_origin_repo_name(repo)
+        check(
+            "the validator's git never uses a bare repository it wasn't named",
+            len(seen) == 1 and seen[0][1:3] == ["-c", "safe.bareRepository=explicit"],
         )
 
 

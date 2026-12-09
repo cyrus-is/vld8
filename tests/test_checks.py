@@ -2301,7 +2301,8 @@ def test_git_command_isolation() -> None:
 
         argv, env = checks.git_command(repo, "rev-parse", "HEAD")
         check(
-            "git_command pins fsmonitor, hooksPath and auto maintenance everywhere",
+            "git_command pins fsmonitor, hooksPath, auto maintenance and bare "
+            "repositories everywhere",
             argv
             == [
                 checks.find_program("git", repo)[0],
@@ -2311,6 +2312,8 @@ def test_git_command_isolation() -> None:
                 f"core.hooksPath={os.devnull}",
                 "-c",
                 "maintenance.auto=false",
+                "-c",
+                "safe.bareRepository=explicit",
                 "-C",
                 str(repo),
                 "rev-parse",
@@ -3063,6 +3066,89 @@ def test_git_transport_settings() -> None:
         )
 
 
+def test_tracked_bare_repository_is_not_used() -> None:
+    """A directory in a working tree laid out as a bare repository isn't one."""
+    with tempfile.TemporaryDirectory(prefix="vld8-tracked-bare-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        src = tmp_path / "src"
+        _init_git_repo(src)
+        _commit_files(src, {"one.py": "ONE = 1\n"}, "one")
+        _commit_files(src, {"two.py": "TWO = 2\n"}, "two")
+        bare = tmp_path / "src.git"
+        _git(tmp_path, "clone", "-q", "--bare", str(src), str(bare))
+        _git(bare, "config", "vld8test.marker", "embedded")
+
+        outer = tmp_path / "outer"
+        _init_git_repo(outer)
+        _commit_files(outer, {"a.py": "A = 1\n"}, "init")
+        shutil.copytree(bare, outer / "emb")
+        for keep in ("refs/.keep", "objects/.keep"):
+            (outer / "emb" / keep).touch()
+        _git(outer, "add", "-A")
+        _git(outer, "commit", "-qm", "track a bare repository's files")
+        _commit_files(outer, {"b.py": "B = 1\n"}, "b")
+        tracked = subprocess.run(
+            ["git", "ls-files", "emb/config", "emb/HEAD"],
+            cwd=outer,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.split()
+        emb = outer / "emb"
+
+        def read_marker(repo: Path) -> subprocess.CompletedProcess[str]:
+            argv, env = checks.git_command(repo, "config", "--get", "vld8test.marker")
+            return subprocess.run(argv, env=env, capture_output=True, text=True)
+
+        with mock.patch("vld8.checks.checkout_root", return_value=None):
+            unpinned = read_marker(emb).stdout
+        outcomes = []
+        for where in (emb, emb / "refs"):
+            try:
+                checks.select_checks(diff_range="HEAD~1..HEAD", repo=where)
+                refused = False
+            except checks.ChecksError:
+                refused = True
+            outcomes.append((read_marker(where).stdout, refused))
+        check(
+            "git run by vld8 in a tracked directory laid out as a bare repository "
+            "neither uses it nor reads its config",
+            tracked == ["emb/HEAD", "emb/config"]
+            and unpinned == "embedded\n"
+            and outcomes == [("", True), ("", True)],
+        )
+        cli = subprocess.run(
+            [sys.executable, "-m", "vld8", "checks", "--diff", "HEAD~1..HEAD"],
+            cwd=emb,
+            env=dict(os.environ, PYTHONPATH=str(ROOT)),
+            capture_output=True,
+            text=True,
+        )
+        check(
+            "...nor does vld8 run from inside it",
+            cli.returncode == 1 and cli.stdout == "" and "two.py" not in cli.stderr,
+        )
+
+        outer_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=outer)
+        _git(outer, "worktree", "add", "-q", "--detach", str(tmp_path / "wt"))
+        wt_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=tmp_path / "wt")
+        git_dir = checks.git_command(outer / ".git", "rev-parse", "--git-dir")
+        bare_argv = checks.git_command(bare, "rev-parse", "--git-dir")[0]
+        bare_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=bare)
+        check(
+            "the repository holding it, a worktree, the .git directory and a "
+            "bare repository in no working tree work as before",
+            outer_res["changedPaths"] == ["b.py"]
+            and wt_res["changedPaths"] == ["b.py"]
+            and subprocess.run(
+                git_dir[0], env=git_dir[1], capture_output=True
+            ).returncode
+            == 0
+            and "safe.bareRepository=explicit" not in bare_argv
+            and bare_res["changedPaths"] == ["two.py"],
+        )
+
+
 def main() -> int:
     # Ensure no leftover environment overrides break deterministic cwd checks.
     os.environ.pop("GIT_DIR", None)
@@ -3082,6 +3168,7 @@ def main() -> int:
     test_git_command_isolation()
     test_programs_found_outside_the_repo()
     test_git_transport_settings()
+    test_tracked_bare_repository_is_not_used()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

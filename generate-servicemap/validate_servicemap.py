@@ -423,7 +423,18 @@ def _git_origin_repo_name(repo_root: Path) -> str | None:
     env["PATH"] = search
     try:
         proc = subprocess.run(
-            [git, "-C", str(repo_root), "remote", "get-url", "origin"],
+            # safe.bareRepository: a tracked directory laid out as a bare
+            # repository is never used as one.
+            [
+                git,
+                "-c",
+                "safe.bareRepository=explicit",
+                "-C",
+                str(repo_root),
+                "remote",
+                "get-url",
+                "origin",
+            ],
             capture_output=True,
             text=True,
             timeout=5,

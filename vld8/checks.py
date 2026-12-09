@@ -824,12 +824,20 @@ def _sq(text: str) -> str:
 
 
 def _git_argv(git: str, repo: Path, *args: str) -> list[str]:
-    """``git`` with vld8's -c settings and subcommand flags, run in ``repo``."""
+    """``git`` with vld8's -c settings and subcommand flags, run in ``repo``.
+
+    A working tree can hold a directory laid out as a bare repository, as
+    tracked files, and git run in it would use it as the repository, its
+    config included. In a working tree, git uses a bare repository only when
+    named explicitly, which vld8 never does. A repository in no working tree
+    is one the user named, and the user's own setting stays in force there.
+    """
     for prefix, flags in _GIT_SUBCOMMAND_FLAGS.items():
         if args[: len(prefix)] == prefix:
             args = (*prefix, *flags, *args[len(prefix) :])
             break
-    return [git, *_GIT_CONFIG_ARGS, "-C", str(repo), *args]
+    bare = () if checkout_root(repo) is None else ("-c", "safe.bareRepository=explicit")
+    return [git, *_GIT_CONFIG_ARGS, *bare, "-C", str(repo), *args]
 
 
 def _is_lfs_command_key(section: str, sub: str, var: str) -> bool:
