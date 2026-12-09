@@ -74,6 +74,7 @@ Then fold the record into the review — the analyzer reads it, never runs it:
 
 import argparse
 import collections
+import contextlib
 import json
 import os
 import queue
@@ -89,6 +90,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NoReturn
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -257,7 +259,57 @@ MAX_QUEUED_CHARS = 2 * MAX_MESSAGE_CHARS
 # How long MCPSession.close() lets a server exit on SIGTERM before SIGKILL.
 STOP_GRACE_SECONDS = 5.0
 
+
+class Terminated(BaseException):
+    """Capture got SIGTERM or SIGHUP (``signum``) and stops. Like
+    KeyboardInterrupt it isn't an Exception, so a handler for those doesn't
+    swallow it, and MCPSession.close() stops the server on the way out."""
+
+    def __init__(self, signum: int):
+        super().__init__(signum)
+        self.signum = signum
+
+
+_STOP_SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
+def _raise_terminated(signum, _frame):
+    # A repeat would cut short the server's stop that this starts: ignore it.
+    for stop in _STOP_SIGNALS:
+        if signal.getsignal(stop) is _raise_terminated:
+            signal.signal(stop, signal.SIG_IGN)
+    raise Terminated(signum)
+
+
+@contextlib.contextmanager
+def _stop_signals_raise():
+    """While active, SIGTERM and SIGHUP raise Terminated. The server has a
+    session of its own, so a signal to capture doesn't reach it; by default
+    one would end capture at once and leave the server's process group
+    running. Python takes signals only in the main thread, so elsewhere this
+    changes nothing, and a signal ignored when capture started stays so."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    previous = {}
+    for stop in _STOP_SIGNALS:
+        if signal.getsignal(stop) is not signal.SIG_IGN:
+            previous[stop] = signal.signal(stop, _raise_terminated)
+    try:
+        yield
+    finally:
+        for stop, handler in previous.items():
+            # None: a handler set outside Python, which can't be put back.
+            signal.signal(stop, signal.SIG_DFL if handler is None else handler)
+
+
 _KEEP_ALL = object()  # _Lines holds every line, not only one id's response
+
+
+def _same_id(got, want) -> bool:
+    """True if JSON-RPC id ``got`` is ``want``. Ids are strings or integers,
+    so the type must match too: true, 1.0 and "1" aren't 1."""
+    return type(want) in (int, str) and type(got) is type(want) and got == want
 
 
 def _response(line: str, want_id) -> dict | None:
@@ -282,10 +334,9 @@ def _response(line: str, want_id) -> dict | None:
             "(an over-long integer or too much nesting)"
         ) from e
     if (
-        want_id is None
-        or not isinstance(msg, dict)
+        not isinstance(msg, dict)
         or "method" in msg
-        or msg.get("id") != want_id
+        or not _same_id(msg.get("id"), want_id)
     ):
         return None
     if A._nests_deeper_than(msg, A.MAX_JSON_DEPTH):
@@ -422,6 +473,7 @@ class MCPSession:
         self._readers: dict = {}  # each output pipe's reader thread
         self._lines = _Lines(MAX_QUEUED_LINES, MAX_QUEUED_CHARS)
         self._stderr: list[str] = []
+        self._stderr_chars = 0
         self._next_id = 0
         # The length of the last response _await returned, for list_tools.
         self.last_response_chars = 0
@@ -452,15 +504,23 @@ class MCPSession:
             raise SessionError(
                 f"launch failed: {A.terminal_safe(str(self.command))}: {detail}"
             ) from e
-        # _send writes without blocking, so a server that stops reading its
-        # input can't hold a write past its deadline.
-        os.set_blocking(self.proc.stdin.fileno(), False)
-        self._readers = {
-            self.proc.stdout: threading.Thread(target=self._drain_stdout, daemon=True),
-            self.proc.stderr: threading.Thread(target=self._drain_stderr, daemon=True),
-        }
-        for reader in self._readers.values():
-            reader.start()
+        try:
+            # _send writes without blocking, so a server that stops reading
+            # its input can't hold a write past its deadline.
+            os.set_blocking(self.proc.stdin.fileno(), False)
+            self._readers = {
+                self.proc.stdout: threading.Thread(
+                    target=self._drain_stdout, daemon=True
+                ),
+                self.proc.stderr: threading.Thread(
+                    target=self._drain_stderr, daemon=True
+                ),
+            }
+            for reader in self._readers.values():
+                reader.start()
+        except BaseException:
+            self.close()  # __exit__ won't run: the server is stopped here
+            raise
         return self
 
     def __exit__(self, *exc):
@@ -476,11 +536,15 @@ class MCPSession:
         if not self.proc:
             return
         self._lines.close()  # a reader waiting for room reads on, to EOF
-        for sig in (signal.SIGTERM, signal.SIGKILL):
-            try:
-                os.killpg(self.proc.pid, sig)
-            except OSError:
-                pass  # the group is gone
+        try:
+            self._signal_group(signal.SIGTERM)
+            self.proc.wait(timeout=STOP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            # What's left, or everything if capture is stopped (Terminated)
+            # while the server takes SIGTERM.
+            self._signal_group(signal.SIGKILL)
             try:
                 self.proc.wait(timeout=STOP_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
@@ -492,9 +556,16 @@ class MCPSession:
         # A reader sees EOF once every process holding its pipe has exited.
         join_by = time.monotonic() + 2
         for pipe, reader in self._readers.items():
-            reader.join(max(0.0, join_by - time.monotonic()))
+            if reader.ident is not None:  # started
+                reader.join(max(0.0, join_by - time.monotonic()))
             if not reader.is_alive():
                 pipe.close()
+
+    def _signal_group(self, sig: int) -> None:
+        try:
+            os.killpg(self.proc.pid, sig)
+        except OSError:
+            pass  # the group is gone
 
     def _drain_stdout(self):
         try:
@@ -509,10 +580,16 @@ class MCPSession:
             self._lines.put(None)
 
     def _drain_stderr(self):
+        """Keep the first _MAX_STDERR characters of the server's stderr. The
+        rest is read and dropped, a line at most _MAX_STDERR characters at a
+        time, so a server can't stall on a full pipe or, with a line that
+        never ends, grow memory."""
         try:
-            for line in iter(self.proc.stderr.readline, ""):
-                if sum(len(s) for s in self._stderr) < _MAX_STDERR:
-                    self._stderr.append(line)
+            while chunk := self.proc.stderr.readline(_MAX_STDERR):
+                room = _MAX_STDERR - self._stderr_chars
+                if room > 0:
+                    self._stderr.append(chunk[:room])
+                    self._stderr_chars += min(len(chunk), room)
         except OSError, ValueError:
             pass
 
@@ -1641,7 +1718,8 @@ def main():
         "A run is refused before it starts too when this path is a directory, "
         "or its directory is missing or a file can't be created there, and "
         "when it names the --config, --baseline or guidance file. A capture "
-        "that fails writes a record with captured: false",
+        "that fails writes a record with captured: false; one stopped by "
+        "SIGTERM or SIGHUP writes none",
     )
     ap.add_argument(
         "--timeout",
@@ -1737,6 +1815,21 @@ def main():
     if baseline_path and not baseline_path.exists():
         A.exit_not_found("baseline", baseline_path)
 
+    try:
+        with _stop_signals_raise():
+            _capture_and_write(args, entry, g, baseline_path)
+    except Terminated as stop:
+        # The server's process group is stopped (MCPSession.close). End by
+        # the same signal, as capture would have without the handler.
+        name = signal.Signals(stop.signum).name
+        print(f"Behavioral capture stopped by {name}", file=sys.stderr, flush=True)
+        signal.signal(stop.signum, signal.SIG_DFL)
+        signal.raise_signal(stop.signum)
+        sys.exit(128 + stop.signum)  # if the signal is blocked
+
+
+def _capture_and_write(args, entry: dict, g: A.Guidance, baseline_path) -> NoReturn:
+    """Run the capture and write its record; exit 0 if it captured, else 2."""
     try:
         record = run_capture(
             entry,

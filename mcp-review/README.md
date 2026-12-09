@@ -178,8 +178,10 @@ and never part of the default review.
    `tools/list`, every page together. `--call-timeout` bounds each probe call. Each includes sending to
    the server. Output the server writes before capture reads it is held up to 10,000 lines or
    20,971,520 characters. Past that capture reads no more until it has room, so a server that floods
-   its output stalls, rather than filling memory, and runs into the timeout. When a capture ends, the
-   server is stopped along with every process it started that is still in its process group.
+   its output stalls, rather than filling memory, and runs into the timeout. Of its stderr, the first
+   262,144 characters are kept and the rest is read and dropped. When a capture ends, the server is
+   stopped along with every process it started that is still in its process group. So it is when
+   capture gets SIGTERM or SIGHUP, after which capture writes no record and ends by that signal.
 
    With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
    starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink to

@@ -24,10 +24,13 @@ import io
 import json
 import os
 import queue
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -839,6 +842,8 @@ _line_shapes = {
     "padded": ("  " + _resp + "\t ", True),
     "another id": ('{"id": 2, "result": {}}', False),
     "string id": ('{"id": "1", "result": {}}', False),
+    "true id": ('{"id": true, "result": {}}', False),
+    "float id": ('{"id": 1.0, "result": {}}', False),
     "batch": ("[" + _resp + "]", False),
     "request with the id": ('{"id": 1, "method": "ping"}', False),
     "request with a result": ('{"id": 1, "method": "x", "result": {}}', False),
@@ -859,6 +864,59 @@ for _label, (_line, _taken) in _line_shapes.items():
 check(
     "session: keep_only drops exactly the lines _await skips; a request isn't a reply",
     _line_disagree == [],
+)
+check(
+    "session: a response id must be the request's, of the same type",
+    C._same_id(1, 1)
+    and C._same_id("a", "a")
+    and not C._same_id(True, 1)
+    and not C._same_id(1.0, 1)
+    and not C._same_id("1", 1)
+    and not C._same_id(1, "1")
+    and not C._same_id(None, None),
+)
+
+# While capture runs, SIGTERM and SIGHUP raise Terminated, a repeat is then
+# ignored, and the old handling comes back after. Off the main thread, and
+# for a signal ignored before, nothing changes.
+_stops = [
+    s for s in (signal.SIGTERM, signal.SIGHUP) if signal.getsignal(s) != signal.SIG_IGN
+]
+_handlers_before = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGHUP)}
+_caught, _repeats_ignored = [], []
+for _stop in _stops:
+    with C._stop_signals_raise():
+        try:
+            signal.raise_signal(_stop)
+        except C.Terminated as e:
+            _caught.append(e.signum)
+        _repeats_ignored.append(
+            all(signal.getsignal(s) == signal.SIG_IGN for s in _stops)
+        )
+_in_thread = []
+
+
+def _stops_in_thread():
+    with C._stop_signals_raise():
+        _in_thread.append(signal.getsignal(signal.SIGTERM))
+
+
+_worker = threading.Thread(target=_stops_in_thread)
+_worker.start()
+_worker.join()
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+try:
+    with C._stop_signals_raise():
+        _hup_kept = signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+finally:
+    signal.signal(signal.SIGHUP, _handlers_before[signal.SIGHUP])
+check(
+    "stop signals: they raise Terminated while capture runs, then are restored",
+    _caught == _stops
+    and _repeats_ignored == [True] * len(_stops)
+    and {s: signal.getsignal(s) for s in _handlers_before} == _handlers_before
+    and _in_thread == [_handlers_before[signal.SIGTERM]]
+    and _hup_kept,
 )
 
 _HUGE_INT_SERVER = """
@@ -1015,12 +1073,17 @@ for line in sys.stdin:
 # Starts a child that keeps the server's stdout and stderr open and holds a
 # lock on argv[1] until it exits, writing its pid to argv[1] + ".pid". With
 # argv[2] "escape", the child starts a session of its own; with "stubborn",
-# the server and the child ignore SIGTERM.
+# the server and the child ignore SIGTERM; with "hold", the server holds a
+# lock on argv[1] + ".server", and on tools/list writes to the FIFO argv[3]
+# and never answers.
 _FORKING_SERVER = """
-import json, os, signal, subprocess, sys
+import fcntl, json, os, signal, subprocess, sys
 LOCK, MODE = sys.argv[1], sys.argv[2]
 if MODE == "stubborn":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)  # the child inherits it
+if MODE == "hold":
+    held = open(LOCK + ".server", "a")
+    fcntl.flock(held, fcntl.LOCK_EX)
 r, w = os.pipe()
 subprocess.Popen(
     [
@@ -1044,6 +1107,10 @@ for line in sys.stdin:
         continue
     if msg["method"] == "initialize":
         result = {"capabilities": {"tools": {}}}
+    elif msg["method"] == "tools/list" and MODE == "hold":
+        with open(sys.argv[3], "w") as ready:
+            ready.write("ready")
+        continue
     elif msg["method"] == "tools/list":
         result = {"tools": [{"name": "a", "inputSchema": {"type": "object"}}]}
     else:
@@ -1051,6 +1118,22 @@ for line in sys.stdin:
     reply = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
     sys.stdout.write(json.dumps(reply) + "\\n")
     sys.stdout.flush()
+"""
+# Writes argv[1] characters to stderr with no newline, then answers.
+_STDERR_SERVER = """
+import json, sys
+sys.stderr.write("e" * int(sys.argv[1]))
+sys.stderr.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" in msg:
+        if msg["method"] == "initialize":
+            result = {"capabilities": {"tools": {}}}
+        else:
+            result = {"tools": []}
+        reply = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+        sys.stdout.write(json.dumps(reply) + "\\n")
+        sys.stdout.flush()
 """
 _STALE = '{"captured": true, "findings": []}\n'
 _NO_NAME = "name must be a non-empty string"
@@ -1508,6 +1591,15 @@ with tempfile.TemporaryDirectory() as td:
     child_lock = Path(td) / "child.lock"
     child_lock.touch()
 
+    def lock_free(path):
+        """True if no process holds a lock on ``path``: its holder is gone."""
+        with open(path, "a") as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                return False
+
     def forked(mode, *flags):
         """(record or stderr, seconds taken, whether the child is gone)."""
         entry = {
@@ -1531,12 +1623,7 @@ with tempfile.TemporaryDirectory() as td:
         except subprocess.TimeoutExpired:
             return "hung", 30, False
         elapsed = time.monotonic() - started
-        with open(child_lock, "a") as fh:
-            try:
-                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                gone = True
-            except BlockingIOError:
-                gone = False
+        gone = lock_free(child_lock)
         if proc.returncode:
             return proc.stderr, elapsed, gone
         return json.loads(record_path.read_text(encoding="utf-8")), elapsed, gone
@@ -1569,12 +1656,7 @@ with tempfile.TemporaryDirectory() as td:
         stopped_in = time.monotonic() - started
     finally:
         C.STOP_GRACE_SECONDS = saved_grace
-    with open(child_lock, "a") as fh:
-        try:
-            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            stubborn_gone = True
-        except BlockingIOError:
-            stubborn_gone = False
+    stubborn_gone = lock_free(child_lock)
     check(
         "close: a server and child that ignore SIGTERM are killed after the grace",
         stubborn_tools == [{"name": "a", "inputSchema": {"type": "object"}}]
@@ -1582,6 +1664,46 @@ with tempfile.TemporaryDirectory() as td:
         and stubborn_gone
         and stubborn.proc.returncode == -9
         and not any(r.is_alive() for r in stubborn._readers.values()),
+    )
+    # Of stderr, _MAX_STDERR characters are kept, even of one line that never
+    # ends. The rest is read and dropped, so the server doesn't stall on it.
+    stderr_server = Path(td) / "stderr_server.py"
+    stderr_server.write_text(_STDERR_SERVER, encoding="utf-8")
+    saved_stderr_cap = C._MAX_STDERR
+    C._MAX_STDERR = 1000
+    try:
+        noisy = C.MCPSession(
+            sys.executable, [str(stderr_server), "200000"], {}, timeout=10
+        )
+        with noisy:
+            noisy.initialize()
+            noisy_tools = noisy.list_tools()
+    finally:
+        C._MAX_STDERR = saved_stderr_cap
+    check(
+        "stderr: of a line that never ends, _MAX_STDERR characters are kept",
+        noisy_tools == []
+        and noisy.stderr_text == "e" * 1000
+        and not any(r.is_alive() for r in noisy._readers.values()),
+    )
+    # A launch that fails after the server starts stops it before raising.
+    saved_set_blocking = os.set_blocking
+
+    def _refuse(fd, blocking):
+        raise OSError("refused")
+
+    os.set_blocking = _refuse
+    launched = C.MCPSession(sys.executable, [str(stderr_server), "0"], {}, timeout=5)
+    try:
+        with launched:
+            launch_error = "none"
+    except OSError as e:
+        launch_error = str(e)
+    finally:
+        os.set_blocking = saved_set_blocking
+    check(
+        "close: a launch that fails after the server starts stops the server",
+        launch_error == "refused" and launched.proc.returncode is not None,
     )
     record, elapsed, gone = forked("escape")
     escaped = Path(str(child_lock) + ".pid")
@@ -1594,6 +1716,56 @@ with tempfile.TemporaryDirectory() as td:
         and record["tools_observed"] == ["a"]
         and elapsed < 15,
     )
+    # The server has a session of its own, so SIGTERM or SIGHUP to capture
+    # doesn't reach it. Capture stops its process group, writes no record and
+    # ends by that signal.
+    ready_fifo = Path(td) / "ready.fifo"
+    os.mkfifo(ready_fifo)
+    server_lock = Path(str(child_lock) + ".server")
+    server_lock.touch()
+    held_cfg = Path(td) / "held.json"
+    held_entry = {
+        "command": sys.executable,
+        "args": [str(forking_server), str(child_lock), "hold", str(ready_fifo)],
+    }
+    held_cfg.write_text(json.dumps({"mcpServers": {"s": held_entry}}), "utf-8")
+    held_out = Path(td) / "held-record.json"
+    for stop in (signal.SIGTERM, signal.SIGHUP):
+        ready_r = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
+        ready_w = os.open(ready_fifo, os.O_WRONLY)  # so the reader sees no EOF
+        capture = subprocess.Popen(
+            [sys.executable, str(ROOT / "capture_runtime.py")]
+            + ["--config", str(held_cfg), "--server", "s", "--run"]
+            + ["--out", str(held_out)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            server_ready = bool(select.select([ready_r], [], [], 30)[0])
+            if server_ready:
+                capture.send_signal(stop)
+            _, err = capture.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            capture.kill()
+            _, err = capture.communicate()
+        finally:
+            os.close(ready_r)
+            os.close(ready_w)
+        group_gone = lock_free(server_lock) and lock_free(child_lock)
+        if not group_gone:  # stop what a failed run left
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(escaped.read_text(encoding="utf-8")), 9)
+        check(
+            f"stop: {stop.name} to capture stops the server and its child, and "
+            "capture ends by it with no record",
+            server_ready
+            and capture.returncode == -stop
+            and err == f"Behavioral capture stopped by {stop.name}\n"
+            and group_gone
+            and not os.path.lexists(held_out)
+            and list(Path(td).glob(".vld8-*")) == [],
+        )
     # The whole tools/list has one deadline, not one per page.
     saved_pages = C.MAX_TOOL_PAGES
     C.MAX_TOOL_PAGES = 10**6
