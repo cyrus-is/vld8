@@ -1339,8 +1339,65 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         )
         check(
             "validator run: a claude only the repository ships is not run",
-            (_rmissing or "").startswith("cannot run claude: not found")
+            (_rmissing or "")
+            == "cannot run claude: not found in PATH's absolute directories "
+            f"outside {_rrepo.resolve()}"
             and not _planted.exists(),
+        )
+
+        # A home directory that is itself a checkout, as an accidental
+        # `git init` there makes it: claude installed under it is still found
+        # from a directory in no other checkout, but not from one in a
+        # repository below it.
+        _rhome = _rdir / "home"
+        _rhome_bin = _rhome / ".local" / "bin"
+        _rhome_bin.mkdir(parents=True)
+        (_rhome / ".git").mkdir()
+        (_rhome_bin / "claude").symlink_to(_fake)
+        (_rhome / "Downloads" / "x").mkdir(parents=True)
+        _rproj = _rhome / "proj"
+        _rproj_bin = _rproj / ".venv" / "bin"
+        _rproj_bin.mkdir(parents=True)
+        (_rproj / ".git").mkdir()
+        (_rproj / "sub").mkdir()
+        (_rproj_bin / "claude").write_text(
+            f"#!/bin/sh\necho planted > {_planted}\nexit 7\n", encoding="utf-8"
+        )
+        (_rproj_bin / "claude").chmod(0o755)
+        _saved_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(_rhome)
+        _rhome_paths = []
+        try:
+            os.environ["PATH"] = str(_rhome_bin)
+            os.chdir(_rhome / "Downloads" / "x")
+            _fake_reply(out="{}")
+            V.run_claude("p")
+            _rhome_paths.append(json.loads(_rlog.read_text(encoding="utf-8"))["path"])
+            os.environ["PATH"] = os.pathsep.join([str(_rproj_bin), str(_rhome_bin)])
+            os.chdir(_rproj / "sub")
+            V.run_claude("p")
+            _rhome_paths.append(json.loads(_rlog.read_text(encoding="utf-8"))["path"])
+            os.environ["PATH"] = str(_rhome_bin)
+            os.chdir(_rhome)
+            _rhome_missing = _run_error()
+        finally:
+            os.chdir(_saved_cwd)
+            os.environ["PATH"] = str(_rbin)
+            if _saved_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = _saved_home
+        check(
+            "validator run: a home directory that is a checkout doesn't hide "
+            "claude installed under it, outside the repositories it holds",
+            _rhome_paths == [str(_rhome_bin), str(_rhome_bin)]
+            and not _planted.exists(),
+        )
+        check(
+            "validator run: claude is still not taken from the current directory",
+            _rhome_missing
+            == "cannot run claude: not found in PATH's absolute directories "
+            f"outside {_rhome.resolve()}",
         )
 
         _fake_reply(err="\x1b[2Jboom‮\nforged \\x1b", code=3)

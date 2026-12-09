@@ -256,6 +256,27 @@ def _checkout_root(path: Path) -> Path | None:
     return None
 
 
+def _excluded_root(here: Path | None) -> Path | None:
+    """The directory whose PATH entries the sweep's claude can't come from.
+
+    The checkout that holds ``here``, as vld8 finds programs; but when that
+    checkout is the home directory or holds it, as an accidental ``git init``
+    in the home directory makes it, only ``here``: otherwise every tool
+    installed under the home directory, claude's own installer's included,
+    would be left out.
+    """
+    if here is None:
+        return None
+    root = _checkout_root(here)
+    if root is None:
+        return here
+    try:
+        home = Path(os.path.realpath(Path.home(), strict=os.path.ALLOW_MISSING))
+    except OSError, RuntimeError:
+        return root
+    return here if home.is_relative_to(root) else root
+
+
 # How the sweep runs claude, as vld8's map crawl does (vld8/servicemap.py):
 # project and local settings aren't loaded, so the repository can add no hooks
 # or permissions, nor CLAUDE.md; no skill or slash command can be invoked; and
@@ -288,13 +309,14 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
         here: Path | None = Path.cwd()
     except OSError:
         here = None
-    # The checkout that holds the current directory, as vld8 finds programs.
-    search = _search_path(here and (_checkout_root(here) or here))
+    excluded = _excluded_root(here)
+    search = _search_path(excluded)
     claude = shutil.which("claude", path=search)
     if claude is None:
+        where = terminal_safe(str(excluded), 300) if excluded else "the repository"
         raise ModelError(
             "cannot run claude: not found in PATH's absolute directories outside "
-            "the current repository"
+            + where
         )
     cmd = [claude, *CLAUDE_OPTIONS, "--tools", "", f"--model={model}"]
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
