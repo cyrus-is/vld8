@@ -148,11 +148,11 @@ def _add_map_parser(sub: argparse._SubParsersAction) -> None:
     links = actions.add_parser(
         "links",
         help="List every symlink in a repository, as /vld8-map does before it "
-        "reads anything, so the crawl can leave them all unread. A directory "
-        "ending in / stands for everything beneath it: every node_modules, any "
-        "directory that can't be read, and directories listed whole so the list "
-        "fits. A listed name with a hidden, control or formatting character, or "
-        "a list that won't fit, exits 1.",
+        "reads anything, so the crawl can leave them all unread. Each is on a line "
+        "of its own after 'path: '. A directory ending in / stands for everything "
+        "beneath it: every node_modules, any directory that can't be read, and "
+        "directories listed whole so the list fits. A listed name with a control, "
+        "bidi or tag character, or a list that won't fit, exits 1.",
     )
     links.add_argument("--repo", required=True, help="The repository being mapped.")
     links.set_defaults(func=_cmd_links)
@@ -191,9 +191,11 @@ def _cmd_links(args: argparse.Namespace) -> int:
         )
         return 1
     # The paths go out as they are, and must reach the reader that way:
-    # list_links refuses a name that would need escaping, and a name this
-    # stdout can't encode is refused here rather than escaped, which could make
-    # it read as another path.
+    # list_links refuses a name no printed path may hold, and prints a hidden
+    # character a name may hold as it is. A name this stdout can't encode is
+    # refused here rather than escaped, which could make it read as another
+    # path. Each goes after a prefix the lines that aren't paths don't start
+    # with, so no name can pass for one of them.
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     for link in found.lines:
         try:
@@ -206,7 +208,8 @@ def _cmd_links(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-    sys.stdout.write("".join(f"{line}\n" for line in found.lines))
+    prefix = servicemap.LINKS_PATH_PREFIX
+    sys.stdout.write("".join(f"{prefix}{line}\n" for line in found.lines))
     print(
         f"listed whole: {found.collapsed} "
         f"{'directory' if found.collapsed == 1 else 'directories'} to fit, "
@@ -322,9 +325,14 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             "its module graph exactly. They run code from the repo, so pass it "
             "only for a repo you trust. Without it the crawl reads the build "
             "manifests as text and those tools are denied. make, Gradle, Maven, "
-            "Bazel, MSBuild, the go subcommands that run code, the go flags that "
-            "name a program to run, and the infrastructure and hosting CLIs (cdk, "
-            "pulumi, sst, firebase, netlify, vercel) are denied either way."
+            "Bazel, MSBuild, bun, deno, Python's test runners and installers "
+            "(pytest, tox, nox, pip install, uv run and the like), the go "
+            "subcommands that run code, go env -w, the go flags that name a "
+            "program to run, and the infrastructure and hosting CLIs (cdk, pulumi, "
+            "sst, firebase, netlify, vercel, terraform, tofu, terragrunt, sam, "
+            "serverless) are denied either way. The flag lifts vld8's deny but "
+            "grants nothing: the crawl runs in Claude Code's dontAsk permission "
+            "mode, so those tools run only if your user settings allow them."
         ),
     )
     p.add_argument(
@@ -537,11 +545,16 @@ def _add_checks_parser(sub: argparse._SubParsersAction) -> None:
 
 
 def _print_json(payload: dict[str, Any]) -> int:
-    """Print ``payload`` as JSON: 0, or 1 when stdout can't take it."""
+    """Print ``payload`` as JSON: 0, or 1 when stdout can't take it.
+
+    Its names and map labels come from the repo. As \\u escapes, a hidden
+    character in one reads as what it is, and any stdout encoding can carry
+    the output.
+    """
     try:
         report.write_output(
             sys.stdout,
-            json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n",
         )
     except OSError as exc:
         # Python flushes stdout again at exit; don't let that fail too.
