@@ -1307,22 +1307,29 @@ def discard_previous_out(path: str) -> None:
     as this one's. Raises OSError if it can't be removed.
 
     Only a file write_atomic would replace is removed. If ``path`` is a
-    symlink, the link is removed, never the file it names, so the record is
-    then written as a new file at ``path``. A descriptor alias such as
+    symlink to a regular file, or one that names nothing, the link is removed,
+    never the file it names, so the record is then written as a new file at
+    ``path`` rather than wherever the link points. A descriptor alias such as
     /dev/stdout, the file stdout or stderr has open, and anything that isn't a
     regular file, such as a FIFO, is left alone: write_atomic writes to those
-    in place. Nothing under /dev or /proc is removed, such as /dev/stdin.
+    in place. Nothing under /dev or /proc is removed, such as /dev/stdin, nor
+    a name in a directory that is (A.in_dev_or_proc).
     """
     try:
         st = os.stat(path)
-        names = (os.path.abspath(path), os.path.realpath(path))
+    except FileNotFoundError:
+        if not os.path.islink(path):
+            return  # nothing there
+        st = None  # a symlink that names nothing
     except OSError, ValueError:
-        return  # nothing there, or a path write_atomic will refuse
-    if A.is_fd_alias(path) or not stat.S_ISREG(st.st_mode):
+        return  # a path write_atomic will refuse
+    if st is not None and (
+        A.is_fd_alias(path)
+        or not stat.S_ISREG(st.st_mode)
+        or A._reaches_open_stream(path, st)
+    ):
         return
-    if A._reaches_open_stream(path, st):
-        return
-    if any(re.match(r"/+(?:dev|proc)(?:/|$)", name) for name in names):
+    if A.in_dev_or_proc(path):
         return
     os.unlink(path)
 
@@ -1387,14 +1394,16 @@ def main():
         "once the arguments parse, a regular file already here is removed "
         "before the run starts, so a run that fails after that leaves no "
         "previous record; if it can't be removed, the run stops with an error "
-        "and the file stays. A symlink is removed itself, not the file it names, "
-        "and the record is then written as a new file at this path. These are "
-        "not removed: a descriptor such as /dev/stdout or a file that stdout or "
-        "stderr also writes to, where the record is added after what is "
-        "already there; a FIFO; and anything under /dev or /proc. A run whose "
-        "--out names its --config, --baseline or guidance "
-        "file is refused. A capture that fails writes a record with "
-        "captured: false",
+        "and the file stays. A symlink to a regular file, or one that names "
+        "nothing, is removed itself, not the file it names, and the record is "
+        "then written as a new file at this path. These are not removed, and "
+        "the record is written to them after what they already hold: a "
+        "descriptor such as /dev/stdout, a file that stdout or stderr also "
+        "writes to, and a FIFO or device. Nor is any other file under /dev or "
+        "/proc, such as /dev/stdin read from a file: the record isn't written "
+        "there either, and the run ends with an error. A run whose --out names "
+        "its --config, --baseline or guidance file is refused. A capture that "
+        "fails writes a record with captured: false",
     )
     ap.add_argument(
         "--timeout", type=float, default=30.0, help="Handshake/list timeout (s)"

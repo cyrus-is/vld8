@@ -322,6 +322,24 @@ def _reaches_open_stream(path: str, st: os.stat_result) -> bool:
     return False
 
 
+_DEV_OR_PROC_RE = re.compile(r"/+(?:dev|proc)(?:/|$)")
+
+
+def in_dev_or_proc(path: str) -> bool:
+    """True if ``path``, the file it resolves to, or the directory its name is
+    in (after symlinks) is under /dev or /proc, where a file is a device's or
+    a process's name, never one to replace or remove: /dev/stdin read from a
+    regular file stats as that file, and so does dir/stdin with dir a symlink
+    to /dev."""
+    absolute = os.path.abspath(path)
+    names = (
+        absolute,
+        os.path.realpath(path),
+        os.path.realpath(os.path.dirname(absolute)),
+    )
+    return any(_DEV_OR_PROC_RE.match(name) for name in names)
+
+
 def write_atomic(path: str, text: str) -> None:
     """Write ``text`` to ``path`` as UTF-8. Raises OSError or ValueError.
 
@@ -333,7 +351,9 @@ def write_atomic(path: str, text: str) -> None:
     /dev/stdout, say),
     and anything else that exists but isn't a regular file, such as a FIFO,
     is written to directly. A path that names a directory, or a new file whose
-    directory is missing, is refused, as open() would refuse it.
+    directory is missing, is refused, as open() would refuse it. So is any
+    other path under /dev or /proc (in_dev_or_proc), such as /dev/stdin read
+    from a regular file: that is a descriptor's name, not a file to replace.
 
     One case is still replaced: on Linux, a symlink to /dev/fd/N, for N of 3 or
     more, whose descriptor is a regular file.
@@ -358,6 +378,8 @@ def write_atomic(path: str, text: str) -> None:
     # open() would fail for gone/../x.json; realpath() would not.
     if st is None and not os.path.isdir(os.path.dirname(path) or "."):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+    if in_dev_or_proc(path):
+        raise PermissionError(errno.EPERM, "a file under /dev or /proc isn't replaced")
     target = Path(os.path.realpath(path))
     # A short temp name, so a long target name can't push it past NAME_MAX.
     tmp = target.with_name(f".vld8-{os.urandom(8).hex()}.tmp")

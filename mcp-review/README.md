@@ -171,11 +171,13 @@ and never part of the default review.
    `captured: false`.
 
    With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
-   starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink is
-   removed itself, not the file it names, and the record is then written as a new file at that path.
-   A file that can't be removed stops the run and stays. These aren't removed: a descriptor such as
-   `/dev/stdout` or a file that stdout or stderr also writes to, where the record is added after what
-   is already there; a FIFO; and anything under `/dev` or `/proc`, such as `/dev/stdin`. A run whose
+   starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink to
+   a regular file, or one that names nothing, is removed itself, not the file it names, and the record
+   is then written as a new file at that path. A file that can't be removed stops the run and stays.
+   These aren't removed, and the record is written to them after what they already hold: a descriptor
+   such as `/dev/stdout`, a file that stdout or stderr also writes to, and a FIFO or device. Nor is any
+   other file under `/dev` or `/proc` (or in a directory a symlink leads there), such as `/dev/stdin`
+   read from a file: the record isn't written there either, and the run ends with an error. A run whose
    `--out` names its `--config`, `--baseline` or guidance file is refused.
 
 Two cross-cutting evidence layers feed the verdict:

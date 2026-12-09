@@ -1384,6 +1384,10 @@ with tempfile.TemporaryDirectory() as td:
         and "cannot remove" not in err
         and analysis.read_text(encoding="utf-8") == '{"tools": []}',
     )
+    # Nor through a directory that is a symlink to /dev: unlinking dir/stdin
+    # edits /dev, though on Linux the name resolves to stdin's own file.
+    dev_dir = Path(td) / "devdir"
+    dev_dir.symlink_to("/dev")
     analysis.write_text('{"tools": []}', encoding="utf-8")
     with open(analysis, "rb") as stdin:
         proc = subprocess.run(
@@ -1392,8 +1396,10 @@ with tempfile.TemporaryDirectory() as td:
                 "-c",
                 "import sys; sys.path.insert(0, sys.argv[1]); "
                 "import capture_runtime as C; C.discard_previous_out('/dev/stdin'); "
-                "C.discard_previous_out('//dev/../dev/stdin')",
+                "C.discard_previous_out('//dev/../dev/stdin'); "
+                "C.discard_previous_out(sys.argv[2] + '/stdin')",
                 str(ROOT),
+                str(dev_dir),
             ],
             stdin=stdin,
             capture_output=True,
@@ -1404,6 +1410,26 @@ with tempfile.TemporaryDirectory() as td:
         "--out: /dev/stdin open on a regular file is left alone",
         proc.returncode == 0
         and proc.stderr == ""
+        and analysis.read_text(encoding="utf-8") == '{"tools": []}',
+    )
+    # The record isn't written over it either: the run ends with an error.
+    code, err = by_descriptor(
+        "--out",
+        analysis,
+        "--config",
+        str(cfg),
+        "--server",
+        "s",
+        "--run",
+        stdin_path=analysis,
+    )
+    check(
+        "--out: a run never writes its record over /dev/stdin's file",
+        code == 1
+        and err.endswith(
+            "Error: cannot write --out file: "
+            "a file under /dev or /proc isn't replaced\n"
+        )
         and analysis.read_text(encoding="utf-8") == '{"tools": []}',
     )
 
@@ -1419,6 +1445,21 @@ with tempfile.TemporaryDirectory() as td:
         code == 1
         and not link.is_symlink()
         and target.read_text(encoding="utf-8") == _STALE,
+    )
+    # A symlink that names nothing is removed too, so the record lands at the
+    # --out path rather than wherever the link points.
+    dangling = Path(td) / "dangling.json"
+    nowhere = Path(td) / "nowhere.json"
+    dangling.symlink_to(nowhere)
+    code, err = cli(
+        {"s": listing({"name": "a"})}, "--server", "s", "--run", "--out", str(dangling)
+    )
+    check(
+        "--out: a symlink that names nothing is replaced by the record",
+        code == 0
+        and not dangling.is_symlink()
+        and json.loads(dangling.read_text(encoding="utf-8"))["tools_observed"] == ["a"]
+        and not nowhere.exists(),
     )
 
     # When --out is the file stdout appends to, the record is appended there
@@ -1444,11 +1485,23 @@ with tempfile.TemporaryDirectory() as td:
     os.mkfifo(fifo)
     kept_dir = Path(td) / "dir"
     kept_dir.mkdir()
-    for path in (fifo, kept_dir, Path("/dev/stdout"), Path(td) / "absent.json"):
+    plain = Path(td) / "plain.txt"
+    plain.write_text("kept\n", encoding="utf-8")
+    for path in (
+        fifo,
+        kept_dir,
+        "/dev/stdout",
+        Path(td) / "absent.json",
+        plain / "x.json",  # through a file: ENOTDIR
+        f"{plain}\0",  # a NUL: ValueError
+    ):
         C.discard_previous_out(str(path))
     check(
-        "--out: a FIFO, a directory, /dev/stdout and a missing path are left alone",
-        fifo.exists() and kept_dir.is_dir(),
+        "--out: a FIFO, a directory, /dev/stdout and a missing or bad path are "
+        "left alone",
+        fifo.exists()
+        and kept_dir.is_dir()
+        and plain.read_text(encoding="utf-8") == "kept\n",
     )
 
     if os.geteuid() != 0:  # root could remove it anyway

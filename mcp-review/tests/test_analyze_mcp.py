@@ -2438,6 +2438,40 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         _wstdin_text[0] == "new\n"
         and all(t in ("old\n", "new\n") for t in _wstdin_text),
     )
+    # A name under /dev or /proc is a descriptor's or a device's, never a file
+    # to replace: /dev/stdin read from a regular file, or stdin in a directory
+    # that is a symlink to /dev, is refused and the file kept.
+    _wdev = _sdir / "devdir"
+    _wdev.symlink_to("/dev")
+    _wrefused = []
+    for _wname in ("/dev/stdin", str(_wdev / "stdin")):
+        _wstdin.write_text("old\n", encoding="utf-8")
+        _saved_fd0 = os.dup(0)
+        with open(_wstdin, "rb") as _wfh:
+            os.dup2(_wfh.fileno(), 0)
+        try:
+            A.write_atomic(_wname, "new\n")
+            _wrefused.append("written")
+        except OSError as e:
+            _wrefused.append(e.strerror)
+        finally:
+            os.dup2(_saved_fd0, 0)
+            os.close(_saved_fd0)
+        _wrefused.append(_wstdin.read_text(encoding="utf-8"))
+    _wnot_replaced = "a file under /dev or /proc isn't replaced"
+    check(
+        "write_atomic refuses /dev/stdin, by any directory, and keeps the file",
+        _wrefused == [_wnot_replaced, "old\n"] * 2,
+    )
+    check(
+        "in_dev_or_proc: a name under /dev or /proc, or in a directory there",
+        A.in_dev_or_proc("/dev")
+        and A.in_dev_or_proc("//dev/null")
+        and A.in_dev_or_proc("/proc/self/environ")
+        and A.in_dev_or_proc(str(_wdev / "absent"))
+        and not A.in_dev_or_proc(str(_sdir / "dev" / "x.json"))
+        and not A.in_dev_or_proc("/devices/x.json"),
+    )
     check(
         "is_fd_alias matches a thread's descriptor under /proc",
         A.is_fd_alias("/proc/self/task/123/fd/1")
