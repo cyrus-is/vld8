@@ -500,10 +500,14 @@ def _check_publish_jobs(publish: dict) -> None:
         (s for s in build_steps if _uses(s).startswith("actions/checkout@")), {}
     )
     check(
-        "publish.yml: the build checks out the tag with full history, keeping no "
-        "token in .git/config",
+        "publish.yml: the build checks out the tag's qualified ref with full "
+        "history, keeping no token in .git/config",
         checkout.get("with")
-        == {"ref": "${{ env.TAG }}", "fetch-depth": 0, "persist-credentials": False},
+        == {
+            "ref": "refs/tags/${{ env.TAG }}",
+            "fetch-depth": 0,
+            "persist-credentials": False,
+        },
     )
     upload = build_steps[-1] if build_steps else {}
     check(

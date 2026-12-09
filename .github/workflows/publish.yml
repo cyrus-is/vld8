@@ -40,7 +40,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.TAG }}
+          # Qualified, so a branch with the tag's name can't be checked out.
+          ref: refs/tags/${{ env.TAG }}
           fetch-depth: 0   # full history, for the main-ancestry check below
           # Keep the token out of .git/config while the build runs. The repo is
           # public, so the main-ancestry fetch below needs no credentials.
