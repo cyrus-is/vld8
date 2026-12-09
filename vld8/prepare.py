@@ -38,6 +38,14 @@ MAX_PROMPT_CODE_FINDINGS = 100
 # keeps prepare.json under the report validator's 10,000-node limit, and it
 # covers every deletion among the MAX_PROMPT_PATHS files the prompt lists.
 MAX_DELETED_PATHS = 2000
+# Changed files too large to scan for detect_content patterns (vld8 checks'
+# oversizedPaths): the sentence, beside which the count is given, as for the
+# changed files report.not_assessed lists. They stay in scope and are reviewed.
+CONTENT_OVERSIZED_REASON = (
+    f"Some changed files are over {checks.MAX_CONTENT_FILE_BYTES // (1024 * 1024)} "
+    "MiB, so their contents weren't scanned for the patterns that select checks. "
+    "Checks their contents would select may be missing"
+)
 
 # Rubric order for the code lens; tests check it covers findings.CODE_CATEGORIES.
 RUBRIC_CATEGORIES: tuple[str, ...] = (
@@ -655,6 +663,7 @@ def _build_routing_summary(
                 seen_ids.add(cid)
                 check_ids.append(cid)
     unmatched = routing.get("unmatchedPaths", [])
+    oversized = routing.get("oversizedPaths", [])
     return {
         "selectedBlocks": [
             {
@@ -673,6 +682,9 @@ def _build_routing_summary(
         "unmatchedPathsCount": len(unmatched),
         "unmatchedPathsSample": unmatched[:MAX_UNMATCHED_SAMPLE],
         "unmatchedPathsTruncated": len(unmatched) > MAX_UNMATCHED_SAMPLE,
+        "oversizedPathsCount": len(oversized),
+        "oversizedPathsSample": oversized[:MAX_UNMATCHED_SAMPLE],
+        "oversizedPathsTruncated": len(oversized) > MAX_UNMATCHED_SAMPLE,
     }
 
 
@@ -777,6 +789,7 @@ def _build_unruled_entries(
     packet_doc: dict[str, Any],
     dropped_other_lens: int,
     unsafe_paths: int = 0,
+    oversized_paths: int = 0,
 ) -> list[dict[str, Any]]:
     unruled: list[dict[str, Any]] = []
     if unsafe_paths:
@@ -793,6 +806,16 @@ def _build_unruled_entries(
                 "kind": "file-cap",
                 "reason": report.FILE_CAP_REASON,
                 "omittedCount": total_files - scoped_files,
+            }
+        )
+    if oversized_paths:
+        # In scope and reviewed; only the checks their contents select may be
+        # missing, so report.not_assessed leaves this kind out.
+        unruled.append(
+            {
+                "kind": "content-oversized",
+                "reason": CONTENT_OVERSIZED_REASON,
+                "omittedCount": oversized_paths,
             }
         )
     for item in packet_doc.get("skipped", []):
@@ -1564,6 +1587,14 @@ def _compute_run_outputs(
         }
     # Printed, and listed in the summary, as the files left out are.
     printed_warnings = list(service_map_warnings)
+    oversized = len(routing.get("oversizedPaths", []))
+    if oversized:
+        for msg in (
+            CONTENT_OVERSIZED_REASON,
+            f"{oversized} file(s) not scanned for content (content-oversized)",
+        ):
+            packet._append_warning(warnings, msg)
+            printed_warnings.append(msg)
 
     try:
         pkt_res = packet.build_context_packet(
@@ -1669,6 +1700,7 @@ def _compute_run_outputs(
         packet_doc=packet_doc,
         dropped_other_lens=dropped_other_lens,
         unsafe_paths=unsafe_paths,
+        oversized_paths=oversized,
     )
 
     ev = packet_doc.get("evidence", {})
@@ -1800,7 +1832,7 @@ def _compute_run_outputs(
         "codeFindings": len(filtered_findings),
         "blockingFindings": blocking_findings,
         "notAssessed": not_assessed,
-        # What vld8 left out of the service map.
+        # What vld8 left out of the service map, and files too large to scan.
         "warnings": printed_warnings,
         "evidenceAccepted": len(
             packet_doc.get("evidence", {}).get("acceptedFiles", [])

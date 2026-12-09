@@ -1362,7 +1362,7 @@ def test_run_dir_reuse_and_internal_errors() -> None:
 
 
 def test_service_map_policy_in_prepare() -> None:
-    """What prepare leaves out of the service map is said.
+    """What prepare leaves out of the map, and files too large to scan, are said.
 
     The base-ref map is read by the same policy as `review size`: a component
     whose label or path vld8 won't use is ignored with a warning, in
@@ -1443,6 +1443,14 @@ def test_service_map_policy_in_prepare() -> None:
         summary = json.loads(out.getvalue())
         doc = json.loads(Path(summary["preparePath"]).read_text(encoding="utf-8"))
         prompt = Path(summary["promptPath"]).read_text(encoding="utf-8")
+        oversized = sorted(
+            p
+            for p in doc["coverage"]["scopedPaths"]
+            if p in doc["coverage"]["checks"]["oversizedPathsSample"]
+        )
+        count_line = (
+            f"{len(oversized)} file(s) not scanned for content (content-oversized)"
+        )
         check(
             "the map's ignored component and path are warnings, everywhere",
             rc == 0
@@ -1457,6 +1465,29 @@ def test_service_map_policy_in_prepare() -> None:
             == [f"WARNING: {w}" for w in map_warnings]
             and doc["coverage"]["serviceMap"]["source"] == "base-ref",
             err.getvalue(),
+        )
+        check(
+            "files too large to scan for content are reported as notAssessed is",
+            "lib/b.py" in oversized
+            and doc["coverage"]["checks"]["oversizedPathsCount"] == len(oversized)
+            and doc["coverage"]["checks"]["oversizedPathsTruncated"] is False
+            and {
+                "kind": "content-oversized",
+                "reason": prepare.CONTENT_OVERSIZED_REASON,
+                "omittedCount": len(oversized),
+            }
+            in doc["unruled"]
+            and summary["warnings"][3:]
+            == [prepare.CONTENT_OVERSIZED_REASON, count_line]
+            and err.getvalue().splitlines()[3:]
+            == [
+                f"WARNING: {prepare.CONTENT_OVERSIZED_REASON}",
+                f"WARNING: {count_line}",
+            ]
+            and f"- {prepare.CONTENT_OVERSIZED_REASON}\n" in prompt
+            and summary["notAssessed"] == []
+            and doc["partial"] is False,
+            json.dumps(summary),
         )
 
         # A base-ref map vld8 won't read leaves --component a path, and the
