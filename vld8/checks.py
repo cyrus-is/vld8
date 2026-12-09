@@ -1677,10 +1677,11 @@ def atomic_write_bytes(out_path: Path, data: bytes) -> None:
 
     A symlink at ``out_path`` is refused rather than replaced, and so is a
     directory. The rename never writes through a link that appears after the
-    check: it replaces the link. An existing file keeps its mode; a new one
-    gets the umask's. A failed write leaves any old file whole and removes the
-    temp file. Raises ValueError for a path vld8 won't write, and OSError when
-    the write fails.
+    check: it replaces the link. An existing file keeps its permission bits,
+    never its setuid, setgid or sticky bit; a new one gets the umask's. A
+    failed write leaves any old file whole, removes the temp file, and raises
+    its own error. Raises ValueError for a path vld8 won't write, and OSError
+    when the write fails.
     """
     raw = os.fspath(out_path)
     if (
@@ -1707,13 +1708,16 @@ def atomic_write_bytes(out_path: Path, data: bytes) -> None:
     try:
         with os.fdopen(fd, "wb") as handle:
             if mode is not None:
-                os.fchmod(handle.fileno(), stat.S_IMODE(mode))
+                os.fchmod(handle.fileno(), stat.S_IMODE(mode) & 0o777)
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, out_path)
     except BaseException:
-        tmp.unlink(missing_ok=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass  # The write's own error is the one to report.
         raise
 
 

@@ -1552,7 +1552,15 @@ def test_unsafe_paths_are_counted_not_fatal() -> None:
             and len(unsafe) == 1
             and unsafe[0]["omittedCount"] == 3
             and diff["partial"] is True
-            and any("left out 3 path(s)" in w for w in diff["coverage"]["warnings"]),
+            and unsafe[0]["reason"] == report.UNSAFE_PATH_REASON
+            and [
+                w
+                for w in diff["coverage"]["warnings"]
+                if "not assessed" in w or w == report.UNSAFE_PATH_REASON
+            ]
+            == [report.UNSAFE_PATH_REASON, "3 file(s) not assessed (unsafe-path)"]
+            and res.prompt_markdown is not None
+            and f"- {report.UNSAFE_PATH_REASON}\n" in res.prompt_markdown,
             json.dumps(diff["unruled"]),
         )
         check(
@@ -3457,6 +3465,348 @@ def test_user_filters_still_apply() -> None:
         _check_user_filter(root, cmd, ran)
 
 
+def _report_on(prepare_path: Path, root: Path, repo: Path) -> dict[str, Any]:
+    """vld8 review report on a prepare.json, with no model findings."""
+    empty = root / "no-model-findings.json"
+    empty.write_text(
+        json.dumps({"schemaVersion": "1.0", "findings": []}), encoding="utf-8"
+    )
+    return report.build_report(
+        findings_path=empty, prepare_path=prepare_path, repo_path=repo
+    )
+
+
+def test_fast_tier_status_agrees_with_report() -> None:
+    """S5 and S6: --tier fast exits as report would on the same prepare.json."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-agree-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        state_dir = root / "state"
+        _init_git_repo(repo)
+        _commit_files(
+            repo, {"src/a.py": "A = 1\n", "src/b.py": "B = 1\n", "src/c.py": "C = 1\n"}
+        )
+        cap_entry = {
+            "kind": "file-cap",
+            "reason": report.FILE_CAP_REASON,
+            "omittedCount": 1,
+        }
+        with mock.patch.object(prepare, "MAX_SCOPED_FILES", 2):
+            fast = prepare.prepare_review(
+                repo=repo, deep=True, tier="fast", state_dir=state_dir, run_id="cap-f"
+            )
+            deep = prepare.prepare_review(
+                repo=repo, deep=True, tier="deep", state_dir=state_dir, run_id="cap-d"
+            )
+            streams: dict[str, tuple[int, str, str]] = {}
+            for tier in ("fast", "deep"):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = prepare.run_prepare(
+                        repo=repo,
+                        deep=True,
+                        tier=tier,
+                        state_dir=state_dir,
+                        run_id=f"cap-cli-{tier}",
+                    )
+                streams[tier] = (rc, out.getvalue(), err.getvalue())
+        cap_report = _report_on(fast.prepare_path, root, repo)
+        cap_doc = json.loads(fast.prepare_path.read_text(encoding="utf-8"))
+        assert deep.prompt_path is not None
+        deep_prompt = deep.prompt_path.read_text(encoding="utf-8")
+        check(
+            "prepare.json and the prompt carry the decided sentence, the count apart",
+            [e for e in cap_doc["unruled"] if e["kind"] == "file-cap"] == [cap_entry]
+            and f"- {report.FILE_CAP_REASON}\n" in deep_prompt
+            and "- 1 file(s) not assessed (file-cap)\n" in deep_prompt
+            and "capped at" not in deep_prompt
+            and "only LF ends a line, and a line's one trailing CR isn't part of it"
+            in deep_prompt,
+            json.dumps(cap_doc["unruled"]),
+        )
+        check(
+            "past the file cap, --tier fast exits 2 as report does",
+            fast.exit_code == 2
+            and fast.summary["notAssessed"] == [cap_entry]
+            and fast.summary["exitCode"] == 2
+            and deep.exit_code == 0
+            and cap_report["exitCode"] == 2
+            and cap_report["verdictReason"] == report.FILE_CAP_REASON,
+            json.dumps(fast.summary["notAssessed"]),
+        )
+        fast_rc, fast_out, fast_err = streams["fast"]
+        deep_rc, _, deep_err = streams["deep"]
+        check(
+            "the CLI prints the reason, then the count, on stderr",
+            fast_rc == 2
+            and json.loads(fast_out)["notAssessed"] == [cap_entry]
+            and fast_err.splitlines()
+            == [
+                f"INCOMPLETE: {report.FILE_CAP_REASON}",
+                "INCOMPLETE: 1 file(s) not assessed (file-cap)",
+            ]
+            and deep_rc == 0
+            and deep_err.splitlines()
+            == [
+                f"WARNING: {report.FILE_CAP_REASON}",
+                "WARNING: 1 file(s) not assessed (file-cap)",
+            ],
+            fast_err + deep_err,
+        )
+
+        head_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+
+        def evidence(name: str, item: dict[str, Any]) -> Path:
+            path = root / f"{name}.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": "1.0",
+                        "treeId": head_tree,
+                        "tools": ["ruff"],
+                        "findings": [item],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return path
+
+        no_basis = _make_finding(file="src/a.py", quote="A = 1")
+        del no_basis["basis"]
+        cases = {
+            "no-basis": (no_basis, 1),
+            "not-flagged": (
+                _make_finding(file="src/a.py", quote="A = 1", blocking=False),
+                1,
+            ),
+            "concern": (
+                _make_finding(file="src/a.py", quote="A = 1", severity="CONCERN"),
+                0,
+            ),
+        }
+        outcomes: dict[str, tuple[int, int]] = {}
+        for name, (item, _) in cases.items():
+            res = prepare.prepare_review(
+                repo=repo,
+                deep=True,
+                tier="fast",
+                state_dir=state_dir,
+                run_id=f"ev-{name}",
+                evidence_paths=[evidence(name, item)],
+            )
+            outcomes[name] = (
+                res.exit_code,
+                _report_on(res.prepare_path, root, repo)["exitCode"],
+            )
+        check(
+            "an evidence ISSUE blocks in both, with or without a basis or flag",
+            outcomes == {name: (want, want) for name, (_, want) in cases.items()},
+            json.dumps(outcomes),
+        )
+        with mock.patch.object(prepare, "MAX_SCOPED_FILES", 2):
+            both = prepare.prepare_review(
+                repo=repo,
+                deep=True,
+                tier="fast",
+                state_dir=state_dir,
+                run_id="cap-blocking",
+                evidence_paths=[evidence("cap-blocking", cases["no-basis"][0])],
+            )
+        both_report = _report_on(both.prepare_path, root, repo)
+        check(
+            "a blocking finding past the file cap still exits 2 in both",
+            both.exit_code == 2
+            and both.summary["blockingFindings"] == 1
+            and both_report["exitCode"] == 2
+            and both_report["verdict"] == "REQUEST CHANGES"
+            and both_report["verdictReason"] == report.FILE_CAP_REASON,
+            json.dumps(both.summary),
+        )
+
+        base = _git(repo, "rev-parse", "HEAD")
+        _commit_files(repo, {"tab\there.py": "t = 1\n"})
+        unsafe = prepare.prepare_review(
+            repo=repo,
+            diff_range=f"{base}..HEAD",
+            tier="fast",
+            state_dir=state_dir,
+            run_id="unsafe-f",
+        )
+        unsafe_report = _report_on(unsafe.prepare_path, root, repo)
+        check(
+            "with every changed name unsafe, --tier fast exits 2 as report does",
+            unsafe.exit_code == 2
+            and unsafe.summary["scopedFiles"] == 0
+            and [e["kind"] for e in unsafe.summary["notAssessed"]] == ["unsafe-path"]
+            and unsafe_report["exitCode"] == 2
+            and unsafe_report["verdict"] == "INCOMPLETE",
+            json.dumps(unsafe.summary),
+        )
+
+
+def test_prepare_output_failures_exit_2() -> None:
+    """S6: the summary goes out as UTF-8; output that can't be written exits 2."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-out-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"app.py": "x = 1\n"})
+        state_dir = root / ("st" + chr(0xE4) + "te")
+        env = trust._scrubbed_git_env()
+        env["PYTHONIOENCODING"] = "ascii"
+        argv = [
+            sys.executable,
+            "-m",
+            "vld8",
+            "review",
+            "prepare",
+            "--deep",
+            "--tier",
+            "fast",
+            "--repo",
+            str(repo),
+            "--state-dir",
+            str(state_dir),
+        ]
+        proc = subprocess.run(
+            [*argv, "--run-id", "ascii"], cwd=ROOT, env=env, capture_output=True
+        )
+        summary = (
+            json.loads(proc.stdout.decode("utf-8")) if proc.returncode == 0 else {}
+        )
+        check(
+            "an ascii stdout still gets the whole summary, as UTF-8",
+            proc.returncode == 0
+            and chr(0xE4) in summary.get("preparePath", "")
+            and b"Traceback" not in proc.stderr,
+            proc.stderr.decode("utf-8", "replace"),
+        )
+        piped = subprocess.Popen(
+            [*argv, "--run-id", "closed"],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert piped.stdout is not None and piped.stderr is not None
+        piped.stdout.close()
+        piped_err = piped.stderr.read()
+        piped.stderr.close()
+        rc = piped.wait()
+        check(
+            "a closed stdout exits 2 with no traceback",
+            rc == 2 and b"Traceback" not in piped_err,
+            f"{rc} {piped_err!r}",
+        )
+        base = _git(repo, "rev-parse", "HEAD")
+        _commit_files(repo, {"t\tab.py": "t = 1\n", "b.py": "b = 1\n"})
+
+        def diff_run(
+            run_id: str, tier: str, close: str = "", redirect: str = ""
+        ) -> tuple[int, bytes, bytes]:
+            argv = [
+                sys.executable,
+                "-m",
+                "vld8",
+                "review",
+                "prepare",
+                "--tier",
+                tier,
+                "--repo",
+                str(repo),
+                "--diff",
+                f"{base}..HEAD",
+                "--state-dir",
+                str(state_dir),
+                "--run-id",
+                run_id,
+            ]
+            if redirect:
+                argv = ["sh", "-c", f'exec "$@" {redirect}', "sh", *argv]
+            proc = subprocess.Popen(
+                argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            assert proc.stdout is not None and proc.stderr is not None
+            if close:
+                proc.stderr.close()
+            out = proc.stdout.read()
+            err = b"" if close else proc.stderr.read()
+            proc.stdout.close()
+            if not close:
+                proc.stderr.close()
+            return proc.wait(), out, err
+
+        # The deep tier exits 0 here, with WARNING lines on stderr, so only the
+        # closed stderr can make it exit 2.
+        deep_ok = diff_run("deep-ok", "deep")
+        deep_closed = diff_run("deep-closed", "deep", close="stderr")
+        fast_closed = diff_run("fast-closed", "fast", close="stderr")
+        no_err = diff_run("no-err", "deep", redirect="2>&-")
+        no_out = diff_run("no-out", "deep", redirect="1>&-")
+        check(
+            "a closed stderr exits 2, the summary still written",
+            deep_ok[0] == 0
+            and deep_ok[2].startswith(b"WARNING: ")
+            and deep_closed[0] == 2
+            and fast_closed[0] == 2
+            and json.loads(deep_closed[1].decode("utf-8"))["notAssessed"][0]["kind"]
+            == "unsafe-path",
+            repr([deep_ok[0], deep_closed, fast_closed[0]]),
+        )
+        check(
+            "with no stderr, stdout holds the summary alone; with no stdout, exit 2",
+            no_err[0] == 0
+            and json.loads(no_err[1].decode("utf-8"))["exitCode"] == 0
+            and no_out[0] == 2
+            and no_out[2] == b"ERROR: cannot write the summary: stdout is closed\n",
+            repr([no_err[0], no_err[1][-200:], no_out]),
+        )
+
+        class ClosedPipe(io.StringIO):
+            def write(self, text: str) -> int:
+                raise BrokenPipeError(32, "Broken pipe")
+
+        class Failing(io.StringIO):
+            def write(self, text: str) -> int:
+                raise OSError(5, "Input/output error")
+
+        results: dict[str, tuple[int, str]] = {}
+        for name, out, err in (
+            ("pipe", ClosedPipe(), io.StringIO()),
+            ("eio", Failing(), io.StringIO()),
+            ("both", Failing(), Failing()),
+        ):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = prepare.run_prepare(
+                    repo=repo, deep=True, state_dir=state_dir, run_id=f"in-{name}"
+                )
+            results[name] = (rc, "" if name == "both" else err.getvalue())
+        not_repo = root / "not-a-repo"
+        not_repo.mkdir()
+        for name, err in (("refused", io.StringIO()), ("refused-closed", Failing())):
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                contextlib.redirect_stderr(err),
+            ):
+                rc = prepare.run_prepare(repo=not_repo, state_dir=state_dir)
+            results[name] = (
+                rc,
+                "ERROR" if err.getvalue().startswith("ERROR: ") else "",
+            )
+        check(
+            "a summary that can't be written exits 2, saying why when it can",
+            results
+            == {
+                "pipe": (2, ""),
+                "eio": (2, "ERROR: cannot write the summary: Input/output error\n"),
+                "both": (2, ""),
+                "refused": (2, "ERROR"),
+                "refused-closed": (2, ""),
+            },
+            json.dumps(results),
+        )
+
+
 def main() -> int:
     os.environ.pop("GIT_DIR", None)
     test_diff_mode_prompt_determinism_and_report_integration()
@@ -3488,6 +3838,8 @@ def main() -> int:
     test_rendered_commands_run_nothing_the_repos_config_names()
     test_working_tree_id_matches_add_update()
     test_user_filters_still_apply()
+    test_fast_tier_status_agrees_with_report()
+    test_prepare_output_failures_exit_2()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

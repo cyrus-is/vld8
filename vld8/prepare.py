@@ -758,15 +758,6 @@ def _build_risk_list(
     return risks[:MAX_RISK_ITEMS]
 
 
-def _unsafe_paths_reason(count: int) -> str:
-    return (
-        f"left out {count} path(s) with a name vld8 won't print, or that isn't a "
-        "plain repo-relative path: a control character, a backslash, a drive "
-        "prefix, bytes that aren't UTF-8, or more than "
-        f"{findings.MAX_PATH_LENGTH} characters"
-    )
-
-
 def _files_counted(sizing: dict[str, Any]) -> str:
     """The file count a size tier was set from, naming any left out of scope."""
     unsafe = sizing.get("unsafePathCount", 0)
@@ -788,7 +779,7 @@ def _build_unruled_entries(
         unruled.append(
             {
                 "kind": "unsafe-path",
-                "reason": _unsafe_paths_reason(unsafe_paths),
+                "reason": report.UNSAFE_PATH_REASON,
                 "omittedCount": unsafe_paths,
             }
         )
@@ -796,10 +787,7 @@ def _build_unruled_entries(
         unruled.append(
             {
                 "kind": "file-cap",
-                "reason": (
-                    f"scoped files capped at {scoped_files} of {total_files} "
-                    "changed/tracked files"
-                ),
+                "reason": report.FILE_CAP_REASON,
                 "omittedCount": total_files - scoped_files,
             }
         )
@@ -1078,7 +1066,8 @@ def _render_output_contract(lens: str, tree_id: str) -> list[str]:
         f'- `treeId`: `"{tree_id}"`',
         "- `findings`: an array. Each finding has:",
         "  - `file`: a repo-relative path; `lineStart` and `lineEnd`: 1-based, "
-        "inclusive;",
+        "inclusive; only LF ends a line, and a line's one trailing CR isn't part "
+        "of it;",
         "  - `quote`: the text of those lines, copied verbatim from the reviewed tree;",
         f'  - `lens`: `"{lens}"`; `checkId`: an applicable check ID above, or a '
         "short identifier of your own: up to 128 letters, digits and `._:/-`, "
@@ -1533,13 +1522,19 @@ def _compute_run_outputs(
     total_files = len(all_scoped_paths)
     files_truncated = total_files > MAX_SCOPED_FILES
     scoped_paths = all_scoped_paths[:MAX_SCOPED_FILES]
+    # Files left out: the one sentence for each kind, then the count on a line
+    # of its own, as the report says them.
     if files_truncated:
+        packet._append_warning(warnings, report.FILE_CAP_REASON)
         packet._append_warning(
             warnings,
-            f"scoped files capped at {MAX_SCOPED_FILES} of {total_files}",
+            f"{total_files - MAX_SCOPED_FILES} file(s) not assessed (file-cap)",
         )
     if unsafe_paths:
-        packet._append_warning(warnings, _unsafe_paths_reason(unsafe_paths))
+        packet._append_warning(warnings, report.UNSAFE_PATH_REASON)
+        packet._append_warning(
+            warnings, f"{unsafe_paths} file(s) not assessed (unsafe-path)"
+        )
 
     if scoped_paths:
         try:
@@ -1766,12 +1761,21 @@ def _compute_run_outputs(
         shutil.rmtree(run_dir, ignore_errors=True)
         raise PrepareError(str(exc)) from exc
 
+    # The fast tier's status follows report's rules on the same prepare.json:
+    # changed files left out exit 2 whatever else applies, then a blocking
+    # finding exits 1. Evidence findings are code findings: a check found them.
     blocking_findings = sum(
-        1
-        for item in filtered_findings
-        if report._is_active(item) and report._is_blocking(item)
+        1 for item in filtered_findings if report.blocks(item, code_backed=True)
     )
-    exit_code = 1 if tier == "fast" and blocking_findings > 0 else 0
+    not_assessed = report.not_assessed(unruled)
+    if tier != "fast":
+        exit_code = 0
+    elif not_assessed:
+        exit_code = 2
+    elif blocking_findings > 0:
+        exit_code = 1
+    else:
+        exit_code = 0
 
     actual_run_id = run_dir.name
     summary = {
@@ -1788,6 +1792,7 @@ def _compute_run_outputs(
         "blocksSelected": len(routing.get("blocks", [])),
         "codeFindings": len(filtered_findings),
         "blockingFindings": blocking_findings,
+        "notAssessed": not_assessed,
         "evidenceAccepted": len(
             packet_doc.get("evidence", {}).get("acceptedFiles", [])
         ),
@@ -2182,23 +2187,42 @@ def run_prepare(
         checks.ChecksError,
     ) as exc:
         msg = checks.safe_error_text(str(exc), escape_backslash=False)
-        print(f"ERROR: {msg}", file=sys.stderr)
+        report.print_error(sys.stderr, f"ERROR: {msg}")
         return 2
     except Exception as exc:  # noqa: BLE001 - exit 1 means blocking findings
-        print(
+        report.print_error(
+            sys.stderr,
             f"ERROR: internal error ({type(exc).__name__}): "
             f"{checks.safe_error_text(str(exc))}",
-            file=sys.stderr,
         )
         return 2
 
-    print(
-        json.dumps(
-            result.summary,
-            indent=2,
-            sort_keys=True,
-            ensure_ascii=False,
-            allow_nan=False,
-        )
+    # Exit 1 means blocking findings, so output that can't be written exits 2.
+    summary = json.dumps(
+        result.summary, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
     )
+    try:
+        report.write_output(sys.stdout, summary + "\n")
+        # Say which changed files weren't assessed: the reason, then the count.
+        prefix = "INCOMPLETE" if result.exit_code == 2 else "WARNING"
+        for entry in result.summary.get("notAssessed", []):
+            report.print_line(sys.stderr, f"{prefix}: {entry['reason']}")
+            report.print_line(
+                sys.stderr,
+                f"{prefix}: {entry['omittedCount']} file(s) not assessed "
+                f"({entry['kind']})",
+            )
+    except BrokenPipeError:
+        # Either stream's reader may be gone; Python flushes both at exit.
+        report.silence_stream(sys.stdout)
+        report.silence_stream(sys.stderr)
+        return 2
+    except OSError as exc:
+        report.silence_stream(sys.stdout)
+        report.print_error(
+            sys.stderr,
+            "ERROR: cannot write the summary: "
+            f"{checks.safe_error_text(exc.strerror or str(exc))}",
+        )
+        return 2
     return result.exit_code

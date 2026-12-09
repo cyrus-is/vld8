@@ -1077,7 +1077,11 @@ def test_toplevel_and_pinned_refs() -> None:
         check(
             "resolve_repo_root(toplevel=True) is the top level", top == repo.resolve()
         )
-        outside, _ = checks.resolve_repo_root(Path(tmp), toplevel=True)
+        # Not a repository above it either, wherever the temporary folder is.
+        with mock.patch.dict(
+            os.environ, {"GIT_CEILING_DIRECTORIES": str(Path(tmp).resolve().parent)}
+        ):
+            outside, _ = checks.resolve_repo_root(Path(tmp), toplevel=True)
         check(
             "a directory in no working tree is used as given",
             outside == Path(tmp).resolve(),

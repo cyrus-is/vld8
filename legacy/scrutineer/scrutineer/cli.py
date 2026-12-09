@@ -6,6 +6,7 @@ The notice goes to stderr because installed skills read some commands' stdout
 
 from __future__ import annotations
 
+import os
 import sys
 
 # Worded for every way scrutineer could have been installed. Under pipx or
@@ -32,9 +33,32 @@ def translate(argv: list[str]) -> list[str]:
     return list(argv)
 
 
+def _print_notice() -> None:
+    """Print NOTICE to stderr, if anything can read it."""
+    # Python gives None for a closed stderr, and print would then write the
+    # notice to stdout.
+    if sys.stderr is None:
+        return
+    try:
+        print(NOTICE, file=sys.stderr, flush=True)
+    except OSError:
+        # Its reader went away: point it at the null device, so neither vld8
+        # nor Python's flush at exit fails on it again.
+        try:
+            fd = sys.stderr.fileno()
+        except ValueError:
+            return  # No descriptor (io.UnsupportedOperation is one), or closed.
+        try:
+            null = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            return
+        os.dup2(null, fd)
+        os.close(null)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    print(NOTICE, file=sys.stderr, flush=True)
+    _print_notice()
     from vld8.cli import main as vld8_main
 
     return vld8_main(translate(argv))
