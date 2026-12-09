@@ -121,13 +121,54 @@ To keep false alarms down, some credentials go unflagged:
   variable (`${DB_PASSWORD}`, `$DB_PASSWORD`), an environment variable's name with an underscore
   (`DB_PASSWORD`), or a placeholder word (`password`, `pass`, `passwd`, `pwd`, `secret`,
   `changeme`, `xxx`), as in `postgres://u:changeme@h`;
-- a secret, token or key setting or field (`client_secret:`, `api_key=`, `"auth_token": …`, and
-  the value after `Bearer`) unless its value looks like a generated key: a UUID, a Django
-  (`django-insecure-…`), Google OAuth (`ya29.…`) or SendGrid (`SG.….…`) key, or a run of 16 or
-  more letters and digits, both among them, that is hex in one case, has base64's `+` or `=`
-  padding, or doesn't read as words. So a secret-store reference (`arn:aws:…`, `vault:…`,
-  `projects/…/secrets/StripeApiKey/versions/3`), a name such as `OrdersServicePassword2`, dashed
-  words, and the rare random key whose pieces happen to read as words aren't flagged.
+- a secret, token or key setting or field (`client_secret:`, `api_key=`, `"auth_token": …`,
+  Azure's `AccountKey=` and `SharedAccessKey=`, and the value after `Bearer`) unless its value
+  looks like a generated key, as below.
+
+A secret's value is split at whitespace into words. A word that names where a secret is kept is
+passed over: one that starts with `arn:`, `vault:`, `ssm:`, `sm:`, `secretsmanager:`, `gcp:`,
+`gcpsm:`, `azure:`, `azurekv:`, `keyvault:`, `env:`, `file:`, `k8s:` or `kubernetes:` (in any
+case), or that holds a URL (`<scheme>://`) or a digest (`sha1:`, `sha256:`, `sha384:`, `sha512:`,
+`md5:`). Any other prefix, such as `prod:` or `base64:`, is judged with the rest of the word. Any
+other word looks like a key when it:
+
+- holds a UUID, or starts with a known key's prefix: `django-insecure-`, Google's `ya29.` and
+  `GOCSPX-`, SendGrid's `SG.`, Mailgun's `key-` and 32 more characters, or Okta's `00` and 40 more;
+- has 16 or more letters and digits and three or more kinds of symbol among `!`, `#`, `$`, `%`,
+  `^`, `&`, `*`, `=`, `+` and parentheses, which count as one, as Django's generated keys do;
+- has 16 or more letters and digits in a row of segments that don't read as words, a segment being
+  a run of letters and digits between any other characters; or
+- has 32 or more letters and digits, at most one other character for every 8 of them (`=` padding
+  at the end not counted), and two fifths of them in segments that don't read as words.
+
+A segment reads as words when it is a number, or two or three lower-case letters with a vowel
+(`api`, `us`). A longer one reads as words when it isn't hex in one case with a digit in it, and
+its pieces, split where it changes between capitals, lower case and digits (`DbPassword2026` is
+`Db`, `Password`, `2026`), average 3.5 characters or more; no digits sit between letters except a
+version's (`DbV2Credentials`); at most one piece is two or more capitals, unless the segment is all
+capitals; no single capital comes before letters (`ATimer`); and no piece of four or more letters
+lacks a vowel (`y` counting as one) or has six consonants in a row, except an acronym of up to
+five capitals (`HTTPS`).
+
+Measured with `tests/test_servicemap.py`'s key benchmark, which runs on every test run with fixed
+seeds and fails above 2% missed in a class: of 1,000 random keys in each class, it misses 8 of
+`secrets.token_urlsafe(16)`'s, 4 of 16 lower-case letters and digits, 2 of 16 base62 characters,
+1 of `token_urlsafe(32)`'s, and none of 32 lower-case letters and digits, 24 or 32 base62
+characters, 32 or 40 hex digits, Mailgun's `key-` keys, Django's `get_random_secret_key()` or
+Google's `GOCSPX-` secrets. At 20,000 keys a class, the worst was `token_urlsafe(16)`, at 1.3%. It
+misses no key of the known shapes the benchmark generates (npm, Twilio, SendGrid, Google OAuth,
+AWS secret access keys, Okta, Shopify, DigitalOcean, Azure storage keys, Linear, Discord bot
+tokens, UUIDs, GUIDs in braces, Laravel's `base64:` keys, and a key behind a word such as
+`prod:`), and flags none of its 48 secret-store references, URLs, names, image tags and versions,
+among them `projects/…/secrets/StripeApiKey/versions/3`, `secret/data/ordersService/prod2026`,
+ARNs, `${…}` forms, Kubernetes pod names and `OrdersServicePassword2`.
+
+It does flag some values that are no key, when one is the value of a secret: a name with digits
+between letters or many short pieces (`AWSAccessKeyIdForOrders2`, `OrdersDB2024Q3RotationKey`,
+`SimpleXMLRPCServer`), a call with short names (`base64url(sha256(x))`), hex such as a commit
+hash, and base64 of text. Of the 14,120 distinct identifiers of 12 or more characters in CPython
+3.14's standard library outside its tests, it flags 48 (0.34%), 21 of them with no digit; of the
+library's 656 module paths there, none.
 
 A map that declares a schema version below 1.2 is held to the rules 1.2 added only as warnings, so
 a map that validated with an older vld8 still validates; see "Schema 1.2 rules" in the schema.

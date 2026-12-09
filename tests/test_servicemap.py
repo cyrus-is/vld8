@@ -10,22 +10,26 @@ Exits non-zero if any check fails.
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import errno
 import importlib.util
 import io
 import json
 import os
+import random
 import re
 import shlex
 import shutil
 import socket
 import stat
+import string
 import subprocess
 import sys
 import tempfile
 import time
 import tracemalloc
+import uuid
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -3077,6 +3081,10 @@ def test_credential_warnings() -> None:
     )
     google = "ya29." + "a0AfH6SMBx3jK9Lm2NpQ7rS4tUvW8xYz1A2bC3dE4fG5hI6jK7lM8nO9pQ0"
     aws_secret = "wJalr" + "XUtnFEMI/K7MDENG/bPxRfiCY" + "EXAMPLEKEY"
+    azure_key = "Zm9y" + "dGVzdHMgb25seQ" * 6 + "=="
+    sas_key = "c2Fz" + "S2V5Rm9yVGVzdHM" * 2 + "="
+    base62_32 = "Q7xK" + "m2Pw9ZtR4vNb8LcY" + "3hJd6FgS1aWe"
+    django_plain = "k3x(9+z#m2v!q@p8" + "r$w7t%y6u^i5o&e4w3q2" + "a=b-c_d1e2f3g4h5"
     # A token right after an attached short option or a percent-escape.
     attached = (
         ("secret key", "-k" + sk_sample),
@@ -3125,6 +3133,26 @@ def test_credential_warnings() -> None:
         ("bearer token", f"Authorization: Bearer {google}"),
         ("private key", "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----"),
         ("bearer token", f"Authorization: Bearer {hex32}"),
+        # Azure's connection-string keys, a key behind a word that is no
+        # secret store's scheme, a UUID in braces or before a dot, a Django key
+        # with no prefix, unquoted too, and a key as a variable's default.
+        (
+            "secret setting",
+            "DefaultEndpointsProtocol=https;AccountName=orders;"
+            f"AccountKey={azure_key};EndpointSuffix=core.windows.net",
+        ),
+        (
+            "secret setting",
+            "Endpoint=sb://orders.servicebus.windows.net/;SharedAccessKeyName="
+            f"RootManageSharedAccessKey;SharedAccessKey={sas_key}",
+        ),
+        ("secret setting", f"client_secret: prod:{base62_32}"),
+        ("secret setting", f"api_key=base64:{azure_key}"),
+        ("secret setting", f"api_key={uuid}."),
+        ("secret setting", f"client_secret: {{{uuid.upper()}}}"),
+        ("secret setting", f"SECRET_KEY = '{django_plain}'"),
+        ("secret setting", f"SECRET_KEY={django_plain}"),
+        ("secret setting", f'token: "${{TOKEN:-{base62_32}}}"'),
         ("URL with a password", "postgres://app:" + "S3CRETPASS99" + "@db.internal/x"),
         ("URL with a password", "mysql://root:" + "pass.word" + "@db.internal/x"),
         ("URL with a password", "redis://app:" + "$ecr3tP4ss" + "@cache.internal"),
@@ -3194,6 +3222,21 @@ def test_credential_warnings() -> None:
         "access_token=settings.OrdersServiceToken2",
         "-----BEGIN PGP PUBLIC KEY BLOCK-----",
         "redis://app:${REDIS_PASSWORD}@cache and redis://app:$REDIS_PASSWORD@cache",
+        # A variable's name inside `${…}` isn't a setting.
+        'POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?required}"',
+        'password: "${DB_PASSWORD:-}"',
+        'password: "${DB_PASSWORD:?}"',
+        'password: "${DB_PASSWORD:-${FALLBACK_PASSWORD}}"',
+        "password: '${DB_PASSWORD:?DB_PASSWORD must be set}'",
+        "${DB_PASSWORD:-}",
+        # Secret-store references, digests and other values of words.
+        "token=sha256:" + "9f86d081" * 8,
+        "client_secret: ssm:/prod/orders/stripe-key, api_key: vault:kv/stripe#key",
+        "secret: https://orders-kv.vault.azure.net/secrets/StripeApiKey/" + hex32,
+        "token: ghcr.io/acme/orders@sha256:" + "9f86d081" * 8,
+        "secret: orders-payments-gateway-api-5d8f9c7b6-x2k4p",
+        "api_key: @Microsoft.KeyVault(VaultName=orders-kv;SecretName=StripeApiKey)",
+        "https://api.example.com/v1/orders?access_token=${TOKEN}&page=2",
         *token_lookalikes,
     )
     check(
@@ -3256,8 +3299,11 @@ def test_credential_warnings() -> None:
     setting_runs += ("password=", "pwd: a ", "x/", "a-1", "arn:", "aB", "AB", "+")
     setting_runs += ('password: "${X} ', "password: '{{x}} ", 'token: "a ')
     setting_runs += ("0123456789abcdef-", "django-insecure-", "token=django-")
+    setting_runs += ("${token=", "token==", "token=&", "api_key=00", "key-0")
     # And one long value of each kind the key test reads.
     key_values = ("aB", "Ab3/", "0123456789abcdef-", "a.", "Orders", "x:", "a+")
+    key_values += ("!#$", "a(", "00", "key-a", "GOCSPX-", "SG.", "a://", "sha256:")
+    key_values += ("12345678-1234-", "ABcd", "HTTPa", "bcdfgh", "1v2", "AaB1")
     check(
         "the setting and key tests run in linear time",
         all(
@@ -3401,6 +3447,216 @@ def test_credential_warnings() -> None:
         "password)"
         in proc.stdout
         and not any(text in proc.stdout + proc.stderr for text in (sample, gh_sample)),
+    )
+
+
+def test_key_benchmark() -> None:
+    """The key test's recall, and the values it must pass, measured.
+
+    _looks_like_key decides whether the value of a setting or field named for
+    a secret, token or key, or a bearer token, is a generated key. Its rule was
+    chosen against this benchmark, which holds it to its bar, and
+    generate-servicemap/README.md quotes the numbers it prints. The keys come
+    from fixed seeds, so a run repeats and this file holds no key.
+    """
+    a62 = string.ascii_letters + string.digits
+    lc36 = string.ascii_lowercase + string.digits
+    url64 = a62 + "-_"
+    # The characters Django's get_random_secret_key() draws from.
+    django = lc36 + "!@#$%^&*(-_=+)"
+
+    def rand(rng: random.Random, alphabet: str, n: int) -> str:
+        return "".join(rng.choice(alphabet) for _ in range(n))
+
+    def b64(rng: random.Random, n: int) -> str:
+        return base64.b64encode(rng.randbytes(n)).decode()
+
+    def urlsafe(rng: random.Random, n: int) -> str:
+        return base64.urlsafe_b64encode(rng.randbytes(n)).rstrip(b"=").decode()
+
+    # Random keys of 16 or more characters: at most 2% of each class missed.
+    classes = {
+        "lower case and digits, 16": lambda r: rand(r, lc36, 16),
+        "lower case and digits, 32": lambda r: rand(r, lc36, 32),
+        "base62, 16": lambda r: rand(r, a62, 16),
+        "base62, 24": lambda r: rand(r, a62, 24),
+        "base62, 32": lambda r: rand(r, a62, 32),
+        "hex, 32": lambda r: r.randbytes(16).hex(),
+        "hex, 40": lambda r: r.randbytes(20).hex(),
+        "Mailgun key-": lambda r: "key-" + rand(r, lc36, 32),
+        "Django get_random_secret_key()": lambda r: rand(r, django, 50),
+        "token_urlsafe(16)": lambda r: urlsafe(r, 16),
+        "token_urlsafe(32)": lambda r: urlsafe(r, 32),
+        "Google GOCSPX-": lambda r: "GOCSPX-" + rand(r, url64, 28),
+    }
+    missed = {}
+    for seed, (name, make) in enumerate(classes.items()):
+        rng = random.Random(seed)
+        missed[name] = sum(not SM._looks_like_key(make(rng)) for _ in range(1000))
+    check(
+        "the key test misses at most 2% of each class of 1,000 random keys "
+        f"(missed: {missed})",
+        max(missed.values()) <= 20,
+    )
+
+    # Keys of known services' shapes: none missed, as a setting, a field or a
+    # value of the key test.
+    shapes = {
+        "npm": lambda r: "npm_" + rand(r, a62, 36),
+        "Twilio": lambda r: r.randbytes(16).hex(),
+        "SendGrid": lambda r: "SG." + rand(r, url64, 22) + "." + rand(r, url64, 43),
+        "Google OAuth": lambda r: "ya29." + rand(r, url64, 100),
+        "AWS secret access key": lambda r: b64(r, 30),
+        "Okta": lambda r: "00" + rand(r, url64, 40),
+        "Shopify": lambda r: "shpat_" + r.randbytes(16).hex(),
+        "DigitalOcean": lambda r: "dop_v1_" + r.randbytes(32).hex(),
+        "Azure storage key": lambda r: b64(r, 64),
+        "Linear": lambda r: "lin_api_" + rand(r, a62, 40),
+        "Discord bot token": lambda r: (
+            base64.b64encode(str(r.randrange(10**17, 10**18)).encode())
+            .decode()
+            .rstrip("=")
+            + f".{rand(r, url64, 6)}.{rand(r, url64, 27)}"
+        ),
+        "UUID": lambda r: str(uuid.UUID(int=r.getrandbits(128), version=4)),
+        "GUID in braces": lambda r: (
+            "{" + str(uuid.UUID(int=r.getrandbits(128), version=4)).upper() + "}"
+        ),
+        "Laravel base64:": lambda r: "base64:" + b64(r, 32),
+        "a key behind a word": lambda r: "prod:" + rand(r, a62, 32),
+        **{
+            name: classes[name]
+            for name in (
+                "Mailgun key-",
+                "Django get_random_secret_key()",
+                "token_urlsafe(32)",
+                "Google GOCSPX-",
+            )
+        },
+    }
+    shape_misses = []
+    for seed, (name, make) in enumerate(shapes.items(), start=100):
+        rng = random.Random(seed)
+        for _ in range(500):
+            key = make(rng)
+            fields = SM._Validator()
+            SM._check_credentials(fields, {"config": {"api_key": key}})
+            if not (
+                SM._looks_like_key(key)
+                and fields.warnings
+                and SM.credential_kind(f"API_KEY={key}")
+            ):
+                shape_misses.append(name)
+                break
+    check(
+        f"the key test misses no key of a known service's shape {shape_misses}",
+        not shape_misses,
+    )
+
+    # Values that name where a secret is kept, or are plainly no key: none
+    # flagged.
+    passes = [
+        "projects/123456789/secrets/StripeApiKey/versions/3",
+        "projects/acme-prod-2026/secrets/stripe-api-key/versions/latest",
+        "secret/data/ordersService/prod2026",
+        "secret/data/k8s/prod/orders-v2",
+        "kv/v2/prod/db",
+        "prod/Orders/DbPassword2026/Current",
+        "us-east-1/prod/OrdersDb",
+        "SecretsManager/OrdersDbV2Credentials",
+        "OrdersServiceDatabaseCredentials/Primary",
+        "OrdersServicePassword2",
+        "/prod/orders/stripe/api-key",
+        "arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/db-AbCdEf",
+        "arn:aws:kms:us-east-1:123456789012:key/1234abcd-12ab-34cd-56ef-1234567890ab",
+        "vault:secret/data/orders#token",
+        "ssm:/prod/orders/stripe-key",
+        "op://Production/Stripe/credential",
+        "@Microsoft.KeyVault(VaultName=orders-kv;SecretName=StripeApiKey)",
+        "${STRIPE_API_KEY}",
+        "${TOKEN:?required}",
+        "${{ secrets.GITHUB_TOKEN }}",
+        "{{ .Values.stripe.apiKey }}",
+        "settings.OrdersServiceToken2",
+        "os.environ['DJANGO_SECRET_KEY']",
+        "https://vault.example.com/v1/secret/data/orders",
+        "https://orders-kv.vault.azure.net/secrets/StripeApiKey/"
+        + "0123456789abcdef" * 2,
+        "https://secretmanager.googleapis.com/v1/projects/acme/secrets/stripe/"
+        "versions/3:access",
+        "orders-db-credentials-7f9c8d6b5",
+        "orders-payments-gateway-api-5d8f9c7b6-x2k4p",
+        "kubernetes-secrets/orders-api-5d8f9c7b6-x2k4p",
+        "/var/run/secrets/kubernetes.io/serviceaccount/token",
+        "sealed-secrets/v1alpha1/SealedSecret",
+        "v1.24.3-alpine3.19",
+        "2.0.0-rc.1+build.20261124",
+        "ghcr.io/acme/orders-api:v1.2.3",
+        "registry.k8s.io/ingress-nginx/controller:v1.9.4",
+        "123456789012.dkr.ecr.us-east-1.amazonaws.com/orders-api:2026.11.24",
+        "ghcr.io/acme/orders@sha256:" + "9f86d081" * 8,
+        "sha256:" + "9f86d081" * 8,
+        "2026-11-24T10:00:00Z",
+        "2026-11-24-session-id",
+        "rotated-every-30-days-by-vault",
+        "com.example.orders.v2.AuthTokenProvider",
+        "io.k8s.api.core.v1.ServiceAccountToken2",
+        "github.com/acme/orders/v2/internal/auth",
+        "certs/tls/2026/key.pem",
+        "AWS4-HMAC-SHA256",
+        "header X-Api-Key, checked against DynamoDB table ApiKeys2026",
+        "OAuth2 client credentials, RS256, 15m TTL",
+    ]
+    flagged = []
+    for value in passes:
+        fields = SM._Validator()
+        SM._check_credentials(fields, {"config": {"client_secret": value}})
+        if SM._looks_like_key(value) or fields.warnings:
+            flagged.append(value)
+    check(
+        f"the key test passes secret-store references, URLs, names and versions "
+        f"{flagged}",
+        not flagged,
+    )
+    # What it flags that is no key, as the README says: a name with digits
+    # between letters or many short pieces, a call with short names, a commit
+    # hash, base64 of text.
+    check(
+        "the key test flags the lookalikes the README names",
+        all(
+            SM._looks_like_key(value)
+            for value in (
+                "AES256GCMKeyForOrders",
+                "OrdersDB2024Q3RotationKey",
+                "AWSAccessKeyIdForOrders2",
+                "SimpleXMLRPCServer",
+                "base64url(sha256(x))",
+                "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3",
+                "dGhpcyBpcyBub3QgYSBzZWNyZXQ=",
+            )
+        ),
+    )
+    readme = " ".join(
+        (ROOT / "generate-servicemap" / "README.md").read_text(encoding="utf-8").split()
+    )
+    check(
+        "the README quotes the benchmark's numbers",
+        f"it misses {missed['token_urlsafe(16)']} of `secrets.token_urlsafe(16)`'s, "
+        f"{missed['lower case and digits, 16']} of 16 lower-case letters and digits, "
+        f"{missed['base62, 16']} of 16 base62 characters, "
+        f"{missed['token_urlsafe(32)']} of `token_urlsafe(32)`'s, and none of"
+        in readme
+        and sum(missed.values())
+        == sum(
+            missed[name]
+            for name in (
+                "token_urlsafe(16)",
+                "lower case and digits, 16",
+                "base62, 16",
+                "token_urlsafe(32)",
+            )
+        )
+        and f"flags none of its {len(passes)} secret-store references" in readme,
     )
 
 
@@ -5179,6 +5435,7 @@ def main() -> int:
     test_schema_v12_valid_and_malformed()
     test_findings_warning_and_terminal_escaping()
     test_credential_warnings()
+    test_key_benchmark()
     test_hidden_characters_and_header_bounds()
     test_component_paths_match_vld8_checks()
     test_offline_drift_and_security()

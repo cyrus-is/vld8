@@ -1817,61 +1817,104 @@ def _run_evidence_checks(
 # for a password, secret, token or key, such as ADO.NET's `Password=…`,
 # compose's `POSTGRES_PASSWORD: …`, `api_key=…`, `client_secret: …` or JSON's
 # `"password": "…"`, quoted or not; and an `Authorization: Bearer …` value. A
-# comparison (`==`) isn't a setting. A value that names where the secret comes
-# from doesn't count (_names_no_secret), and neither does a URL whose "host" is
-# an image digest (`docker://a:3.18@sha256:…`).
+# comparison (`==`) isn't a password setting. A value that names where the
+# secret comes from doesn't count (_names_no_secret), and neither does a URL
+# whose "host" is an image digest (`docker://a:3.18@sha256:…`).
 URL_PASSWORD_RE = re.compile(
     r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z0-9+.\-]*://[^\s/?#@:]*:([^\s/?#@]+)@"
     r"(?![a-z0-9]+:[0-9A-Fa-f]{32,})"
 )
 # The names a setting or field ends in when it holds a password, and when it
 # holds a secret, token or key (`client_secret`, `auth_token`,
-# `aws_secret_access_key`).
+# `aws_secret_access_key`, Azure's `AccountKey` and `SharedAccessKey`).
 PASSWORD_NAME = r"(?:password|passwd|pwd)"
-SECRET_NAME = r"(?:secret|token|(?:api|access|secret|private)[_-]?key)"
+SECRET_NAME = (
+    r"(?:secret|token|(?:api|access|secret|private|account|sharedaccess)[_-]?key)"
+)
 
 
-def _setting_re(name: str) -> re.Pattern[str]:
-    """A setting whose name ends in ``name``, and its value."""
+def _setting_re(name: str, sep: str, bare_end: str) -> re.Pattern[str]:
+    """A setting whose name ends in ``name``, then ``sep``, and its value, which
+    runs to a quote or, unquoted, to whitespace or a character of ``bare_end``.
+    A name right after `${` is a variable's, as in compose's
+    `${DB_PASSWORD:-…}`, not a setting."""
     return re.compile(
-        r"(?<![\w-])(?P<name>(?:[\w-]*[_-])?" + name + r")[\"']?\s*"
-        r"(?P<sep>=>|=(?!=)|:(?!:))\s*"
-        r"(?:\"(?P<dq>[^\"\n]*)\"|'(?P<sq>[^'\n]*)'|(?P<bare>[^\s;&,'\"}]+))",
+        r"(?<![\w-])(?<!\$\{)(?P<name>(?:[\w-]*[_-])?" + name + r")[\"']?\s*"
+        r"(?P<sep>" + sep + r")\s*"
+        r"(?:\"(?P<dq>[^\"\n]*)\"|'(?P<sq>[^'\n]*)'|(?P<bare>[^\s" + bare_end + r"]+))",
         re.IGNORECASE,
     )
 
 
 # Each is searched on its own, so a secret setting passed over, as a value
 # that names no secret is, can't hide a password setting inside its value
-# (`token: "a password=…"`).
-PASSWORD_SETTING_RE = _setting_re(PASSWORD_NAME)
-SECRET_SETTING_RE = _setting_re(SECRET_NAME)
+# (`token: "a password=…"`). A comparison (`==`) isn't a password setting. An
+# unquoted value ends at a `;`, `,`, `}` or quote, and a password's at a `&`
+# too, as in a query string. A secret's value runs on past a `&`, and may
+# start with `=`, as a Django key may: only a value that looks like a key
+# counts there, so a comparison passes anyway.
+PASSWORD_SETTING_RE = _setting_re(PASSWORD_NAME, r"=>|=(?!=)|:(?!:)", ";&,'\"}")
+SECRET_SETTING_RE = _setting_re(SECRET_NAME, r"=>|=|:(?!:)", ";,'\"}")
 # A setting or map field whose own name ends in one of these holds a password.
 PASSWORD_KEY_RE = re.compile(PASSWORD_NAME + r"\Z", re.IGNORECASE)
 # A map field whose own name ends in one of these holds a secret.
 SECRET_KEY_RE = re.compile(SECRET_NAME + r"\Z", re.IGNORECASE)
-# What makes a secret's value look like a generated key (_looks_like_key). A
-# word that is a UUID, or starts as a Django (`django-insecure-…`), Google
-# OAuth (`ya29.…`) or SendGrid (`SG.….…`) key does, is one. Otherwise a run of
-# base64 characters (KEY_RUN_RE) with 16 or more letters and digits, both in
-# it, is one when it is hex in one case, has base64's `+` or `=` padding, or
-# doesn't read as words (_reads_as_words). A word that starts with a scheme or
-# ARN (`arn:aws:…`, `vault:…`) names a secret store, and so does a path of
-# words such as `projects/1/secrets/StripeApiKey/versions/3`; dashed words
-# (`rotated-every-30-days`) hold no such run.
-KEY_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
-KEY_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
-KEY_HEX_RE = re.compile(r"[0-9a-f]+|[0-9A-F]+")
+# What makes a secret's value look like a generated key (_looks_like_key). The
+# rule was chosen by measurement: tests/test_servicemap.py's key benchmark
+# holds it to its recall bar and its list of values that must pass.
+#
+# A word of the value that names where a secret is kept is passed over: one
+# that starts with a secret store's scheme (KEY_STORE_RE: `arn:`, `vault:`, …)
+# or holds a URL or a digest (KEY_LINK_RE: `https://…`, `…@sha256:…`). Any
+# other word is a key when it holds a UUID, starts with a known key prefix
+# (Django's `django-insecure-`, Google's `ya29.` and `GOCSPX-`, SendGrid's
+# `SG.`, Mailgun's `key-`, Okta's 42-character `00…`), mixes three or more
+# kinds of KEY_SYMBOLS with 16 or more letters and digits, as Django's
+# generated keys do, or doesn't read as words (_key_run).
+KEY_STORE_RE = re.compile(
+    r"(?:arn|vault|ssm|sm|secretsmanager|gcp|gcpsm|azure|azurekv|keyvault|env|file"
+    r"|k8s|kubernetes):",
+    re.IGNORECASE,
+)
+KEY_LINK_RE = re.compile(
+    r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z+.\-]*://"
+    r"|(?<![A-Za-z0-9])(?:sha1|sha256|sha384|sha512|md5):",
+    re.IGNORECASE,
+)
 KEY_UUID_RE = re.compile(
-    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    r"(?<![0-9A-Za-z])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}"
+    r"-[0-9A-Fa-f]{12}(?![0-9A-Za-z])"
 )
 KEY_PREFIX_RE = re.compile(
-    r"django-insecure-.|ya29\.[\w-]{20}|SG\.[\w-]{16,}\.[\w-]{16}"
+    r"django-insecure-.|ya29\.[\w-]{20}|GOCSPX-[\w-]{20}|SG\.[\w-]{16,}\.[\w-]{16}"
+    r"|key-[0-9a-z]{32}|00[\w-]{40}(?![\w-])"
 )
-# The mean length a piece of a run that reads as words reaches: camelCase and
-# path names (`OrdersServicePassword2`, `prod/Orders/DbPassword2026`) are made
-# of words, where a random key's pieces are a character or two long.
+# Parentheses count as one kind, so a call (`f(a=b)`) has two at most.
+KEY_SYMBOLS = frozenset("!#$%^&*=+")
+# A word splits into segments of letters and digits, and a segment into pieces
+# at each change between upper case, lower case and digits, a capital starting
+# a lower-case word staying with it (`DbPassword2026`: `Db`, `Password`,
+# `2026`).
+KEY_SEGMENT_RE = re.compile(r"[A-Za-z0-9]+")
+KEY_PIECE_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+KEY_HEX_RE = re.compile(r"[0-9a-f]+|[0-9A-F]+")
+# A key holds this many letters and digits in segments that don't read as
+# words, one after another; or, in a word with KEY_LONG or more of them and at
+# most one other character for every KEY_LONG_SPACING of them, two fifths of
+# them, as a long key with a segment that happens to read as words still does.
+KEY_RUN = 16
+KEY_LONG = 32
+KEY_LONG_SPACING = 8
+# A segment whose pieces are shorter than this on average doesn't read as
+# words: camelCase and path names (`OrdersServicePassword2`) are made of words,
+# where a random key's pieces are a character or two long.
 WORD_PIECE_MEAN = 3.5
+# A piece of words has a vowel, and no run this long without one.
+WORD_CONSONANT_RUN = 6
+# A capitals-only piece this long or shorter is an acronym (`HTTPS`), which
+# needs no vowel.
+WORD_ACRONYM = 5
+VOWELS = frozenset("aeiouyAEIOUY")
 # One word of prose after `name:`, with more to follow, as in "password: hashed
 # with bcrypt" or "pwd: current working directory": a description, not a value.
 PROSE_WORD_RE = re.compile(r"[A-Za-z]+")
@@ -1965,47 +2008,109 @@ def _url_password_names_no_secret(value: str) -> bool:
     )
 
 
-def _reads_as_words(run: str) -> bool:
-    """True if the letters and digits of ``run`` split into pieces, at each
-    change between upper case, lower case and digits (a capital starting a
-    lower-case word stays with it), WORD_PIECE_MEAN or more long on average."""
-    chars = pieces = upper_run = 0
-    prev = ""
-    for ch in run:
-        if not ch.isalnum():
-            prev, upper_run = "", 0
+def _piece_reads_as_word(piece: str) -> bool:
+    """True unless ``piece`` is four or more letters with no vowel, or with a
+    run of WORD_CONSONANT_RUN consonants. A capitals-only piece of up to
+    WORD_ACRONYM letters is an acronym, which needs no vowel."""
+    if len(piece) < 4 or not piece.isalpha():
+        return True
+    if piece.isupper() and len(piece) <= WORD_ACRONYM:
+        return True
+    run = 0
+    vowel = False
+    for ch in piece:
+        if ch in VOWELS:
+            vowel, run = True, 0
+        else:
+            run += 1
+            if run >= WORD_CONSONANT_RUN:
+                return False
+    return vowel
+
+
+def _segment_reads_as_words(segment: str) -> bool:
+    """True if ``segment``, a run of letters and digits, reads as words or a
+    number rather than as part of a key.
+
+    One of one to three characters does when it is two or three lower-case
+    letters with a vowel (`api`, `us`). A longer one does when it is all
+    digits, a number; or when it isn't hex in one case with a digit in it
+    (`7f9c8d6b5`) and its pieces (KEY_PIECE_RE) are WORD_PIECE_MEAN or more
+    characters long on average, no digits sit between letters except a
+    version's (`DbV2Credentials`), no two pieces of a mixed-case segment are
+    capitals only (`HTTPToHTTPS`), no single capital comes before letters
+    (`ATimer`), and each piece reads as a word (_piece_reads_as_word).
+    """
+    if len(segment) < 4:
+        return (
+            len(segment) >= 2
+            and segment.isalpha()
+            and segment.islower()
+            and any(ch in "aeiou" for ch in segment)
+        )
+    if segment.isdigit():
+        return True
+    if (
+        len(segment) >= 8
+        and KEY_HEX_RE.fullmatch(segment)
+        and any(ch.isdigit() for ch in segment)
+    ):
+        return False
+    pieces = KEY_PIECE_RE.findall(segment)
+    if len(segment) < WORD_PIECE_MEAN * len(pieces):
+        return False
+    if any(
+        pieces[i][0].isdigit() and pieces[i - 1] not in ("v", "V")
+        for i in range(1, len(pieces) - 1)
+    ):
+        return False
+    if not segment.isupper() and sum(p.isupper() and len(p) > 1 for p in pieces) > 1:
+        return False
+    if any(
+        len(pieces[i]) == 1 and pieces[i].isupper() and pieces[i + 1].isalpha()
+        for i in range(len(pieces) - 1)
+    ):
+        return False
+    return all(_piece_reads_as_word(piece) for piece in pieces)
+
+
+def _key_run(word: str) -> bool:
+    """True if ``word`` mixes three or more kinds of KEY_SYMBOLS with KEY_RUN
+    or more letters and digits; or if its segments of letters and digits that
+    don't read as words (_segment_reads_as_words) hold KEY_RUN or more of them
+    one after another, or two fifths of a word with KEY_LONG or more and at
+    most one other character for every KEY_LONG_SPACING of them."""
+    segments = KEY_SEGMENT_RE.findall(word)
+    chars = sum(map(len, segments))
+    if chars < KEY_RUN:
+        return False
+    if len(KEY_SYMBOLS.intersection(word)) + ("(" in word or ")" in word) >= 3:
+        return True
+    run = keyish = 0
+    for segment in segments:
+        if _segment_reads_as_words(segment):
+            run = 0
             continue
-        kind = "d" if ch.isdigit() else "u" if ch.isupper() else "l"
-        chars += 1
-        if kind != prev and not (prev == "u" and kind == "l" and upper_run == 1):
-            pieces += 1
-        upper_run = upper_run + 1 if kind == "u" else 0
-        prev = kind
-    return pieces > 0 and chars >= WORD_PIECE_MEAN * pieces
+        run += len(segment)
+        keyish += len(segment)
+        if run >= KEY_RUN:
+            return True
+    others = len(word.rstrip("=")) - chars
+    return (
+        chars >= KEY_LONG
+        and others * KEY_LONG_SPACING <= chars
+        and 5 * keyish >= 2 * chars
+    )
 
 
 def _looks_like_key(value: str) -> bool:
     """True if a word of ``value`` looks like a generated API key, token or
-    client secret, as the comment above KEY_SCHEME_RE describes."""
+    client secret, as the comment above KEY_STORE_RE describes."""
     for word in value.split():
-        if KEY_PREFIX_RE.match(word) or KEY_UUID_RE.fullmatch(word):
-            return True
-        if KEY_SCHEME_RE.match(word):
+        if KEY_STORE_RE.match(word) or KEY_LINK_RE.search(word):
             continue
-        for run in KEY_RUN_RE.finditer(word):
-            text = run[0]
-            if (
-                sum(ch.isalnum() for ch in text) >= 16
-                and any(ch.isdigit() for ch in text)
-                and any(ch.isalpha() for ch in text)
-                and (
-                    KEY_HEX_RE.fullmatch(text)
-                    or "+" in text
-                    or text.endswith("=")
-                    or not _reads_as_words(text)
-                )
-            ):
-                return True
+        if KEY_PREFIX_RE.match(word) or KEY_UUID_RE.search(word) or _key_run(word):
+            return True
     return False
 
 
@@ -2072,10 +2177,11 @@ def _check_credentials(validator: _Validator, data: object) -> None:
     id or a name, which could hold the credential themselves; a field name that
     looks like one is warned about at its object and called ``<field>`` below
     it. A field whose own name ends in password, passwd or pwd is warned about
-    when its value names no source (_names_no_secret), and one named for a
-    secret, token or key (SECRET_KEY_RE) when its value looks like a generated
-    key (_looks_like_key). Like _nests_deeper_than, the walk keeps one
-    iterator per open container, and it goes no deeper than main() allows.
+    unless its value holds no secret (_names_no_secret: it is empty, or names
+    where the password comes from), and one named for a secret, token or key
+    (SECRET_KEY_RE) when its value looks like a generated key
+    (_looks_like_key). Like _nests_deeper_than, the walk keeps one iterator
+    per open container, and it goes no deeper than main() allows.
     """
 
     def members(value: dict | list, path: str):
