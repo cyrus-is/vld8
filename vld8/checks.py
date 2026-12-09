@@ -17,6 +17,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -274,7 +275,8 @@ def _git_toplevel(repo: Path, env: Mapping[str, str] | None) -> Path:
     A directory in no working tree, such as a bare repository or a .git
     directory, is used as given: a range diff reads only objects, and gh can
     find its repository from GH_REPO. A git that can't run fails the next
-    command just the same.
+    command just the same. The top level must be the checkout that holds
+    ``repo`` (see :func:`own_worktree_top`).
     """
     argv, git_env = git_command(repo, "rev-parse", "--show-toplevel", env=env)
     try:
@@ -285,11 +287,35 @@ def _git_toplevel(repo: Path, env: Mapping[str, str] | None) -> Path:
     if not raw or findings._has_control_char(raw) or findings._has_surrogate(raw):
         raise ChecksError("git printed an unusable working tree top level")
     try:
-        return Path(raw).resolve(strict=True)
+        top = Path(raw).resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise ChecksError(
             f"cannot resolve the working tree top level: {safe_error_text(exc)}"
         ) from exc
+    return own_worktree_top(repo, top)
+
+
+def own_worktree_top(repo: Path, top: Path) -> Path:
+    """``top``, the top level git printed for ``repo``, if it holds ``repo``.
+
+    git prints the directory the repository's own ``core.worktree`` names,
+    which can be any directory: every later command would then run there,
+    find programs by that directory, and read its files, or another
+    repository's. So the top level must be the checkout that holds ``repo``
+    (see :func:`checkout_root`), which is also where git's working-tree reads
+    go; raises ChecksError when it isn't.
+    """
+    checkout = checkout_root(repo)
+    try:
+        same = checkout is not None and os.path.samefile(checkout, top)
+    except OSError:
+        same = False
+    if not same:
+        raise ChecksError(
+            "the repository's config moves its working tree to another directory "
+            "(core.worktree); vld8 reviews only the checkout that holds --repo"
+        )
+    return top
 
 
 def _as_bytes(data: bytes | str | None) -> bytes:
@@ -448,7 +474,8 @@ def _run_command(
 
     A program named without a directory, such as ``gh``, is looked up by
     :func:`find_program` for the checkout that holds ``cwd``, and runs with
-    that search path as its PATH.
+    that search path as its PATH, and with the settings of _GIT_CONFIG_ARGS
+    for the git it runs in turn.
     """
     if (
         not isinstance(argv, list)
@@ -464,6 +491,14 @@ def _run_command(
         program, search = find_program(argv[0], cwd, env)
         argv = [program, *argv[1:]]
         env = {**(os.environ if env is None else env), "PATH": search}
+        # gh runs git to find its repository: no fsmonitor or hook the
+        # repository's config names runs there either.
+        pins = " ".join(
+            f"{_sq(key)}={_sq(value)}"
+            for key, _, value in (a.partition("=") for a in _GIT_CONFIG_ARGS[1::2])
+        )
+        caller = env.get("GIT_CONFIG_PARAMETERS")
+        env["GIT_CONFIG_PARAMETERS"] = f"{caller} {pins}" if caller else pins
     try:
         proc = _run_bounded(
             argv,
@@ -681,14 +716,17 @@ _GIT_TRANSPORT_DEFAULTS = {
 # git applies every credential.<url>.<var> that matches a URL, in order, so one
 # command-line value, after all of them, overrides them all.
 _GIT_CREDENTIAL_DEFAULTS = {"protectprotocol": "true", "sanitizeprompt": "true"}
-# http.<var> and http.<url>.<var> settings the repository's config may keep:
-# how hard git tries, what it says about itself, and extra request headers
-# (actions/checkout keeps its token in http.<url>.extraheader, in the
-# repository's own config). From the repository, any other http setting, a
-# url.<base>.insteadOf, a remote's proxy or a bundle URI stops a fetch:
-# there's no value that means "unset", or (for http.<url>.<var>) the URL's own
-# value outranks any vld8 could set. pushInsteadOf rewrites only pushes, which
-# vld8 never makes.
+# http.<var> and http.<url>.<var> settings the repository's config may keep,
+# none of which changes where a request goes or how the connection is checked:
+# extra request headers (actions/checkout keeps its token in
+# http.<url>.extraheader, in the repository's own config); the User-Agent and
+# HTTP version; when credentials go to the remote (emptyAuth, proactiveAuth),
+# which is only ever the host the request goes to; and retries, timeouts,
+# connection reuse and buffer sizes. From the repository, any other http
+# setting, a url.<base>.insteadOf, a remote's proxy or a bundle URI stops a
+# fetch: there's no value that means "unset", or (for http.<url>.<var>) the
+# URL's own value outranks any vld8 could set. pushInsteadOf rewrites only
+# pushes, which vld8 never makes.
 _GIT_HTTP_KEPT = frozenset(
     {
         "extraheader",
@@ -709,6 +747,13 @@ _GIT_HTTP_KEPT = frozenset(
         "version",
     }
 )
+# credential.<var> and credential.<url>.<var> settings the repository's config
+# may keep: they choose which of the user's credentials for the remote's host
+# the helper gives, for that host. Any other, from the repository, stops a
+# fetch as above: credential helpers such as Git Credential Manager read their
+# own settings there, such as a file to trace to. (Helpers themselves, and the
+# settings _GIT_CREDENTIAL_DEFAULTS names, are overridden instead.)
+_GIT_CREDENTIAL_KEPT = frozenset({"username", "usehttppath"})
 # Commands that fetch by design, which such a setting stops outright.
 _GIT_FETCH_COMMANDS = (("fetch",), ("submodule", "update"))
 
@@ -716,11 +761,13 @@ _GIT_FETCH_COMMANDS = (("fetch",), ("submodule", "update"))
 def _steers_transport(section: str, sub: str, var: str) -> bool:
     """Whether a setting, from the repository, would steer a fetch it can't undo.
 
-    See _GIT_HTTP_KEPT. The single-valued settings _GIT_TRANSPORT_DEFAULTS
-    names are overridden instead, and never get here.
+    See _GIT_HTTP_KEPT and _GIT_CREDENTIAL_KEPT. The single-valued settings
+    _GIT_TRANSPORT_DEFAULTS names are overridden instead, and never get here.
     """
     if section == "http":
         return var not in _GIT_HTTP_KEPT
+    if section == "credential":
+        return var not in _GIT_CREDENTIAL_KEPT
     return (
         (section == "url" and bool(sub) and var == "insteadof")
         or (section == "remote" and var in ("proxy", "proxyauthmethod"))
@@ -829,15 +876,31 @@ def _git_argv(git: str, repo: Path, *args: str) -> list[str]:
     A working tree can hold a directory laid out as a bare repository, as
     tracked files, and git run in it would use it as the repository, its
     config included. In a working tree, git uses a bare repository only when
-    named explicitly, which vld8 never does. A repository in no working tree
-    is one the user named, and the user's own setting stays in force there.
+    named explicitly, which vld8 never does (see :func:`_pins_bare`).
     """
     for prefix, flags in _GIT_SUBCOMMAND_FLAGS.items():
         if args[: len(prefix)] == prefix:
             args = (*prefix, *flags, *args[len(prefix) :])
             break
-    bare = () if checkout_root(repo) is None else ("-c", "safe.bareRepository=explicit")
+    bare = ("-c", "safe.bareRepository=explicit") if _pins_bare(repo) else ()
     return [git, *_GIT_CONFIG_ARGS, *bare, "-C", str(repo), *args]
+
+
+def _pins_bare(repo: Path) -> bool:
+    """Whether git run in ``repo`` gets safe.bareRepository=explicit.
+
+    Not in a repository in no working tree, which is one the user named, and
+    where the user's own setting stays in force; nor in a checkout's .git
+    directory, which only git 2.44 and later exempt from the setting.
+    """
+    checkout = checkout_root(repo)
+    if checkout is None:
+        return False
+    try:
+        inside = repo_relative(resolve_links(repo), checkout / ".git") is not None
+    except OSError:
+        inside = False
+    return not inside
 
 
 def _is_lfs_command_key(section: str, sub: str, var: str) -> bool:
@@ -1017,6 +1080,10 @@ def git_command(
     git_env["GIT_TERMINAL_PROMPT"] = "0"
     git_env["GIT_ASKPASS"] = ""
     git_env["GCM_INTERACTIVE"] = "never"
+    # Git Credential Manager's own variables outrank its git config: no trace,
+    # which could hold a secret, whatever the user's config says.
+    for name in ("GCM_TRACE", "GCM_TRACE_SECRETS", "GCM_TRACE_MSAUTH"):
+        git_env[name] = "0"
     # Every command, since any that reads an object may start a fetch for it.
     scan = _scan_git_config(repo, git_env, git)
     if scan.steers_transport and any(
@@ -1066,6 +1133,11 @@ def git_command(
         git_env["GIT_CONFIG_PARAMETERS"] = f"{caller} {ours}" if caller else ours
     if index_file is not None:
         git_env["GIT_INDEX_FILE"] = str(index_file)
+        # Writing a split index can write a new shared index, which git puts
+        # in the repository's git directory, not beside this index.
+        split = f"{_sq('core.splitindex')}={_sq('false')}"
+        caller = git_env.get("GIT_CONFIG_PARAMETERS")
+        git_env["GIT_CONFIG_PARAMETERS"] = f"{caller} {split}" if caller else split
     return _git_argv(git, repo, *args), git_env
 
 
@@ -1083,6 +1155,123 @@ def _git_env_true(value: str | None) -> bool:
     )
 
 
+# The largest index vld8 copies. A real index holds about a hundred bytes per
+# tracked file, so this is far beyond any working tree; a repository's own
+# .git can hold an index of any size, which a copy would write out in full.
+MAX_INDEX_BYTES = 1 << 30
+# An index this much larger than the disk it takes is sparse, and its copy
+# wouldn't be. The margin allows for a filesystem that compresses files.
+_SPARSE_INDEX_RATIO = 16
+_SPARSE_INDEX_FLOOR = 1 << 20
+
+
+@contextmanager
+def index_copy(
+    repo: Path, env: Mapping[str, str] | None = None
+) -> Iterator[tuple[Path, bool]]:
+    """A private copy of ``repo``'s index, and whether it had one to copy.
+
+    git writes the copy, never the user's index, when a command pointed at it
+    (``index_file``) refreshes it; with no index, the copy's path holds no
+    file. The copy keeps the index's mtime: git trusts an entry's stat data
+    only if the file is older than the index, so a fresh mtime would hide an
+    edit made in the second the index was written. The index is copied only
+    as a regular file, never through a symlink, of at most MAX_INDEX_BYTES
+    and not sparse. The copy is removed even when SIGTERM ends vld8.
+    """
+    argv, git_env = git_command(repo, "rev-parse", "--git-path", "index", env=env)
+    raw = _run_command(argv, cwd=repo, env=git_env).removesuffix(b"\n")
+    index = repo / os.fsdecode(raw)
+    with (
+        _cleanup_on_sigterm(),
+        tempfile.TemporaryDirectory(
+            prefix="vld8-index-", ignore_cleanup_errors=True
+        ) as tmp,
+    ):
+        copy = Path(tmp) / "index"
+        try:
+            copied = _copy_index(index, copy)
+        except OSError as exc:
+            reason = safe_error_text(exc.strerror or str(exc))
+            raise ChecksError(f"cannot copy the git index: {reason}") from exc
+        yield copy, copied
+
+
+def _copy_index(index: Path, copy: Path) -> bool:
+    """Copy ``index`` to ``copy`` with its mtime; False if there is no index.
+
+    Raises OSError for an index vld8 won't copy (see :func:`index_copy`).
+    """
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(index, flags)
+    except FileNotFoundError:
+        return False  # A repository with no index yet: git reads none either.
+    except OSError:
+        if os.path.islink(index):
+            raise OSError("the index is a symlink") from None
+        raise
+    with os.fdopen(fd, "rb") as src:
+        st = os.fstat(src.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("the index is not a regular file")
+        if st.st_size > MAX_INDEX_BYTES:
+            raise OSError(f"the index is larger than {MAX_INDEX_BYTES >> 20} MiB")
+        blocks = getattr(st, "st_blocks", None)
+        if (
+            blocks is not None
+            and st.st_size > _SPARSE_INDEX_FLOOR
+            and blocks * 512 * _SPARSE_INDEX_RATIO < st.st_size
+        ):
+            raise OSError("the index is a sparse file")
+        left = st.st_size
+        with open(copy, "xb") as dst:
+            while left > 0:
+                chunk = src.read(min(left, 1 << 20))
+                if not chunk:
+                    break
+                dst.write(chunk)
+                left -= len(chunk)
+    os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))
+    return True
+
+
+class _Terminated(BaseException):
+    """SIGTERM, raised so that cleanup runs before vld8 ends as it would have."""
+
+
+@contextmanager
+def _cleanup_on_sigterm() -> Iterator[None]:
+    """While active, SIGTERM unwinds the stack before it ends vld8.
+
+    Python's default handling of SIGTERM ends vld8 at once, skipping every
+    ``finally`` and leaving temporary files behind. Here it raises instead,
+    and once the stack has unwound, vld8 ends by SIGTERM as before. Only where
+    SIGTERM has its default handling, in the main thread, where Python takes
+    signals: a handler someone else set, or an ignored SIGTERM, is kept.
+    """
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
+    ):
+        yield
+        return
+    received = False
+
+    def terminate(signum: int, frame: object) -> None:
+        nonlocal received
+        received = True
+        raise _Terminated
+
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if received:
+            os.kill(os.getpid(), signal.SIGTERM)
+
+
 @contextmanager
 def index_copy_for_diff(
     repo: Path, diff_range: str, env: Mapping[str, str] | None = None
@@ -1093,41 +1282,14 @@ def index_copy_for_diff(
     working tree refreshes the index and writes it back when a file's stat
     data changed but its contents didn't, whatever GIT_OPTIONAL_LOCKS says,
     so it would rewrite the user's index under a lock that a concurrent git
-    command can trip over. Pointed at this copy, it writes the copy. The copy
-    keeps the index's mtime: git trusts an entry's stat data only if the file
-    is older than the index. A range reads no working tree, and gets None.
+    command can trip over. Pointed at this copy (see :func:`index_copy`), it
+    writes the copy. A range reads no working tree, and gets None.
     """
     if ".." in diff_range:
         yield None
         return
-    argv, git_env = git_command(repo, "rev-parse", "--git-path", "index", env=env)
-    raw = _run_command(argv, cwd=repo, env=git_env).removesuffix(b"\n")
-    index = repo / os.fsdecode(raw)
-    with tempfile.TemporaryDirectory(prefix="vld8-index-") as tmp:
-        copy = Path(tmp) / "index"
-        try:
-            _copy_index(index, copy)
-        except OSError as exc:
-            raise ChecksError(
-                f"cannot copy the git index: {safe_error_text(exc)}"
-            ) from exc
+    with index_copy(repo, env) as (copy, _):
         yield copy
-
-
-def _copy_index(index: Path, copy: Path) -> None:
-    """Copy a regular-file ``index`` to ``copy`` with its mtime; none, if none."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    try:
-        fd = os.open(index, flags)
-    except FileNotFoundError:
-        return  # A repository with no index yet: git reads none either.
-    with os.fdopen(fd, "rb") as src:
-        st = os.fstat(src.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise OSError(f"{index.name} is not a regular file")
-        with open(copy, "xb") as dst:
-            shutil.copyfileobj(src, dst)
-    os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
 def is_partial_clone(repo: Path, env: Mapping[str, str] | None = None) -> bool:

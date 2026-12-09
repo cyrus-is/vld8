@@ -15,6 +15,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -2334,7 +2335,12 @@ def test_git_command_isolation() -> None:
             and env["GCM_INTERACTIVE"] == "never",
         )
         check(
-            "git_command takes no optional locks, so a diff never rewrites the index",
+            "git_command turns off Git Credential Manager's traces",
+            [env.get(n) for n in ("GCM_TRACE", "GCM_TRACE_SECRETS", "GCM_TRACE_MSAUTH")]
+            == ["0", "0", "0"],
+        )
+        check(
+            "git_command takes no optional locks",
             env["GIT_OPTIONAL_LOCKS"] == "0",
         )
         clean_env = checks.git_command(repo, "diff", "HEAD")[1]
@@ -2745,12 +2751,19 @@ def test_programs_found_outside_the_repo() -> None:
                 _planted(where, name, ran)
         real_git = shutil.which("git")
         assert real_git is not None
-        # A gh outside the repository, which prints the PATH it was given.
+        # A gh outside the repository, which prints the PATH it was given,
+        # and the git settings it would run git with.
         outside = tmp_path / "outside-bin"
         outside.mkdir()
-        (outside / "gh").write_text('#!/bin/sh\necho "$PATH"\n', encoding="utf-8")
+        (outside / "gh").write_text(
+            '#!/bin/sh\necho "$PATH"\necho "$GIT_CONFIG_PARAMETERS"\n'
+            "git config --get core.fsmonitor\ngit config --get core.hookspath\n",
+            encoding="utf-8",
+        )
         (outside / "gh").chmod(0o755)
         risky = ["", ".", "relative/bin", str(tools)]
+        _git(repo, "config", "core.fsmonitor", str(tools / "git"))
+        _git(repo, "config", "core.hooksPath", str(tools))
         try:
             os.chdir(repo)
             os.environ["PATH"] = os.pathsep.join(
@@ -2760,7 +2773,8 @@ def test_programs_found_outside_the_repo() -> None:
             argv, env = checks.git_command(repo, "rev-parse", "HEAD")
             selected = checks.select_checks(diff_range="HEAD~1..HEAD", repo=repo)
             sized = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo / "sub")
-            gh_path = checks._run_command(["gh"], cwd=repo).decode().strip()
+            gh_out = checks._run_command(["gh"], cwd=repo).decode().splitlines()
+            gh_path = gh_out[0]
             os.environ["PATH"] = os.pathsep.join(risky)
             missing_cli = _run_cli(
                 "checks", "--diff", "HEAD~1..HEAD", "--repo", str(repo)
@@ -2804,6 +2818,16 @@ def test_programs_found_outside_the_repo() -> None:
             "gh is found outside the repository and runs with that PATH",
             gh_path == os.pathsep.join([str(outside), os.path.dirname(real_git)])
             and not ran.exists(),
+        )
+        check(
+            "the git gh runs gets vld8's fsmonitor and hooks pins over the repo's",
+            gh_out[1:]
+            == [
+                f"'core.fsmonitor'='false' 'core.hooksPath'='{os.devnull}' "
+                "'maintenance.auto'='false'",
+                "false",
+                os.devnull,
+            ],
         )
         message = "only in PATH's absolute directories outside the repository"
         check(
@@ -2861,6 +2885,9 @@ def test_git_transport_settings() -> None:
             ),
             ("http.postBuffer", "1048576"),
             ("http.https://example.invalid/.lowSpeedTime", "10"),
+            # Which of the user's credentials for the remote's host to use.
+            ("credential.username", "someone"),
+            ("credential.https://example.invalid.useHttpPath", "true"),
         ]:
             _git(repo, "config", key, value)
         argv, env = checks.git_command(repo, "fetch", "origin")
@@ -2921,6 +2948,13 @@ def test_git_transport_settings() -> None:
                 "remote.<...>.proxy",
             ),
             ("fetch.bundleURI", "https://repo.invalid/b", "fetch.bundleuri"),
+            # A credential helper's own settings, such as a trace file.
+            ("credential.trace", str(Path(tmp) / "trace"), "credential.trace"),
+            (
+                "credential.https://example.invalid.traceSecrets",
+                "true",
+                "credential.<...>.tracesecrets",
+            ),
         ]
         refused = {}
         for key, value, shown in steering:
@@ -2976,7 +3010,7 @@ def test_git_transport_settings() -> None:
             many_message = str(exc)
         check(
             "a long list of such settings is cut short",
-            "http.proxy, http.curloptresolve, http.sslcainfo and 4 more,"
+            "http.proxy, http.curloptresolve, http.sslcainfo and 6 more,"
             in many_message,
         )
 
@@ -3043,26 +3077,104 @@ def test_git_transport_settings() -> None:
         )
         kept = Path(tmp) / "kept-index"
         index.rename(kept)
+
+        def refusal() -> str:
+            try:
+                checks.size_review(diff_range="HEAD", repo=repo)
+            except checks.ChecksError as exc:
+                return str(exc)
+            return ""
+
         index.symlink_to(kept)
-        through_link = checks.size_review(diff_range="HEAD", repo=repo)
+        link_message = refusal()
         index.unlink()
         os.mkfifo(index)
-        try:
-            checks.size_review(diff_range="HEAD", repo=repo)
-            fifo_message = ""
-        except checks.ChecksError as exc:
-            fifo_message = str(exc)
+        fifo_message = refusal()
+        index.unlink()
+        with open(index, "wb") as sparse:
+            sparse.truncate(64 << 20)
+        sparse_st = index.stat()
+        sparse_message = refusal()
         index.unlink()
         without_index = checks.size_review(diff_range="HEAD", repo=repo)
         kept.rename(index)
+        with mock.patch("vld8.checks.MAX_INDEX_BYTES", index.stat().st_size - 1):
+            large_message = refusal()
         check(
-            "an index read through a link is copied, one that isn't a regular "
-            "file is refused, and a missing one is read as git reads it",
-            through_link["files"] == 0
-            and fifo_message.startswith("cannot copy the git index:")
-            and "not a regular file" in fifo_message
+            "an index that is a symlink, not a regular file, sparse or over the "
+            "cap is refused, and a missing one is read as git reads it",
+            link_message == "cannot copy the git index: the index is a symlink"
+            and fifo_message
+            == "cannot copy the git index: the index is not a regular file"
+            and (
+                sparse_message
+                == "cannot copy the git index: the index is a sparse file"
+                # A filesystem that can't store a sparse file has no such index.
+                or sparse_st.st_blocks * 512 >= sparse_st.st_size
+            )
+            and large_message
+            == "cannot copy the git index: the index is larger than 0 MiB"
             and without_index["files"] == 1
             and not os.path.lexists(index.with_name("index.lock")),
+        )
+        check(
+            "the index cap is stated and far above a real index",
+            checks.MAX_INDEX_BYTES == 1 << 30,
+        )
+
+        # A split index: refreshing the copy writes no shared index into the
+        # repository's git directory.
+        _git(repo, "config", "splitIndex.maxPercentChange", "0")
+        _git(repo, "update-index", "--split-index")
+        git_dir = repo / ".git"
+        shared_before = sorted(n.name for n in git_dir.glob("sharedindex.*"))
+        later = time.time() + 240
+        os.utime(repo / "a.py", (later, later))
+        split_sized = checks.size_review(diff_range="HEAD", repo=repo)
+        check(
+            "a refreshed copy of a split index writes no shared index in .git",
+            shared_before != []
+            and sorted(n.name for n in git_dir.glob("sharedindex.*")) == shared_before
+            and split_sized["files"] == 0,
+        )
+        _git(repo, "update-index", "--no-split-index")
+
+        # SIGTERM while the copy exists: vld8 still ends by SIGTERM, without it.
+        child = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import os, signal, sys\n"
+                "from pathlib import Path\n"
+                "from vld8 import checks\n"
+                "with checks.index_copy(Path(sys.argv[1])) as (copy, _):\n"
+                "    print(copy.parent, flush=True)\n"
+                "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                "    print('still running', flush=True)\n",
+                str(repo),
+            ],
+            env=dict(os.environ, PYTHONPATH=str(ROOT)),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        left = child.stdout.splitlines()
+        check(
+            "SIGTERM removes the index copy and still ends vld8 by SIGTERM",
+            child.returncode == -signal.SIGTERM
+            and len(left) == 1
+            and not os.path.lexists(left[0])
+            and Path(left[0]).name.startswith("vld8-index-"),
+        )
+        with checks._cleanup_on_sigterm():
+            kept_handler = signal.getsignal(signal.SIGTERM)
+            with checks._cleanup_on_sigterm():
+                nested_handler = signal.getsignal(signal.SIGTERM)
+        check(
+            "the SIGTERM handler is set once and put back",
+            kept_handler is nested_handler
+            and kept_handler is not signal.SIG_DFL
+            and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL,
         )
 
 
@@ -3133,6 +3245,7 @@ def test_tracked_bare_repository_is_not_used() -> None:
         _git(outer, "worktree", "add", "-q", "--detach", str(tmp_path / "wt"))
         wt_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=tmp_path / "wt")
         git_dir = checks.git_command(outer / ".git", "rev-parse", "--git-dir")
+        in_git_dir = checks.git_command(outer / ".git" / "refs", "rev-parse", "HEAD")
         bare_argv = checks.git_command(bare, "rev-parse", "--git-dir")[0]
         bare_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=bare)
         check(
@@ -3140,12 +3253,110 @@ def test_tracked_bare_repository_is_not_used() -> None:
             "bare repository in no working tree work as before",
             outer_res["changedPaths"] == ["b.py"]
             and wt_res["changedPaths"] == ["b.py"]
-            and subprocess.run(
-                git_dir[0], env=git_dir[1], capture_output=True
-            ).returncode
-            == 0
+            and all(
+                subprocess.run(argv, env=env, capture_output=True).returncode == 0
+                for argv, env in (git_dir, in_git_dir)
+            )
             and "safe.bareRepository=explicit" not in bare_argv
             and bare_res["changedPaths"] == ["two.py"],
+        )
+        # git before 2.44 doesn't exempt a .git directory from the setting, so
+        # it isn't set there at all: this holds whatever git runs the tests.
+        check(
+            "git run in a checkout's .git directory gets no bare-repository pin",
+            "safe.bareRepository=explicit" not in git_dir[0] + in_git_dir[0]
+            and "safe.bareRepository=explicit"
+            in checks.git_command(outer, "rev-parse", "HEAD")[0],
+        )
+
+
+def test_moved_worktree_is_refused() -> None:
+    """A core.worktree naming another directory can't move what vld8 reviews."""
+    saved = dict(os.environ)
+    with tempfile.TemporaryDirectory(prefix="vld8-moved-wt-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        other = tmp_path / "other"
+        _init_git_repo(other)
+        _commit_files(other, {"secret_one.md": "1\n"}, "one")
+        _commit_files(other, {"secret_two.md": "2\n"}, "two")
+        (other / "servicemap.json").write_text("{not json", encoding="utf-8")
+        repo = tmp_path / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n"}, "a")
+        _commit_files(repo, {"b.py": "B = 1\n"}, "b")
+        (repo / "sub").mkdir()
+        (repo / "bin").mkdir()
+        ran = tmp_path / "planted-ran"
+        for name in ("git", "gh"):
+            _planted(repo / "bin", name, ran)
+        real_git = shutil.which("git")
+        assert real_git is not None
+
+        _git(repo, "config", "core.worktree", str(repo))
+        same = checks._git_toplevel(repo / "sub", None)
+        _git(repo, "config", "core.worktree", str(other))
+        errors = []
+        for where in (repo, repo / "sub"):
+            try:
+                checks._git_toplevel(where, None)
+                errors.append("")
+            except checks.ChecksError as exc:
+                errors.append(str(exc))
+        check(
+            "a core.worktree naming another directory is refused, and one naming "
+            "the checkout itself is not",
+            same == repo
+            and all(
+                e.startswith("the repository's config moves its working tree")
+                for e in errors
+            ),
+        )
+        try:
+            os.environ["PATH"] = os.pathsep.join(
+                [str(repo / "bin"), os.path.dirname(real_git), "/usr/bin", "/bin"]
+            )
+            runs = [
+                _run_cli(*args, "--repo", str(repo))
+                for args in (
+                    ("checks", "--diff", "HEAD"),
+                    ("checks", "--diff", "HEAD~1..HEAD"),
+                    ("review", "size", "--diff", "HEAD"),
+                    ("review", "size", "--pr", "1"),
+                )
+            ]
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
+        check(
+            "checks and review size refuse it before running anything it would "
+            "choose, or reading another repository",
+            all(
+                r.returncode == 1
+                and "moves its working tree" in r.stderr
+                and "secret" not in r.stdout + r.stderr
+                for r in runs
+            )
+            and not ran.exists(),
+        )
+        _git(repo, "config", "--unset", "core.worktree")
+
+        # A checkout whose .git is a file naming its git directory elsewhere.
+        split = tmp_path / "split"
+        _git(
+            tmp_path,
+            "init",
+            "-q",
+            f"--separate-git-dir={tmp_path / 'split.git'}",
+            str(split),
+        )
+        _git(split, "config", "user.email", "test@example.invalid")
+        _git(split, "config", "user.name", "Test")
+        _commit_files(split, {"c.py": "C = 1\n"}, "c")
+        _commit_files(split, {"d.py": "D = 1\n"}, "d")
+        check(
+            "a checkout with its git directory elsewhere still works",
+            checks.select_checks(diff_range="HEAD~1..HEAD", repo=split)["changedPaths"]
+            == ["d.py"],
         )
 
 
@@ -3169,6 +3380,7 @@ def main() -> int:
     test_programs_found_outside_the_repo()
     test_git_transport_settings()
     test_tracked_bare_repository_is_not_used()
+    test_moved_worktree_is_refused()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

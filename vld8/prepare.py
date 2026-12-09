@@ -9,12 +9,12 @@ runner-neutral ``prompt.md`` outside the worktree, and exits cleanly for both
 
 from __future__ import annotations
 
+import contextlib
 import json
 import secrets
 import shutil
 import subprocess
 import sys
-import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -319,6 +319,7 @@ def _toplevel(repo_dir: Path) -> Path:
 
     Every "outside the repository" check and every repo-relative read is made
     against this path; a subdirectory would let in-repo files pass as external.
+    It must be the checkout that holds ``--repo`` (checks.own_worktree_top).
     """
     try:
         out = trust._run_git(repo_dir, "rev-parse", "--show-toplevel")
@@ -328,11 +329,15 @@ def _toplevel(repo_dir: Path) -> Path:
     if not raw:
         raise PrepareError("--repo must be inside a git working tree")
     try:
-        return Path(raw).resolve(strict=True)
+        top = Path(raw).resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise PrepareError(
             f"cannot resolve the repository's top level: {checks.safe_error_text(exc)}"
         ) from exc
+    try:
+        return checks.own_worktree_top(repo_dir, top)
+    except checks.ChecksError as exc:
+        raise PrepareError(str(exc)) from exc
 
 
 def _is_shallow(repo_root: Path, *, env: dict[str, str]) -> bool:
@@ -386,27 +391,13 @@ def _working_tree_id(repo_root: Path, env: dict[str, str]) -> str:
     evidence is accepted only for the tree that is reviewed. A temporary copy
     of the index is used, so the user's index and working tree are untouched.
     """
-    try:
-        raw = trust._run_git(repo_root, "rev-parse", "--git-path", "index")
-    except trust.TrustError as exc:
-        raise PrepareError(str(exc)) from exc
-    index_path = Path(raw.decode("utf-8", "surrogateescape").strip())
-    if not index_path.is_absolute():
-        index_path = repo_root / index_path
-
-    with tempfile.TemporaryDirectory(prefix="vld8-index-") as tmp:
-        tmp_index = Path(tmp) / "index"
+    with contextlib.ExitStack() as stack:
         try:
-            has_index = index_path.is_file() and not index_path.is_symlink()
-            if has_index:
-                # With its mtime: git trusts an entry's stat data only if the
-                # file is older than the index, so a fresh mtime would hide an
-                # edit made in the same second the index was written.
-                shutil.copy2(index_path, tmp_index)
-        except OSError as exc:
-            raise PrepareError(
-                f"cannot copy the git index: {checks.safe_error_text(exc)}"
-            ) from exc
+            tmp_index, has_index = stack.enter_context(
+                checks.index_copy(repo_root, env)
+            )
+        except checks.ChecksError as exc:
+            raise PrepareError(str(exc)) from exc
 
         def git(*args: str, stdin: bytes | None = None) -> bytes:
             argv, git_env = checks.git_command(

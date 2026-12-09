@@ -844,6 +844,42 @@ def _write_evidence(path: Path, tree_id: str, exclusions: list[str]) -> Path:
     return path
 
 
+def test_moved_worktree_is_refused() -> None:
+    """A core.worktree naming another directory can't move what is reviewed."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-moved-") as tmp:
+        root = Path(tmp).resolve()
+        other = root / "other"
+        _init_git_repo(other)
+        _commit_files(other, {"secret.md": "s\n"})
+        repo = root / "repo"
+        _init_git_repo(repo)
+        base = _commit_files(repo, {"a.py": "A = 1\n"})
+        _commit_files(repo, {"a.py": "A = 2\n"}, "two")
+        (repo / "sub").mkdir()
+        _git(repo, "config", "core.worktree", str(repo))
+        check(
+            "a core.worktree naming the checkout itself is its top level",
+            prepare._toplevel(repo / "sub") == repo,
+        )
+        _git(repo, "config", "core.worktree", str(other))
+        _expect_error(
+            "a core.worktree naming another directory is refused",
+            prepare._toplevel,
+            repo / "sub",
+            needle="moves its working tree",
+        )
+        _expect_error(
+            "...before a review is prepared",
+            prepare.prepare_review,
+            repo=repo,
+            diff_range=base,
+            state_dir=root / "state",
+            run_id="moved",
+            needle="moves its working tree",
+        )
+        check("...and nothing is written", not (root / "state").exists())
+
+
 def test_single_ref_diff_names_the_working_tree() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-prep-dirty-") as tmp:
         root = Path(tmp)
@@ -1881,11 +1917,21 @@ def test_working_tree_id_branches_and_contract_constants() -> None:
             prepare._working_tree_id(repo, env) == stash_tree,
         )
         _git(repo, "checkout", "--", "a.py")
-        (repo / ".git" / "index").unlink()
+        kept_index = root / "kept-index"
+        (repo / ".git" / "index").rename(kept_index)
         check(
             "with no index file, the tree is HEAD's plus working-tree edits",
             prepare._working_tree_id(repo, env) == trust.compute_tree_id(repo, "HEAD"),
         )
+        (repo / ".git" / "index").symlink_to(kept_index)
+        _expect_error(
+            "an index that is a symlink is refused, as for a diff",
+            prepare._working_tree_id,
+            repo,
+            env,
+            needle="cannot copy the git index: the index is a symlink",
+        )
+        (repo / ".git" / "index").unlink()
         orig_run = checks._run_command
 
         def fail_write_tree(argv: list[str], **kwargs: Any) -> bytes:
@@ -3350,6 +3396,7 @@ def main() -> int:
     test_component_deep_fast_tier_and_security_lens()
     test_cli_exit_codes_and_error_validation()
     test_single_ref_diff_names_the_working_tree()
+    test_moved_worktree_is_refused()
     test_working_tree_review_reads_the_saved_tree()
     test_risk_list_matches_scoped_paths()
     test_change_type_scrutiny_matches_generator()
