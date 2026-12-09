@@ -1271,26 +1271,46 @@ def discard_previous_out(path: str) -> None:
     as this one's. Raises OSError if it can't be removed.
 
     Only a file write_atomic would replace is removed. If ``path`` is a
-    symlink, the link is removed, never the file it names. A descriptor alias
-    such as /dev/stdout, the file stdout or stderr has open, and anything that
-    isn't a regular file, such as a FIFO, is left alone: write_atomic writes
-    to those in place.
+    symlink, the link is removed, never the file it names, so the record is
+    then written as a new file at ``path``. A descriptor alias such as
+    /dev/stdout, the file stdout or stderr has open, and anything that isn't a
+    regular file, such as a FIFO, is left alone: write_atomic writes to those
+    in place. Nothing under /dev or /proc is removed, such as /dev/stdin.
     """
     try:
         st = os.stat(path)
+        names = (os.path.abspath(path), os.path.realpath(path))
     except OSError, ValueError:
         return  # nothing there, or a path write_atomic will refuse
     if A.is_fd_alias(path) or not stat.S_ISREG(st.st_mode):
         return
     if A._reaches_open_stream(path, st):
         return
+    if any(re.match(r"/+(?:dev|proc)(?:/|$)", name) for name in names):
+        return
     os.unlink(path)
+
+
+# A name for an open descriptor that macOS stats as the device node rather than
+# the file open on it. (Linux's /dev/fd/N and /dev/stdin are links that
+# realpath resolves to the file itself.)
+_DESCRIPTOR_PATH_RE = re.compile(r"/+dev/+(?:fd/+(\d+)|std(in|out|err))")
+
+
+def _file_stat(path: str) -> os.stat_result:
+    """os.stat of ``path``, or of the descriptor it names, so that
+    --config /dev/fd/3 compares equal to the file open on descriptor 3."""
+    m = _DESCRIPTOR_PATH_RE.fullmatch(os.path.realpath(path))
+    if m:
+        fd = int(m.group(1)) if m.group(1) else ("in", "out", "err").index(m.group(2))
+        return os.fstat(fd)
+    return os.stat(path)
 
 
 def _same_file(a: str, b: str) -> bool:
     try:
-        return os.path.samefile(a, b)
-    except OSError, ValueError:
+        return os.path.samestat(_file_stat(a), _file_stat(b))
+    except OSError, ValueError, OverflowError:
         return False
 
 
@@ -1327,9 +1347,17 @@ def main():
     )
     ap.add_argument(
         "--out",
-        help="Write the behavioral record here (default: stdout). With --run, a "
-        "file already there is removed first, so a run that fails leaves no "
-        "previous record behind; a capture that fails writes a record with "
+        help="Write the behavioral record here (default: stdout). With --run, "
+        "once the arguments parse, a regular file already here is removed "
+        "before the run starts, so a run that fails after that leaves no "
+        "previous record; if it can't be removed, the run stops with an error "
+        "and the file stays. A symlink is removed itself, not the file it names, "
+        "and the record is then written as a new file at this path. These are "
+        "not removed: a descriptor such as /dev/stdout or a file that stdout or "
+        "stderr also writes to, where the record is added after what is "
+        "already there; a FIFO; and anything under /dev or /proc. A run whose "
+        "--out names its --config, --baseline or guidance "
+        "file is refused. A capture that fails writes a record with "
         "captured: false",
     )
     ap.add_argument(
@@ -1347,10 +1375,20 @@ def main():
     ap.add_argument("--indent", type=int, default=2)
     args = ap.parse_args()
 
+    gpath = (
+        Path(args.guidance)
+        if args.guidance
+        else Path(__file__).parent / "mcp_risk_guidance.yaml"
+    )
     if args.run and args.out:
         # Before anything can fail, so no failure leaves a stale record that
-        # the analyzer's --behavioral would fold in as this run's evidence.
-        for flag, value in (("--config", args.config), ("--baseline", args.baseline)):
+        # the analyzer's --behavioral would fold in as this run's evidence. The
+        # files a run reads are kept: removing one would lose it with no record.
+        for flag, value in (
+            ("--config", args.config),
+            ("--baseline", args.baseline),
+            ("guidance", str(gpath)),
+        ):
             if value and _same_file(args.out, value):
                 print(f"Error: --out names the {flag} file", file=sys.stderr)
                 sys.exit(1)
@@ -1363,11 +1401,6 @@ def main():
             )
             sys.exit(1)
 
-    gpath = (
-        Path(args.guidance)
-        if args.guidance
-        else Path(__file__).parent / "mcp_risk_guidance.yaml"
-    )
     if not gpath.exists():
         A.exit_not_found("guidance file", gpath)
     g = A.load_or_exit(A.Guidance, gpath)

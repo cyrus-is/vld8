@@ -163,8 +163,13 @@ and never part of the default review.
    The exception is a server that declares no `tools` capability and answers `tools/list` with an
    error: MCP has it serve no tools, so the record says it has no tool surface.
 
-   With `--run`, a file already at `--out` is removed first, so a failed run never leaves an old record
-   for `--behavioral` to read.
+   With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
+   starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink is
+   removed itself, not the file it names, and the record is then written as a new file at that path.
+   A file that can't be removed stops the run and stays. These aren't removed: a descriptor such as
+   `/dev/stdout` or a file that stdout or stderr also writes to, where the record is added after what
+   is already there; a FIFO; and anything under `/dev` or `/proc`, such as `/dev/stdin`. A run whose
+   `--out` names its `--config`, `--baseline` or guidance file is refused.
 
 Two cross-cutting evidence layers feed the verdict:
 

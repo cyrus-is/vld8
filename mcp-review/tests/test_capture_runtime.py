@@ -1182,6 +1182,125 @@ with tempfile.TemporaryDirectory() as td:
             and analysis.read_text(encoding="utf-8") == '{"tools": []}',
         )
 
+    # The guidance file is read too, whether named or the default.
+    guidance_copy = Path(td) / "guidance.yaml"
+    guidance_text = (ROOT / "mcp_risk_guidance.yaml").read_text(encoding="utf-8")
+    guidance_copy.write_text(guidance_text, encoding="utf-8")
+    default_link = Path(td) / "default-guidance.yaml"
+    default_link.symlink_to(ROOT / "mcp_risk_guidance.yaml")
+    for label, argv in (
+        (
+            "a --guidance",
+            ["--guidance", str(guidance_copy), "--out", str(guidance_copy)],
+        ),
+        ("the default guidance", ["--out", str(default_link)]),
+    ):
+        code, err = cli({"s": shaped({})}, "--server", "s", "--run", *argv)
+        check(
+            f"--out: naming {label} file is refused and the file kept",
+            code == 1
+            and err == "Error: --out names the guidance file\n"
+            and guidance_copy.read_text(encoding="utf-8") == guidance_text
+            and default_link.is_symlink(),
+        )
+
+    # An input named by its open descriptor (macOS stats /dev/fd/N as the
+    # device, not the file) is compared through the descriptor.
+    def by_descriptor(flag, path, *argv, stdin_path=None):
+        with open(path, "rb") as fh, open(stdin_path or os.devnull, "rb") as stdin:
+            fd = fh.fileno()
+            name = "/dev/stdin" if stdin_path else f"/dev/fd/{fd}"
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "capture_runtime.py"), flag, name]
+                + list(argv),
+                stdin=stdin,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=60,
+                pass_fds=(fd,),
+            )
+        return proc.returncode, proc.stderr
+
+    cfg.write_text(json.dumps({"mcpServers": {"s": shaped({})}}), encoding="utf-8")
+    code, err = by_descriptor(
+        "--config", cfg, "--server", "s", "--run", "--out", str(cfg)
+    )
+    check(
+        "--out: naming the --config file open as /dev/fd/N is refused",
+        code == 1
+        and err == "Error: --out names the --config file\n"
+        and "mcpServers" in cfg.read_text(encoding="utf-8"),
+    )
+    cfg.write_text(json.dumps({"mcpServers": {"s": shaped({})}}), encoding="utf-8")
+    code, err = by_descriptor(
+        "--baseline",
+        analysis,
+        "--config",
+        str(cfg),
+        "--server",
+        "s",
+        "--run",
+        "--out",
+        str(analysis),
+        stdin_path=analysis,
+    )
+    check(
+        "--out: naming the --baseline file read as /dev/stdin is refused",
+        code == 1
+        and err == "Error: --out names the --baseline file\n"
+        and analysis.read_text(encoding="utf-8") == '{"tools": []}',
+    )
+    check(
+        "--out: a descriptor that isn't open names no file",
+        not C._same_file("/dev/fd/999", str(cfg))
+        and not C._same_file(f"/dev/fd/{10**30}", str(cfg)),
+    )
+
+    # Nothing under /dev or /proc is removed: /dev/stdin with stdin from a
+    # regular file stats as that file, but removing the name would remove the
+    # device node (as root) or fail.
+    analysis.write_text('{"tools": []}', encoding="utf-8")
+    code, err = by_descriptor(
+        "--out",
+        analysis,
+        "--config",
+        str(cfg),
+        "--server",
+        "missing",
+        "--run",
+        stdin_path=analysis,
+    )
+    check(
+        "--out: /dev/stdin read from a regular file is never removed",
+        code == 1
+        and err.startswith("Error: ")
+        and "cannot remove" not in err
+        and analysis.read_text(encoding="utf-8") == '{"tools": []}',
+    )
+    analysis.write_text('{"tools": []}', encoding="utf-8")
+    with open(analysis, "rb") as stdin:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); "
+                "import capture_runtime as C; C.discard_previous_out('/dev/stdin'); "
+                "C.discard_previous_out('//dev/../dev/stdin')",
+                str(ROOT),
+            ],
+            stdin=stdin,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    check(
+        "--out: /dev/stdin open on a regular file is left alone",
+        proc.returncode == 0
+        and proc.stderr == ""
+        and analysis.read_text(encoding="utf-8") == '{"tools": []}',
+    )
+
     target = Path(td) / "target.json"
     target.write_text(_STALE, encoding="utf-8")
     link = Path(td) / "link.json"
