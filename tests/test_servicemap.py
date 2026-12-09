@@ -4865,7 +4865,7 @@ def test_map_hash() -> None:
                 "--map",
                 str(renamed / "unhashed.json"),
                 "--repo-name",
-                "nope‮",
+                "nope\u202e",
             )
             blank_name = _run_hash(
                 "--repo",
