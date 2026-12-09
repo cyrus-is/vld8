@@ -50,13 +50,11 @@ class InstallResult:
     """What :func:`install` did.
 
     The class is part of the package's API, so fields are added at the end and
-    never reordered: ``copy_failed`` came after the others.
+    never reordered: those after ``skipped_crawl`` came after 2.0.1.
     """
 
     target: Path
     installed: list[str] = field(default_factory=list)  # command files written
-    # review skills whose generator exited non-zero or whose file was refused
-    failed: list[str] = field(default_factory=list)
     # scrutineer-era files moved to the backup folder
     retired: list[str] = field(default_factory=list)
     # renamed the MCP suppressions file
@@ -65,16 +63,18 @@ class InstallResult:
     previews: list[str] = field(default_factory=list)
     # review skills that lack the requested preview
     preview_missing: list[str] = field(default_factory=list)
-    # per-file explanation for preview_missing entries
-    preview_missing_reasons: dict[str, str] = field(default_factory=dict)
     # not regenerated; still hold an earlier preview
     preview_kept: list[str] = field(default_factory=list)
-    # per-file note explaining why preview_kept entries still hold a preview
-    preview_kept_reasons: dict[str, str] = field(default_factory=dict)
     # regenerated without the preview they held
     preview_dropped: list[str] = field(default_factory=list)
     service_map_note: str = ""
     skipped_crawl: bool = False
+    # review skills whose generator exited non-zero or whose file was refused
+    failed: list[str] = field(default_factory=list)
+    # per-file explanation for preview_missing entries
+    preview_missing_reasons: dict[str, str] = field(default_factory=dict)
+    # per-file note explaining why preview_kept entries still hold a preview
+    preview_kept_reasons: dict[str, str] = field(default_factory=dict)
     # static skills that could not be copied (the log says why)
     copy_failed: list[str] = field(default_factory=list)
 
@@ -412,10 +412,15 @@ def _run_generator(
     cmd = [sys.executable, "-E", str(generator), str(target), "--output", output]
     for milestone in previews:
         cmd += ["--preview", milestone]
-    if sm.path is not None:
-        cmd += ["--service-map", str(sm.path)]
-    else:
+    if sm.path is None:
         cmd += ["--no-service-map"]
+    elif not sm.discovered:
+        cmd += ["--service-map", str(sm.path)]
+    # Otherwise the map is the target's own servicemap.json, which the
+    # generator finds itself and holds to the rule _existing_map applies. It
+    # names that map by its place in the repo, never by where a link there
+    # leads, which is the repo's choice and may hold terminal escapes; handed
+    # on as --service-map, that path would be printed as the user's own.
     if force:
         cmd += ["--force"]
     log(f"  running {generator.parent.name} → {output_rel}")
@@ -435,6 +440,34 @@ _PREVIEW_FLAGS_RE = re.compile(
 )
 
 
+# How much of a review skill's end is read for its preview marker, the last
+# line a generator writes: far more than the marker and the blank lines around
+# it. A skill has no size cap, since a large map makes a large one.
+PREVIEW_TAIL_BYTES = 64 * 1024
+
+
+def _read_tail_nofollow(path: Path, max_bytes: int) -> str:
+    """The last whole lines in the final ``max_bytes`` of ``path``, as text.
+
+    ``path`` must be a regular file, not a symlink: OSError when it can't be
+    opened, a symlink included, and ValueError when it isn't a regular file.
+    O_NONBLOCK keeps a FIFO from hanging the open. A line the read starts
+    inside is dropped.
+    """
+    fd = os.open(
+        path,
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+    )
+    with open(fd, "rb") as handle:
+        size = os.fstat(handle.fileno())
+        if not stat.S_ISREG(size.st_mode):
+            raise ValueError("it is not a regular file")
+        start = max(0, size.st_size - max_bytes)
+        handle.seek(start)
+        text = handle.read(max_bytes).decode("utf-8", errors="replace")
+    return text.partition("\n")[2] if start else text
+
+
 def _preview_marker_line(path: Path, root: Path) -> str | None:
     """Return the trailing preview marker line if present on disk, else None.
 
@@ -442,19 +475,16 @@ def _preview_marker_line(path: Path, root: Path) -> str | None:
     on the way are followed: by now :func:`_claude_dir_problem` has accepted
     them, a link out of the repo only with ``--follow-claude-link`` (a
     ``.claude/`` kept in a dotfiles repo). The file itself must be a regular
-    file, not a symlink, of at most ``MAX_SKILL_FILE_BYTES``. Anything else
-    reads as no marker.
+    file, not a symlink, and only its last :data:`PREVIEW_TAIL_BYTES` are
+    read. Anything else reads as no marker.
     """
     normalized = Path(os.path.abspath(path))
     if not normalized.is_relative_to(os.path.abspath(root)):
         return None
     try:
-        raw = checks.read_regular_file_nofollow(
-            normalized, max_bytes=MAX_SKILL_FILE_BYTES
-        )
+        text = _read_tail_nofollow(normalized, PREVIEW_TAIL_BYTES)
     except OSError, ValueError:
         return None
-    text = raw.decode("utf-8", errors="replace")
     last = next((ln for ln in reversed(text.splitlines()) if ln.strip()), "")
     return last if last.startswith(paths.PREVIEW_MARKER) else None
 
@@ -574,15 +604,19 @@ def install(
     )
     result.service_map_note = sm.note
     result.skipped_crawl = sm.method == "skip"
-    log(f"  {sm.note}")
+    # The note's paths are escaped already; this catches anything else.
+    log(f"  {checks.safe_error_text(sm.note, max_len=1 << 16, escape_backslash=False)}")
+    # A crawl refused below leaves no map: the re-run would reuse it.
+    crawled_map = target / paths.SERVICEMAP_FILE
     if sm.method == "crawl" and _claude_dir_dests(target) != claude_dests:
         # The crawl ran in the repo and could have changed .claude/ since the
         # check above. Any change is refused, --follow-claude-link or not: the
         # user approved the link they made, not one the crawl made.
         raise ValueError(
             f"not installing into {_shown(target)}: .claude or .claude/commands "
-            "changed "
-            "during the crawl; check what changed there, then re-run"
+            "changed during the crawl, so its map wasn't used"
+            f"{servicemap.drop_left_map(crawled_map)}; check what changed there, "
+            "then re-run"
         )
     if sm.method == "crawl":
         commands_after = _commands_listing(commands_dir)
@@ -596,8 +630,9 @@ def install(
             more = f" and {len(changed) - 5} more" if len(changed) > 5 else ""
             raise ValueError(
                 f"not installing into {_shown(target)}: the crawl added, removed or "
-                f"changed {shown}{more} in .claude/commands; check what changed "
-                "there, then re-run"
+                f"changed {shown}{more} in .claude/commands, so its map wasn't used"
+                f"{servicemap.drop_left_map(crawled_map)}; check what changed there, "
+                "then re-run"
             )
 
     # 2. Copy the static skills.

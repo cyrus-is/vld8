@@ -327,6 +327,37 @@ def _exit_error(message: str) -> NoReturn:
     sys.exit(1)
 
 
+def _terminal_path(path) -> str:
+    """A service map's path for a terminal line, with hidden characters escaped.
+
+    The path comes from the user or the repo, so it may hold terminal escapes
+    or characters that hide text. Each character _one_line escapes as hidden
+    (_ESCAPED_CATEGORIES, _IGNORABLE_RANGES) is written as an escape, and so
+    is a backslash followed by x, u or U, so each of those sequences in the
+    result is an escape, never the path's own text.
+    """
+    text = str(path)
+    out = []
+    for i, ch in enumerate(text):
+        code = ord(ch)
+        if (ch == "\\" and text[i + 1 : i + 2] in ("x", "u", "U")) or (
+            not " " <= ch <= "~"
+            and (
+                unicodedata.category(ch) in _ESCAPED_CATEGORIES
+                or any(lo <= code <= hi for lo, hi in _IGNORABLE_RANGES)
+            )
+        ):
+            if code <= 0xFF:
+                out.append(f"\\x{code:02x}")
+            elif code <= 0xFFFF:
+                out.append(f"\\u{code:04x}")
+            else:
+                out.append(f"\\U{code:08x}")
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
 def _vld8_version() -> str:
     """Resolve the vld8 release version for preview markers."""
     pyproject = Path(__file__).resolve().parent.parent / "pyproject.toml"
@@ -952,8 +983,8 @@ _IGNORABLE_RANGES = (
 # separators other than U+0020, such as U+00A0 and U+3000, and the Braille
 # blank U+2800, which show as a space, and the private-use ranges, which a font
 # draws as it likes, often as nothing. Claude Code's patterns take the space
-# separators for blanks too. vld8's hidden characters leave these out, since
-# `vld8 map links` refuses a name with a hidden character rather than escape it.
+# separators for blanks too. vld8's hidden characters leave these out: they
+# are escaped only where text from the repo goes into a skill, as here.
 _LOOKALIKE_RANGES = (
     (0x00A0, 0x00A0),
     (0x1680, 0x1680),
@@ -2289,30 +2320,33 @@ def main():
     sm_path = sm_shown = None
     if args.service_map:
         # A map the user named is theirs to choose, wherever it is or points.
-        sm_path = sm_shown = repo_path / args.service_map
+        # Its path is printed escaped, as is the one found below.
+        sm_path = repo_path / args.service_map
+        sm_shown = _terminal_path(sm_path)
     elif not args.no_service_map:
         candidate = repo_path / "servicemap.json"
+        shown = _terminal_path(candidate)
         # lexists, as `vld8 install` checks: exists() follows the link, and
         # takes one that loops, or a chain longer than the system follows, for
         # no map. A loop can't be resolved, so it is refused below; a long
         # chain is judged by where it leads, like any other link.
         if os.path.lexists(candidate):
-            print(f"Auto-detected service map at: {candidate}")
+            print(f"Auto-detected service map at: {shown}")
             # The repo's own map is the repo's to plant, so it must resolve
             # inside the repo, outside .git/, as `vld8 install` requires; a link
             # to another file in the repo is fine. The link's target is the
             # repo's choice too, so it is never printed.
             try:
-                sm_path, sm_shown = _resolve(candidate), candidate
+                sm_path, sm_shown = _resolve(candidate), shown
             except OSError:
-                _exit_error(f"{candidate} is a symlink that can't be resolved")
+                _exit_error(f"{shown} is a symlink that can't be resolved")
             if not _in_repo_tree(sm_path, repo_path):
                 where = (
                     "into .git/"
                     if _repo_relative(sm_path, repo_path) is not None
                     else f"outside the repository {repo_path}"
                 )
-                _exit_error(f"{candidate} leads {where}")
+                _exit_error(f"{shown} leads {where}")
 
     service_map = None
     if sm_path is not None:

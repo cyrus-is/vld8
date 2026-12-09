@@ -35,13 +35,12 @@ import subprocess
 import sys
 import sysconfig
 import threading
-import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-from . import checks, paths
+from . import checks, findings, paths
 from .paths import SERVICEMAP_FILE
 
 
@@ -50,6 +49,9 @@ class ServiceMapResult:
     path: Path | None  # resolved servicemap.json, or None if there is no map
     method: str  # "reuse" | "crawl" | "disabled" | "skip"
     note: str  # human-readable explanation for the install summary
+    # True for the target's own servicemap.json, found or crawled: the
+    # generators find it themselves, under the rule _existing_map applies.
+    discovered: bool = False
 
 
 def _inside(entry: str, root: Path) -> bool:
@@ -179,7 +181,7 @@ def acquire(
     existing = _existing_map(target)
     if existing is not None:
         return ServiceMapResult(
-            existing, "reuse", f"reusing existing {SERVICEMAP_FILE}"
+            existing, "reuse", f"reusing existing {SERVICEMAP_FILE}", discovered=True
         )
 
     if not crawl:
@@ -209,8 +211,13 @@ def acquire(
         )
 
     produced = _crawl(target, run_build_tools=run_build_tools, log=log)
+    # The crawl chose where the map leads, so its path is escaped.
     return ServiceMapResult(
-        produced, "crawl", f"crawled service map via `claude -p` -> {produced}"
+        produced,
+        "crawl",
+        "crawled service map via `claude -p` -> "
+        f"{checks.safe_error_text(str(produced))}",
+        discovered=True,
     )
 
 
@@ -220,11 +227,16 @@ def acquire(
 # So the skill's text goes in on stdin, project and local settings aren't
 # loaded, no skill or command can be invoked, and only MCP servers named on
 # the command line (none) start. Tool permissions come from user settings,
-# and the rules :func:`_crawl_argv` adds.
+# and the rules :func:`_crawl_argv` adds. The permission mode is dontAsk,
+# whatever the user's settings name as their default: a tool use that no rule
+# allows is denied, never let through as bypassPermissions or acceptEdits
+# would, since nobody is there to ask.
 CRAWL_OPTIONS = (
     "-p",
     "--setting-sources",
     "user",
+    "--permission-mode",
+    "dontAsk",
     "--disable-slash-commands",
     "--strict-mcp-config",
 )
@@ -263,13 +275,18 @@ BUILD_TOOL_COMMANDS = (
 )
 # What the skill never runs, flag or not: the go subcommands that run the
 # repository's code (and `go -C` in each spelling go takes, which reaches them
-# from another directory), the other build tools it names, with the wrappers a
-# repository ships, and the infrastructure and hosting CLIs its service-signal
-# scan names, whose commands (`cdk synth`, `pulumi preview`, `sst dev`,
-# `firebase deploy`, `netlify build`, `vercel build`) run the repository's
-# code. A rule for a program also matches a path that ends in it, so `gradlew`
-# covers a wrapper in a subdirectory, such as `android/gradlew`. `bazelisk` is
-# bazel, and `dotnet` runs MSBuild.
+# from another directory); `go env -w` and `-u`, which change the user's Go
+# settings, so the change outlasts the crawl; the other build tools it names,
+# with the wrappers a repository ships; the JavaScript runtimes `bun`, `bunx`
+# and `deno`, which run a repository's scripts as npm does; and the
+# infrastructure and hosting CLIs, whose commands run the repository's code:
+# those its service-signal scan names (`cdk synth`, `pulumi preview`, `sst
+# dev`, `firebase deploy`, `netlify build`, `vercel build`), Terraform and
+# OpenTofu (`plan` runs a configuration's external programs), Terragrunt
+# (`run_cmd`), AWS SAM (`sam build`) and the Serverless Framework. A rule for
+# a program also matches a path that ends in it, so `gradlew` covers a wrapper
+# in a subdirectory, such as `android/gradlew`. `bazelisk` is bazel, `dotnet`
+# runs MSBuild, `tofu` is OpenTofu and `sls` is serverless.
 NEVER_RUN_COMMANDS = (
     "go run",
     "go test",
@@ -279,6 +296,8 @@ NEVER_RUN_COMMANDS = (
     "go --C",
     "go -C=",
     "go --C=",
+    "go env -w",
+    "go env -u",
     "make",
     "gradle",
     "gradlew",
@@ -290,12 +309,21 @@ NEVER_RUN_COMMANDS = (
     "bazelisk",
     "msbuild",
     "dotnet",
+    "bun",
+    "bunx",
+    "deno",
     "cdk",
     "pulumi",
     "sst",
     "firebase",
     "netlify",
     "vercel",
+    "terraform",
+    "tofu",
+    "terragrunt",
+    "sam",
+    "serverless",
+    "sls",
 )
 # The go flags that name a program for go to run, which the repository can
 # ship: `-toolexec` (on build, `list -export`, vet, fix and the rest),
@@ -303,12 +331,17 @@ NEVER_RUN_COMMANDS = (
 # `-extar`, which go in `-ldflags`. Each is denied anywhere in a command, so
 # with one dash or two, joined with `=` or not, in GOFLAGS, and after `env`.
 NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
-# Programs that run a command handed to them as text, which would carry any
-# command above past its rule: the shells' `-c`, `eval`, `exec`, and `find`'s
-# `-exec`, `-execdir`, `-ok` and `-okdir`. Claude Code already looks past
-# `env`, `command`, `nice`, `nohup`, `timeout`, `time` and `xargs` to the
-# command they run; `env` is denied too, in case a version doesn't. The skill
-# runs none of these.
+# Programs that run a command or code handed to them as text, or a file's text
+# as commands, which would carry any command above past its rule: the shells'
+# `-c`, `eval`, `exec`, `source` and `.`; `find`'s `-exec`, `-execdir`, `-ok`
+# and `-okdir`; `watch` and `parallel`; git's `-c` and `--config-env`, which
+# can name a program for git to run (a pager, an editor, a `!` alias), and its
+# `submodule foreach` and `bisect run`; awk, whose programs can run commands;
+# node, perl and ruby; and python's `-c`. Python itself stays allowed, since
+# the skill's vld8 commands run on it. Claude Code already looks past `env`,
+# `command`, `nice`, `nohup`, `timeout`, `time` and `xargs` to the command
+# they run; `env` is denied too, in case a version doesn't. The skill runs
+# none of these.
 COMMAND_RUNNERS = (
     "env",
     "sh",
@@ -321,8 +354,25 @@ COMMAND_RUNNERS = (
     "fish",
     "eval",
     "exec",
+    "source",
+    ".",
     "find *-exec",
     "find *-ok",
+    "watch",
+    "parallel",
+    "git -c",
+    "git --config-env=",
+    "git submodule foreach",
+    "git bisect run",
+    "awk",
+    "gawk",
+    "mawk",
+    "nawk",
+    "node",
+    "perl",
+    "ruby",
+    "python -c",
+    "python3 -c",
 )
 RUN_BUILD_TOOLS_ARG = "--run-build-tools"
 
@@ -383,12 +433,14 @@ def _crawl_argv(
     """The command line for a crawl, with ``claude`` the CLI's path.
 
     The skill's ``vld8 map`` commands are allowed, so the crawl needs no user
-    rule naming this vld8's path for them. The rule goes in as JSON settings:
-    on the command line, ``--allowedTools`` ends a rule at its first ``)``,
-    which a path can hold. So do the rules that deny writes under the
-    ``target``'s ``.claude`` (see :func:`_claude_write_denies`). ``deny_go``
-    denies ``go`` itself, for a ``go`` on PATH that can't be trusted (see
-    :func:`_crawl_go`).
+    rule naming this vld8's path for them, and so is writing the map, the
+    ``target``'s ``servicemap.json`` and no other file, which the dontAsk mode
+    (see :data:`CRAWL_OPTIONS`) would deny without a rule. The rules go in as
+    JSON settings: on the command line, ``--allowedTools`` ends a rule at its
+    first ``)``, which a path can hold. So do the rules that deny writes under
+    the ``target``'s ``.claude`` (see :func:`_claude_write_denies`).
+    ``deny_go`` denies ``go`` itself, for a ``go`` on PATH that can't be
+    trusted (see :func:`_crawl_go`).
     """
     denied = NEVER_RUN_COMMANDS + NEVER_RUN_FLAGS + COMMAND_RUNNERS
     if not run_build_tools:
@@ -397,6 +449,9 @@ def _crawl_argv(
         denied += ("go",)
     settings: dict = {"permissions": {"allow": [f"Bash({_vld8_command()} map:*)"]}}
     if target is not None:
+        # Where `vld8 map check-path` puts it, which the skill writes to.
+        out = _glob_escaped(str(target.resolve() / SERVICEMAP_FILE))
+        settings["permissions"]["allow"].append(f"Edit(/{out})")
         settings["permissions"]["deny"] = _claude_write_denies(target)
     return [
         claude,
@@ -478,12 +533,21 @@ def _shown_name(text: str) -> str:
     return checks.safe_error_text("".join(out), escape_backslash=False)
 
 
-def _hidden_name(name: str) -> bool:
-    """True if ``name`` can't be printed as plain text: it would read as another."""
-    if any(checks.is_hidden_char(ch) for ch in name):
-        return True
-    plain = checks.safe_error_text(name, max_len=1 << 16, escape_backslash=False)
-    return plain != name
+def has_unprintable_path_char(text: str) -> bool:
+    """True if ``text`` holds a character a path printed exactly may not hold.
+
+    The rule repo-relative paths are held to (see
+    :data:`findings.PATH_REFUSED_RANGES`): no control, line or paragraph
+    separator, surrogate (bytes that aren't text), bidi control or tag
+    character. Joiners, variation selectors, soft hyphens, zero-width spaces
+    and byte-order marks are allowed, since real names use them, such as a
+    Persian ZWNJ or an emoji's VS16; error text escapes them.
+    """
+    return (
+        findings._has_control_char(text)
+        or findings._has_surrogate(text)
+        or any(findings.is_refused_path_char(ch) for ch in text)
+    )
 
 
 def _collapse(found: dict[tuple[str, ...], bool], budget: int) -> tuple[set, bool]:
@@ -539,9 +603,9 @@ def _collapse(found: dict[tuple[str, ...], bool], budget: int) -> tuple[set, boo
 def _check_printable(line: str, shown_repo: str, plain: set[str]) -> None:
     """ValueError if ``line``, a path to print, can't be printed as it is.
 
-    One of its names may hold a hidden character (see :func:`_hidden_name`),
-    or the line may start the way a line that isn't a path does. ``plain``
-    holds the names already checked.
+    One of its names may hold a character no printed path may (see
+    :func:`has_unprintable_path_char`), or the line may start the way a line
+    that isn't a path does. ``plain`` holds the names already checked.
     """
     if line.startswith(LINKS_TRAILERS):
         raise ValueError(
@@ -552,11 +616,11 @@ def _check_printable(line: str, shown_repo: str, plain: set[str]) -> None:
     for name in line.rstrip("/").split("/"):
         if name in plain:
             continue
-        if _hidden_name(name):
+        if has_unprintable_path_char(name):
             raise ValueError(
-                f"{_shown_name(line)} in {shown_repo} has a name with a hidden, "
-                "control or formatting character, or bytes that aren't text, so "
-                f"it can't be listed as plain text; rename it, or {INSTALL_WITHOUT_MAP}"
+                f"{_shown_name(line)} in {shown_repo} has a name with a control, "
+                "bidi or tag character, or bytes that aren't text, so it can't be "
+                f"listed as plain text; rename it, or {INSTALL_WITHOUT_MAP}"
             )
         plain.add(name)
 
@@ -673,36 +737,19 @@ def list_links(
     return Links(sorted(lines), True, shown_collapsed, unlisted)
 
 
-# The characters a path printed for use may not hold, beyond controls and
-# surrogates (bytes that aren't text): bidi controls, which reorder how it
-# reads, and tag characters, which hide text. Joiners, variation selectors,
-# soft hyphens, zero-width spaces and byte-order marks are allowed, since real
-# names use them, such as a Persian ZWNJ or an emoji's VS16.
-BIDI_CONTROLS = frozenset(
-    {0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
-)
-TAG_CHARACTERS = range(0xE0000, 0xE0080)
-
-
 def unprintable_path(text: str, encoding: str) -> str | None:
     """``text``, escaped for an error, when it can't be printed as a path; else None.
 
     A path printed for a reader to use is printed exactly, so one is refused
-    when it holds a control, a surrogate, a bidi control or a tag character
-    (see :data:`BIDI_CONTROLS`), or when ``encoding`` can't carry it.
+    when it holds a character no printed path may (see
+    :func:`has_unprintable_path_char`), or when ``encoding`` can't carry it.
     """
     try:
         text.encode(encoding)
     except UnicodeEncodeError:
         return _shown_name(text)
-    for ch in text:
-        code = ord(ch)
-        if (
-            unicodedata.category(ch) in ("Cc", "Cs")
-            or code in BIDI_CONTROLS
-            or code in TAG_CHARACTERS
-        ):
-            return _shown_name(text)
+    if has_unprintable_path_char(text):
+        return _shown_name(text)
     return None
 
 
@@ -880,13 +927,17 @@ def _crawl_env(target: Path | None = None, go_dir: str | None = None) -> dict:
     """The crawl's environment: :func:`_search_path`, and no PYTHONPATH.
 
     ``go_dir``, the real ``go``'s directory (see :func:`_crawl_go`), goes
-    first in PATH, ahead of any version manager's shim. A shell profile can
-    add PYTHONPATH back, so the vld8 commands don't rest on this: an installed
-    vld8 runs with ``-E``, and a clone sets its own.
+    first in PATH, ahead of any version manager's shim, and GOTOOLCHAIN is
+    ``local``, so a ``go`` run without the skill's settings still runs that Go
+    and no toolchain a ``go.mod`` names. A shell profile can add PYTHONPATH
+    back, so the vld8 commands don't rest on this: an installed vld8 runs with
+    ``-E``, and a clone sets its own.
     """
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     search = _search_path(target)
     env["PATH"] = os.pathsep.join(filter(None, (go_dir, search)))
+    if go_dir is not None:
+        env["GOTOOLCHAIN"] = "local"
     return env
 
 
@@ -944,66 +995,107 @@ class CrawlTerminated(BaseException):
     """
 
 
-def _raise_terminated(_signum, _frame):
-    raise CrawlTerminated
+class _CrawlStop:
+    """What SIGTERM to vld8 does while a crawl runs (see :func:`_sigterm_raises`).
+
+    The first raises :class:`CrawlTerminated`, which ends the wait for
+    ``claude``, so the crawl is stopped (see :func:`_stop_claude`). Once the
+    stop has begun, whatever began it, a SIGTERM kills ``proc`` at once
+    instead, so none can cut the stop short and leave ``claude`` running or
+    unwaited for. ``terminated`` records that one came.
+    """
+
+    def __init__(self) -> None:
+        self.proc = None
+        self.stopping = False
+        self.terminated = False
+
+    def handle(self, _signum, _frame) -> None:
+        self.terminated = True
+        if self.stopping and self.proc is not None:
+            self.proc.kill()
+            return
+        self.stopping = True
+        raise CrawlTerminated
 
 
 @contextlib.contextmanager
 def _sigterm_raises():
-    """While active, SIGTERM raises :class:`CrawlTerminated`.
+    """While active, SIGTERM is handled as :class:`_CrawlStop` says.
 
-    Python's default handling of SIGTERM ends vld8 at once, which would leave
-    ``claude`` running with no time limit. Python takes signals only in the
-    main thread, so elsewhere this changes nothing, and nor does it when
-    SIGTERM is ignored.
+    Yields the :class:`_CrawlStop`. Python's default handling of SIGTERM ends
+    vld8 at once, which would leave ``claude`` running with no time limit.
+    Python takes signals only in the main thread, so elsewhere this changes
+    nothing, and nor does it when SIGTERM is ignored.
     """
+    stop = _CrawlStop()
     # An ignored SIGTERM, inherited from whatever started vld8, stays
     # ignored, as Python leaves an ignored SIGINT.
     if (
         threading.current_thread() is not threading.main_thread()
         or signal.getsignal(signal.SIGTERM) is signal.SIG_IGN
     ):
-        yield
+        yield stop
         return
-    previous = signal.signal(signal.SIGTERM, _raise_terminated)
+    previous = signal.signal(signal.SIGTERM, stop.handle)
     try:
-        yield
+        yield stop
     finally:
         # None: a handler set outside Python, which can't be put back.
         signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
+def _stop_claude(proc, stop: _CrawlStop) -> None:
+    """Stop the crawl's ``claude`` and wait for it to exit.
+
+    It gets SIGTERM, so it ends the tool shells it started, and a kill after
+    :data:`CRAWL_STOP_GRACE_SECONDS`, or at once on another interrupt or
+    SIGTERM (see :class:`_CrawlStop`).
+    """
+    stop.stopping = True
+    proc.terminate()
+    try:
+        proc.wait(timeout=CRAWL_STOP_GRACE_SECONDS)
+    except subprocess.TimeoutExpired, KeyboardInterrupt:
+        proc.kill()
+        proc.wait()
 
 
 def _run_crawl(argv: list[str], *, input: bytes, cwd: str, env, timeout) -> int:
     """Run the crawl's ``claude`` and return its exit status.
 
     When it runs past ``timeout``, or the user interrupts, or vld8 gets
-    SIGTERM, it gets SIGTERM, so it ends the tool shells it started, and a
-    kill only after :data:`CRAWL_STOP_GRACE_SECONDS`. The exception is raised
-    again once it has exited.
+    SIGTERM, it is stopped (see :func:`_stop_claude`), and the exception is
+    raised again once it has exited: :class:`CrawlTerminated` if vld8 got
+    SIGTERM at any point.
     """
     stops = (subprocess.TimeoutExpired, KeyboardInterrupt, CrawlTerminated)
     with (
-        _sigterm_raises(),
+        _sigterm_raises() as stop,
         subprocess.Popen(argv, stdin=subprocess.PIPE, cwd=cwd, env=env) as proc,
     ):
+        stop.proc = proc
         try:
             proc.communicate(input, timeout=timeout)
         except stops:
-            proc.terminate()
             try:
-                proc.wait(timeout=CRAWL_STOP_GRACE_SECONDS)
-            except stops:
-                proc.kill()
-                proc.wait()
+                _stop_claude(proc, stop)
+            except CrawlTerminated:
+                # SIGTERM came as the stop began, before it took SIGTERM over.
+                # It has now, so this time it runs to the end.
+                _stop_claude(proc, stop)
+            if stop.terminated:
+                raise CrawlTerminated from None
             raise
         return proc.returncode
 
 
-def _drop_left_map(out: Path) -> str:
-    """Remove what a stopped or failed crawl left at ``out``; say what happened.
+def drop_left_map(out: Path) -> str:
+    """Remove what a stopped, failed or refused crawl left at ``out``; say so.
 
     Nothing was there before the crawl, so whatever is there now is the
-    crawl's. Unlinking removes a symlink itself, never the file it names.
+    crawl's. Unlinking removes a symlink itself, never the file it names. The
+    text returned goes after a clause, starting with "; ", or is empty.
     """
     if not os.path.lexists(out):
         return ""
@@ -1090,7 +1182,7 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
         # The interrupt goes on, but what happened to the map is said first.
         print(
             "`claude -p` crawl was interrupted, and no map was used"
-            f"{_drop_left_map(out)}.",
+            f"{drop_left_map(out)}.",
             file=sys.stderr,
             flush=True,
         )
@@ -1098,19 +1190,19 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     except CrawlTerminated:
         raise CrawlTerminated(
             "`claude -p` crawl was stopped because vld8 got SIGTERM, and no map "
-            f"was used{_drop_left_map(out)}."
+            f"was used{drop_left_map(out)}."
         ) from None
     except subprocess.TimeoutExpired:
         raise RuntimeError(
             f"`claude -p` crawl was stopped after {CRAWL_TIMEOUT_HOURS} hours "
-            f"without finishing, and no map was used{_drop_left_map(out)}."
+            f"without finishing, and no map was used{drop_left_map(out)}."
         ) from None
     if status != 0:
         # A crawl that failed, or that something else ended, may have left a
         # map it never finished.
         raise RuntimeError(
             f"`claude -p` crawl failed (exit {status}), and no map was used"
-            f"{_drop_left_map(out)}."
+            f"{drop_left_map(out)}."
         )
 
     produced = _existing_map(target)
