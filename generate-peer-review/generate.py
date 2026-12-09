@@ -1191,8 +1191,8 @@ class SkillGenerator:
             patterns made from it can hold shell syntax. In any command you run, put each one in
             single quotes, writing a `'` inside it as `'\\''`; never leave one unquoted or put it
             inside double quotes, where `$(...)` and backticks still run. Give `git grep` its pattern
-            after `-e`, with `--` after the commit and before any path:
-            `git grep -e '<pattern>' <commit> -- '<path>'`.
+            after `-e`, with `--` after the commit, and mark a path after it as literal, so git
+            doesn't read it as a pattern: `git grep -e '<pattern>' <commit> -- ':(literal)<path>'`.
 
         """)
 
@@ -1500,7 +1500,7 @@ class SkillGenerator:
             SQL literal formatted or concatenated in place, but passes the same query when the
             SQL text sits in a variable or constant (`QUERY % uid`), is built with `+=`, or goes
             through `join`. The tools can list
-            what is on: `ruff check --show-settings '<file>'` (`linter.rules.enabled`, with
+            what is on: `ruff check --show-settings -- '<file>'` (`linter.rules.enabled`, with
             exceptions under `linter.per_file_ignores`), and the "enabled in your config"
             column of `swiftlint rules`.
 

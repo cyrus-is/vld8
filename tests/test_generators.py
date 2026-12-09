@@ -3173,6 +3173,9 @@ SHELL_NAMES = (
     "src/it's.py",
     'src/say "$(touch canary)".py',
     "-O touch canary.py",
+    # As a pathspec, git reads these as magic and as a glob.
+    ":lead.py",
+    "src/*.py",
 )
 
 # Placeholders the skills fill with a name or pattern from the code under review.
@@ -3268,7 +3271,7 @@ def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
         all(
             "put each one in single quotes, writing a `'` inside it as `'\\''`"
             in " ".join(outputs[(gen, "auth-docs")].split())
-            and "`git grep -e '<pattern>' <commit> -- '<path>'`"
+            and "`git grep -e '<pattern>' <commit> -- ':(literal)<path>'`"
             in " ".join(outputs[(gen, "auth-docs")].split())
             for gen in GENERATORS
         ),
@@ -3282,8 +3285,10 @@ def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
     grep_in = template(peer, "git grep -e '<pattern>' <commit>")
     api = template(peer, "gh api -H")
     ruff = template(peer, "ruff check -- ")
+    settings = template(peer, "ruff check --show-settings")
     mypy = template(peer, "mypy --")
     xcode = template(apple, "xcodebuild -scheme")
+    swiftlint = template(apple, "swiftlint lint")
 
     repo = base / "shell-names"
     contents = {
@@ -3330,7 +3335,8 @@ def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
         for name in SHELL_NAMES
     ]
     # git quotes a name holding '"' in its output, so each file is told
-    # apart by its content.
+    # apart by its content. src/*.py would match every file under src/, and
+    # :lead.py would name lead.py, unless read as literal.
     check(
         "git grep in one file, filled in as told, searches only that file",
         all(
@@ -3369,15 +3375,30 @@ def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
 
     quoted = " ".join("'" + n.replace("'", "'\\''") + "'" for n in SHELL_NAMES)
     for label, line, program, want in (
-        ("ruff", ruff, "ruff", ["check", "--", *SHELL_NAMES]),
-        ("mypy", mypy, "mypy", ["--", *SHELL_NAMES]),
+        ("python: ruff", ruff, "ruff", ["check", "--", *SHELL_NAMES]),
+        ("python: mypy", mypy, "mypy", ["--", *SHELL_NAMES]),
+        (
+            "apple: swiftlint",
+            swiftlint,
+            "swiftlint",
+            ["lint", "--strict", "--quiet", "--", *SHELL_NAMES],
+        ),
     ):
         filled = line.replace(line[line.index("<") : line.index(">") + 1], quoted)
         proc = _run_sh(filled, repo, stubs=program + _PRINT_ARGS)
         check(
-            f"peer/python: {label} gets each changed file as one argument after --",
+            f"peer/{label} gets each changed file as one argument after --",
             proc.stdout.splitlines() == want,
         )
+    shown_settings = [
+        _run_sh(_fill(settings, file=name), repo, stubs="ruff" + _PRINT_ARGS).stdout
+        for name in SHELL_NAMES
+    ]
+    check(
+        "peer: ruff --show-settings gets the file as one argument after --",
+        shown_settings
+        == [f"check\n--show-settings\n--\n{name}\n" for name in SHELL_NAMES],
+    )
     scheme = "App $(touch canary) `touch canary`; it's"
     proc = _run_sh(
         _fill(xcode, scheme=scheme, **{"supported destination": "platform=macOS"}),
