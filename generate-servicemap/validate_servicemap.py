@@ -1877,23 +1877,29 @@ SECRET_KEY_RE = re.compile(SECRET_NAME + r"\Z", re.IGNORECASE)
 # (KEY_QUERY_RE: two or more `&name=value`, no other `=` and no `#`), as about
 # one in 6,700 does.
 #
-# A word splits at each `&&`, a shell's next command, into pieces. A piece is a
-# query string when each `&`, `;` and `&amp;` in it (KEY_PARAM_RE) starts a
-# parameter, `name=value` (KEY_PARAM_NAME_RE). Its first parameter is judged on
-# its own, and of the others only the value of a secret's (one whose name
-# SECRET_KEY_RE matches, or Azure's signature, `sig`), so a URL or a reference
-# in a later parameter can't hide the first one's key, and an id in one can't
-# pass for a key. Any other piece is judged whole. What is judged is passed
-# over when it names where a secret is kept: when it starts with a secret
-# store's scheme (KEY_STORE_RE: `arn:`, `vault:`, Azure's
-# `@Microsoft.KeyVault(`, …) or a URL's, percent-encoded or not (KEY_URL_RE:
-# `https://…`, `s3://…`, `https%3A%2F%2F…`; `base64://…` is Laravel's `base64:`
-# key, not a URL), is a variable (KEY_VARIABLE_RE: `$TOKEN`, `${TOKEN}`), or
-# holds a digest (KEY_DIGEST_RE: `…@sha256:…`); and when it is a Kubernetes
-# pod's name (KEY_POD_RE). Otherwise it is a key when it holds a UUID, starts
-# with a known key prefix, or doesn't read as words (_key_run), a
-# percent-escape (`%2F`) counting there as one character between segments.
-# About one Django key in 7,000 is missed in all.
+# A word splits at each `&&`, a shell's next command, into pieces, and a
+# piece's first `#` starts its fragment. A piece is a query string when each
+# `&`, `;` and `&amp;` in it (KEY_PARAM_RE), and its fragment's `#`, starts a
+# parameter: `name=value`, the name percent-escaped or not and perhaps with
+# `[…]` after it (KEY_PARAM_NAME_RE: `page[size]=20`, `page%5Bsize%5D=20`); or,
+# when another is `name=value`, a flag of letters, `_` and `-` alone
+# (KEY_FLAG_RE: `&debug`), so a key of letters, digits and symbols, which has
+# no `=`, isn't cut at a `&` or `#`. Its first parameter is judged on its own,
+# and of the others only the value of a secret's (one whose name SECRET_KEY_RE
+# matches, or Azure's signature, `sig`), so a URL or a reference in a later
+# parameter can't hide the first one's key, and an id in one can't pass for a
+# key. Any other piece is judged whole. What is judged is passed over when it
+# names where a secret is kept: when it starts with a secret store's scheme
+# (KEY_STORE_RE: `arn:`, `vault:`, Azure's `@Microsoft.KeyVault(`, …) or a
+# URL's, percent-encoded or not (KEY_URL_RE: `https://…`, `s3://…`,
+# `https%3A%2F%2F…`; `base64://…` is Laravel's `base64:` key, not a URL), is a
+# variable (KEY_VARIABLE_RE: `$TOKEN`, `${TOKEN}`), or holds a digest
+# (KEY_DIGEST_RE: `…@sha256:…`); and when it is a Kubernetes pod's name
+# (KEY_POD_RE) whose name before its pod's suffix isn't a key (_key_run), as a
+# Databricks token's `dapi…` before its `-2` is. Otherwise it is a key when it
+# holds a UUID, starts with a known key prefix, or doesn't read as words
+# (_key_run), a percent-escape (`%2F`) counting there as one character between
+# segments. About one Django key in 6,600 is missed in all.
 KEY_STORE_RE = re.compile(
     r"(?:arn|vault|ssm|sm|secretsmanager|gcp|gcpsm|azure|azurekv|keyvault|env|file"
     r"|k8s|kubernetes):|@microsoft\.keyvault\(",
@@ -1908,13 +1914,17 @@ KEY_DIGEST_RE = re.compile(
 )
 KEY_VARIABLE_RE = re.compile(r"\$(?:\{\w+\}|\w+)")
 KEY_PARAM_RE = re.compile(r"&amp;|[&;]")
-KEY_PARAM_NAME_RE = re.compile(r"[\w.$\-]+=")
+KEY_PARAM_NAME_RE = re.compile(
+    r"(?:[\w.$\-]|%[0-9A-Fa-f]{2})+(?:\[(?:[\w.$\-]|%[0-9A-Fa-f]{2})*\])*="
+)
+KEY_FLAG_RE = re.compile(r"[A-Za-z_\-]+")
 # A Deployment's pod (`orders-api-7c9f8d6b54-x2k4p`: its pod template's hash
 # and 5 more characters, from an alphabet with no vowels, nor 0, 1 or 3), or a
 # StatefulSet's (`postgres-0`).
 KEY_POD_RE = re.compile(
-    r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?-(?:[bcdfghjklmnpqrstvwxz2456789]{6,10}"
-    r"-[bcdfghjklmnpqrstvwxz2456789]{5}|[0-9]{1,5})"
+    r"(?P<name>[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)"
+    r"-(?:[bcdfghjklmnpqrstvwxz2456789]{6,10}-[bcdfghjklmnpqrstvwxz2456789]{5}"
+    r"|[0-9]{1,5})"
 )
 DJANGO_KEY_RE = re.compile(r"[a-z0-9!@#$%^&*(\-_=+)]{50}")
 DJANGO_KEY_MARKS = frozenset("!@#$%^*()")
@@ -1992,9 +2002,10 @@ SHARED_ACCESS_SIGNATURE_RE = re.compile(
     re.IGNORECASE,
 )
 # An Azure shared access signature's own `sig=`, in a URL, query string or
-# connection string under any name: base64 of a 32-byte HMAC, percent-escaped
-# or not, so SAS_SIGNATURE_CHARS or more characters of both cases.
-SAS_SIGNATURE_RE = re.compile(r"(?<![\w-])sig=((?:[A-Za-z0-9+/]|%2[BbFf])+)")
+# connection string under any name: base64 of a 32-byte HMAC, or url-safe
+# base64 in a Logic Apps or Power Automate trigger URL, percent-escaped or not,
+# so SAS_SIGNATURE_CHARS or more characters of both cases.
+SAS_SIGNATURE_RE = re.compile(r"(?<![\w-])sig=((?:[A-Za-z0-9+/_-]|%2[BbFf])+)")
 SAS_SIGNATURE_CHARS = 40
 # A value that names where a secret comes from rather than holding it: an
 # environment variable or constant (`DB_PASSWORD`), an accessor
@@ -2221,7 +2232,7 @@ def _key_judged(value: str) -> bool:
         or KEY_URL_RE.match(value)
         or KEY_VARIABLE_RE.fullmatch(value)
         or KEY_DIGEST_RE.search(value)
-        or KEY_POD_RE.fullmatch(value)
+        or ((pod := KEY_POD_RE.fullmatch(value)) and not _key_run(pod["name"]))
     ):
         return False
     return bool(
@@ -2243,8 +2254,15 @@ def _looks_like_key(value: str) -> bool:
         ):
             return True
         for piece in word.split("&&"):
-            first, *params = KEY_PARAM_RE.split(piece)
-            if not all(KEY_PARAM_NAME_RE.match(param) for param in params):
+            query, fragment, rest = piece.partition("#")
+            first, *params = KEY_PARAM_RE.split(query)
+            if fragment:
+                params += KEY_PARAM_RE.split(rest)
+            flags = [param for param in params if not KEY_PARAM_NAME_RE.match(param)]
+            if flags and (
+                len(flags) == len(params)
+                or not all(KEY_FLAG_RE.fullmatch(flag) for flag in flags)
+            ):
                 first, params = piece, []
             if _key_judged(first):
                 return True

@@ -129,18 +129,22 @@ To keep false alarms down, some credentials go unflagged:
 A setting is a name, then `=`, `:`, `=>`, Go's and make's `:=`, or make's `?=` or `+=`, then its
 value. A quoted value runs to its quote. An unquoted one ends at whitespace, `,`, `}` or a quote,
 and a password's at `;` or `&` too. An Azure shared access signature is flagged under any name: a
-`sig=` of 40 or more base64 characters of both cases, percent-escaped or not, in a URL, query
-string or connection string; and the value after `SharedAccessSignature` and a space, `=` or `:`
-when it looks like a key.
+`sig=` of 40 or more base64 or url-safe base64 characters of both cases, percent-escaped or not, in
+a URL, query string or connection string, as in Azure Storage's and in Logic Apps' and Power
+Automate's trigger URLs; and the value after `SharedAccessSignature` and a space, `=` or `:` when it
+looks like a key.
 
-A secret's value is split at whitespace into words, and a word at each `&&`, a shell's next
-command, into pieces. A piece is a query string when every `&`, `;` and `&amp;` in it starts a
-parameter: a name of letters, digits, `_`, `.`, `$` and `-`, then `=`. In a query string, the first
-parameter is judged on its own, and of the others only the value of one whose name is a secret's
-(`api_key`, `access_token`, `client_secret`, as for a field) or `sig`, an Azure shared access
-signature's; one with an empty value is skipped. So a key in `?api_key=…&callback=https://…` or
-`?token=v1&sig=…` is flagged, and `?api_key=$API_KEY&q=a+b` and `?token=REDACTED&id=<UUID>`
-aren't. Any other piece, such as `…&callback[url]=…` or `…#/route?next=…`, is judged whole.
+A secret's value is split at whitespace into words, and a word at each `&&`, a shell's next command,
+into pieces. A piece's first `#` starts its fragment. A piece is a query string when every `&`, `;`
+and `&amp;` in it, and the `#` of its fragment, starts a parameter: a name of letters, digits, `_`,
+`.`, `$`, `-` and percent-escapes, with any `[…]` after it, then `=` (`page=2`, `page[size]=20`,
+`page%5Bsize%5D=20`); or, when another parameter has such a name and `=`, a flag of letters, `_` and
+`-` alone (`&debug`). In a query string, the first parameter is judged on its own, and of the others
+only the value of one whose name is a secret's (`api_key`, `access_token`, `client_secret`, as for a
+field) or `sig`, an Azure shared access signature's; one with an empty value, and a flag, are
+skipped. So a key in `?api_key=…&callback=https://…` or `?token=v1&sig=…` is flagged, and
+`?api_key=$API_KEY&callback[url]=https://…&debug`, `?api_key=$API_KEY#step=details` and
+`?token=REDACTED&id=<UUID>` aren't. Any other piece, such as `…#/route?next=…`, is judged whole.
 What is judged is passed over when it names where a secret is kept: when it starts with `arn:`,
 `vault:`, `ssm:`, `sm:`, `secretsmanager:`, `gcp:`, `gcpsm:`, `azure:`, `azurekv:`, `keyvault:`,
 `env:`, `file:`, `k8s:`, `kubernetes:` or Azure's `@Microsoft.KeyVault(` (in any case); when it
@@ -148,15 +152,18 @@ starts with a URL (`<scheme>://`, or `<scheme>%3A%2F%2F` percent-escaped, the sc
 letters, digits, `+`, `.` or `-`, as in `s3://` or `h2c://`, except `base64://`, which is Laravel's
 `base64:` key); when it is a variable (`$TOKEN`, `${TOKEN}`); when it holds a digest (`sha1:`,
 `sha256:`, `sha384:`, `sha512:`, `md5:`); or when it is a Kubernetes pod's name, a Deployment's
-(`orders-api-7c9f8d6b54-x2k4p`: a lower-case name, then 6 to 10 and then 5 characters of
-`bcdfghjklmnpqrstvwxz2456789`) or a StatefulSet's (`postgres-0`). Any other prefix, such as
-`prod:` or `base64:`, is judged with the rest.
+(`orders-api-7c9f8d6b54-x2k4p`: a lower-case name, `-`, 6 to 10 characters of
+`bcdfghjklmnpqrstvwxz2456789`, `-` and 5 more) or a StatefulSet's (`postgres-0`: a lower-case name,
+`-`, then 1 to 5 digits), unless that name is itself a key by one of the last four rules below, as a
+Databricks token's `dapi…` before its `-2` is. Any other prefix, such as `prod:` or `base64:`, is
+judged with the rest.
 
 A word that starts with a known key's prefix is a key, whatever follows. So is a part of a word
 between `;`s that is 50 characters of Django's `get_random_secret_key()` alphabet, which has `&`,
 `#` and `=`, when two or more of its characters are among `!`, `@`, `#`, `$`, `%`, `^`, `*` and
-parentheses, unless it reads as a query string (two or more `&name=value`, no other `=` and no
-`#`). Anything else that is judged looks like a key when it:
+parentheses, unless it reads as a query string (two or more `&name=value`, each name of letters,
+digits, `_`, `.`, `$` and `-`, no other `=` and no `#`). Anything else that is judged looks like a
+key when it:
 
 - holds a UUID, or starts with a known key's prefix: `django-insecure-`, Google's `ya29.` and
   `GOCSPX-`, SendGrid's `SG.`, Mailgun's `key-` and 32 more characters, or Okta's `00` and 40 more;
@@ -191,7 +198,9 @@ pairs are `bx`, `cj`, `cx`, `fq`, `gq`, `gx`, `hx`, `jc`, `jf`, `jg`, `jx`, `jz`
 `vj`, `vq`, `vt`, `vw`, `vx`, `wx`, `xj`, `zj`, `zq` and `zx`, in either case; pairs common in
 software names, such as the `ql` of `sql` and the `js` of `json`, are left out. A key of letters of
 one case only can't be told from words, nor a key of digits only from a number, so neither is held
-to the bar below: of 32 random lower-case letters, a few in a hundred are missed.
+to the bar below: of 32 random lower-case letters, a few in a hundred are missed. Nor is a key of
+letters, digits and symbols under 20 characters: drawn as the benchmark draws its keys, 20,000 each,
+it missed 7.16% of 16 characters of letters, digits and `!@#$%^&*`, and 2.56% of 18.
 
 Measured with `tests/test_servicemap.py`'s key benchmark, which runs on every test run, draws its
 keys from SHA-256 so they are the same on every Python, and fails above 2% missed in a class. Of
@@ -202,48 +211,54 @@ url-safe base64 characters, and 16 to 21 base64 characters; 16 base32 characters
 cases; 20 characters of PagerDuty's alphabet; 20 or 32 characters of letters, digits and `!@#$%^&*`,
 a password manager's symbols; 64 characters of the WordPress-salt alphabet;
 `secrets.token_urlsafe(16)` and `token_urlsafe(32)`; Mailgun's `key-` keys; Django's
-`get_random_secret_key()`; and Google's `GOCSPX-` secrets. It misses no key of the 25 known shapes
-it generates, 500 of each, as a field, a setting, quoted or not, or a query string's parameter (but
-for a key holding `&` or `#`, which a query string escapes): npm, Twilio, SendGrid, Google OAuth,
-AWS secret access keys, Okta, Shopify, DigitalOcean, Azure storage keys, five forms of Azure shared
-access signature (account, service, user delegation, one with a leading `?`, and Service Bus's
-`SharedAccessSignature sr=…&sig=…`), Linear, Discord bot tokens, UUIDs, GUIDs in braces, Laravel's
-`base64:` keys, a key behind a word such as `prod:`, `django-insecure-` and a Django key, and four
-of the classes above. Nor does it miss any of the 2 forms of shared access signature it generates
-under names that are no secret's, 500 of each, as text, a setting and a field: an Azure Storage
-connection string with `SharedAccessSignature=sv=…&sig=…`, and a SAS URL. It flags none of its 55
-secret-store references, URLs, names, image tags and versions, among them
-`projects/…/secrets/StripeApiKey/versions/3`, `secret/data/ordersService/prod2026`, ARNs, Key Vault
-references, `s3://` URLs, `${…}` forms, Kubernetes pod names, `cfg.Stripe.ApiKey` and
-`OrdersServicePassword2`, nor any of its 21 query strings and shell lines whose secret settings hold
-a variable, a placeholder or a comparison. Nor does it flag any of 1,000 Kubernetes pod names of 55
-common deployments with a 9-character pod template hash, or of 1,000 with a 10-character one, of
-1,000 query strings whose value after `token=` is 50 characters, a Django key's length, or of 1,000
-query strings whose secret holds a placeholder followed by an id (a UUID, a commit hash or an ETag).
-Of the 3,136 dotted accessors it builds (`cfg.Stripe.ApiKey`), it flags 84 (2.7%), and it fails
-above 3%.
+`get_random_secret_key()`; and Google's `GOCSPX-` secrets. It misses no key of the 27 known shapes
+it generates, 500 of each, as a field, a setting, quoted or not, or a query string's first
+parameter, with `&page[size]=20&debug#step=details` after it (but for a key holding `&` or `#`,
+which a query string escapes): npm, Twilio, SendGrid, Google OAuth, AWS secret access keys, Okta,
+Shopify, DigitalOcean, Azure storage keys, five forms of Azure shared access signature (account,
+service, user delegation, one with a leading `?`, and Service Bus's
+`SharedAccessSignature sr=…&sig=…`), Linear, Databricks tokens with a `-N` suffix and without,
+Discord bot tokens, UUIDs, GUIDs in braces, Laravel's `base64:` keys, a key behind a word such as
+`prod:`, `django-insecure-` and a Django key, and four of the classes above. Nor does it miss any of
+the 3 forms of shared access signature it generates under names that are no secret's, 500 of each,
+as text, a setting and a field: an Azure Storage connection string with
+`SharedAccessSignature=sv=…&sig=…`, a SAS URL, and a Logic Apps trigger URL, whose `sig=` is
+url-safe base64. It flags none of its 55 secret-store references, URLs, names, image tags and
+versions, among them `projects/…/secrets/StripeApiKey/versions/3`,
+`secret/data/ordersService/prod2026`, ARNs, Key Vault references, `s3://` URLs, `${…}` forms,
+Kubernetes pod names, `cfg.Stripe.ApiKey` and `OrdersServicePassword2`, nor any of its 23 query
+strings and shell lines whose secret settings hold a variable, a placeholder or a comparison. Nor
+does it flag any of 1,000 Kubernetes pod names of 55 common deployments with a 9-character pod
+template hash, or of 1,000 with a 10-character one, of 1,000 query strings whose value after
+`token=` is 50 characters, a Django key's length, or of 1,000 query strings whose secret holds a
+placeholder followed by an id (a UUID, a commit hash or an ETag) among other parameters, some with
+`[…]`, percent-escaped or not, or flags, and perhaps a fragment. Of the 3,136 dotted accessors it
+builds (`cfg.Stripe.ApiKey`), it flags 84 (2.7%), and it fails above 3%.
 
 `python tests/test_servicemap.py --key-benchmark 20000` runs the same benchmark at 20,000 values a
-class. It printed: 1.49% missed of 64 characters of the WordPress-salt alphabet, 1.24% of 16 letters
+class. It printed: 1.57% missed of 64 characters of the WordPress-salt alphabet, 1.24% of 16 letters
 of both cases, 1.17% of 20 characters of letters, digits and `!@#$%^&*`, 0.92% of 16 base32
 characters, at most 0.60% of each other class, and 5 of the 20,000 Django keys; of the known shapes,
 1 of 20,000 Django keys missed and no other key, AWS secret access keys and `django-insecure-` keys
 included; no shared access signature missed; and no pod name or query string flagged. At
-`--key-benchmark 1000000` it printed 138 of the 1,000,000 Django keys missed, and 147 of the Django
-keys among the known shapes, about one in 7,000; 17 AWS secret access keys; and at most 8 of each
-form of shared access signature, all of which the `sig=` check still flags as text, a setting or a
-field; and still no pod name or query string flagged.
+`--key-benchmark 1000000` it printed 147 of the 1,000,000 Django keys missed, and 156 of the Django
+keys among the known shapes, about one in 6,600; of the other known shapes, 17 AWS secret access
+keys, 4 Databricks tokens and 2 with a `-N` suffix, 4 `token_urlsafe(32)` keys, 2 keys behind a
+word, 1 Laravel `base64:` key, and at most 8 of each form of shared access signature, all of which
+the `sig=` check still flags as text, a setting or a field; still no shared access signature under a
+name that is no secret's missed; and still no pod name or query string flagged.
 
 It does flag some values that are no key, when one is the value of a secret: a name with digits
 between letters or many short pieces (`AWSAccessKeyIdForOrders2`, `OrdersDB2024Q3RotationKey`,
 `SimpleXMLRPCServer`), a call with short names (`base64url(sha256(x))`), shell arithmetic
-(`RETRIES=$((RETRIES+1))`), an address with `+`, `@` and `=` (`ops+alerts@example.com?x=1`), a
-dotted accessor of short names (`ctx.Cfg.Db.ApiKey`), hex such as a commit hash, base64 of text, and
-a run of the alphabet. Measured once, on CPython 3.14.7's standard library, outside its `test`,
-`tests` and `idle_test` directories: of the 14,120 distinct identifiers of 12 or more characters in
-its `.py` files (each match of `[A-Za-z_][A-Za-z0-9_]*`), it flags 58 (0.41%), 27 of them with no
-digit; ten of the 58 are runs of the alphabet such as `abcdefghijklmnopqrstuvwxyz`. Of those files'
-656 paths, it flags none.
+(`RETRIES=$((RETRIES+1))`), command substitution in an assignment
+(`export GITHUB_TOKEN=$(cat /run/secrets/x)`), an address with `+`, `@` and `=`
+(`ops+alerts@example.com?x=1`), a dotted accessor of short names (`ctx.Cfg.Db.ApiKey`), hex such as
+a commit hash, base64 of text, and a run of the alphabet. Measured once, on CPython 3.14.7's
+standard library, outside its `test`, `tests` and `idle_test` directories: of the 14,120 distinct
+identifiers of 12 or more characters in its `.py` files (each match of `[A-Za-z_][A-Za-z0-9_]*`), it
+flags 58 (0.41%), 27 of them with no digit; ten of the 58 are runs of the alphabet such as
+`abcdefghijklmnopqrstuvwxyz`. Of those files' 656 paths, it flags none.
 
 A map that declares a schema version below 1.2 is held to the rules 1.2 added only as warnings, so
 a map that validated with an older vld8 still validates; see "Schema 1.2 rules" in the schema.

@@ -3460,6 +3460,7 @@ def test_credential_warnings() -> None:
     setting_runs += ("SharedAccessSignature ", "token=&a=b&c=" + "a!" * 22, "&a=")
     setting_runs += ("SharedAccessSignature=", "SharedAccessSignature :", "sig=")
     setting_runs += ("sig=a%2F", "sig=aB", "token=a&&b", "token=&&", "a-b2-bcdfg-")
+    setting_runs += ("sig=a_-B", "token=x#", "sig=-")
     # And one long value of each kind the key test reads.
     key_values = ("aB", "Ab3/", "0123456789abcdef-", "a.", "Orders", "x:", "a+")
     key_values += ("!#$", "a(", "00", "key-a", "GOCSPX-", "SG.", "a://", "sha256:")
@@ -3468,6 +3469,7 @@ def test_credential_warnings() -> None:
     key_values += ("%2F", "a%2Fb", "&amp;", "#a=", ";a", "$A&", "https%3A%2F%2F")
     key_values += ("a=&b=" + "!" * 41, "&a=b&c=" + "a" * 43 + ";")
     key_values += ("&&a", "a&&", "&sig=a", "&api_key=a", "a-", "a-1", "a-bcdfg-")
+    key_values += ("&a[b]", "&a[", "&a%5B", "%5", "&debug", "#&a", "#a=", "a[b][")
     check(
         "the setting and key tests run in linear time",
         all(
@@ -3768,6 +3770,10 @@ def _key_sets() -> tuple[dict, dict, dict, dict]:
             + "&se=1767225599&skn=RootManageSharedAccessKey"
         ),
         "Linear": lambda r: "lin_api_" + r.text(a62, 40),
+        "Databricks": lambda r: "dapi" + r.bytes(16).hex(),
+        "Databricks with a `-N` suffix": lambda r: (
+            "dapi" + r.bytes(16).hex() + f"-{1 + r.below(9)}"
+        ),
         "Discord bot token": lambda r: (
             base64.b64encode(str(10**17 + r.below(9 * 10**17)).encode())
             .decode()
@@ -3811,12 +3817,16 @@ def _key_sets() -> tuple[dict, dict, dict, dict]:
             "?sv=2022-11-02&ss=b&srt=co&sp=rl&se=2026-12-31T23:59:59Z&spr=https"
             "&sig=" + sig(r)
         ),
+        "Logic Apps trigger URL": lambda r: (
+            f"https://prod-{r.below(100):02d}.westus.logic.azure.com:443/workflows/"
+            f"{r.bytes(16).hex()}/triggers/manual/paths/invoke?api-version=2016-10-01"
+            "&sp=%2Ftriggers%2Fmanual%2Frun&sv=1.0&sig=" + urlsafe(r, 32)
+        ),
     }
 
-    # Values of secrets that are no key: none flagged, but for 1% of query
-    # strings with an id. A Kubernetes pod's name ends in its pod template's
-    # hash, of up to 10 characters, and 5 more, from an alphabet with no
-    # vowels, nor 0, 1 or 3.
+    # Values of secrets that are no key: none flagged. A Kubernetes pod's name
+    # ends in its pod template's hash, of up to 10 characters, and 5 more, from
+    # an alphabet with no vowels, nor 0, 1 or 3.
     pod_alphabet = "bcdfghjklmnpqrstvwxz2456789"
     deployments = (
         "coredns",
@@ -3928,9 +3938,23 @@ def _key_sets() -> tuple[dict, dict, dict, dict]:
         "TOKEN",
     )
 
+    others = (
+        "page=2",
+        "limit=100",
+        "format=json",
+        "page[number]=2",
+        "filter[status]=open",
+        "q[status_eq]=active",
+        "page%5Bsize%5D=20",
+        "debug",
+        "pretty",
+    )
+    fragments = ("", "", "#step=details", "#tab=billing")
+
     def with_id(r: _KeyStream) -> str:
         # A query string after `token=`: a placeholder, then an id among
-        # other parameters, in any order.
+        # other parameters, in any order, some with `[…]`, escaped or not, or
+        # no value, and perhaps a fragment.
         name = ("id", "order_id", "request_id", "trace_id", "commit", "etag")[
             r.below(6)
         ]
@@ -3940,11 +3964,11 @@ def _key_sets() -> tuple[dict, dict, dict, dict]:
             value = r.bytes(16).hex()
         else:
             value = str(uuid.UUID(bytes=r.bytes(16), version=4))
-        rest = [f"{name}={value}", "page=2", "limit=100", "format=json"][
-            : 1 + r.below(4)
-        ]
+        rest = [f"{name}={value}"]
+        rest += [others[r.below(len(others))] for _ in range(r.below(4))]
         rest = [rest.pop(r.below(len(rest))) for _ in range(len(rest))]
-        return "&".join([placeholders[r.below(len(placeholders))], *rest])
+        placeholder = placeholders[r.below(len(placeholders))]
+        return "&".join([placeholder, *rest]) + fragments[r.below(len(fragments))]
 
     negatives = {
         "Kubernetes pod names, 9-character hash": pod(9),
@@ -4078,7 +4102,10 @@ def test_key_benchmark() -> None:
             SM._check_credentials(fields, {"config": {"api_key": key}})
             # In a URL, a Django key's `&` and `#` would be written `%26` and
             # `%23`.
-            in_url = f"https://api.example.com/v1?api_key={key}&q=a"
+            in_url = (
+                f"https://api.example.com/v1?api_key={key}&page[size]=20&debug"
+                "#step=details"
+            )
             if not (
                 SM._looks_like_key(key)
                 and fields.warnings
@@ -4254,6 +4281,9 @@ def test_key_benchmark() -> None:
         "&fields=items(id)&q=red%20shoe",
         "GET /v1/orders?access_token=REDACTED&filter=status%3Dopen&sort=-created",
         "GET /v1/orders?access_token=<token>&include=items,customer&page[size]=50",
+        "https://api.example.com/v1/hooks?api_key=$API_KEY"
+        "&callback[url]=https://app.example.com/cb&debug",
+        "https://app.example.com/orders?api_key=$API_KEY#step=details",
         "curl 'https://api.example.com/x?token=$TOKEN&q=a+b&sort=desc'",
         "requests.get(url, params='token=' + tok + '&q=a+b')",
         "?api_key=xxx&query=SELECT+*+FROM+orders&format=json",
@@ -4275,10 +4305,21 @@ def test_key_benchmark() -> None:
         if SM.credential_kind(text) or fields.warnings:
             loud.append(text)
     check(f"query strings and shell lines with no key pass {loud}", not loud)
+    # A flag makes a query string only beside a `name=value`, so a key of
+    # letters, digits and symbols, which has no `=`, isn't cut at a `&` or `#`.
+    cut = "ab12!cd34@ef56"
+    check(
+        "a flag after `&` or `#` with no `name=value` beside it is judged with "
+        "the rest of its word",
+        not SM._looks_like_key(cut)
+        and SM._looks_like_key(cut + "&debug")
+        and SM._looks_like_key(cut + "#debug")
+        and not SM._looks_like_key(cut + "&page=2&debug"),
+    )
     # What it flags that is no key, as the README says: a name with digits
     # between letters or many short pieces, a call with short names, shell
-    # arithmetic, an address with `+`, `@` and `=`, a commit hash, base64 of
-    # text.
+    # arithmetic, command substitution in an assignment, an address with `+`,
+    # `@` and `=`, a commit hash, base64 of text.
     check(
         "the key test flags the lookalikes the README names",
         all(
@@ -4290,6 +4331,7 @@ def test_key_benchmark() -> None:
                 "SimpleXMLRPCServer",
                 "base64url(sha256(x))",
                 "RETRIES=$((RETRIES+1))",
+                "export GITHUB_TOKEN=$(cat /run/secrets/x)",
                 "ops+alerts@example.com?x=1",
                 "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3",
                 "dGhpcyBpcyBub3QgYSBzZWNyZXQ=",
