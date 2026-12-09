@@ -1534,7 +1534,7 @@ def discard_previous_out(path: str) -> None:
 # the file open on it. (Linux's /dev/fd/N and /dev/stdin are links that
 # realpath resolves to the file itself.)
 _DESCRIPTOR_PATH_RE = re.compile(
-    r"/+dev/+(?:fd/+(\d+)|std(in|out|err))", A.PATH_CASE_FLAGS
+    rf"/+{A.DEV_DIR_PATTERN}/+(?:fd/+(\d+)|std(in|out|err))"
 )
 
 
@@ -1543,11 +1543,7 @@ def _file_stat(path: str) -> os.stat_result:
     --config /dev/fd/3 compares equal to the file open on descriptor 3."""
     m = _DESCRIPTOR_PATH_RE.fullmatch(os.path.realpath(path))
     if m:
-        fd = (
-            int(m.group(1))
-            if m.group(1)
-            else ("in", "out", "err").index(m.group(2).lower())
-        )
+        fd = int(m.group(1)) if m.group(1) else ("in", "out", "err").index(m.group(2))
         return os.fstat(fd)
     return os.stat(path)
 
@@ -1601,12 +1597,15 @@ def main():
         "then written as a new file at this path. These are not removed, and "
         "the record is written to them after what they already hold: a "
         "descriptor such as /dev/stdout, a file that stdout or stderr also "
-        "writes to, and a FIFO or device. A run is refused before it starts "
-        "when its record would replace a name in a directory on /dev's or "
-        "/proc's own file system (a tmpfs such as /dev/shm is another), such "
-        "as /dev/stdin read from a file, or when --out names its --config, "
-        "--baseline or guidance file. A capture that fails writes a record "
-        "with captured: false",
+        "writes to, and a FIFO or device. A run is refused before it starts, "
+        "and the path is kept, when its record would replace a name in a "
+        "directory on /dev's or /proc's own file system (a tmpfs such as "
+        "/dev/shm is another), such as /dev/stdin read from a file, a name "
+        "through a symlink to /dev, or a symlink that names something there. "
+        "A run is refused before it starts too when this path is a directory, "
+        "or its directory is missing or a file can't be created there, and "
+        "when it names the --config, --baseline or guidance file. A capture "
+        "that fails writes a record with captured: false",
     )
     ap.add_argument(
         "--timeout",
@@ -1661,6 +1660,16 @@ def main():
                 f"Error: cannot remove the previous --out file: {e.strerror or e}",
                 file=sys.stderr,
             )
+            sys.exit(1)
+        # After the discard, so a symlink it removed isn't followed: the record
+        # is written where the link was. No refusal here can follow a removal:
+        # the discard keeps a directory, finds nothing in a missing one, and
+        # can't remove a file from one where a file can't be created.
+        try:
+            A.check_writable(args.out)
+        except (OSError, ValueError) as e:
+            detail = getattr(e, "strerror", None) or e
+            print(f"Error: cannot write --out file: {detail}", file=sys.stderr)
             sys.exit(1)
 
     if not gpath.exists():

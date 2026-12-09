@@ -2496,23 +2496,33 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         and not A.refuses_to_replace(f"{_sdir}\0"),
     )
     _darwin = sys.platform == "darwin"
+    # /DEV is /dev on a case-insensitive root, such as macOS's by default.
+    _dev_folds = os.path.isdir("/DEV") and os.path.samefile("/DEV", "/dev")
     check(
         "in_dev_or_proc: a name in a directory on /dev's or /proc's file system",
         A.in_dev_or_proc("/dev/null")
         and A.in_dev_or_proc("//dev/null")
         and A.in_dev_or_proc(str(_wdev / "absent"))
         and A.in_dev_or_proc("/proc/self/environ") == os.path.isdir("/proc")
-        # macOS's /DEV is /dev; elsewhere it names nothing.
-        and A.in_dev_or_proc("/DEV/null") == _darwin
+        and A.in_dev_or_proc("/DEV/null") == _dev_folds
         and not A.in_dev_or_proc("/dev")  # its name is in /
         and not A.in_dev_or_proc(str(_sdir / "dev" / "x.json"))
         and not A.in_dev_or_proc("/devices/x.json"),
     )
-    # Where /dev isn't a mount of its own, its directory is compared by path.
+    # Where /dev isn't a mount of its own, a directory on the root's device
+    # is compared by path. Here the root's device is faked as /dev's, then as
+    # another, which puts /dev/null's directory on a device of its own under
+    # /dev, as a tmpfs mounted at /dev/shm would be.
     _saved_mounts = A._special_mounts
-    A._special_mounts = lambda: [("/dev", None)]
+    _devdev, _tmpdev = os.stat("/dev").st_dev, os.stat(_sdir).st_dev
     try:
+        A._special_mounts = lambda: [("/dev", _devdev, False)]
         _wshared = (
+            A.in_dev_or_proc("/dev/null"),
+            A.in_dev_or_proc(str(_sdir / "x.json")),
+        )
+        A._special_mounts = lambda: [("/dev", _tmpdev, False)]
+        _wshared += (
             A.in_dev_or_proc("/dev/null"),
             A.in_dev_or_proc(str(_sdir / "x.json")),
         )
@@ -2520,13 +2530,66 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         A._special_mounts = _saved_mounts
     check(
         "in_dev_or_proc: a /dev that shares the root's device is matched by path",
-        _wshared == (True, False),
+        _wshared == (True, False, False, False),
     )
     check(
-        "is_fd_alias ignores case only on macOS, where /DEV/STDOUT is /dev/stdout",
-        A.is_fd_alias("/DEV/STDOUT") == _darwin
-        and A.is_fd_alias("/Dev/Fd/1") == _darwin
+        "is_fd_alias ignores the case of /dev only on macOS; devfs names keep it",
+        A.is_fd_alias("/DEV/stdout") == _darwin
+        and A.is_fd_alias("/Dev/fd/1") == _darwin
+        and not A.is_fd_alias("/dev/STDOUT")
+        and not A.is_fd_alias("/DEV/Fd/1")
+        and not A.is_fd_alias("/PROC/self/fd/1")
         and A.is_fd_alias("/dev/stdout"),
+    )
+    # check_writable refuses what write_atomic would, and writes nothing.
+    _wro = _sdir / "read-only"
+    _wro.mkdir()
+    _wfifo = _sdir / "fifo"
+    os.mkfifo(_wfifo)
+
+    def _writable(path):
+        try:
+            A.check_writable(str(path))
+            return "ok"
+        except OSError as e:
+            return e.strerror
+        except ValueError as e:
+            return type(e).__name__
+
+    _wbefore = sorted(os.listdir(_sdir))
+    _wro.chmod(0o555)
+    try:
+        _wchecks = {
+            "new": _writable(_sdir / "new.json"),
+            "existing": _writable(_sdir / "x.json"),
+            "directory": _writable(_sdir),
+            "dot": _writable(f"{_sdir}/."),
+            "missing": _writable(_sdir / "gone" / "x.json"),
+            "read-only": _writable(_wro / "x.json"),
+            "fifo": _writable(_wfifo),  # not opened, so this doesn't wait
+            "device": _writable("/dev/null"),
+            "dev link": _writable(_wdev_link),
+            "nul": _writable(f"{_sdir}/x\0.json"),
+        }
+    finally:
+        _wro.chmod(0o755)
+    _wexpect = {
+        "new": "ok",
+        "existing": "ok",
+        "directory": os.strerror(errno.EISDIR),
+        "dot": "path names a directory",
+        "missing": os.strerror(errno.ENOENT),
+        "read-only": "ok" if os.geteuid() == 0 else os.strerror(errno.EACCES),
+        "fifo": "ok",
+        "device": "ok",
+        "dev link": A.DEV_OR_PROC_REFUSAL,
+        "nul": "ValueError",
+    }
+    check(
+        "check_writable: refuses what write_atomic would, leaving nothing behind",
+        _wchecks == _wexpect
+        and sorted(os.listdir(_sdir)) == _wbefore
+        and os.listdir(_wro) == [],
     )
     # A file system mounted under /dev, such as Linux's tmpfs at /dev/shm, is
     # its own device: a file there, or through a link to it, is written.

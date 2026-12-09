@@ -188,9 +188,10 @@ and never part of the default review.
    such as `/dev/stdout`, a file that stdout or stderr also writes to, and a FIFO or device. A run is
    refused before it starts when its record would have to replace a name in a directory on `/dev`'s or
    `/proc`'s own file system, such as `/dev/stdin` read from a file, a name through a symlink to `/dev`,
-   or a symlink that names something there. A file system mounted under `/dev`, such as the tmpfs at
-   `/dev/shm`, is written like any other. A run whose `--out` names its `--config`, `--baseline` or
-   guidance file is refused too.
+   or a symlink that names something there; the path is kept. A file system mounted under `/dev`, such
+   as the tmpfs at `/dev/shm`, is written like any other. A run is refused before it starts too when
+   `--out` is a directory, or its directory is missing or a file can't be created there, and when it
+   names the run's `--config`, `--baseline` or guidance file.
 
 Two cross-cutting evidence layers feed the verdict:
 

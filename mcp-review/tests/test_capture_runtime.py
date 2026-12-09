@@ -18,6 +18,7 @@ canary chain that closes the weather-exfil miss.
 """
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -1699,19 +1700,51 @@ with tempfile.TemporaryDirectory() as td:
     )
     # But one that names something in /dev or /proc is kept, and refused
     # before the run, as is a new file through a link to /dev.
-    for label, out_path in (
-        ("a symlink that names nothing in /dev", Path(td) / "dev-dangling.json"),
-        ("a name through a link to /dev", dev_dir / "vld8-absent.json"),
-    ):
-        if label.startswith("a symlink"):
-            out_path.symlink_to("/dev/vld8-absent")
-        code, err = cli(_unlaunchable, "--server", "s", "--run", "--out", str(out_path))
-        check(
-            f"--out: {label} is refused before the run",
-            code == 1
-            and err == _refused_out
-            and (out_path.is_symlink() or not out_path.exists()),
+    dev_dangling = Path(td) / "dev-dangling.json"
+    dev_dangling.symlink_to("/dev/vld8-absent")
+    code, err = cli(_unlaunchable, "--server", "s", "--run", "--out", str(dev_dangling))
+    check(
+        "--out: a symlink that names nothing in /dev is kept, and refused",
+        code == 1
+        and err == _refused_out
+        and dev_dangling.is_symlink()
+        and os.readlink(dev_dangling) == "/dev/vld8-absent",
+    )
+    through_dev = dev_dir / "vld8-absent.json"
+    code, err = cli(_unlaunchable, "--server", "s", "--run", "--out", str(through_dev))
+    check(
+        "--out: a name through a link to /dev is refused before the run",
+        code == 1 and err == _refused_out and not os.path.lexists(through_dev),
+    )
+    # So is a path the record can't be written to, and nothing is left there.
+    read_only = Path(td) / "read-only"
+    read_only.mkdir()
+    unwritable = [
+        ("a directory", Path(td), errno.EISDIR),
+        ("a missing directory", Path(td) / "gone" / "out.json", errno.ENOENT),
+    ]
+    if os.geteuid() != 0:  # root writes to a read-only directory
+        unwritable.append(
+            ("an unwritable directory", read_only / "out.json", errno.EACCES)
         )
+    read_only.chmod(0o555)
+    try:
+        for label, out_path, code_expected in unwritable:
+            code, err = cli(
+                _unlaunchable, "--server", "s", "--run", "--out", str(out_path)
+            )
+            check(
+                f"--out: {label} is refused before the run",
+                code == 1
+                and err
+                == f"Error: cannot write --out file: {os.strerror(code_expected)}\n",
+            )
+    finally:
+        read_only.chmod(0o755)
+    check(
+        "--out: checking a path leaves no temp file",
+        list(read_only.iterdir()) == [] and list(Path(td).glob(".vld8-*")) == [],
+    )
 
     # When --out is the file stdout appends to, the record is appended there
     # (write_atomic), so the file is kept rather than removed.

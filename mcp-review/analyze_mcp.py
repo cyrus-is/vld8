@@ -289,17 +289,17 @@ def exit_not_found(what: str, path) -> NoReturn:
 # --out files. validate_findings.py and capture_runtime.py write through this.
 # ---------------------------------------------------------------------------
 
-# macOS file systems are case-insensitive by default, so there /DEV/STDOUT
-# names /dev/stdout, and a path is matched without regard to case.
-PATH_CASE_FLAGS = re.IGNORECASE if sys.platform == "darwin" else 0
+# macOS's root file system is case-insensitive by default, so there /DEV names
+# /dev. devfs itself is case-sensitive: /dev/STDOUT names nothing. So on macOS
+# the /dev component alone is matched without regard to case.
+DEV_DIR_PATTERN = "(?i:dev)" if sys.platform == "darwin" else "dev"
 
 # Paths that name an already-open descriptor other than stdin, matched on the
 # absolute path. stdin is left out: appending to the file it reads would
 # corrupt the input, so a name for it is written like any other path.
 _FD_ALIAS_RE = re.compile(
-    r"/dev/(?:std(?:out|err)|fd/[1-9]\d*)"
-    r"|/proc/(?:self|thread-self|\d+)/(?:task/\d+/)?fd/[1-9]\d*",
-    PATH_CASE_FLAGS,
+    rf"/{DEV_DIR_PATTERN}/(?:std(?:out|err)|fd/[1-9]\d*)"
+    r"|/proc/(?:self|thread-self|\d+)/(?:task/\d+/)?fd/[1-9]\d*"
 )
 
 
@@ -327,9 +327,9 @@ def _reaches_open_stream(path: str, st: os.stat_result) -> bool:
     return False
 
 
-def _special_mounts() -> list[tuple[str, int | None]]:
-    """(path, device) for /dev and /proc, where each exists. The device is
-    None where it isn't a mount of its own but shares the root's."""
+def _special_mounts() -> list[tuple[str, int, bool]]:
+    """(path, device, own) for /dev and /proc, where each exists. ``own`` is
+    False where it isn't a mount of its own but shares the root's device."""
     mounts = []
     root = os.stat("/").st_dev
     for special in ("/dev", "/proc"):
@@ -337,24 +337,24 @@ def _special_mounts() -> list[tuple[str, int | None]]:
             device = os.stat(special).st_dev
         except OSError:
             continue
-        mounts.append((special, None if device == root else device))
+        mounts.append((special, device, device != root))
     return mounts
 
 
 def _on_dev_or_proc(directory: str) -> bool:
     """True if ``directory`` (a resolved path) is on the file system mounted at
     /dev or /proc, such as devfs, devtmpfs or procfs, compared by device. If
-    /dev or /proc isn't a mount of its own, its directory and what's under it
-    are compared by path instead."""
+    /dev or /proc isn't a mount of its own, a directory on the root's device
+    counts if it is that one or under it by path: one under it on a device of
+    its own, such as a tmpfs mounted at /dev/shm, doesn't."""
     try:
         here = os.stat(directory).st_dev
     except OSError, ValueError:
         return False  # the write or removal will fail on its own
-    for special, device in _special_mounts():
-        if device is None:
-            if directory == special or directory.startswith(special + "/"):
-                return True
-        elif here == device:
+    for special, device, own in _special_mounts():
+        if here == device and (
+            own or directory == special or directory.startswith(special + "/")
+        ):
             return True
     return False
 
@@ -398,6 +398,53 @@ def refuses_to_replace(path: str) -> bool:
     return not _written_in_place(path, st) and in_dev_or_proc(path)
 
 
+def _write_target(path: str) -> tuple[Path | None, os.stat_result | None]:
+    """Where write_atomic puts ``path``'s text: (None, stat) to write the
+    path in place, or (the file to replace, stat) otherwise, with stat None
+    where nothing is there. Raises what write_atomic would refuse it with."""
+    if os.path.basename(path) in ("", ".", ".."):
+        raise IsADirectoryError(errno.EISDIR, "path names a directory")
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        st = None
+    # /dev/stdout redirected to a file stats as that regular file, but renaming
+    # over it would detach the redirect, so a descriptor alias is written to.
+    if _written_in_place(path, st):
+        return None, st
+    # open() would fail for gone/../x.json; realpath() would not.
+    if st is None and not os.path.isdir(os.path.dirname(path) or "."):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+    if in_dev_or_proc(path):
+        raise PermissionError(errno.EPERM, DEV_OR_PROC_REFUSAL)
+    if st is None and os.path.islink(path):
+        return Path(os.path.abspath(path)), st  # a link that names nothing
+    return Path(os.path.realpath(path)), st
+
+
+def _temp_beside(target: Path) -> Path:
+    # A short temp name, so a long target name can't push it past NAME_MAX.
+    return target.with_name(f".vld8-{os.urandom(8).hex()}.tmp")
+
+
+def check_writable(path: str) -> None:
+    """Raise the OSError or ValueError that write_atomic(path, ...) would, as
+    far as that can be told without writing it, so a caller can refuse the
+    path before doing work whose output would be lost: a directory, a missing
+    directory, one where a file can't be created, and what write_atomic
+    refuses. An empty temp file is created where write_atomic would create
+    one, and removed. A path written in place, such as a FIFO or a device,
+    isn't opened, as opening it could wait or have effects of its own."""
+    target, st = _write_target(path)
+    if target is None:
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR))
+        return
+    tmp = _temp_beside(target)
+    os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+    os.unlink(tmp)
+
+
 def write_atomic(path: str, text: str) -> None:
     """Write ``text`` to ``path`` as UTF-8. Raises OSError or ValueError.
 
@@ -423,31 +470,14 @@ def write_atomic(path: str, text: str) -> None:
     that file replaced. For stdin's file that loses nothing, as with
     `--out x < x`; for descriptor 3 and up it is the file that name leads to.
     """
-    if os.path.basename(path) in ("", ".", ".."):
-        raise IsADirectoryError(errno.EISDIR, "path names a directory")
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        st = None
-    # /dev/stdout redirected to a file stats as that regular file, but renaming
-    # over it would detach the redirect, so a descriptor alias is written to.
-    if _written_in_place(path, st):
+    target, st = _write_target(path)
+    if target is None:
         # Append rather than truncate: on Linux, /dev/stdout reopens the file
         # a `>>` redirect points at. For a device or FIFO it's the same write.
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(text)
         return
-    # open() would fail for gone/../x.json; realpath() would not.
-    if st is None and not os.path.isdir(os.path.dirname(path) or "."):
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
-    if in_dev_or_proc(path):
-        raise PermissionError(errno.EPERM, DEV_OR_PROC_REFUSAL)
-    if st is None and os.path.islink(path):
-        target = Path(os.path.abspath(path))  # a link that names nothing
-    else:
-        target = Path(os.path.realpath(path))
-    # A short temp name, so a long target name can't push it past NAME_MAX.
-    tmp = target.with_name(f".vld8-{os.urandom(8).hex()}.tmp")
+    tmp = _temp_beside(target)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
