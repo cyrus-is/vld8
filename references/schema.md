@@ -100,7 +100,7 @@ Every component shares these base fields regardless of type.
 | `name` | string | yes | Human-readable name. |
 | `type` | enum | yes | One of: `service`, `app`, `library`, `infrastructure`, `pipeline`, `datastore`, `external`. |
 | `source_repo` | string | yes | Name of the repository this component was discovered in. Must match a `name` in `repositories[]`. Null for stubs not yet resolved to a repo. |
-| `path` | string | yes (except stubs) | Path relative to repo root. Null for external/stub components. |
+| `path` | string | yes (except stubs) | Path relative to repo root, with forward slashes: no leading `/`, no backslash or drive prefix (`C:`), no `.`, `..` or empty segment, no control, bidi or tag character, at most 1024 characters. Whitespace at either end and every trailing `/` are stripped first (`services/api//` is `services/api`); then a leading `./` names the same path and is dropped. `.` alone is the repository root, and a path that strips to nothing is skipped. Null for external/stub components. See [Schema 1.2 rules](#schema-12-rules). |
 | `description` | string | optional | What this component does. Supports `manual_override`. |
 | `language` | string | optional | Primary language (lowercase): `typescript`, `python`, `go`, `rust`, `java`, `kotlin`, `ruby`, `csharp`, etc. |
 | `framework` | string | optional | Primary framework: `express`, `fastapi`, `spring-boot`, `rails`, `nextjs`, `react`, `django`, etc. |
@@ -533,9 +533,9 @@ Links any component or connection to exact source lines so `vld8 map validate --
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `repo` | string | yes | Repository name matching `repositories[].name`. Citations to other repos are reported as unverifiable when validating one checkout. |
-| `file` | string | yes | Safe repo-relative POSIX path (no leading `/`, no `..`, no backslashes). |
-| `lines` | `[int, int]` | yes | 1-based inclusive `[start, end]` line range (`1 <= start <= end`). |
-| `sha256` | string | yes | 64-char lowercase hex SHA-256 of `"\n".join(lines[start-1:end]).encode("utf-8")`, where `lines` is the file decoded with `.decode("utf-8", errors="replace")` and then split with `.splitlines()`. `vld8 map hash` computes it; a crawl never hashes by hand. |
+| `file` | string | yes | Path relative to repo root, with forward slashes: no leading or trailing `/`, no backslash or drive prefix, no `.`, `..` or empty segment, no control, bidi or tag character, at most 1024 characters. A leading `./` names the same path and is dropped. Nothing else is trimmed, unlike a component `path`: a space at either end is part of the file name, and a trailing `/` is refused. |
+| `lines` | `[int, int]` | yes | 1-based inclusive `[start, end]` line range (`1 <= start <= end`). Lines are numbered as git, `grep -n` and `cat -n` number them: a line ends at `\n` only, so a lone `\r`, a form feed or U+2028 stays inside its line. |
+| `sha256` | string | yes | 64-char lowercase hex SHA-256 of `"\n".join(lines[start-1:end]).encode("utf-8")`, where `lines` is the file decoded with `.decode("utf-8", errors="replace")`, split on `"\n"` only, with a `"\r"` at the end of each line dropped and no empty line after a final `"\n"`. `vld8 map hash` computes it; a crawl never hashes by hand. |
 
 ---
 
@@ -652,14 +652,60 @@ When running `/vld8-map` against a new repo that points to an existing servicema
 
 | Version | Status | Notes |
 |---------|--------|-------|
-| 1.2.0 | Current | Additive edge types (`process`, `ipc`, `file`), `http.via`, `mounts`, and `evidence[]` line hashes for offline drift checking; findings stay out of the map. |
+| 1.2.0 | Current | Additive edge types (`process`, `ipc`, `file`), `http.via`, `mounts`, and `evidence[]` line hashes for offline drift checking; findings stay out of the map. Stricter checks of existing fields: see [Schema 1.2 rules](#schema-12-rules). |
 | 1.1.0 | Supported | Multi-repo support: `repository` → `repositories[]`, `source_repo` on components, `repo_staleness` in metadata, scoped stale-marking. |
 | 1.0.0 | Deprecated | Initial schema. Single-repo only. |
 
 **Versioning rules:**
 - **Patch** (1.0.x): Clarifications, documentation fixes. No structural changes.
-- **Minor** (1.x.0): New optional fields added. Fully backward compatible.
+- **Minor** (1.x.0): New optional fields, and stricter checks of existing fields that apply to maps
+  declaring the new version. A map that declares an older minor version keeps validating: the
+  stricter checks are reported for it as warnings, not errors.
 - **Major** (x.0.0): Breaking changes. Consumers must be updated.
+
+### Schema 1.2 rules
+
+`vld8 map validate` holds a map that declares `schema_version` 1.2.0 or later to the rules below,
+and reports each break as an error. Some of them are new in 1.2: the validator in vld8 2.0.1 and
+earlier didn't check them. In a map that declares a version below 1.2 (or an empty
+`schema_version`, read as 1.0), a break of a new rule is a warning that ends "(an error from schema
+1.2)", but only where 2.0.1's `map validate` accepted the value, so a map that validated before
+still validates. What 2.0.1 refused, or failed on, stays an error at every version. Set
+`schema_version` to `"1.2.0"` once the warnings are fixed.
+
+- **Paths:** a component's `path`, `root_path` and each `paths[]` entry, when it is a string, take
+  the form the `path` row above describes. Stub and external components aren't checked. Below 1.2,
+  a warning.
+- **Ids:** a component's or connection's `id` is a non-empty string, and no two connections share
+  one. Below 1.2, an empty id, a connection id that isn't a string and a repeated connection id are
+  warnings; a repeated component id, whatever its form (two `""`, or `0` and `false`), and an id
+  that isn't a string on a component whose `type` is in the list, stay errors.
+- **Connections:** `source` and `target` are non-empty strings that match a component `id`, and
+  `type` is from the list. Below 1.2, a null or empty `source`, `target` or `type` is a warning
+  (2.0.1 skipped it); one that names no component, or a `type` not in the list, stays an error,
+  and so does a `process`, `ipc` or `file` type, which 1.2 added: declare 1.2.0 to use one.
+- **Components:** `type` is from the list; `endpoints`, when present on a service or app, is an
+  array; an endpoint's `authentication.mechanism` and `authorization.type`, when present, are
+  strings. Below 1.2, an empty, null, `false` or `0` `type` is a warning, unless the map mixes two
+  of a string, a null, and a `false` or `0` `type`, which 2.0.1's report failed to sort; an empty
+  object or string as `endpoints`, and a mechanism or authorization type that is a number, boolean
+  or empty, are warnings. A `type` not in the list, and any other `endpoints` that isn't an array,
+  stay errors, as does a `source_repo` that names no repository.
+- **Repositories:** `repositories[].name` (or `repository.name` in 1.0) is a non-empty string.
+  Below 1.2, an empty name (and a `source_repo` that matches it) and any 1.0 `repository.name` are
+  warnings; a 1.1 name that isn't a string, and a repeated name, empty or not, stay errors.
+- **Root:** `schema_version` is semver with ASCII digits and at most 16 digits a segment, and
+  `components` and `connections` are arrays. Below 1.2, a version 2.0.1 read (in other Unicode
+  digits, or with longer segments) and an empty object or string as `components` or
+  `connections` are warnings; a version it couldn't read and any other value stay errors.
+- **Values:** `confidence` is a number from 0.0 to 1.0, not a boolean or NaN. A timestamp's `Z`
+  follows a time: `2026-03-14T12:00:00Z`, not `2026-03-14Z`. Below 1.2, a boolean or NaN
+  confidence and a timestamp 2.0.1 read are warnings; a confidence outside 0.0 to 1.0, or that
+  isn't a number, stays an error, as does a timestamp that ends in a lowercase `z` or has a `Z`
+  between the date and the time (`2026-03-14Z12:00:00`).
+- **Metadata:** `repo_staleness` is an array. Below 1.2, a warning.
+- **1.2 fields:** `evidence[]` entries, `http.via` and an infrastructure connection's `mounts` are
+  checked as the sections above describe. Below 1.2, warnings: 2.0.1 ignored these fields.
 
 Consuming skills should check `schema_version` and handle:
 ```

@@ -749,7 +749,8 @@ def find_program(
 
 # What `git rev-parse --local-env-vars` lists: variables from the calling
 # process that point git at a repository, index, object store or config other
-# than the one under -C.
+# than the one under -C. Older git, 2.31 among them, also lists
+# GIT_INTERNAL_SUPER_PREFIX, which makes most commands fail when set.
 _GIT_LOCAL_ENV_VARS = frozenset(
     {
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
@@ -761,6 +762,7 @@ _GIT_LOCAL_ENV_VARS = frozenset(
         "GIT_GRAFT_FILE",
         "GIT_IMPLICIT_WORK_TREE",
         "GIT_INDEX_FILE",
+        "GIT_INTERNAL_SUPER_PREFIX",
         "GIT_NO_REPLACE_OBJECTS",
         "GIT_OBJECT_DIRECTORY",
         "GIT_PREFIX",
@@ -3049,6 +3051,14 @@ def _load_service_map(
     return _parse_service_map_json(raw, paths.SERVICEMAP_FILE)
 
 
+# A leading "./" (or "././") names the same path, as the crawls of 2.0.1 wrote
+# it: it is dropped from a component path, though not from "./" alone, nor
+# from ".//x", whose empty segment is still refused. `vld8 map validate` keeps
+# a copy (LEADING_DOT_SLASH_RE), and tests/test_servicemap.py checks that the
+# two agree.
+_LEADING_DOT_SLASH_RE = re.compile(r"\A(?:\./)+(?=[^/])")
+
+
 def _extract_component_prefixes(
     service_map_data: dict[str, Any] | None,
 ) -> list[tuple[str, str]]:
@@ -3093,7 +3103,7 @@ def _extract_component_prefixes(
             candidates.extend(x for x in multi if isinstance(x, str))
 
         for raw_prefix in candidates:
-            cleaned = raw_prefix.strip().rstrip("/")
+            cleaned = _LEADING_DOT_SLASH_RE.sub("", raw_prefix.strip().rstrip("/"))
             if not cleaned:
                 continue
             if cleaned == ".":

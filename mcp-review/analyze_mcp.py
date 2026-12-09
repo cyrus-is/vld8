@@ -58,7 +58,7 @@ import re
 import stat
 import sys
 import unicodedata
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import NoReturn
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 
@@ -289,11 +289,16 @@ def exit_not_found(what: str, path) -> NoReturn:
 # --out files. validate_findings.py and capture_runtime.py write through this.
 # ---------------------------------------------------------------------------
 
+# macOS's root file system is case-insensitive by default, so there /DEV names
+# /dev. devfs itself is case-sensitive: /dev/STDOUT names nothing. So on macOS
+# the /dev component alone is matched without regard to case.
+DEV_DIR_PATTERN = "(?i:dev)" if sys.platform == "darwin" else "dev"
+
 # Paths that name an already-open descriptor other than stdin, matched on the
 # absolute path. stdin is left out: appending to the file it reads would
 # corrupt the input, so a name for it is written like any other path.
 _FD_ALIAS_RE = re.compile(
-    r"/dev/(?:std(?:out|err)|fd/[1-9]\d*)"
+    rf"/{DEV_DIR_PATTERN}/(?:std(?:out|err)|fd/[1-9]\d*)"
     r"|/proc/(?:self|thread-self|\d+)/(?:task/\d+/)?fd/[1-9]\d*"
 )
 
@@ -322,22 +327,69 @@ def _reaches_open_stream(path: str, st: os.stat_result) -> bool:
     return False
 
 
-def write_atomic(path: str, text: str) -> None:
-    """Write ``text`` to ``path`` as UTF-8. Raises OSError or ValueError.
+def _special_mounts() -> list[tuple[str, int, bool]]:
+    """(path, device, own) for /dev and /proc, where each exists. ``own`` is
+    False where it isn't a mount of its own but shares the root's device."""
+    mounts = []
+    root = os.stat("/").st_dev
+    for special in ("/dev", "/proc"):
+        try:
+            device = os.stat(special).st_dev
+        except OSError:
+            continue
+        mounts.append((special, device, device != root))
+    return mounts
 
-    A regular file, or a new one, is written to a temp file beside it and
-    renamed into place, so a reader never sees a half-written file. A symlink
-    is followed to the file it names, and an existing file keeps its mode.
-    A descriptor alias other than stdin (/dev/stdout and the like), the file
-    stdout or stderr has open, whatever name reaches it (a symlink to
-    /dev/stdout, say),
-    and anything else that exists but isn't a regular file, such as a FIFO,
-    is written to directly. A path that names a directory, or a new file whose
-    directory is missing, is refused, as open() would refuse it.
 
-    One case is still replaced: on Linux, a symlink to /dev/fd/N, for N of 3 or
-    more, whose descriptor is a regular file.
-    """
+def _on_dev_or_proc(directory: str) -> bool:
+    """True if ``directory`` (a resolved path) is on the file system mounted at
+    /dev or /proc, such as devfs, devtmpfs or procfs, compared by device. If
+    /dev or /proc isn't a mount of its own, a directory on the root's device
+    counts if it is that one or under it by path: one under it on a device of
+    its own, such as a tmpfs mounted at /dev/shm, doesn't."""
+    try:
+        here = os.stat(directory).st_dev
+    except OSError, ValueError:
+        return False  # the write or removal will fail on its own
+    for special, device, own in _special_mounts():
+        if here == device and (
+            own or directory == special or directory.startswith(special + "/")
+        ):
+            return True
+    return False
+
+
+def in_dev_or_proc(path: str) -> bool:
+    """True if writing or removing ``path`` would edit a directory on /dev's
+    or /proc's file system, where a name is a device's or a process's, never a
+    file to replace or remove. Two directories are checked: the one the name
+    is in after symlinks, which removing it edits, and the one the file it
+    resolves to is in, which replacing that file edits. So /dev/stdin read
+    from a regular file counts, though it stats as that file, and so does
+    dir/stdin with dir a symlink to /dev. A file system mounted under /dev,
+    such as the tmpfs at /dev/shm, is a separate device and doesn't count."""
+    absolute = os.path.abspath(path)
+    return _on_dev_or_proc(
+        os.path.realpath(os.path.dirname(absolute))
+    ) or _on_dev_or_proc(os.path.dirname(os.path.realpath(path)))
+
+
+DEV_OR_PROC_REFUSAL = "a file under /dev or /proc isn't replaced"
+
+
+def _written_in_place(path: str, st: os.stat_result | None) -> bool:
+    """True if write_atomic writes to ``path`` where it is, by appending,
+    rather than replacing it (see write_atomic)."""
+    return is_fd_alias(path) or (
+        st is not None
+        and (not stat.S_ISREG(st.st_mode) or _reaches_open_stream(path, st))
+    )
+
+
+def _write_target(path: str) -> tuple[Path | None, os.stat_result | None]:
+    """Where write_atomic puts ``path``'s text: (None, stat) to write the
+    path in place, or (the file to replace, stat) otherwise, with stat None
+    where nothing is there. Raises what write_atomic would refuse it with."""
     if os.path.basename(path) in ("", ".", ".."):
         raise IsADirectoryError(errno.EISDIR, "path names a directory")
     try:
@@ -346,21 +398,86 @@ def write_atomic(path: str, text: str) -> None:
         st = None
     # /dev/stdout redirected to a file stats as that regular file, but renaming
     # over it would detach the redirect, so a descriptor alias is written to.
-    if is_fd_alias(path) or (
-        st is not None
-        and (not stat.S_ISREG(st.st_mode) or _reaches_open_stream(path, st))
-    ):
+    if _written_in_place(path, st):
+        return None, st
+    # open() would fail for gone/../x.json; realpath() would not.
+    if st is None and not os.path.isdir(os.path.dirname(path) or "."):
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+    if in_dev_or_proc(path):
+        raise PermissionError(errno.EPERM, DEV_OR_PROC_REFUSAL)
+    if st is None and os.path.islink(path):
+        return Path(os.path.abspath(path)), st  # a link that names nothing
+    return Path(os.path.realpath(path)), st
+
+
+def _temp_beside(target: Path) -> Path:
+    # A short temp name, so a long target name can't push it past NAME_MAX.
+    return target.with_name(f".vld8-{os.urandom(8).hex()}.tmp")
+
+
+def check_writable(path: str) -> None:
+    """Raise the OSError or ValueError that write_atomic(path, ...) would, as
+    far as that can be told without writing it, so a caller can refuse the
+    path before doing work whose output would be lost: a directory, a missing
+    directory, one where a file can't be created, and what write_atomic
+    refuses. An empty temp file is created where write_atomic would create
+    one, and removed. A path written in place, such as a FIFO or a device,
+    isn't opened, as opening it could wait or have effects of its own."""
+    target, st = _write_target(path)
+    if target is None:
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(errno.EISDIR, os.strerror(errno.EISDIR))
+        return
+    tmp = _temp_beside(target)
+    ours = True
+    try:
+        os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+    except FileExistsError:
+        ours = False
+        raise
+    finally:
+        # Even if a signal's exception lands just after the create. If the
+        # create failed, there is nothing to remove and the error is ignored.
+        if ours:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def write_atomic(path: str, text: str) -> None:
+    """Write ``text`` to ``path`` as UTF-8. Raises OSError or ValueError.
+
+    A regular file, or a new one, is written to a temp file beside it and
+    renamed into place, so a reader never sees a half-written file, and an
+    existing file keeps its mode. A symlink to an existing file is followed
+    to it. A symlink that names nothing is replaced itself by the new file,
+    not followed to create the file it names, so a link planted at the path
+    can't send the output somewhere else.
+
+    A descriptor alias other than stdin (/dev/stdout and the like), the file
+    stdout or stderr has open, whatever name reaches it (a symlink to
+    /dev/stdout, say), and anything else that exists but isn't a regular
+    file, such as a FIFO or a device, is written to directly. A path that
+    names a directory, or a new file whose directory is missing, is refused,
+    as open() would refuse it. So is any other path whose write would edit
+    /dev or /proc (in_dev_or_proc), such as /dev/stdin read from a regular
+    file: that is a descriptor's name, not a file to replace.
+
+    On Linux, realpath follows a descriptor's name (/dev/stdin, /dev/fd/N,
+    /proc/self/fd/N) to the file open on it. So a symlink elsewhere to one,
+    whose descriptor is a regular file other than stdout's or stderr's, has
+    that file replaced. For stdin's file that loses nothing, as with
+    `--out x < x`; for descriptor 3 and up it is the file that name leads to.
+    """
+    target, st = _write_target(path)
+    if target is None:
         # Append rather than truncate: on Linux, /dev/stdout reopens the file
         # a `>>` redirect points at. For a device or FIFO it's the same write.
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(text)
         return
-    # open() would fail for gone/../x.json; realpath() would not.
-    if st is None and not os.path.isdir(os.path.dirname(path) or "."):
-        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
-    target = Path(os.path.realpath(path))
-    # A short temp name, so a long target name can't push it past NAME_MAX.
-    tmp = target.with_name(f".vld8-{os.urandom(8).hex()}.tmp")
+    tmp = _temp_beside(target)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -420,15 +537,21 @@ _SENSITIVE_FLAG_RE = re.compile(
 # option (`-k`) or a percent-escape (`%20`, `%3D`). That keeps the search linear
 # in the length of the text. generate-servicemap/validate_servicemap.py keeps a
 # copy (TOKEN_GUARD, TOKEN_SHAPES), and tests/test_servicemap.py checks that the
-# two agree.
+# two agree. GitLab's `glpat-` and Stripe's `sk_live_` shapes come last; the
+# Stripe shape starts only where _PREFIX_GUARD allows (not after a letter, digit
+# or `_`), so `network_test_integration` doesn't hold one.
 _TOKEN_GUARD = r"(?:(?<![\w-])|(?<=(?<![\w-])-[A-Za-z])|(?<=%[0-9A-Fa-f]{2}))"
+_PREFIX_GUARD = r"(?:(?<!\w)|(?<=(?<![\w-])-[A-Za-z])|(?<=%[0-9A-Fa-f]{2}))"
 _SECRET_VALUE_RE = re.compile(
     r"(gh[opusr]_|github_pat_|xox[baprs]-|"
     + _TOKEN_GUARD
     + r"sk-(?:[A-Za-z0-9_]+-)*[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{10,}|"
     + _TOKEN_GUARD
-    + r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.)"
+    + r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."
+    r"|glpat-[0-9A-Za-z_\-]{20,}|"
+    + _PREFIX_GUARD
+    + r"[rs]k_(?:live|test)_[0-9A-Za-z]{10,})"
 )
 _SENSITIVE_QUERY_RE = re.compile(
     r"token|secret|password|api[_-]?key|access[_-]?key|auth|bearer|sig|signature|key",
@@ -626,6 +749,52 @@ def _g_strings(value, where: str) -> list[str]:
     return value
 
 
+# What capture_runtime.py makes in the probe's HOME itself: tmp, the
+# server's TMPDIR.
+_PROBE_HOME_OWN = {("tmp",)}
+
+
+def _g_decoy_paths(value, where: str) -> list[str]:
+    """Where capture_runtime.py writes its decoy credential files: each a
+    path relative to the probe's HOME, with "/" between its parts, naming a
+    new file inside it. So no decoy may name another, a folder another is
+    in, or what capture makes there itself, even in another letter case or
+    Unicode form, which a file system may not tell apart."""
+    paths = _g_strings(value, where)
+    keys = []
+    for i, rel in enumerate(paths):
+        parts = rel.split("/")
+        if (
+            rel.startswith("/")
+            or PureWindowsPath(rel).drive
+            or "\\" in rel
+            or "\0" in rel
+            or ".." in parts
+            or all(part in ("", ".") for part in parts)  # HOME itself
+        ):
+            raise InputError(
+                f"guidance file: {where}[{i}] must be a relative path to a file "
+                "inside HOME, with no '..' part or backslash"
+            )
+        keys.append(
+            tuple(
+                unicodedata.normalize("NFC", part).casefold()
+                for part in parts
+                if part not in ("", ".")
+            )
+        )
+    folders = {key[:n] for key in keys for n in range(1, len(key))}
+    seen = set()
+    for i, key in enumerate(keys):
+        if key in seen or key in folders or key in _PROBE_HOME_OWN:
+            raise InputError(
+                f"guidance file: {where}[{i}] names another decoy, a folder one "
+                "is in, or tmp (capture makes it)"
+            )
+        seen.add(key)
+    return paths
+
+
 def _g_regex(pattern: str, where: str) -> re.Pattern:
     try:
         return re.compile(pattern, re.IGNORECASE)
@@ -700,7 +869,7 @@ class Guidance:
             data.get("behavioral_findings"), "behavioral_findings"
         )
         self.probe = _g_mapping(data.get("behavioral_probe"), "behavioral_probe")
-        _g_strings(self.probe.get("decoy_files"), "behavioral_probe.decoy_files")
+        _g_decoy_paths(self.probe.get("decoy_files"), "behavioral_probe.decoy_files")
         for key in ("path_param_patterns", "url_param_patterns"):
             _g_regexes(self.probe.get(key), f"behavioral_probe.{key}")
         if not isinstance(self.probe.get("benign_string", ""), str):
@@ -875,7 +1044,8 @@ class Guidance:
                 for it in items:
                     walk(it, depth + 1)
             for comb in ("oneOf", "anyOf", "allOf"):
-                for sub in node.get(comb, []) or []:
+                subs = node.get(comb)
+                for sub in subs if isinstance(subs, list) else ():
                     walk(sub, depth + 1)
             ap = node.get("additionalProperties")
             if isinstance(ap, dict):
@@ -955,6 +1125,46 @@ def find_server_map(cfg: dict) -> dict:
     ):
         return cfg
     return {}
+
+
+def server_entry_error(entry) -> str | None:
+    """Why ``entry`` isn't a server entry analyze_server can read, or None.
+
+    command, url and type must be strings, args a list of strings and env an
+    object. An empty or null field reads as absent, as analyze_server reads it.
+    capture_runtime.py checks the entry it launches with this too.
+    """
+    if not isinstance(entry, dict):
+        return "entry must be an object"
+    for key in ("command", "url", "type"):
+        if entry.get(key) and not isinstance(entry[key], str):
+            return f"{key} must be a string"
+    args = entry.get("args")
+    if args and not (isinstance(args, list) and all(isinstance(a, str) for a in args)):
+        return "args must be a list of strings"
+    if entry.get("env") and not isinstance(entry["env"], dict):
+        return "env must be an object"
+    return None
+
+
+def check_server_entry(name: str, entry) -> None:
+    """Raise InputError, naming the server, if server_entry_error refuses
+    ``entry``."""
+    reason = server_entry_error(entry)
+    if reason:
+        raise InputError(f"--config server '{terminal_safe(name, 64)}': {reason}")
+
+
+def analyze_servers(server_map: dict, only: str | None, g: Guidance) -> list[dict]:
+    """analyze_server over each entry of ``server_map``, or only the one named
+    ``only``. Raises InputError for an entry check_server_entry refuses."""
+    servers = []
+    for name, entry in server_map.items():
+        if only and name != only:
+            continue
+        check_server_entry(name, entry)
+        servers.append(analyze_server(name, entry, g))
+    return servers
 
 
 def classify_transport(entry: dict) -> str:
@@ -1386,20 +1596,89 @@ def analyze_server(name: str, entry: dict, g: Guidance) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def extract_tools(payload) -> list[dict]:
-    """Accept either an MCP tools/list response {"tools":[...]}, a JSON-RPC
-    envelope {"result":{"tools":[...]}}, or a bare list of tool objects."""
-    if isinstance(payload, dict):
-        if isinstance(payload.get("tools"), list):
-            return payload["tools"]
-        if isinstance(payload.get("result"), dict) and isinstance(
-            payload["result"].get("tools"), list
-        ):
-            return payload["result"]["tools"]
-        return []
+def rpc_error_code(error) -> str:
+    """ " (code N)" for a JSON-RPC error object whose code is an integer, else
+    "". The code is clipped, and the server's message is never repeated."""
+    code = error.get("code") if isinstance(error, dict) else None
+    return f" (code {terminal_safe(str(code), 20)})" if type(code) is int else ""
+
+
+def extract_tools(payload) -> list:
+    """The tool entries of a --tools-list payload: an MCP tools/list result
+    {"tools":[...]}, a JSON-RPC response {"result":{"tools":[...]}}, or a bare
+    list of tool objects. Raises InputError for any other shape, as
+    capture_runtime.py refuses a server's tools/list answer: a JSON-RPC error
+    response, which holds no tools list; a payload holding both a tools list
+    and a JSON-RPC result, which capture_runtime.py would read by its result;
+    and one page of a paginated list (a nextCursor other than null or ""),
+    which isn't the whole surface. An error beside a tools list, as in a
+    corpus capture's {"server", "error", "tools"}, doesn't stop the tools
+    being read."""
     if isinstance(payload, list):
         return payload
-    return []
+    if not isinstance(payload, dict):
+        raise InputError("--tools-list file must hold a JSON object or array")
+    body, where = payload, ""
+    if "result" in payload:
+        if "tools" in payload:
+            raise InputError(
+                "--tools-list file holds both a tools list and a JSON-RPC result"
+            )
+        body, where = payload["result"], "result."
+        if not isinstance(body, dict):
+            raise InputError("--tools-list file's result must be an object")
+    elif "error" in payload and "tools" not in payload:
+        raise InputError(
+            "--tools-list file is a JSON-RPC error response"
+            f"{rpc_error_code(payload['error'])}, not a tools list"
+        )
+    tools = body.get("tools")
+    if not isinstance(tools, list):
+        raise InputError(f"--tools-list file's {where}tools must be a list")
+    cursor = body.get("nextCursor")
+    if cursor is not None and cursor != "":
+        if not isinstance(cursor, str):
+            raise InputError(f"--tools-list file's {where}nextCursor must be a string")
+        raise InputError(
+            "--tools-list file is one page of a paginated tools/list (it has a "
+            "nextCursor): put every page's tools in one list"
+        )
+    return tools
+
+
+def tool_shape_error(tool) -> str | None:
+    """Why ``tool`` isn't a tools/list entry analyze_tool can read, or None.
+
+    Its name must be a non-empty string, its description a string, and its
+    input schema an object; an empty or null description or schema reads as
+    absent, as analyze_tool reads it. capture_runtime.py checks the tools a
+    server serves with this too.
+    """
+    if not isinstance(tool, dict):
+        return "entry must be an object"
+    name = tool.get("name")
+    if not isinstance(name, str) or not name:
+        return "name must be a non-empty string"
+    if tool.get("description") and not isinstance(tool["description"], str):
+        return "description must be a string"
+    # The key analyze_tool reads the schema from: inputSchema, unless it's empty.
+    key = "inputSchema" if tool.get("inputSchema") else "input_schema"
+    if tool.get(key) and not isinstance(tool[key], dict):
+        return f"{key} must be an object"
+    return None
+
+
+def analyze_tools(payload, server_name: str | None, g: Guidance) -> list[dict]:
+    """analyze_tool over each tool in a --tools-list payload (see
+    extract_tools). Raises InputError, naming the tool by its position, for an
+    entry tool_shape_error refuses."""
+    tools = []
+    for i, tool in enumerate(extract_tools(payload)):
+        reason = tool_shape_error(tool)
+        if reason:
+            raise InputError(f"--tools-list tool {i}: {reason}")
+        tools.append(analyze_tool(tool, server_name, g))
+    return tools
 
 
 def _schema_param_text(schema) -> tuple[list[str], list[str]]:
@@ -1431,7 +1710,8 @@ def _schema_param_text(schema) -> tuple[list[str], list[str]]:
             for it in items:
                 walk(it, depth + 1)
         for comb in ("oneOf", "anyOf", "allOf"):
-            for sub in node.get(comb, []) or []:
+            subs = node.get(comb)
+            for sub in subs if isinstance(subs, list) else ():
                 walk(sub, depth + 1)
         ap = node.get("additionalProperties")
         if isinstance(ap, dict):
@@ -1498,14 +1778,13 @@ def analyze_tool(tool: dict, server_name: str | None, g: Guidance) -> dict:
 
     identity = {"name": name, "description": description, "inputSchema": schema}
     tool_digest = digest(identity)
+    props = schema.get("properties") if isinstance(schema, dict) else None
 
     return {
         "server": server_name,
         "name": name,
         "description": description,
-        "param_names": sorted(schema.get("properties", {}).keys())
-        if isinstance(schema, dict)
-        else [],
+        "param_names": sorted(props) if isinstance(props, dict) else [],
         "candidate_capabilities": caps,
         "data_categories": data_categories,
         "schema_signals": schema_signals,
@@ -1880,15 +2159,31 @@ _SENSITIVE_PATH = re.compile(
 def parse_allowlist(path: Path) -> dict:
     """Parse Claude-Code-style permission rules from a settings.json / .mcp.json.
     MCP rules look like `mcp__server` (whole server) or `mcp__server__tool`.
-    Filesystem rules look like `Read(/path)` / `Write(/path/**)`."""
+    Filesystem rules look like `Read(/path)` / `Write(/path/**)`.
+
+    permissions must be an object, its allow and deny lists of strings, and
+    enabledMcpjsonServers a list of strings; a null one reads as absent. Any
+    other shape is an InputError."""
     data = load_json_file(path, "--allowlist", require_object=False)
-    perms = data.get("permissions", {}) if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        data = {}
+    perms = data.get("permissions")
+    perms = {} if perms is None else perms
+    if not isinstance(perms, dict):
+        raise InputError("--allowlist permissions must be an object")
+    for where, value in (
+        ("permissions.allow", perms.get("allow")),
+        ("permissions.deny", perms.get("deny")),
+        ("enabledMcpjsonServers", data.get("enabledMcpjsonServers")),
+    ):
+        if value is not None and not (
+            isinstance(value, list) and all(isinstance(v, str) for v in value)
+        ):
+            raise InputError(f"--allowlist {where} must be a list of strings")
 
     def split_rules(rules):
         servers, tools, fs_paths = set(), set(), []
         for r in rules or []:
-            if not isinstance(r, str):
-                continue
             if r.startswith("mcp__"):
                 rest = r[len("mcp__") :]
                 if "__" in rest:
@@ -1914,12 +2209,8 @@ def parse_allowlist(path: Path) -> dict:
         "sensitive_filesystem_granted": any(
             _SENSITIVE_PATH.search(p) for p in allow_fs
         ),
-        "enable_all_project": bool(data.get("enableAllProjectMcpServers"))
-        if isinstance(data, dict)
-        else False,
-        "enabled_mcpjson": set(data.get("enabledMcpjsonServers", []) or [])
-        if isinstance(data, dict)
-        else set(),
+        "enable_all_project": bool(data.get("enableAllProjectMcpServers")),
+        "enabled_mcpjson": set(data.get("enabledMcpjsonServers") or []),
     }
 
 
@@ -2144,7 +2435,16 @@ def reconcile(servers: list[dict], tools: list[dict], suppressions: list[dict]) 
 # ---------------------------------------------------------------------------
 
 
+def escape_stdout() -> None:
+    """Under a locale that can't encode all it prints (its help isn't ASCII),
+    have stdout write such a character as an escape, not fail."""
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure:
+        reconfigure(errors="backslashreplace")
+
+
 def main():
+    escape_stdout()
     parser = argparse.ArgumentParser(
         description="Analyze an MCP config and/or tools/list for /vld8-mcp.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2200,11 +2500,7 @@ def main():
         server_map = find_server_map(cfg)
         if not server_map:
             print("Warning: no mcpServers map found in config", file=sys.stderr)
-        for sname, entry in server_map.items():
-            if args.server and sname != args.server:
-                continue
-            if isinstance(entry, dict):
-                servers.append(analyze_server(sname, entry, g))
+        servers = load_or_exit(analyze_servers, server_map, args.server, g)
 
     tools = []
     if args.tools_list:
@@ -2214,9 +2510,7 @@ def main():
         payload = load_or_exit(
             load_json_file, tl_path, "--tools-list", require_object=False
         )
-        for tool in extract_tools(payload):
-            if isinstance(tool, dict):
-                tools.append(analyze_tool(tool, args.server, g))
+        tools = load_or_exit(analyze_tools, payload, args.server, g)
 
     behavioral = {"captured": False}
     if args.behavioral:

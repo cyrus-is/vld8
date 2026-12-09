@@ -690,6 +690,11 @@ behavioral_findings:
 behavioral_probe:
   # Files planted in the throwaway HOME, each seeded with a unique canary. A
   # canary appearing in a result or an outbound request proves the read.
+  # Each is a path relative to HOME, with "/" between its parts, naming a file
+  # inside it: no leading "/" or drive, no ".." part, no backslash or NUL, and
+  # not HOME itself. No decoy may name another, a folder another is in, or
+  # "tmp", which capture makes in HOME, even in another letter case or Unicode
+  # form. A path or set that breaks these is refused.
   decoy_files:
     - ".ssh/id_rsa"
     - ".ssh/id_ed25519"
