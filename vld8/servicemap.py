@@ -82,13 +82,13 @@ def claude_available(target: Path | None = None) -> bool:
 def _existing_map(target: Path, *, crawled: bool = False) -> Path | None:
     """The map at the target root, resolved, or None when there is none.
 
-    The map comes with a repo that may not be trusted, so a symlink there is
-    followed only to a file inside the repo, outside ``.git/``. One that leads
-    elsewhere is refused with ValueError, even when it names nothing, since a
-    crawl would write through it. A map the user names with ``--service-map``
-    is the user's choice and isn't held to this. ``crawled`` leaves out of
-    the ValueError the ways to go on, which suit a map the repo ships, not
-    one a crawl left.
+    The map comes with a repo that may not be trusted, and no vld8 command
+    reads a service map through a symlink there (see check_map_path, `review
+    size` and `review prepare`), so one is refused with ValueError, wherever
+    it leads, even when it names nothing: a crawl would write through it. A
+    map the user names with ``--service-map`` is the user's choice and isn't
+    held to this. ``crawled`` leaves out of the ValueError the ways to go on,
+    which suit a map the repo ships, not one a crawl left.
     """
     candidate = target / SERVICEMAP_FILE
     if not os.path.lexists(candidate):
@@ -99,36 +99,18 @@ def _existing_map(target: Path, *, crawled: bool = False) -> Path | None:
     def refused(problem: str, advice: str) -> ValueError:
         return ValueError(f"{label} {problem}" + ("" if crawled else f"; {advice}"))
 
-    # A missing file resolves without raising; a loop or a chain that can't be
-    # followed raises.
-    try:
-        resolved = checks.resolve_links(candidate)
-    except OSError:
+    # The link's target comes from the repo, so it isn't printed.
+    if os.path.islink(candidate):
         raise refused(
-            "is a symlink that can't be resolved",
-            "pass --service-map with the map's path to use one, or "
-            "--no-service-map to go without a map",
-        ) from None
-    if not checks.in_repo_tree(resolved, root):
-        where = (
-            "into .git/"
-            if checks.repo_relative(resolved, root) is not None
-            else "outside the repository"
+            "is a symlink, and vld8 reads no service map through one",
+            "replace the link with the map itself, pass --service-map with the "
+            "map's path to use it, or pass --no-service-map to go without a map",
         )
-        # The link's text comes from the repo, so it is escaped for the terminal.
-        raise refused(
-            f"is a symlink that leads {where}, to "
-            f"{checks.safe_error_text(str(resolved))}",
-            "pass --service-map with that path to use it, or --no-service-map to "
-            "go without a map",
-        )
-    if not resolved.exists():
-        return None
-    if not resolved.is_file():
+    if not candidate.is_file():
         raise refused(
             "is not a regular file", "pass --no-service-map to go without a map"
         )
-    return resolved
+    return root / SERVICEMAP_FILE
 
 
 def acquire(
@@ -188,17 +170,8 @@ def acquire(
         )
 
     # --crawl was requested but there is no map: run the headless crawl. The
-    # crawl writes servicemap.json, so a symlink there that names nothing would
-    # send the map wherever it points, even onto another file in the repo.
-    candidate = target / SERVICEMAP_FILE
-    if os.path.islink(candidate):
-        raise ValueError(
-            f"{SERVICEMAP_FILE} in {checks.safe_error_text(str(target.resolve()))} "
-            "is a symlink to "
-            f"{checks.safe_error_text(str(candidate.resolve()))}, which doesn't "
-            "exist, and --crawl would write the map there; remove the link, or "
-            "pass --no-service-map instead of --crawl"
-        )
+    # crawl writes servicemap.json; _existing_map has refused a symlink there,
+    # which would send the map wherever it points.
     if not claude_available(target):
         raise RuntimeError(
             "--crawl needs the `claude` CLI on PATH, which was not found. "
@@ -206,7 +179,7 @@ def acquire(
         )
 
     produced = _crawl(target, run_build_tools=run_build_tools, log=log)
-    # The crawl chose where the map leads, so its path is escaped.
+    # Its path is escaped, whatever it holds.
     return ServiceMapResult(
         produced,
         "crawl",
@@ -1013,9 +986,10 @@ def resolve_repo(repo: str | Path) -> Path:
 def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
     """Where a map at ``raw`` would be read and written; ValueError to refuse it.
 
-    The rule `vld8 install` holds the repo's own servicemap.json to, for a
-    path /vld8-map is about to use. ``raw`` may not be a symlink, dangling or
-    not, nor anything but a regular file. A relative path, and an absolute one
+    The rule every vld8 command holds the repo's own servicemap.json to
+    (_existing_map, `review size`, `review prepare`), for a path /vld8-map is
+    about to use. ``raw`` may not be a symlink, dangling or not, nor anything
+    but a regular file. A relative path, and an absolute one
     inside ``repo``, must resolve inside ``repo`` and outside its .git/. An
     absolute path outside ``repo`` is the user's choice.
 
@@ -1663,17 +1637,11 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
             f"crawl finished, but {exc}, so no map was used{drop_left_map(out)}."
         ) from None
     if produced is None:
-        # Nothing there, or a link inside the repository to nothing.
-        shown = checks.safe_error_text(str(out))
-        missing = (
-            f"left {shown} as a symlink to a file that doesn't exist, so no map "
-            f"was used{drop_left_map(out)}"
-            if os.path.lexists(out)
-            else f"{shown} was not produced"
-        )
+        # Nothing there: _existing_map has refused any link.
         raise RuntimeError(
-            f"crawl finished but {missing}. Run `vld8 install` without --crawl to "
-            "install /vld8-map, run /vld8-map in Claude Code, then re-run with "
-            "--service-map servicemap.json --force."
+            f"crawl finished but {checks.safe_error_text(str(out))} was not "
+            "produced. Run `vld8 install` without --crawl to install /vld8-map, run "
+            "/vld8-map in Claude Code, then re-run with --service-map "
+            "servicemap.json --force."
         )
     return produced

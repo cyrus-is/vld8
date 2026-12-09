@@ -1300,9 +1300,9 @@ def main() -> int:
             ],
         )
 
-    # A servicemap.json found at the root is followed only to a file inside the
-    # repo; one that leads out is refused before either generator runs. A map the
-    # user names with --service-map is used wherever it is.
+    # A servicemap.json found at the root that is a symlink is refused, wherever
+    # it leads, before either generator runs. A map the user names with
+    # --service-map is used wherever it is.
     with tempfile.TemporaryDirectory(prefix="vld8-cli-smlink-") as tmp:
         base = Path(tmp).resolve()  # install reports the resolved target
         target = base / "repo"
@@ -1326,21 +1326,44 @@ def main() -> int:
         )
         sm_file = target / paths.SERVICEMAP_FILE
 
+        # No vld8 command reads the repo's own map through a symlink, wherever
+        # it leads: `review size` and `review prepare` ignore one with a
+        # warning, and `map check-path` refuses it, so install refuses it too,
+        # before it writes anything, and never prints where it leads.
         (target / "docs").mkdir()
         in_repo_map = target / "docs" / "servicemap.json"
         in_repo_map.write_text(map_text)
         sm_file.symlink_to(Path("docs") / "servicemap.json")
-        result = installer.install(target, log=lambda *_: None)
+        rc, out, err = run_cli_inproc("install", str(target))
         review = [paths.PEER_COMMAND, paths.SECURITY_COMMAND]
         check(
-            "install follows a servicemap.json symlink to a file inside the repo",
+            "install refuses a servicemap.json symlink, even to a file in the repo",
+            rc == 1
+            and f"ERROR: {paths.SERVICEMAP_FILE} in {target} is a symlink, and vld8 "
+            "reads no service map through one; replace the link with the map "
+            "itself, pass --service-map with the map's path to use it, or pass "
+            "--no-service-map to go without a map"
+            in err
+            and "docs" not in err
+            and "Generating review skills" not in out
+            and not any(os.path.lexists(cmd / f) for f in review),
+        )
+        res = servicemap.acquire(target, crawl=False, service_map=sm_file)
+        check(
+            "a link the user names with --service-map is used, as named",
+            res.method == "reuse" and res.path == sm_file,
+        )
+        sm_file.unlink()
+        sm_file.write_text(map_text)
+        result = installer.install(target, log=lambda *_: None)
+        check(
+            "install uses a regular servicemap.json at the root",
             not result.failed
             and all("billing-api" in (cmd / f).read_text() for f in review),
         )
         # The generators find the repo's own map themselves, under the rule the
         # installer applies, and name it by its place in the repo. So the
-        # installer hands on neither flag for it: as --service-map, where a link
-        # there leads would be printed as a path the user chose.
+        # installer hands on neither flag for it.
         found = servicemap.acquire(target, crawl=False)
         generator_argvs: list[list[str]] = []
 
@@ -1363,11 +1386,11 @@ def main() -> int:
             return handed
 
         check(
-            "a found servicemap.json is left for the generators to find, so neither "
-            "its path nor where its link leads is handed on",
+            "a found servicemap.json is left for the generators to find, so its "
+            "path isn't handed on",
             found.method == "reuse"
             and found.discovered
-            and found.path == in_repo_map
+            and found.path == target.resolve() / "servicemap.json"
             and flags_handed() == [[], []]
             and flags_handed(service_map=sm_file)
             == [["--service-map", str(sm_file)]] * 2
@@ -1381,16 +1404,15 @@ def main() -> int:
         odd_proc = run_cli("install", str(target), "--force")
         odd_output = odd_proc.stdout + odd_proc.stderr
         check(
-            "install loads a repo's servicemap.json link to an oddly named file "
+            "install refuses a repo's servicemap.json link to an oddly named file "
             "without ever printing the file's name",
-            odd_proc.returncode == 0
+            odd_proc.returncode == 1
+            and "is a symlink, and vld8 reads no service map through one" in odd_output
             and "\x1b" not in odd_output
             and "\x07" not in odd_output
-            and "]0;t" not in odd_output
-            and odd_output.count(f"Loading service map from: {sm_file}\n") == 2
-            and all("billing-api" in (cmd / f).read_text() for f in review),
+            and "]0;t" not in odd_output,
         )
-        # The crawl chose where the map leads, so the note naming it escapes it.
+        # The note naming the crawled map escapes its path, whatever it holds.
         sm_file.unlink()
 
         def odd_crawl(target_dir: Path, run_build_tools=False, log=print) -> Path:
@@ -1460,21 +1482,20 @@ def main() -> int:
         shutil.rmtree(esc_dir)
         (target / paths.SERVICEMAP_FILE).unlink()
         odd_map.unlink()
-        sm_file.symlink_to(Path("docs") / "servicemap.json")
         for f in review:
             (cmd / f).unlink(missing_ok=True)
 
         outside_map = base / "outside-map.json"
         map_before = pinned(outside_map, map_text)
-        sm_file.unlink()
         sm_file.symlink_to(outside_map)
         rc, out, err = run_cli_inproc("install", str(target))
         check(
             "install refuses a servicemap.json symlink out of the repo before generating",
             rc == 1
-            and f"ERROR: {paths.SERVICEMAP_FILE} in {target} is a symlink that leads "
-            f"outside the repository, to {outside_map}"
+            and f"ERROR: {paths.SERVICEMAP_FILE} in {target} is a symlink, and vld8 "
+            "reads no service map through one"
             in err
+            and str(outside_map) not in err
             and "--no-service-map" in err
             and "Generating review skills" not in out
             and not os.path.lexists(cmd / paths.PEER_COMMAND)
@@ -1488,7 +1509,7 @@ def main() -> int:
         check(
             "a refused servicemap.json stops the install before anything is written",
             rc == 1
-            and "leads outside the repository" in err
+            and "is a symlink, and vld8 reads no service map through one" in err
             and sorted(os.listdir(fresh)) == [paths.SERVICEMAP_FILE],
         )
         for named in (outside_map, sm_file):
@@ -1521,23 +1542,26 @@ def main() -> int:
         raised, crawled = acquire_crawl()
         check(
             "a servicemap.json symlink out of the repo is refused, not crawled over",
-            "leads outside the repository" in raised and not crawled,
+            "is a symlink, and vld8 reads no service map through one" in raised
+            and not crawled,
         )
         check(
-            "the refusal escapes control characters from the link's target",
-            "absent \\x07-map.json" in raised
-            and "\x1b" not in raised
-            and "\x07" not in raised,
+            "the refusal never prints the link's target",
+            "absent" not in raised and "\x1b" not in raised and "\x07" not in raised,
         )
         sm_file.unlink()
         sm_file.symlink_to(Path("docs") / "absent-map.json")
-        res = servicemap.acquire(target, crawl=False)
+        raised_plain = ""
+        try:
+            servicemap.acquire(target, crawl=False)
+        except ValueError as exc:
+            raised_plain = str(exc)
         raised, crawled = acquire_crawl()
         check(
-            "a servicemap.json symlink to nothing in the repo reads as no map, but "
-            "--crawl refuses to write through it",
-            res.method == "skip"
-            and "which doesn't exist, and --crawl would write the map there" in raised
+            "a servicemap.json symlink to nothing in the repo is refused, and "
+            "--crawl doesn't write through it",
+            "is a symlink, and vld8 reads no service map through one" in raised_plain
+            and raised == raised_plain
             and not crawled
             and not (target / "docs" / "absent-map.json").exists(),
         )
@@ -1554,7 +1578,8 @@ def main() -> int:
         raised, crawled = acquire_crawl()
         check(
             "a servicemap.json symlink into .git/ is refused",
-            "is a symlink that leads into .git/" in raised and not crawled,
+            "is a symlink, and vld8 reads no service map through one" in raised
+            and not crawled,
         )
         sm_file.unlink()
 
@@ -1590,9 +1615,9 @@ def main() -> int:
             "a crawl that leaves a servicemap.json link out of the repo is refused, "
             "the link removed, and the file it names not offered",
             raised
-            == f"crawl finished, but servicemap.json in {shown_target} is a symlink "
-            f"that leads outside the repository, to {outside_map}, so no map was "
-            "used; the servicemap.json it left was removed."
+            == f"crawl finished, but servicemap.json in {shown_target} is a symlink, "
+            "and vld8 reads no service map through one, so no map was used; the "
+            "servicemap.json it left was removed."
             and made is None
             and left_behind[-1:] == [False]
             and outside_map.is_file(),
@@ -1608,16 +1633,12 @@ def main() -> int:
         check(
             "a crawl that leaves a link into .git/, one that can't be resolved, or "
             "one to nothing, has it removed, with no --service-map advice",
-            " is a symlink that leads into .git/, to " in into_git
-            and " is a symlink that can't be resolved, so no map was used; the "
-            "servicemap.json it left was removed."
-            in looped
-            and dangling.startswith(
-                f"crawl finished but left {target}/servicemap.json as a symlink to a "
-                "file that doesn't exist, so no map was used; the servicemap.json it "
-                "left was removed. Run `vld8 install` without"
+            all(
+                text == f"crawl finished, but servicemap.json in {shown_target} is a "
+                "symlink, and vld8 reads no service map through one, so no map was "
+                "used; the servicemap.json it left was removed."
+                for text in (into_git, looped, dangling)
             )
-            and not any("--service-map with" in t for t in (into_git, looped))
             and left_behind[-3:] == [False, False, False]
             and (target / ".git" / "left.json").is_file(),
         )
@@ -1654,8 +1675,14 @@ def main() -> int:
             lambda: sm_file.symlink_to(Path("docs") / "servicemap.json")
         )
         check(
-            "a crawl's in-repo servicemap.json link is handed on resolved",
-            raised == "" and made == in_repo_map,
+            "a crawl that leaves a servicemap.json link in the repo is refused too",
+            "is a symlink, and vld8 reads no service map through one" in raised
+            and made is None,
+        )
+        raised, made = crawl_leaving(lambda: sm_file.write_text(map_text))
+        check(
+            "a crawl's servicemap.json is handed on by its resolved path",
+            raised == "" and made == target.resolve() / "servicemap.json",
         )
         raised, made = crawl_leaving(lambda: None)
         check(
@@ -3335,8 +3362,8 @@ def main() -> int:
             == f"--service-map points at a missing file: {shown_odd}/gone\\x1b.json"
             and not_file.startswith(f"servicemap.json in {shown_odd} is not a regular")
             and dangling.startswith(
-                f"servicemap.json in {shown_odd} is a symlink to "
-                f"{shown_odd}/absent.json, which doesn't exist"
+                f"servicemap.json in {shown_odd} is a symlink, and vld8 reads no "
+                "service map through one"
             ),
         )
         (base / "elsewhere").mkdir()
@@ -3979,7 +4006,8 @@ def main() -> int:
         check(
             "a discovered servicemap.json behind a long link chain is refused",
             raised.startswith(
-                f"servicemap.json in {long_map} is a symlink that can't be resolved;"
+                f"servicemap.json in {long_map} is a symlink, and vld8 reads no "
+                "service map through one;"
             ),
         )
 
@@ -5167,7 +5195,7 @@ def main() -> int:
     check(
         "the crawl prompt runs vld8 by the command that launched it",
         "`vld8 map " not in prompt
-        and "the rule `vld8 install` uses" in prompt
+        and "the rule every vld8 command holds the repo's own map to" in prompt
         and f"`{command} map check-path --repo '<repository root>' -- '<path>'`"
         in prompt
         and f"`{command} map links --repo '<repository root>'`" in prompt

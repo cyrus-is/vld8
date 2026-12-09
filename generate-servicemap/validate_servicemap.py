@@ -25,7 +25,7 @@ import subprocess
 import sys
 import unicodedata
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -59,6 +59,9 @@ MAX_SUMMARY_TYPES = 20
 MAX_REPO_LABEL_CHARS = 256
 # Longest component path vld8 checks accepts (vld8.findings.MAX_PATH_LENGTH).
 MAX_REPO_PATH_CHARS = 1024
+# Longest component label vld8's review commands use, once stripped
+# (vld8.findings.MAX_IDENTIFIER_LENGTH).
+MAX_COMPONENT_LABEL_CHARS = 128
 
 VALID_COMPONENT_TYPES = {
     "service",
@@ -323,6 +326,63 @@ def _repo_path_error(path: str) -> str | None:
     if any(seg in ("", ".", "..") for seg in path.split("/")):
         return "has an empty, '.' or '..' segment"
     return None
+
+
+def _component_label_error(label: str) -> str | None:
+    """Why vld8's review commands won't use ``label`` for a component, or None.
+
+    A copy of vld8.checks.component_label_problem, which this standalone
+    script can't import; tests/test_servicemap.py holds them equal.
+    """
+    if any(
+        ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F or ch in "\u2028\u2029"
+        for ch in label
+    ):
+        return "has a control character"
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in label):
+        return "has an unpaired UTF-16 surrogate"
+    if len(label.strip()) > MAX_COMPONENT_LABEL_CHARS:
+        return f"is longer than {MAX_COMPONENT_LABEL_CHARS} characters"
+    return None
+
+
+def parse_map_text(text: str) -> tuple[object, list[str]]:
+    """``text`` parsed as json.loads parses it, and what strict JSON refuses in it.
+
+    A duplicate key (the last value wins, as in 2.0.1) and NaN or Infinity
+    (read as floats) are listed, each kind once, for validate_map to report:
+    another JSON reader may take a different value of a duplicated key. vld8's
+    review commands read a map the same way (vld8.checks.parse_service_map).
+    Raises what json.loads raises.
+    """
+    problems: list[str] = []
+
+    def pairs(items: list[tuple[str, object]]) -> dict:
+        obj: dict = {}
+        for key, value in items:
+            if key in obj and not any(p.startswith("duplicate") for p in problems):
+                problems.append(f"duplicate key '{_shown(key)}'")
+            obj[key] = value
+        return obj
+
+    def constant(token: str) -> float:
+        if not any(p.startswith("non-standard") for p in problems):
+            problems.append(f"non-standard constant {token}")
+        return float(token)
+
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant), problems
+
+
+def follows_rules_below_1_2(data: dict) -> bool:
+    """Whether ``data`` declares a schema version below 1.2, so the rules 1.2
+    added are warnings in it (see _Validator.refuse). 2.0.1 read an empty
+    schema_version as none given, and the map as 1.0. vld8's review commands
+    ask this too, so a map is legacy for them exactly when it is here."""
+    sv = data.get("schema_version", "")
+    version = _rules_version(sv)
+    return (version is not None and version[:2] < (1, 2)) or (
+        "schema_version" in data and not sv
+    )
 
 
 def hash_lines(lines: list[str]) -> str:
@@ -730,6 +790,22 @@ class _Validator:
             return False
         return True
 
+    def check_component_label(self, comp: dict, ctx: str) -> None:
+        """Refuse the label vld8's review commands would leave the component
+        out for: its name, else its id (_component_label_error). 2.0.1's
+        validator didn't check it, so below schema 1.2 this is a warning."""
+        for key in ("name", "id"):
+            value = comp.get(key)
+            if isinstance(value, str) and value.strip():
+                reason = _component_label_error(value)
+                if reason is not None:
+                    self.refuse(
+                        f"{ctx}: its {key} {reason}, so vld8's review commands "
+                        "ignore the component",
+                        ok_in_2_0_1=True,
+                    )
+                return
+
     def check_component_paths(self, comp: dict, ctx: str) -> None:
         """Refuse each path vld8 checks would refuse, as it reads them: the
         string ``path``, ``root_path`` and ``paths[]`` entries, each stripped of
@@ -917,6 +993,7 @@ class _Validator:
         if not comp.get("stub") and comp_type != "external":
             if not comp.get("path"):
                 self.warn(f"{ctx}: non-stub, non-external component should have a path")
+            self.check_component_label(comp, ctx)
             self.check_component_paths(comp, ctx)
 
         if is_v1_1_plus and known_repos is not None and "source_repo" in comp:
@@ -1255,11 +1332,8 @@ class _Validator:
 
         sv = data.get("schema_version", "")
         version = _rules_version(sv)
-        # Below 1.2, the rules 1.2 added are warnings (see refuse). 2.0.1 read
-        # an empty schema_version as none given, and the map as 1.0.
-        self.legacy = (version is not None and version[:2] < (1, 2)) or (
-            "schema_version" in data and not sv
-        )
+        # Below 1.2, the rules 1.2 added are warnings (see refuse).
+        self.legacy = follows_rules_below_1_2(data)
         if "schema_version" in data and _parse_schema_version(sv) is None:
             self.refuse(
                 f"schema_version must be semver (e.g., '1.0.0'), got '{_shown(sv)}'",
@@ -2134,6 +2208,8 @@ TOKEN_SHAPES: tuple[tuple[str, str], ...] = (
     ("JSON Web Token", TOKEN_GUARD + r"eyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\."),
     ("GitLab token", r"glpat-[0-9A-Za-z_\-]{20,}"),
     ("Stripe secret key", PREFIX_GUARD + r"[rs]k_(?:live|test)_[0-9A-Za-z]{10,}"),
+    ("SendGrid API key", r"SG\.[0-9A-Za-z_\-]{22}\.[0-9A-Za-z_\-]{43}"),
+    ("Google OAuth access token", r"ya29\.[0-9A-Za-z_\-]{20,}"),
 )
 TOKEN_PATTERNS = tuple(
     (
@@ -2500,10 +2576,21 @@ def validate_map(
     repo_path: Path | None = None,
     repo_name: str | None = None,
     strict: bool = False,
+    json_problems: Sequence[str] = (),
 ) -> ValidationResult:
-    """Validate a parsed service map and optionally verify evidence hashes offline."""
+    """Validate a parsed service map and optionally verify evidence hashes offline.
+
+    ``json_problems`` are parse_map_text's, for the text ``data`` was read from.
+    """
     validator = _Validator()
     is_v1_1_plus = validator.validate(data)
+    for problem in json_problems:
+        # 2.0.1 read such a map with json.loads, so below 1.2 it is a warning.
+        validator.refuse(
+            f"the JSON has a {problem}; vld8's review commands refuse one from "
+            "schema 1.2",
+            ok_in_2_0_1=True,
+        )
     _check_credentials(validator, data)
     res = ValidationResult(errors=validator.errors, warnings=validator.warnings)
 
@@ -2644,7 +2731,7 @@ def main(argv: list[str] | None = None) -> int:
 
     too_deep = f"FATAL: Invalid JSON: nested too deeply (over {MAX_MAP_DEPTH} levels)"
     try:
-        data = json.loads(raw.decode("utf-8"))
+        data, json_problems = parse_map_text(raw.decode("utf-8"))
     except ValueError as exc:
         print(f"FATAL: Invalid JSON: {sanitize_terminal(str(exc))}")
         return 2
@@ -2662,6 +2749,7 @@ def main(argv: list[str] | None = None) -> int:
         repo_path=repo_root,
         repo_name=args.repo_name,
         strict=args.strict,
+        json_problems=json_problems,
     )
     errors[:] = res.errors
     warnings[:] = res.warnings
