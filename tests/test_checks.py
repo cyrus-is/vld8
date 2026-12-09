@@ -1701,18 +1701,24 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
         id_only_res = checks.size_review(
             diff_range="main...feat", repo=repo, service_map=id_only_sm
         )
-        id_only_names = {p["name"] for p in id_only_res["partitions"]}
+        # #262: a component at the repository root holds every file. The
+        # files only it holds are split by directory, as with a map whose only
+        # component is the root: a root app's own files are code like any
+        # other, and lumping them into one "root" or "other" bucket would make
+        # the largest partition the least focused one. "other" is for files no
+        # component holds, which a map without a root leaves (the explicit map
+        # above). These names are pinned, so a change to them is a decision.
         check(
             "component without name falls back to id; files only the root "
             "component holds are partitioned by directory",
-            "svc-only-id" in id_only_names
-            and not id_only_names & {"root", "other"}
-            and id_only_names - {"svc-only-id"}
-            == {
-                checks._default_partition_key(e.path)
-                for e in checks._git_diff_stats(repo, "main...feat")[0]
-                if not e.path.startswith("apps/worker/")
-            },
+            [(p["name"], p["files"]) for p in id_only_res["partitions"]]
+            == [
+                ("services/api-v2", 1),
+                ("README.md", 1),
+                ("svc-only-id", 1),
+                ("bin/data.bin", 1),
+                ("services/api", 1),
+            ],
         )
         single_ref_res = checks.size_review(diff_range="HEAD~1", repo=repo)
         check(
