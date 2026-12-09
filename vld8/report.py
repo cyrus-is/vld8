@@ -40,6 +40,25 @@ MAX_CITED_FILE_LINES = 200_000
 MAX_CACHE_BYTES = 64 * 1024 * 1024
 MAX_CACHE_ENTRIES = 10_000
 MAX_TREE_SINGLE_READS = 1_000
+# Entries listed per error bucket; the rest are counted in errorsOmitted.
+MAX_LISTED_ERRORS = 100
+# Characters read in all, across files, to tell whether prior findings' quoted
+# code is still in the reviewed files.
+MAX_PRIOR_SCAN_CHARS = 64 * 1024 * 1024
+# Why a run that left changed files out can't approve, by prepare's unruled
+# kind. The file count is reported beside the reason, never inside it.
+FILE_CAP_REASON = (
+    "More than 5k files. Some were not assessed. Consider a secondary review "
+    "source or resize the review"
+)
+UNSAFE_PATH_REASON = (
+    "Some files have names vld8 won't print. They were not assessed. Review them "
+    "another way"
+)
+NOT_ASSESSED_REASONS: dict[str, str] = {
+    "file-cap": FILE_CAP_REASON,
+    "unsafe-path": UNSAFE_PATH_REASON,
+}
 _NOT_FETCHED = (
     "cited file's contents aren't in this partial clone, and vld8 fetches nothing"
 )
@@ -584,13 +603,18 @@ def load_prepare_file(
 
 
 def _split_lines_deterministic(text: str) -> list[str]:
-    """Split text on LF/CRLF/CR only so Unicode line separators stay on-line."""
+    """Split text into lines numbered as git, grep and editors number them.
+
+    A line ends at LF only, and a CR just before it is dropped, so a CRLF
+    file reads like an LF one. A lone CR, a form feed or a Unicode line
+    separator stays inside its line.
+    """
     if not text:
         return []
-    unified = text.replace("\r\n", "\n").replace("\r", "\n")
-    if unified.endswith("\n"):
-        unified = unified[:-1]
-    return unified.split("\n")
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
 def _cat_file(
@@ -730,7 +754,8 @@ class _RepoFileCache:
     ``MAX_TREE_SINGLE_READS`` are.
 
     Without it, files are read under ``repo_root`` with a strict symlink
-    policy: every path component inside ``repo_root`` must be a non-symlink,
+    policy: no path component may name a .git directory, however spelled,
+    every path component inside ``repo_root`` must be a non-symlink,
     ``O_NOFOLLOW`` is passed when supported, the resolved path must stay
     relative to ``repo_root``, and the open fd must refer to a regular file
     within ``MAX_CITED_FILE_BYTES``.
@@ -768,6 +793,8 @@ class _RepoFileCache:
         return (status, lines, reason)
 
     def get_lines(self, rel_file: str) -> tuple[str, list[str] | None, str | None]:
+        """(status, lines, reason): status "ok" with the file's lines, "missing"
+        when no regular file is there, or "error" when it can't be read."""
         if rel_file in self._cache:
             status, lines, reason, size = self._cache.pop(rel_file)
             self._cache[rel_file] = (status, lines, reason, size)
@@ -790,6 +817,19 @@ class _RepoFileCache:
             return entry[:3]
 
         parts = rel_file.split("/")
+        parent = self.repo_root
+        for part in parts:
+            # The tree reader can never reach .git; on disk it is refused
+            # however the path spells it.
+            if checks._names_git(parent, part):
+                return self._remember(
+                    rel_file,
+                    "error",
+                    None,
+                    f"cited path is inside a .git directory: {rel_file}",
+                    0,
+                )
+            parent = parent / part
         dir_flags = (
             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
         )
@@ -807,7 +847,11 @@ class _RepoFileCache:
                     next_fd = os.open(part, dir_flags, dir_fd=dir_fd)
                 except FileNotFoundError:
                     return self._remember(
-                        rel_file, "error", None, f"cited file not found: {rel_file}", 0
+                        rel_file,
+                        "missing",
+                        None,
+                        f"cited file not found: {rel_file}",
+                        0,
                     )
                 except OSError as exc:
                     if exc.errno == errno.ELOOP:
@@ -846,7 +890,7 @@ class _RepoFileCache:
                 fd = os.open(parts[-1], file_flags, dir_fd=dir_fd)
             except FileNotFoundError:
                 return self._remember(
-                    rel_file, "error", None, f"cited file not found: {rel_file}", 0
+                    rel_file, "missing", None, f"cited file not found: {rel_file}", 0
                 )
             except OSError as exc:
                 if exc.errno == errno.ELOOP:
@@ -953,11 +997,15 @@ class _RepoFileCache:
                 if mode in (b"100644", b"100755"):
                     blobs[rel] = oid
                 else:
-                    fail(
+                    self._remember(
                         rel,
+                        "missing",
+                        None,
                         "cited file not found, or not a regular file, in the "
                         f"reviewed tree: {rel}",
+                        0,
                     )
+                    done.add(rel)
             oids = sorted(set(blobs.values()))
             sizes = (
                 dict(zip(oids, _batch_check(self.repo_root, oids), strict=True))
@@ -1232,7 +1280,8 @@ def _is_blocking(finding: dict[str, Any]) -> bool:
     Under ``code`` lens, only an active ``ISSUE`` with ``blocking=True`` blocks;
     a ``CONCERN`` never triggers ``REQUEST CHANGES`` even if ``blocking=True``.
     Under ``security``/``mcp`` lenses, any active finding with ``blocking=True``
-    triggers ``REQUEST CHANGES``.
+    triggers ``REQUEST CHANGES``. The report sets ``blocking`` on every finding
+    first (_normalize_blocking): every active code-lens ISSUE has it.
     """
     if not _is_active(finding):
         return False
@@ -1241,6 +1290,41 @@ def _is_blocking(finding: dict[str, Any]) -> bool:
     if finding["lens"] == "code":
         return finding["severity"] == "ISSUE"
     return True
+
+
+def _is_code_backed(finding: dict[str, Any]) -> bool:
+    """True for a finding a deterministic check reached (source code or both)."""
+    return finding.get("source") in ("code", "both")
+
+
+def _rubric_demotes(finding: dict[str, Any]) -> bool:
+    """True if the rubric's form takes a finding's blocking away.
+
+    A model's ISSUE needs a ``basis``, else it is downgraded to a CONCERN; under
+    the security and mcp lenses a model's blocking finding needs one, else it
+    stops blocking. A code finding's basis is the check that found it, so code
+    and both findings are left as they are.
+    """
+    if _is_code_backed(finding) or finding.get("basis") is not None:
+        return False
+    if finding["lens"] == "code":
+        return finding["severity"] == "ISSUE"
+    return bool(finding.get("blocking", False))
+
+
+def blocks(finding: dict[str, Any]) -> bool:
+    """Whether a finding makes the verdict REQUEST CHANGES once report's rules apply.
+
+    The one rule ``vld8 review report`` and ``prepare --tier fast`` both use:
+    an inactive finding never blocks; the rubric's form (_rubric_demotes)
+    applies; then every code-lens ISSUE blocks, and a security or mcp finding
+    blocks when it says so.
+    """
+    if not _is_active(finding) or _rubric_demotes(finding):
+        return False
+    if finding["lens"] == "code":
+        return finding["severity"] == "ISSUE"
+    return bool(finding.get("blocking", False))
 
 
 def _finding_sort_key(finding: dict[str, Any]) -> tuple[Any, ...]:
@@ -1320,9 +1404,16 @@ def _merge_pair(
     *,
     merge_errors: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Merge a matched code finding and model/override finding."""
+    """Merge a matched code finding and model/override finding.
+
+    The result is ``both`` only when the model agrees with the code finding: a
+    model entry that disputes, closes or suppresses it leaves it ``code``.
+    """
     merged = copy.deepcopy(mf)
-    merged["source"] = "code" if mf.get("source") == "code" else "both"
+    agrees = mf.get("disposition") not in ("disputed", "closed") and not mf.get(
+        "suppressed", False
+    )
+    merged["source"] = "both" if agrees and mf.get("source") != "code" else "code"
     merged["fingerprint"] = cf["fingerprint"]
 
     if merged.get("category") is None and cf.get("category") is not None:
@@ -1422,8 +1513,13 @@ def _merge_findings(
     file_cache: _RepoFileCache | None,
     *,
     has_prepare: bool = False,
+    warnings: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int, int, int, list[str], set[int]]:
     """Merge code findings and verified model findings deterministically.
+
+    With ``has_prepare``, a ``source: "code"`` finding in --findings that
+    matches no prepare code finding is model output, whatever it says: it is
+    merged as a ``model`` finding, and ``warnings`` says so.
 
     Returns ``(merged_findings, code_count, model_count, both_count,
     merge_errors, rejected_input_ids)``.
@@ -1498,6 +1594,7 @@ def _merge_findings(
         else:
             unmatched_extras.append((orig_id, extra_copy))
 
+    relabeled: list[tuple[int, dict[str, Any]]] = []
     for orig_id, extra_copy in unmatched_extras:
         skey = _site_identity(extra_copy)
         if skey in occupied_code_sites:
@@ -1508,10 +1605,19 @@ def _merge_findings(
                 f"{findings._safe_label(extra_copy['file'])}:"
                 f"{extra_copy['lineStart']}-{extra_copy['lineEnd']}"
             )
+        elif has_prepare:
+            occupied_code_sites.add(skey)
+            extra_copy["source"] = "model"
+            relabeled.append((orig_id, extra_copy))
         else:
             occupied_code_sites.add(skey)
             code_list.append(extra_copy)
             from_prepare.append(False)
+    if relabeled and warnings is not None:
+        warnings.append(
+            f"--findings: {len(relabeled)} finding(s) labelled source 'code' "
+            "match no prepare codeFinding, so they are reported as model findings"
+        )
 
     # Sort code_list along with from_prepare flags consistently.
     paired_code = sorted(
@@ -1522,7 +1628,10 @@ def _merge_findings(
     from_prepare = [pair[1] for pair in paired_code]
 
     model_with_orig_id = sorted(
-        ((id(item), copy.deepcopy(item)) for item in model_findings),
+        [
+            *((id(item), copy.deepcopy(item)) for item in model_findings),
+            *relabeled,
+        ],
         key=lambda pair: _finding_sort_key(pair[1]),
     )
     model_orig_ids = [orig_id for orig_id, _ in model_with_orig_id]
@@ -1659,7 +1768,12 @@ def _mark_recurring(
     current_findings: list[dict[str, Any]],
     prior_findings: list[dict[str, Any]],
 ) -> None:
-    """Tag current findings as 'recurring' when classFingerprint matches prior."""
+    """Tag new findings 'recurring' when their classFingerprint matches a prior one.
+
+    A finding whose own fingerprint matches a prior finding's isn't new: that
+    finding was never fixed, so it stays open.
+    """
+    prior_fps = {pf["fingerprint"] for pf in prior_findings}
     prior_cfps = {
         pf["classFingerprint"]
         for pf in prior_findings
@@ -1667,15 +1781,84 @@ def _mark_recurring(
     }
     for item in current_findings:
         cfp = item.get("classFingerprint")
-        if cfp is not None and cfp in prior_cfps:
+        if (
+            cfp is not None
+            and cfp in prior_cfps
+            and item["fingerprint"] not in prior_fps
+        ):
             if item.get("disposition") in (None, "open"):
                 item["disposition"] = "recurring"
+
+
+class _PriorCodeCheck:
+    """Tells whether prior findings' quoted code is still in the reviewed files.
+
+    Each file is searched whole, so code that moved down when lines were added
+    above it still counts. One file's index is kept at a time, so ask in file
+    order; reads add up to at most MAX_PRIOR_SCAN_CHARS characters.
+    """
+
+    def __init__(self, file_cache: _RepoFileCache | None) -> None:
+        self.file_cache = file_cache
+        self.budget = MAX_PRIOR_SCAN_CHARS
+        self._file: str | None = None
+        self._index: tuple[list[str], str, dict[str, list[int]]] | None = None
+
+    def _charge(self, chars: int) -> bool:
+        if chars > self.budget:
+            self.budget = 0
+            return False
+        self.budget -= chars
+        return True
+
+    def still_present(self, prior: dict[str, Any]) -> bool | None:
+        """True if the quote is in the file, False if it or the file is gone.
+
+        None when that can't be told: no reviewed files, a file that can't be
+        read, or the read budget spent.
+        """
+        if self.file_cache is None:
+            return None
+        rel = prior["file"]
+        status, lines, _ = self.file_cache.get_lines(rel)
+        if status == "missing":
+            return False
+        if status != "ok" or lines is None:
+            return None
+        # Each search, and the index it may build, reads the whole file.
+        if not self._charge(sum(map(len, lines)) + len(lines)):
+            return None
+        if self._file != rel or self._index is None:
+            # A quote is normalized with each CR as a line break; so is this.
+            flat = "\n".join(lines).replace("\r", "\n").split("\n")
+            trimmed = [line.rstrip(" \t") for line in flat]
+            by_body: dict[str, list[int]] = {}
+            for idx, line in enumerate(trimmed):
+                by_body.setdefault(line.lstrip(" \t"), []).append(idx)
+            self._file, self._index = rel, (trimmed, "\n".join(trimmed), by_body)
+        trimmed, joined, by_body = self._index
+        # A quote passed validation, so it normalizes to text that isn't blank.
+        norm = findings.normalize_code_region(prior["quote"])
+        if norm in joined:
+            return True
+        quote_lines = norm.split("\n")
+        if len(quote_lines) == 1:
+            return False
+        span = len(quote_lines)
+        for start in by_body.get(quote_lines[0].lstrip(" \t"), ()):
+            window = "\n".join(trimmed[start : start + span])
+            if not self._charge(len(window)):
+                return None
+            if findings.normalize_code_region(window) == norm:
+                return True
+        return False
 
 
 def _compute_prior_dispositions(
     current_findings: list[dict[str, Any]],
     prior_findings: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
+    file_cache: _RepoFileCache | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Summarize each prior finding's status across the current run.
 
     Status rules per prior finding (sorted deterministically):
@@ -1686,13 +1869,21 @@ def _compute_prior_dispositions(
     2. ``"open"`` if an active current finding shares its exact ``fingerprint``.
     3. ``"partly-closed"`` if its exact ``fingerprint`` is gone/inactive, yet an
        active current finding shares its ``classFingerprint``.
-    4. ``"closed"`` otherwise.
+    4. ``"closed"`` if a current finding rules on it otherwise (closed or
+       suppressed), if it was already inactive, or if its quoted code is gone
+       from the reviewed file.
+    5. ``"still-present"`` if no current finding rules on it and its quoted
+       code is still in the file, or ``"unverified"`` if that can't be told.
+
+    Returns ``(dispositions, unruled)``: ``unruled`` lists each prior finding
+    in rule 5 that would still block, which the findings must rule on.
     """
     sorted_prior = sorted(
         (copy.deepcopy(pf) for pf in prior_findings),
         key=_finding_sort_key,
     )
-    dispositions: list[dict[str, Any]] = []
+    statuses: list[tuple[str, str | None, list[str]]] = []
+    to_check: list[int] = []
     for pf in sorted_prior:
         pf_fp = pf["fingerprint"]
         pf_cfp = pf.get("classFingerprint")
@@ -1729,50 +1920,98 @@ def _compute_prior_dispositions(
             status = "disputed"
             reason = pf.get("reason")
             matched = []
-        else:
+        elif fp_matches or cfp_matches or not _is_active(pf):
             status = "closed"
             matched = []
+        else:
+            # Nothing in this run rules on it: closed only if its code is gone.
+            status = "closed"
+            matched = []
+            to_check.append(len(statuses))
+        statuses.append((status, reason, matched))
 
+    checker = _PriorCodeCheck(file_cache)
+    unruled: list[dict[str, Any]] = []
+    for idx in sorted(to_check, key=lambda i: (sorted_prior[i]["file"], i)):
+        present = checker.still_present(sorted_prior[idx])
+        if present is False:
+            continue
+        status = "still-present" if present else "unverified"
+        statuses[idx] = (status, None, [])
+
+    dispositions: list[dict[str, Any]] = []
+    for pf, (status, reason, matched) in zip(sorted_prior, statuses, strict=True):
         entry: dict[str, Any] = {
-            "fingerprint": pf_fp,
-            "classFingerprint": pf_cfp,
+            "fingerprint": pf["fingerprint"],
+            "classFingerprint": pf.get("classFingerprint"),
             "checkId": pf["checkId"],
             "file": pf["file"],
             "lineStart": pf["lineStart"],
             "lineEnd": pf["lineEnd"],
-            "priorDisposition": pf_disp,
+            "priorDisposition": pf.get("disposition"),
             "disposition": status,
             "matchedFingerprints": matched,
         }
         if reason is not None:
             entry["reason"] = reason
         dispositions.append(entry)
+        if status in ("still-present", "unverified") and blocks(pf):
+            unruled.append(
+                {
+                    "fingerprint": pf["fingerprint"],
+                    "checkId": pf["checkId"],
+                    "file": pf["file"],
+                    "lineStart": pf["lineStart"],
+                    "lineEnd": pf["lineEnd"],
+                    "reason": (
+                        "its quoted code is still in the file"
+                        if status == "still-present"
+                        else "vld8 can't tell whether its quoted code is still "
+                        "in the file"
+                    ),
+                }
+            )
 
-    return dispositions
+    return dispositions, unruled
+
+
+_ISSUE_DOWNGRADE_REASON = (
+    "ISSUE has no evidence basis; downgraded to CONCERN per rubric rule"
+)
+_BLOCKING_DOWNGRADE_REASON = (
+    "blocking finding has no evidence basis; made non-blocking per rubric rule"
+)
 
 
 def _apply_rubric_downgrades(
     findings_list: list[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], set[int]]:
-    """Downgrade ISSUEs lacking a rubric basis to CONCERN (blocking=False)."""
-    downgraded_ids: set[int] = set()
+) -> tuple[list[dict[str, Any]], dict[int, str]]:
+    """Apply the rubric's form (_rubric_demotes) to model findings.
+
+    A code-lens ISSUE becomes a non-blocking CONCERN; a security or mcp
+    finding keeps its severity and stops blocking. Returns the findings and,
+    for each one changed, its from-severity, keyed by id().
+    """
+    downgraded: dict[int, str] = {}
     for item in findings_list:
-        if item["severity"] == "ISSUE" and item.get("basis") is None:
-            item["severity"] = "CONCERN"
+        if _rubric_demotes(item):
+            downgraded[id(item)] = item["severity"]
+            if item["lens"] == "code":
+                item["severity"] = "CONCERN"
             item["blocking"] = False
-            downgraded_ids.add(id(item))
-    return findings_list, downgraded_ids
+    return findings_list, downgraded
 
 
 def _build_downgrade_records(
     sorted_findings: list[dict[str, Any]],
-    downgraded_ids: set[int],
+    downgraded: dict[int, str],
 ) -> tuple[list[dict[str, Any]], set[int]]:
     records: list[dict[str, Any]] = []
     downgraded_numbers: set[int] = set()
     for idx, item in enumerate(sorted_findings, start=1):
-        if id(item) in downgraded_ids:
+        if id(item) in downgraded:
             downgraded_numbers.add(idx)
+            from_severity = downgraded[id(item)]
             records.append(
                 {
                     "findingNumber": idx,
@@ -1781,29 +2020,53 @@ def _build_downgrade_records(
                     "file": item["file"],
                     "lineStart": item["lineStart"],
                     "lineEnd": item["lineEnd"],
-                    "fromSeverity": "ISSUE",
-                    "toSeverity": "CONCERN",
+                    "fromSeverity": from_severity,
+                    "toSeverity": item["severity"],
                     "toBlocking": False,
                     "reason": (
-                        "ISSUE has no evidence basis; downgraded to CONCERN "
-                        "per rubric rule"
+                        _ISSUE_DOWNGRADE_REASON
+                        if from_severity != item["severity"]
+                        else _BLOCKING_DOWNGRADE_REASON
                     ),
                 }
             )
     return records, downgraded_numbers
 
 
+def _downgrade_note(record: dict[str, Any]) -> str:
+    """The rendered note for a downgraded finding, from its downgrade record."""
+    if record["fromSeverity"] != record["toSeverity"]:
+        return (
+            f"Original rating was {record['fromSeverity']} without basis; "
+            f"downgraded to {record['toSeverity']} (non-blocking)."
+        )
+    return "Marked blocking without a basis; made non-blocking."
+
+
 def _compute_lens_assessment(
     sorted_findings: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Compute the 8-row Lens Assessment table citing only Finding numbers or '—'."""
+    """The code lens's assessment table, citing only Finding numbers or '—'.
+
+    One row per code category, then an "Uncategorized" row when an active
+    code-lens finding names no category of the eight, so the table cites every
+    active code-lens finding. Findings of other lenses aren't rated here.
+    """
+    slugs = {slug for slug, _ in LENS_CATEGORIES}
+    active = [
+        (idx, item)
+        for idx, item in enumerate(sorted_findings, start=1)
+        if _is_active(item) and item["lens"] == "code"
+    ]
+    groups: list[tuple[str | None, str, list[tuple[int, dict[str, Any]]]]] = [
+        (slug, name, [(i, f) for i, f in active if f.get("category") == slug])
+        for slug, name in LENS_CATEGORIES
+    ]
+    uncategorized = [(i, f) for i, f in active if f.get("category") not in slugs]
+    if uncategorized:
+        groups.append((None, "Uncategorized", uncategorized))
     rows: list[dict[str, Any]] = []
-    for slug, display_name in LENS_CATEGORIES:
-        active_items: list[tuple[int, dict[str, Any]]] = [
-            (idx, item)
-            for idx, item in enumerate(sorted_findings, start=1)
-            if _is_active(item) and item.get("category") == slug
-        ]
+    for slug, display_name, active_items in groups:
         if any(
             item["severity"] in {"ISSUE", "CRITICAL", "HIGH"}
             for _, item in active_items
@@ -1838,22 +2101,55 @@ def _has_errors(errors: dict[str, list[Any]]) -> bool:
     return any(bool(items) for items in errors.values())
 
 
-def _unsafe_paths_left_out(unruled: list[Any]) -> int | None:
-    """Files prepare left out for their names, or None when it left out none.
+def not_assessed(unruled: list[Any]) -> list[dict[str, Any]]:
+    """The changed files prepare left out, by unruled kind, with the reason.
 
-    prepare.json records them as ``unsafe-path`` unruled entries.
+    prepare.json records them as ``file-cap`` entries (past the scoped-file
+    cap) and ``unsafe-path`` entries (names vld8 won't print). A file nobody
+    reviewed can't be approved, so each kind found here withholds APPROVE.
+    Returns ``[{kind, reason, omittedCount}]`` sorted by kind.
     """
-    entries = [
-        item
-        for item in unruled
-        if isinstance(item, dict) and item.get("kind") == "unsafe-path"
+    totals: dict[str, int] = {}
+    for item in unruled:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        if kind not in NOT_ASSESSED_REASONS:
+            continue
+        count = item.get("omittedCount")
+        totals[kind] = totals.get(kind, 0) + (
+            count if findings._is_strict_int(count) and count > 0 else 0
+        )
+    return [
+        {"kind": kind, "reason": NOT_ASSESSED_REASONS[kind], "omittedCount": total}
+        for kind, total in sorted(totals.items())
     ]
-    if not entries:
+
+
+def _context_cut_warning(unruled: list[Any]) -> str | None:
+    """A warning naming the context prepare cut from the packet, if it cut any.
+
+    Budget and size cuts to the context packet, and truncated evidence, leave
+    every changed file in scope, so the run can still approve; the reviewer
+    saw less context than the change has.
+    """
+    cut = [
+        item["kind"]
+        for item in unruled
+        if isinstance(item, dict)
+        and isinstance(item.get("kind"), str)
+        and (
+            item["kind"].startswith("packet-")
+            or (item["kind"].startswith("evidence-") and item["kind"].endswith("-cap"))
+        )
+    ]
+    if not cut:
         return None
-    return sum(
-        item["omittedCount"]
-        for item in entries
-        if findings._is_strict_int(item.get("omittedCount"))
+    kinds = ", ".join(findings._safe_label(kind) for kind in sorted(set(cut)))
+    return (
+        f"partial run: prepare cut {len(cut)} item(s) of context to fit its "
+        f"budget and limits ({kinds}); the reviewer saw less context than the "
+        "change has"
     )
 
 
@@ -1861,23 +2157,25 @@ def _compute_verdict_and_exit(
     sorted_findings: list[dict[str, Any]],
     errors: dict[str, list[Any]],
     *,
-    unsafe_left_out: int | None = None,
+    left_out: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int, str | None]:
-    """The verdict, the exit code, and why APPROVE was withheld, if it was."""
+    """The verdict, the exit code, and why APPROVE was withheld, if it was.
+
+    Changed files left out of the review (``left_out``, see not_assessed) make
+    the verdict INCOMPLETE, exit 2, unless a blocking finding already asks for
+    changes; the reason is the first kind's.
+    """
     has_blocking = any(_is_blocking(item) for item in sorted_findings)
     has_err = _has_errors(errors)
     reason: str | None = None
     if has_blocking:
         verdict = "REQUEST CHANGES"
-    elif has_err:
-        verdict = "INCOMPLETE"
-    elif unsafe_left_out is not None:
+    elif left_out:
         # A file nobody reviewed can't be approved.
         verdict = "INCOMPLETE"
-        reason = (
-            f"{unsafe_left_out} file(s) with a name vld8 won't print were left "
-            "out of the review, so it can't approve"
-        )
+        reason = left_out[0]["reason"]
+    elif has_err:
+        verdict = "INCOMPLETE"
     else:
         verdict = "APPROVE"
 
@@ -1947,6 +2245,53 @@ def _cited_files(
     return sorted(paths)
 
 
+def _lens_mismatches(
+    doc: dict[str, Any], prep_lens: str, label: str, errors: list[str]
+) -> set[int]:
+    """Indices of ``doc``'s findings whose lens isn't ``prep_lens``, each flagged.
+
+    A document whose own lens differs is flagged once, and all its findings
+    are returned.
+    """
+    doc_lens = doc.get("lens")
+    if doc_lens is not None:
+        if doc_lens == prep_lens:
+            return set()
+        errors.append(
+            f"lens mismatch: --prepare has {prep_lens!r}, {label} has {doc_lens!r}"
+        )
+        return set(range(len(doc["findings"])))
+    bad: set[int] = set()
+    for idx, item in enumerate(doc["findings"]):
+        if item["lens"] != prep_lens:
+            bad.add(idx)
+            errors.append(
+                f"{label}: findings[{idx}].lens: expected {prep_lens!r} to match "
+                f"--prepare's lens, got {item['lens']!r}"
+            )
+    return bad
+
+
+def load_prior_file(path: str | Path) -> dict[str, Any]:
+    """Load ``--prior``: a findings file, or the JSON of an earlier report.
+
+    A report's JSON (it has ``verdict`` and ``exitCode``) is read for its
+    ``findings``, ``lens`` and ``treeId``, which must form a valid findings
+    document; the rest of it is that run's own accounting, not checked here.
+    """
+    data = findings.load_findings_file(path, validate=False)
+    if "verdict" in data and "exitCode" in data:
+        data = {
+            key: data[key]
+            for key in ("schemaVersion", "lens", "treeId", "findings")
+            if key in data
+        }
+    errors = findings.validate_findings_doc(data)
+    if errors:
+        raise findings.FindingsValidationError(errors)
+    return data
+
+
 def build_report(
     *,
     findings_path: str | Path | None,
@@ -1962,6 +2307,7 @@ def build_report(
         "unaccountedCandidates": [],
         "conflictingCandidates": [],
         "unknownCandidates": [],
+        "unruledPriorFindings": [],
     }
 
     # 1. Load --prepare independently so codeFindings survive --findings errors.
@@ -2000,25 +2346,35 @@ def build_report(
         except findings.FindingsError as exc:
             errors["inputErrors"].append(f"--findings: {exc}")
 
-    # 3. Load --prior independently.
+    # 3. Load --prior independently: a findings file, or an earlier report.
     prior_doc: dict[str, Any] | None = None
     if prior_path is not None:
         try:
-            prior_doc = findings.load_findings_file(prior_path)
+            prior_doc = load_prior_file(prior_path)
         except findings.FindingsValidationError as exc:
             errors["validationErrors"].extend(f"--prior: {err}" for err in exc.errors)
         except findings.FindingsError as exc:
             errors["inputErrors"].append(f"--prior: {exc}")
 
-    # 4. Cross-document consistency checks when both prepare and findings loaded.
+    # 4. Cross-document consistency checks against --prepare. A finding of
+    # another lens than --prepare's is refused and left out.
+    off_lens: set[int] = set()
+    prior_findings: list[dict[str, Any]] = (
+        list(prior_doc["findings"]) if prior_doc is not None else []
+    )
+    prep_lens = prepare_doc.get("lens") if prepare_doc is not None else None
+    if prep_lens is not None and model_doc is not None:
+        off_lens = _lens_mismatches(
+            model_doc, prep_lens, "--findings", errors["validationErrors"]
+        )
+    if prep_lens is not None and prior_doc is not None:
+        off_prior = _lens_mismatches(
+            prior_doc, prep_lens, "--prior", errors["validationErrors"]
+        )
+        prior_findings = [
+            item for idx, item in enumerate(prior_findings) if idx not in off_prior
+        ]
     if prepare_doc is not None and model_doc is not None:
-        prep_lens = prepare_doc.get("lens")
-        mod_lens = model_doc.get("lens")
-        if prep_lens is not None and mod_lens is not None and prep_lens != mod_lens:
-            errors["validationErrors"].append(
-                f"lens mismatch: --prepare has {prep_lens!r}, "
-                f"--findings has {mod_lens!r}"
-            )
         prep_tree = prepare_doc.get("treeId")
         mod_tree = model_doc.get("treeId")
         if prep_tree is not None and mod_tree is not None and prep_tree != mod_tree:
@@ -2026,6 +2382,11 @@ def build_report(
                 f"treeId mismatch: --prepare has {prep_tree!r}, "
                 f"--findings has {mod_tree!r}"
             )
+    model_items = [
+        (idx, item)
+        for idx, item in enumerate(model_doc.get("findings", []) if model_doc else [])
+        if idx not in off_lens
+    ]
 
     # 5. Validate --repo directory & verify ALL citations from --findings.
     file_cache: _RepoFileCache | None = None
@@ -2055,11 +2416,14 @@ def build_report(
                 )
             else:
                 file_cache.prefetch(
-                    _cited_files(
-                        model_doc.get("findings", []) if model_doc else [],
-                        prepare_code_findings,
-                        candidates_by_id,
-                    )
+                    [
+                        *_cited_files(
+                            [item for _, item in model_items],
+                            prepare_code_findings,
+                            candidates_by_id,
+                        ),
+                        *(item["file"] for item in prior_findings),
+                    ]
                 )
                 repo_valid = True
     except (OSError, ValueError, TypeError) as exc:
@@ -2077,7 +2441,7 @@ def build_report(
             (copy.deepcopy(d) for d in model_doc.get("dismissals", [])),
             key=lambda d: (d["candidateId"], d["reason"]),
         )
-        for idx, item in enumerate(model_doc.get("findings", [])):
+        for idx, item in model_items:
             if not repo_valid or file_cache is None:
                 errors["badCitations"].append(
                     {
@@ -2127,6 +2491,7 @@ def build_report(
         candidates_by_id,
         file_cache,
         has_prepare=prepare_doc is not None,
+        warnings=warnings,
     )
     errors["validationErrors"].extend(merge_errors)
 
@@ -2145,26 +2510,41 @@ def build_report(
         )
 
     if prior_doc is not None:
-        _mark_recurring(merged_findings, prior_doc["findings"])
+        _mark_recurring(merged_findings, prior_findings)
 
-    merged_findings, downgraded_ids = _apply_rubric_downgrades(merged_findings)
+    merged_findings, downgraded = _apply_rubric_downgrades(merged_findings)
     _normalize_blocking(merged_findings)
     sorted_findings = sorted(merged_findings, key=_finding_sort_key)
     downgrades, downgraded_numbers = _build_downgrade_records(
-        sorted_findings, downgraded_ids
+        sorted_findings, downgraded
     )
 
+    prior_dispositions: list[dict[str, Any]] = []
     if prior_doc is not None:
-        prior_dispositions = _compute_prior_dispositions(
-            sorted_findings, prior_doc["findings"]
+        prior_dispositions, unruled_prior = _compute_prior_dispositions(
+            sorted_findings,
+            prior_findings,
+            file_cache if repo_valid else None,
         )
-    else:
-        prior_dispositions = []
+        # The findings must rule on a prior finding whose code is still there.
+        if model_doc is not None:
+            errors["unruledPriorFindings"] = unruled_prior
 
-    lens_assessment = _compute_lens_assessment(sorted_findings)
-    verdict, exit_code, verdict_reason = _compute_verdict_and_exit(
-        sorted_findings, errors, unsafe_left_out=_unsafe_paths_left_out(unruled)
-    )
+    left_out = not_assessed(unruled)
+    cut_warning = _context_cut_warning(unruled)
+    if cut_warning is not None:
+        warnings.append(cut_warning)
+    elif partial and not left_out:
+        warnings.append(
+            "partial run: --prepare marks the run partial without saying what "
+            "was left out"
+        )
+
+    errors_omitted: dict[str, int] = {}
+    for key, items in errors.items():
+        if len(items) > MAX_LISTED_ERRORS:
+            errors_omitted[key] = len(items) - MAX_LISTED_ERRORS
+            del items[MAX_LISTED_ERRORS:]
 
     doc_lens = (
         model_doc.get("lens")
@@ -2177,12 +2557,23 @@ def build_report(
         else (prepare_doc.get("treeId") if prepare_doc is not None else None)
     )
 
+    # The table rates the code lens's categories; a security or mcp report
+    # has none of them.
+    rates_code = doc_lens == "code" or (
+        doc_lens is None and all(item["lens"] == "code" for item in sorted_findings)
+    )
+    lens_assessment = _compute_lens_assessment(sorted_findings) if rates_code else []
+    verdict, exit_code, verdict_reason = _compute_verdict_and_exit(
+        sorted_findings, errors, left_out=left_out
+    )
+
     report: dict[str, Any] = {
         "schemaVersion": SCHEMA_VERSION,
         "lens": doc_lens,
         "treeId": doc_tree_id,
         "verdict": verdict,
         "verdictReason": verdict_reason,
+        "notAssessed": left_out,
         "exitCode": exit_code,
         "findings": sorted_findings,
         "codeFindingsCount": code_count,
@@ -2193,6 +2584,8 @@ def build_report(
         "priorDispositions": prior_dispositions,
         "lensAssessment": lens_assessment,
         "errors": errors,
+        "errorsOmitted": errors_omitted,
+        "warnings": warnings,
         "partial": partial,
         "unruled": unruled,
         "coverage": coverage,
@@ -2200,7 +2593,6 @@ def build_report(
             "hasPrior": prior_doc is not None,
             "hasPrepare": prepare_doc is not None,
             "downgradedNumbers": sorted(downgraded_numbers),
-            "warnings": warnings,
         },
     }
     return report
@@ -2239,13 +2631,27 @@ def render_json(report: dict[str, Any]) -> str:
     )
 
 
-def _error_messages(errors: dict[str, list[Any]]) -> list[str]:
-    """Flatten structured error buckets into sanitized diagnostic strings."""
+def _error_messages(
+    errors: dict[str, list[Any]], omitted: dict[str, int] | None = None
+) -> list[str]:
+    """Flatten structured error buckets into sanitized diagnostic strings.
+
+    ``omitted`` counts the entries past MAX_LISTED_ERRORS in each bucket
+    (the report's errorsOmitted); each bucket with some ends in a "+N more".
+    """
+    omitted = omitted or {}
     msgs: list[str] = []
+
+    def more(bucket: str, what: str) -> None:
+        if omitted.get(bucket):
+            msgs.append(f"+{omitted[bucket]} more {what} not listed")
+
     for err in errors.get("inputErrors", []):
         msgs.append(_sanitize_text(err))
+    more("inputErrors", "input errors")
     for err in errors.get("validationErrors", []):
         msgs.append(_sanitize_text(err))
+    more("validationErrors", "validation errors")
     for cit in errors.get("badCitations", []):
         msgs.append(
             "bad citation at findings"
@@ -2253,15 +2659,37 @@ def _error_messages(errors: dict[str, list[Any]]) -> list[str]:
             f"{_sanitize_text(cit['location'])} {_sanitize_text(cit['file'])}:"
             f"{cit['lineStart']}-{cit['lineEnd']}): {_sanitize_text(cit['reason'])}"
         )
+    more("badCitations", "bad citations")
     for cid in errors.get("unaccountedCandidates", []):
         msgs.append(f"unaccounted candidate: {_sanitize_text(cid)}")
+    more("unaccountedCandidates", "unaccounted candidates")
     for cid in errors.get("conflictingCandidates", []):
         msgs.append(
             f"conflicting candidate (both ruled and dismissed): {_sanitize_text(cid)}"
         )
+    more("conflictingCandidates", "conflicting candidates")
     for cid in errors.get("unknownCandidates", []):
         msgs.append(f"unknown candidate (not in --prepare): {_sanitize_text(cid)}")
+    more("unknownCandidates", "unknown candidates")
+    for prior in errors.get("unruledPriorFindings", []):
+        msgs.append(
+            f"unruled prior finding ({_sanitize_text(prior['checkId'])}, "
+            f"{_sanitize_text(prior['file'])}:"
+            f"{prior['lineStart']}-{prior['lineEnd']}): {prior['reason']}; "
+            "--findings must repeat, dispute or close it"
+        )
+    more("unruledPriorFindings", "unruled prior findings")
     return msgs
+
+
+def _not_assessed_lines(report: dict[str, Any]) -> list[str]:
+    """Which changed files weren't assessed and why: per kind, its reason,
+    then its file count on a line of its own."""
+    lines: list[str] = []
+    for entry in report.get("notAssessed", []):
+        lines.append(entry["reason"])
+        lines.append(f"{entry['omittedCount']} file(s) not assessed ({entry['kind']})")
+    return lines
 
 
 def _format_site_range(site: dict[str, Any]) -> str:
@@ -2273,7 +2701,7 @@ def _format_site_range(site: dict[str, Any]) -> str:
 def render_markdown(report: dict[str, Any]) -> str:
     """Render report as escaped, GitHub-safe Markdown."""
     meta = report.get("_meta", {})
-    downgraded_nums = set(meta.get("downgradedNumbers", []))
+    downgrades = {record["findingNumber"]: record for record in report["downgrades"]}
     errors = report["errors"]
     findings_list = report["findings"]
     active_count = sum(1 for f in findings_list if _is_active(f))
@@ -2291,10 +2719,29 @@ def render_markdown(report: dict[str, Any]) -> str:
         ),
         "",
     ]
+    if report.get("notAssessed"):
+        for entry in report["notAssessed"]:
+            if entry["reason"] != report.get("verdictReason"):
+                lines.append(
+                    f"- **Not assessed:** {_md_escape_inline(entry['reason'])}"
+                )
+            lines.append(
+                f"- **Files not assessed ({_md_code_span(entry['kind'])}):** "
+                f"{entry['omittedCount']}"
+            )
+        lines.append("")
+
+    if report.get("warnings"):
+        lines.extend(["### Warnings", ""])
+        for msg in report["warnings"]:
+            # Warnings are built from escaped pieces, like error messages.
+            text = _md_escape_inline(msg, escape_backslash=False)
+            lines.append(f"- {_md_list_text(text)}")
+        lines.append("")
 
     if _has_errors(errors):
         lines.extend(["### Errors", ""])
-        for msg in _error_messages(errors):
+        for msg in _error_messages(errors, report.get("errorsOmitted")):
             lines.append(f"- {_md_escape_inline(msg, escape_backslash=False)}")
         lines.append("")
 
@@ -2312,7 +2759,19 @@ def render_markdown(report: dict[str, Any]) -> str:
         ]
     )
     if report["partial"]:
-        lines.append("- **Coverage status:** partial (candidates capped by budget)")
+        kinds = sorted(
+            {
+                str(u["kind"])
+                for u in report["unruled"]
+                if isinstance(u, dict) and isinstance(u.get("kind"), str)
+            }
+        )
+        detail = (
+            " (" + ", ".join(_md_code_span(kind) for kind in kinds) + ")"
+            if kinds
+            else ""
+        )
+        lines.append(f"- **Coverage status:** partial{detail}")
     lines.append("")
 
     lines.extend(["### Findings", ""])
@@ -2340,11 +2799,8 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- **Basis:** {item.get('basis') or 'none'}")
             lines.append(f"- **Blocking:** {'yes' if item['blocking'] else 'no'}")
             lines.append(f"- **Disposition:** {_md_escape_inline(disp)}")
-            if idx in downgraded_nums:
-                lines.append(
-                    "- **Downgrade:** Original rating was ISSUE without basis; "
-                    "downgraded to CONCERN (non-blocking)."
-                )
+            if idx in downgrades:
+                lines.append(f"- **Downgrade:** {_downgrade_note(downgrades[idx])}")
             if item.get("reason") is not None:
                 lines.append(f"- **Reason:** {_md_escape_inline(item['reason'])}")
             lines.append(f"- **Claim:** {_md_escape_inline(item['claim'])}")
@@ -2411,16 +2867,17 @@ def render_markdown(report: dict[str, Any]) -> str:
                 lines.append(f"| {site} | {chk} | {prior_d} | {status} | {note} |")
         lines.append("")
 
-    lines.extend(["### Lens Assessment", ""])
-    lines.append("| Lens | Rating | Notes |")
-    lines.append("|---|---|---|")
-    for row in report["lensAssessment"]:
-        lines.append(
-            f"| {_md_escape_cell(row['lens'])} | "
-            f"{_md_escape_cell(row['rating'])} | "
-            f"{_md_escape_cell(row['notes'])} |"
-        )
-    lines.append("")
+    if report["lensAssessment"]:
+        lines.extend(["### Lens Assessment", ""])
+        lines.append("| Lens | Rating | Notes |")
+        lines.append("|---|---|---|")
+        for row in report["lensAssessment"]:
+            lines.append(
+                f"| {_md_escape_cell(row['lens'])} | "
+                f"{_md_escape_cell(row['rating'])} | "
+                f"{_md_escape_cell(row['notes'])} |"
+            )
+        lines.append("")
 
     if report["partial"] or report["unruled"] or report["coverage"] is not None:
         lines.extend(["### Check Performance", ""])
@@ -2451,6 +2908,9 @@ def render_markdown(report: dict[str, Any]) -> str:
 
 
 def _sarif_level(finding: dict[str, Any]) -> str:
+    """An active finding's level by severity; an inactive one is a note."""
+    if not _is_active(finding):
+        return "note"
     if _is_blocking(finding) or finding["severity"] in {
         "ISSUE",
         "CRITICAL",
@@ -2462,10 +2922,28 @@ def _sarif_level(finding: dict[str, Any]) -> str:
     return "note"
 
 
+_SARIF_ESCAPES = str.maketrans(
+    {"\\": "\\\\", "[": "\\[", "]": "\\]", "{": "{{", "}": "}}"}
+)
+
+
+def _sarif_text(value: Any) -> str:
+    """Sanitized text for a SARIF message string, with SARIF's syntax escaped.
+
+    A message string reads ``{0}`` as a placeholder and ``[text](target)`` as
+    a link (SARIF 2.1.0, 3.11.5 and 3.11.6): braces are doubled, and
+    backslashes and square brackets get a backslash, so text shows as written.
+    """
+    return _sanitize_text(value).translate(_SARIF_ESCAPES)
+
+
 def render_sarif(report: dict[str, Any]) -> str:
-    """Render report as SARIF 2.1.0 JSON with safe control-char sanitization."""
-    meta = report.get("_meta", {})
-    downgraded_nums = set(meta.get("downgradedNumbers", []))
+    """Render report as SARIF 2.1.0 JSON with safe control-char sanitization.
+
+    A closed finding is a ``pass`` result; a disputed or suppressed one
+    carries a suppression with its reason. Neither is raised as an alert.
+    """
+    downgrades = {record["findingNumber"]: record for record in report["downgrades"]}
     findings_list = report["findings"]
 
     rules: list[dict[str, Any]] = []
@@ -2478,7 +2956,7 @@ def render_sarif(report: dict[str, Any]) -> str:
         rules.append(
             {
                 "id": cid,
-                "shortDescription": {"text": _sanitize_text(item["claim"])},
+                "shortDescription": {"text": _sarif_text(item["claim"])},
                 "properties": {"lens": item["lens"]},
             }
         )
@@ -2486,10 +2964,8 @@ def render_sarif(report: dict[str, Any]) -> str:
     results: list[dict[str, Any]] = []
     for idx, item in enumerate(findings_list, start=1):
         msg_parts = [_sanitize_text(item["claim"])]
-        if idx in downgraded_nums:
-            msg_parts.append(
-                "Note: Original rating was ISSUE without basis; downgraded to CONCERN."
-            )
+        if idx in downgrades:
+            msg_parts.append(f"Note: {_downgrade_note(downgrades[idx])}")
         msg_parts.append(f"Evidence: {_sanitize_text(item['evidence'])}")
         if item.get("recommendation") is not None:
             msg_parts.append(
@@ -2507,39 +2983,48 @@ def render_sarif(report: dict[str, Any]) -> str:
             "blocking": item["blocking"],
             "disposition": item.get("disposition"),
         }
-        if idx in downgraded_nums:
-            props["downgradedFrom"] = "ISSUE"
+        if idx in downgrades:
+            props["downgradedFrom"] = downgrades[idx]["fromSeverity"]
         if item.get("reason") is not None:
             props["reason"] = _sanitize_text(item["reason"])
 
+        closed = item.get("disposition") == "closed"
         result_obj: dict[str, Any] = {
             "ruleId": item["checkId"],
             "ruleIndex": rule_index_by_id[item["checkId"]],
-            "level": _sarif_level(item),
-            "message": {"text": " ".join(msg_parts)},
-            "locations": [
-                {
-                    "physicalLocation": {
-                        "artifactLocation": {
-                            "uri": urllib.parse.quote(item["file"], safe="/"),
-                            "uriBaseId": "%SRCROOT%",
-                        },
-                        "region": {
-                            "startLine": item["lineStart"],
-                            "endLine": item["lineEnd"],
-                            "snippet": {
-                                "text": _sanitize_text(
-                                    item["quote"], allow_newlines=True
-                                )
-                            },
-                        },
-                    }
-                }
-            ],
-            "partialFingerprints": partial_fps,
-            "properties": props,
         }
-        if item.get("suppressed"):
+        if closed:
+            result_obj["kind"] = "pass"
+        result_obj.update(
+            {
+                "level": "none" if closed else _sarif_level(item),
+                "message": {"text": _sarif_text(" ".join(msg_parts))},
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": {
+                                "uri": urllib.parse.quote(item["file"], safe="/"),
+                                "uriBaseId": "%SRCROOT%",
+                            },
+                            "region": {
+                                "startLine": item["lineStart"],
+                                "endLine": item["lineEnd"],
+                                "snippet": {
+                                    "text": _sanitize_text(
+                                        item["quote"], allow_newlines=True
+                                    )
+                                },
+                            },
+                        }
+                    }
+                ],
+                "partialFingerprints": partial_fps,
+                "properties": props,
+            }
+        )
+        if not closed and (
+            item.get("suppressed") or item.get("disposition") == "disputed"
+        ):
             result_obj["suppressions"] = [
                 {
                     "kind": "external",
@@ -2548,10 +3033,26 @@ def render_sarif(report: dict[str, Any]) -> str:
             ]
         results.append(result_obj)
 
-    notifications = [
-        {"level": "error", "message": {"text": msg}}
-        for msg in _error_messages(report["errors"])
+    withheld = report.get("verdictReason") is not None
+    notifications: list[dict[str, Any]] = [
+        {
+            "level": "error" if withheld else "warning",
+            "message": {"text": _sarif_text(entry["reason"])},
+            "properties": {
+                "kind": entry["kind"],
+                "omittedCount": entry["omittedCount"],
+            },
+        }
+        for entry in report.get("notAssessed", [])
     ]
+    notifications.extend(
+        {"level": "warning", "message": {"text": _sarif_text(msg)}}
+        for msg in report.get("warnings", [])
+    )
+    notifications.extend(
+        {"level": "error", "message": {"text": _sarif_text(msg)}}
+        for msg in _error_messages(report["errors"], report.get("errorsOmitted"))
+    )
     has_err = _has_errors(report["errors"])
 
     sarif_doc = {
@@ -2575,6 +3076,8 @@ def render_sarif(report: dict[str, Any]) -> str:
                 ],
                 "properties": {
                     "verdict": report["verdict"],
+                    "verdictReason": report.get("verdictReason"),
+                    "notAssessed": report.get("notAssessed", []),
                     "exitCode": report["exitCode"],
                 },
             }
@@ -2594,6 +3097,61 @@ def render_report(report: dict[str, Any], fmt: str) -> str:
     raise ValueError(f"unsupported format: {fmt!r}")
 
 
+def _print_line(stream: Any, line: str) -> None:
+    """Print a line, escaping what the stream's encoding can't hold."""
+    try:
+        print(line, file=stream)
+    except UnicodeEncodeError:
+        encoding = getattr(stream, "encoding", None) or "ascii"
+        print(line.encode(encoding, "backslashreplace").decode(encoding), file=stream)
+
+
+def _write_output(stream: Any, text: str) -> None:
+    """Write the rendered report to ``stream`` as UTF-8, whatever its encoding."""
+    buffer = getattr(stream, "buffer", None)
+    if buffer is not None:
+        stream.flush()
+        buffer.write(text.encode("utf-8"))
+        buffer.flush()
+    else:
+        stream.write(text)
+        if hasattr(stream, "flush"):
+            stream.flush()
+
+
+def _silence(stream: Any) -> None:
+    """Point a stream whose reader went away at the null device.
+
+    Python flushes stdout once more at exit; into a closed pipe that would
+    print a traceback and exit 120.
+    """
+    try:
+        fd = stream.fileno()
+    except AttributeError, OSError, ValueError:
+        return
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    try:
+        os.dup2(devnull, fd)
+    finally:
+        os.close(devnull)
+
+
+def _whole_label(value: str, *, escape_backslash: bool = True) -> str:
+    """findings._safe_label's escaping, without its length cap."""
+    return findings._safe_label(
+        value, max_len=10 * len(value) + 3, escape_backslash=escape_backslash
+    )
+
+
+def _write_error_text(exc: OSError | ValueError) -> str:
+    """Why writing --out failed, escaped once and whole."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return _whole_label(exc.strerror)
+    # atomic_write_bytes's ValueError, like an OSError's str, already escapes
+    # the names it quotes.
+    return _whole_label(str(exc), escape_backslash=False)
+
+
 def run_report(
     *,
     findings_path: str | Path | None,
@@ -2605,15 +3163,55 @@ def run_report(
     stdout: Any = None,
     stderr: Any = None,
 ) -> int:
-    """Execute ``vld8 review report`` end-to-end and return exit code (0/1/2)."""
+    """Execute ``vld8 review report`` end-to-end and return exit code (0/1/2).
+
+    Exit 1 means blocking findings, so any failure, an unexpected one or a
+    reader that stops reading the output, exits 2.
+    """
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
+    try:
+        return _run_report(
+            findings_path=findings_path,
+            prepare_path=prepare_path,
+            prior_path=prior_path,
+            repo_path=repo_path,
+            fmt=fmt,
+            out_path=out_path,
+            out_stream=out_stream,
+            err_stream=err_stream,
+        )
+    except BrokenPipeError:
+        _silence(out_stream)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - exit 1 means blocking findings
+        try:
+            _print_line(
+                err_stream,
+                f"ERROR: internal error ({type(exc).__name__}): "
+                f"{checks.safe_error_text(str(exc))}",
+            )
+        except OSError:
+            pass
+        return 2
 
+
+def _run_report(
+    *,
+    findings_path: str | Path | None,
+    prepare_path: str | Path | None,
+    prior_path: str | Path | None,
+    repo_path: str | Path,
+    fmt: str,
+    out_path: str | Path | None,
+    out_stream: Any,
+    err_stream: Any,
+) -> int:
     if fmt not in VALID_FORMATS:
-        print(
+        _print_line(
+            err_stream,
             f"ERROR: unsupported --format {findings._safe_label(fmt)}; "
             "expected md, json, or sarif",
-            file=err_stream,
         )
         return 2
 
@@ -2629,22 +3227,22 @@ def run_report(
         try:
             checks.atomic_write_bytes(Path(out_path), rendered.encode("utf-8"))
         except (OSError, ValueError) as exc:
-            detail = findings._safe_label(getattr(exc, "strerror", None) or str(exc))
-            print(
-                f"ERROR: cannot write report to "
-                f"{findings._safe_label(str(out_path))}: {detail}",
-                file=err_stream,
+            _print_line(
+                err_stream,
+                f"ERROR: cannot write report to {_whole_label(os.fspath(out_path))}: "
+                f"{_write_error_text(exc)}",
             )
             return 2
     else:
-        out_stream.write(rendered)
-        if hasattr(out_stream, "flush"):
-            out_stream.flush()
+        _write_output(out_stream, rendered)
 
-    for msg in report["_meta"]["warnings"]:
-        print(f"WARNING: {_sanitize_text(msg)}", file=err_stream)
+    prefix = "INCOMPLETE" if report.get("verdictReason") is not None else "WARNING"
+    for line in _not_assessed_lines(report):
+        _print_line(err_stream, f"{prefix}: {_sanitize_text(line)}")
+    for msg in report["warnings"]:
+        _print_line(err_stream, f"WARNING: {_sanitize_text(msg)}")
     if report["exitCode"] == 2:
-        for msg in _error_messages(report["errors"]):
-            print(f"ERROR: {msg}", file=err_stream)
+        for msg in _error_messages(report["errors"], report.get("errorsOmitted")):
+            _print_line(err_stream, f"ERROR: {msg}")
 
     return int(report["exitCode"])

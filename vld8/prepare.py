@@ -1773,12 +1773,18 @@ def _compute_run_outputs(
         shutil.rmtree(run_dir, ignore_errors=True)
         raise PrepareError(str(exc)) from exc
 
-    blocking_findings = sum(
-        1
-        for item in filtered_findings
-        if report._is_active(item) and report._is_blocking(item)
-    )
-    exit_code = 1 if tier == "fast" and blocking_findings > 0 else 0
+    # The fast tier's status follows report's rules on the same prepare.json:
+    # a blocking finding exits 1, else changed files left out exit 2.
+    blocking_findings = sum(1 for item in filtered_findings if report.blocks(item))
+    not_assessed = report.not_assessed(unruled)
+    if tier != "fast":
+        exit_code = 0
+    elif blocking_findings > 0:
+        exit_code = 1
+    elif not_assessed:
+        exit_code = 2
+    else:
+        exit_code = 0
 
     actual_run_id = run_dir.name
     summary = {
@@ -1795,6 +1801,7 @@ def _compute_run_outputs(
         "blocksSelected": len(routing.get("blocks", [])),
         "codeFindings": len(filtered_findings),
         "blockingFindings": blocking_findings,
+        "notAssessed": not_assessed,
         "evidenceAccepted": len(
             packet_doc.get("evidence", {}).get("acceptedFiles", [])
         ),
@@ -2208,4 +2215,12 @@ def run_prepare(
             allow_nan=False,
         )
     )
+    # Say which changed files weren't assessed: the reason, then the count.
+    prefix = "INCOMPLETE" if result.exit_code == 2 else "WARNING"
+    for entry in result.summary.get("notAssessed", []):
+        print(f"{prefix}: {entry['reason']}", file=sys.stderr)
+        print(
+            f"{prefix}: {entry['omittedCount']} file(s) not assessed ({entry['kind']})",
+            file=sys.stderr,
+        )
     return result.exit_code

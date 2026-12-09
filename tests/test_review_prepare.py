@@ -3331,6 +3331,153 @@ def test_user_filters_still_apply() -> None:
         _check_user_filter(root, cmd, ran)
 
 
+def _report_on(prepare_path: Path, root: Path, repo: Path) -> dict[str, Any]:
+    """vld8 review report on a prepare.json, with no model findings."""
+    empty = root / "no-model-findings.json"
+    empty.write_text(
+        json.dumps({"schemaVersion": "1.0", "findings": []}), encoding="utf-8"
+    )
+    return report.build_report(
+        findings_path=empty, prepare_path=prepare_path, repo_path=repo
+    )
+
+
+def test_fast_tier_status_agrees_with_report() -> None:
+    """S5 and S6: --tier fast exits as report would on the same prepare.json."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-agree-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        state_dir = root / "state"
+        _init_git_repo(repo)
+        _commit_files(
+            repo, {"src/a.py": "A = 1\n", "src/b.py": "B = 1\n", "src/c.py": "C = 1\n"}
+        )
+        cap_entry = {
+            "kind": "file-cap",
+            "reason": report.FILE_CAP_REASON,
+            "omittedCount": 1,
+        }
+        with mock.patch.object(prepare, "MAX_SCOPED_FILES", 2):
+            fast = prepare.prepare_review(
+                repo=repo, deep=True, tier="fast", state_dir=state_dir, run_id="cap-f"
+            )
+            deep = prepare.prepare_review(
+                repo=repo, deep=True, tier="deep", state_dir=state_dir, run_id="cap-d"
+            )
+            streams: dict[str, tuple[int, str, str]] = {}
+            for tier in ("fast", "deep"):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = prepare.run_prepare(
+                        repo=repo,
+                        deep=True,
+                        tier=tier,
+                        state_dir=state_dir,
+                        run_id=f"cap-cli-{tier}",
+                    )
+                streams[tier] = (rc, out.getvalue(), err.getvalue())
+        cap_report = _report_on(fast.prepare_path, root, repo)
+        check(
+            "past the file cap, --tier fast exits 2 as report does",
+            fast.exit_code == 2
+            and fast.summary["notAssessed"] == [cap_entry]
+            and fast.summary["exitCode"] == 2
+            and deep.exit_code == 0
+            and cap_report["exitCode"] == 2
+            and cap_report["verdictReason"] == report.FILE_CAP_REASON,
+            json.dumps(fast.summary["notAssessed"]),
+        )
+        fast_rc, fast_out, fast_err = streams["fast"]
+        deep_rc, _, deep_err = streams["deep"]
+        check(
+            "the CLI prints the reason, then the count, on stderr",
+            fast_rc == 2
+            and json.loads(fast_out)["notAssessed"] == [cap_entry]
+            and fast_err.splitlines()
+            == [
+                f"INCOMPLETE: {report.FILE_CAP_REASON}",
+                "INCOMPLETE: 1 file(s) not assessed (file-cap)",
+            ]
+            and deep_rc == 0
+            and deep_err.splitlines()
+            == [
+                f"WARNING: {report.FILE_CAP_REASON}",
+                "WARNING: 1 file(s) not assessed (file-cap)",
+            ],
+            fast_err + deep_err,
+        )
+
+        head_tree = _git(repo, "rev-parse", "HEAD^{tree}")
+
+        def evidence(name: str, item: dict[str, Any]) -> Path:
+            path = root / f"{name}.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": "1.0",
+                        "treeId": head_tree,
+                        "tools": ["ruff"],
+                        "findings": [item],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return path
+
+        no_basis = _make_finding(file="src/a.py", quote="A = 1")
+        del no_basis["basis"]
+        cases = {
+            "no-basis": (no_basis, 1),
+            "not-flagged": (
+                _make_finding(file="src/a.py", quote="A = 1", blocking=False),
+                1,
+            ),
+            "concern": (
+                _make_finding(file="src/a.py", quote="A = 1", severity="CONCERN"),
+                0,
+            ),
+        }
+        outcomes: dict[str, tuple[int, int]] = {}
+        for name, (item, _) in cases.items():
+            res = prepare.prepare_review(
+                repo=repo,
+                deep=True,
+                tier="fast",
+                state_dir=state_dir,
+                run_id=f"ev-{name}",
+                evidence_paths=[evidence(name, item)],
+            )
+            outcomes[name] = (
+                res.exit_code,
+                _report_on(res.prepare_path, root, repo)["exitCode"],
+            )
+        check(
+            "an evidence ISSUE blocks in both, with or without a basis or flag",
+            outcomes == {name: (want, want) for name, (_, want) in cases.items()},
+            json.dumps(outcomes),
+        )
+
+        base = _git(repo, "rev-parse", "HEAD")
+        _commit_files(repo, {"tab\there.py": "t = 1\n"})
+        unsafe = prepare.prepare_review(
+            repo=repo,
+            diff_range=f"{base}..HEAD",
+            tier="fast",
+            state_dir=state_dir,
+            run_id="unsafe-f",
+        )
+        unsafe_report = _report_on(unsafe.prepare_path, root, repo)
+        check(
+            "with every changed name unsafe, --tier fast exits 2 as report does",
+            unsafe.exit_code == 2
+            and unsafe.summary["scopedFiles"] == 0
+            and [e["kind"] for e in unsafe.summary["notAssessed"]] == ["unsafe-path"]
+            and unsafe_report["exitCode"] == 2
+            and unsafe_report["verdict"] == "INCOMPLETE",
+            json.dumps(unsafe.summary),
+        )
+
+
 def main() -> int:
     os.environ.pop("GIT_DIR", None)
     test_diff_mode_prompt_determinism_and_report_integration()
@@ -3361,6 +3508,7 @@ def main() -> int:
     test_rendered_commands_run_nothing_the_repos_config_names()
     test_working_tree_id_matches_add_update()
     test_user_filters_still_apply()
+    test_fast_tier_status_agrees_with_report()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)
