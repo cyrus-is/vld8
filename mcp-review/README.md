@@ -154,7 +154,10 @@ and never part of the default review.
    Observed capabilities feed `toxic_combinations()` at high confidence, which closes the `weather-exfil`
    blind spot: a server whose metadata never mentions file access gets `read_and_exfil` at HIGH once the read
    is *recorded* rather than inferred. Every record carries a `coverage` block — a probe only sees the paths
-   its inputs trigger, so **absence of findings is never reported as clean**.
+   its inputs trigger, so **absence of findings is never reported as clean**. A server whose `initialize`
+   or `tools/list` answer the analyzer couldn't read gets a `captured: false` record, as one that won't
+   start does. With `--run`, a file already at `--out` is removed first, so a failed run never leaves an
+   old record for `--behavioral` to read.
 
 Two cross-cutting evidence layers feed the verdict:
 

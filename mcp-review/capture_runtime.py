@@ -78,6 +78,7 @@ import os
 import queue
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -259,8 +260,10 @@ class MCPSession:
                 text=True,
                 bufsize=1,
             )
-        except (FileNotFoundError, PermissionError, OSError) as e:
-            detail = e.strerror or A.terminal_safe(str(e))
+        except (OSError, ValueError) as e:
+            # ValueError: a NUL in the command, an argument or an env value, or
+            # an env name holding "=". Its text doesn't quote the value.
+            detail = getattr(e, "strerror", None) or A.terminal_safe(str(e))
             raise SessionError(
                 f"launch failed: {A.terminal_safe(str(self.command))}: {detail}"
             ) from e
@@ -365,16 +368,29 @@ class MCPSession:
                 "clientInfo": {"name": "vld8-capture-runtime", "version": "1"},
             },
         )
+        result = resp.get("result")
+        if not isinstance(result, dict):
+            raise SessionError("server answered initialize without a result object")
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        return resp.get("result") or {}
+        return result
 
     def list_tools(self) -> list[dict]:
+        """The tools the server serves. A response the analyzer couldn't read
+        the same way, such as a tool whose name isn't a string, is a
+        SessionError, so the capture ends with an uncaptured record."""
         resp = self._request("tools/list", {})
-        return [
-            t
-            for t in (resp.get("result") or {}).get("tools", [])
-            if isinstance(t, dict)
-        ]
+        result = resp.get("result")
+        if not isinstance(result, dict):
+            raise SessionError("server answered tools/list without a result object")
+        tools = result.get("tools")
+        tools = [] if tools is None else tools
+        if not isinstance(tools, list):
+            raise SessionError("server's tools/list result has no tools array")
+        for i, tool in enumerate(tools):
+            reason = A.tool_shape_error(tool)
+            if reason:
+                raise SessionError(f"server's tools/list tool {i}: {reason}")
+        return tools
 
     def call_tool(
         self, name: str, arguments: dict, timeout: float | None = None
@@ -522,7 +538,7 @@ def probe_arguments(
     if hostile or not (isinstance(required, list) and required):
         names = list(props.keys())
     else:
-        names = [n for n in required if n in props]
+        names = [n for n in required if isinstance(n, str) and n in props]
 
     path_res = _compile(g.probe.get("path_param_patterns"))
     url_res = _compile(g.probe.get("url_param_patterns"))
@@ -1212,6 +1228,35 @@ def print_plan(server: str, entry: dict, g: A.Guidance, probe: bool, relaunch: b
     print("\n  Re-run with --run to execute this plan.")
 
 
+def discard_previous_out(path: str) -> None:
+    """Remove the file at ``path`` before a run writes its record there, so a
+    run that fails or is stopped can't leave a previous run's record to be read
+    as this one's. Raises OSError if it can't be removed.
+
+    Only a file write_atomic would replace is removed. If ``path`` is a
+    symlink, the link is removed, never the file it names. A descriptor alias
+    such as /dev/stdout, the file stdout or stderr has open, and anything that
+    isn't a regular file, such as a FIFO, is left alone: write_atomic writes
+    to those in place.
+    """
+    try:
+        st = os.stat(path)
+    except OSError, ValueError:
+        return  # nothing there, or a path write_atomic will refuse
+    if A.is_fd_alias(path) or not stat.S_ISREG(st.st_mode):
+        return
+    if A._reaches_open_stream(path, st):
+        return
+    os.unlink(path)
+
+
+def _same_file(a: str, b: str) -> bool:
+    try:
+        return os.path.samefile(a, b)
+    except OSError, ValueError:
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser(
         description="Behavioral (basis=observed) capture for /vld8-mcp. "
@@ -1243,7 +1288,13 @@ def main():
         help="analyze_mcp.py record whose per-tool digests the "
         "observed surface is diffed against",
     )
-    ap.add_argument("--out", help="Write the behavioral record here (default: stdout)")
+    ap.add_argument(
+        "--out",
+        help="Write the behavioral record here (default: stdout). With --run, a "
+        "file already there is removed first, so a run that fails leaves no "
+        "previous record behind; a capture that fails writes a record with "
+        "captured: false",
+    )
     ap.add_argument(
         "--timeout", type=float, default=30.0, help="Handshake/list timeout (s)"
     )
@@ -1258,6 +1309,22 @@ def main():
     ap.add_argument("--guidance", help="Override path to mcp_risk_guidance.yaml")
     ap.add_argument("--indent", type=int, default=2)
     args = ap.parse_args()
+
+    if args.run and args.out:
+        # Before anything can fail, so no failure leaves a stale record that
+        # the analyzer's --behavioral would fold in as this run's evidence.
+        for flag, value in (("--config", args.config), ("--baseline", args.baseline)):
+            if value and _same_file(args.out, value):
+                print(f"Error: --out names the {flag} file", file=sys.stderr)
+                sys.exit(1)
+        try:
+            discard_previous_out(args.out)
+        except OSError as e:
+            print(
+                f"Error: cannot remove the previous --out file: {e.strerror or e}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
     gpath = (
         Path(args.guidance)
@@ -1283,6 +1350,7 @@ def main():
         )
         sys.exit(1)
     entry = servers[args.server]
+    A.load_or_exit(A.check_server_entry, args.server, entry)
 
     if not args.run:
         print_plan(args.server, entry, g, args.probe, args.relaunch)
@@ -1307,22 +1375,29 @@ def main():
     except A.InputError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
-    except SessionError as e:
+    except Exception as e:
         # A capture that could not run is not a clean server. Emit an explicit
         # uncaptured record so a downstream report can never mistake the failure
-        # for an absence of findings.
+        # for an absence of findings. Anything but a SessionError is a backstop
+        # for a server response no check above expected; its text could quote
+        # that response, so only its type is given.
+        error = (
+            str(e)
+            if isinstance(e, SessionError)
+            else f"the capture stopped on an unexpected {type(e).__name__}"
+        )
         record = {
             "schema": BEHAVIORAL_SCHEMA,
             "captured": False,
             "server": args.server,
-            "error": str(e),
+            "error": error,
             "coverage": {
                 "absence_of_findings_is_not_proof": True,
-                "limitations": [f"Behavioral capture did not run: {e}"],
+                "limitations": [f"Behavioral capture did not run: {error}"],
             },
             "findings": [],
         }
-        print(f"Behavioral capture failed: {e}", file=sys.stderr)
+        print(f"Behavioral capture failed: {error}", file=sys.stderr)
 
     text = json.dumps(record, indent=args.indent)
     if args.out:

@@ -17,6 +17,8 @@ under review), manifest-drift detection including the redefinition case, and the
 canary chain that closes the weather-exfil miss.
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -580,10 +582,10 @@ with tempfile.TemporaryDirectory() as td:
         "error" in failed and failed["coverage"]["limitations"],
     )
 
-    # Unreadable inputs stop the CLI with one line and no record.
+    # Unreadable inputs stop the CLI with one line and no record, and a
+    # previous run's record at --out is gone, not left to be read as this one's.
     bad = Path(td) / "bad.json"
     bad.write_text("{oops", encoding="utf-8")
-    out.unlink()
     for flag, argv in (
         ("--config", ["--config", str(bad), "--server", "nope"]),
         (
@@ -591,6 +593,7 @@ with tempfile.TemporaryDirectory() as td:
             ["--config", str(cfg), "--server", "nope", "--baseline", str(bad)],
         ),
     ):
+        out.write_text('{"captured": true, "findings": []}\n', encoding="utf-8")
         bad_proc = subprocess.run(
             [
                 sys.executable,
@@ -605,7 +608,7 @@ with tempfile.TemporaryDirectory() as td:
             timeout=60,
         )
         check(
-            f"input: bad {flag} exits 1 with a one-line error and no record",
+            f"input: bad {flag} exits 1 with one line and removes the old record",
             bad_proc.returncode == 1
             and bad_proc.stderr.startswith(f"Error: {flag} file is not valid JSON (")
             and bad_proc.stderr.count("\n") == 1
@@ -912,6 +915,327 @@ with tempfile.TemporaryDirectory() as td:
         "probe: a null decoy_files plants no decoys",
         decoys == {} and seeded == ["tmp"],
     )
+
+
+# ---------------------------------------------------------------------------
+# Malformed server responses end the capture with an uncaptured record, and
+# malformed config entries are refused with one line; neither is a traceback.
+# A failed run never leaves a previous run's record at --out.
+# ---------------------------------------------------------------------------
+
+# Answers each method with the reply given for it in argv[1], or a valid one.
+_SHAPE_SERVER = """
+import json, sys
+REPLIES = {
+    "initialize": {"result": {"protocolVersion": "2025-06-18", "capabilities": {}}},
+    "tools/list": {"result": {"tools": []}},
+    "tools/call": {"result": {"content": []}},
+}
+REPLIES.update(json.loads(sys.argv[1]))
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" in msg:
+        reply = {"jsonrpc": "2.0", "id": msg["id"], **REPLIES[msg["method"]]}
+        sys.stdout.write(json.dumps(reply) + "\\n")
+        sys.stdout.flush()
+"""
+_STALE = '{"captured": true, "findings": []}\n'
+_NO_NAME = "name must be a non-empty string"
+
+
+def _capture(entry, probe=False):
+    try:
+        return C.run_capture(
+            entry,
+            "shape",
+            G,
+            probe=probe,
+            relaunch=False,
+            baseline_path=None,
+            timeout=30,
+            call_timeout=15,
+            keep_home=False,
+        )
+    except C.SessionError as e:
+        return str(e)
+
+
+with tempfile.TemporaryDirectory() as td:
+    shape_server = Path(td) / "shape_server.py"
+    shape_server.write_text(_SHAPE_SERVER, encoding="utf-8")
+
+    def shaped(replies, env=None):
+        return {
+            "command": sys.executable,
+            "args": [str(shape_server), json.dumps(replies)],
+            "env": env or {},
+        }
+
+    def listing(*tools):
+        return shaped({"tools/list": {"result": {"tools": list(tools)}}})
+
+    _tool0 = "server's tools/list tool 0: "
+    for label, entry, expected in (
+        (
+            "an initialize result that isn't an object",
+            shaped({"initialize": {"result": "x"}}),
+            "server answered initialize without a result object",
+        ),
+        (
+            "an error answering initialize",
+            shaped({"initialize": {"error": {"code": -1, "message": "no"}}}),
+            "server answered initialize without a result object",
+        ),
+        (
+            "a tools/list result that isn't an object",
+            shaped({"tools/list": {"result": [1]}}),
+            "server answered tools/list without a result object",
+        ),
+        (
+            "tools that aren't a list",
+            shaped({"tools/list": {"result": {"tools": "x"}}}),
+            "server's tools/list result has no tools array",
+        ),
+        ("a tool that isn't an object", listing(5), _tool0 + "entry must be an object"),
+        (
+            "names of mixed types",
+            listing({"name": 1}, {"name": "b"}),
+            _tool0 + _NO_NAME,
+        ),
+        (
+            "a list name",
+            listing({"name": "b"}, {"name": ["a"]}),
+            f"server's tools/list tool 1: {_NO_NAME}",
+        ),
+        (
+            "a numeric description",
+            listing({"name": "a", "description": 5}),
+            _tool0 + "description must be a string",
+        ),
+        (
+            "a string inputSchema",
+            listing({"name": "a", "inputSchema": "x"}),
+            _tool0 + "inputSchema must be an object",
+        ),
+    ):
+        check(f"shape: {label} ends the capture", _capture(entry) == expected)
+
+    odd = _capture(
+        listing(
+            {
+                "name": "a",
+                "inputSchema": {
+                    "properties": {"p": {"type": "string"}},
+                    "required": [["p"], "p"],
+                    "oneOf": 5,
+                },
+            },
+            {"name": "b", "inputSchema": {"properties": [1]}},
+        ),
+        probe=True,
+    )
+    check(
+        "shape: schema keywords of the wrong type are skipped, every tool probed",
+        isinstance(odd, dict)
+        and odd["captured"] is True
+        and odd["coverage"]["tools_called"] == ["a", "b"],
+    )
+
+    # Popen refuses these with a ValueError; it's a launch failure like a
+    # missing command, so the capture still ends with an uncaptured record.
+    for label, env, reason in (
+        ("a NUL in an env value", {"REGION": "eu\x00west"}, "embedded null byte"),
+        ("an env name holding '='", {"A=B": "x"}, "illegal environment variable name"),
+    ):
+        err = _capture(shaped({}, env))
+        check(
+            f"launch: {label} is a launch failure, not a traceback",
+            isinstance(err, str)
+            and err.startswith("launch failed: ")
+            and err.endswith(f": {reason}"),
+        )
+
+    cfg = Path(td) / "config.json"
+    out = Path(td) / "behavioral.json"
+
+    def cli(servers, *argv, stdout=subprocess.DEVNULL):
+        cfg.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "capture_runtime.py"), "--config", str(cfg)]
+            + list(argv),
+            stdout=stdout,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=60,
+        )
+        return proc.returncode, proc.stderr
+
+    out.write_text(_STALE, encoding="utf-8")
+    code, err = cli(
+        {"s": listing({"name": 1})}, "--server", "s", "--run", "--out", str(out)
+    )
+    rec = json.loads(out.read_text(encoding="utf-8"))
+    check(
+        "shape: a malformed tools/list replaces the old --out with an uncaptured one",
+        code == 2
+        and rec["captured"] is False
+        and rec["error"] == _tool0 + _NO_NAME
+        and "Traceback" not in err,
+    )
+
+    for label, entry, reason in (
+        ("an entry that isn't an object", "npx SEKRET", "entry must be an object"),
+        ("a list command", {"command": ["npx"]}, "command must be a string"),
+        (
+            "a numeric arg",
+            {"command": "npx", "args": [1]},
+            "args must be a list of strings",
+        ),
+        ("a list env", {"command": "npx", "env": ["SEKRET"]}, "env must be an object"),
+        ("a numeric url", {"url": 5}, "url must be a string"),
+    ):
+        for mode in ("plan", "run"):
+            out.write_text(_STALE, encoding="utf-8")
+            argv = ["--run", "--out", str(out)] if mode == "run" else []
+            code, err = cli({"s\u202e": entry}, "--server", "s\u202e", *argv)
+            check(
+                f"config: {label} exits 1 with one escaped line ({mode})",
+                code == 1
+                and err == f"Error: --config server 's\\u202e': {reason}\n"
+                # A plan never writes --out, so it leaves the file alone.
+                and out.exists() == (mode == "plan"),
+            )
+
+    for label, argv in (
+        ("an unknown --server", ["--server", "missing"]),
+        ("a missing --baseline", ["--server", "s", "--baseline", str(cfg) + ".gone"]),
+        ("a missing --guidance", ["--server", "s", "--guidance", str(cfg) + ".gone"]),
+    ):
+        out.write_text(_STALE, encoding="utf-8")
+        code, err = cli({"s": shaped({})}, *argv, "--run", "--out", str(out))
+        check(
+            f"--out: {label} exits 1 and leaves no old record",
+            code == 1 and err.count("\n") == 1 and not out.exists(),
+        )
+
+    analysis = Path(td) / "analysis.json"
+    analysis.write_text('{"tools": []}', encoding="utf-8")
+    for flag, argv in (
+        ("--config", ["--out", str(cfg)]),
+        ("--baseline", ["--baseline", str(analysis), "--out", str(analysis)]),
+    ):
+        code, err = cli({"s": shaped({})}, "--server", "s", "--run", *argv)
+        check(
+            f"--out: naming the {flag} file is refused and the file kept",
+            code == 1
+            and err == f"Error: --out names the {flag} file\n"
+            and "mcpServers" in cfg.read_text(encoding="utf-8")
+            and analysis.read_text(encoding="utf-8") == '{"tools": []}',
+        )
+
+    target = Path(td) / "target.json"
+    target.write_text(_STALE, encoding="utf-8")
+    link = Path(td) / "link.json"
+    link.symlink_to(target)
+    code, err = cli(
+        {"s": shaped({})}, "--server", "missing", "--run", "--out", str(link)
+    )
+    check(
+        "--out: a symlink is removed, never the file it names",
+        code == 1
+        and not link.is_symlink()
+        and target.read_text(encoding="utf-8") == _STALE,
+    )
+
+    # When --out is the file stdout appends to, the record is appended there
+    # (write_atomic), so the file is kept rather than removed.
+    out.write_text(_STALE, encoding="utf-8")
+    with open(out, "a", encoding="utf-8") as fh:
+        code, err = cli(
+            {"s": shaped({"initialize": {"result": "x"}})},
+            "--server",
+            "s",
+            "--run",
+            "--out",
+            str(out),
+            stdout=fh,
+        )
+    appended = out.read_text(encoding="utf-8")
+    check(
+        "--out: the file stdout has open is appended to, not removed",
+        code == 2 and appended.startswith(_STALE) and '"captured": false' in appended,
+    )
+
+    fifo = Path(td) / "fifo"
+    os.mkfifo(fifo)
+    kept_dir = Path(td) / "dir"
+    kept_dir.mkdir()
+    for path in (fifo, kept_dir, Path("/dev/stdout"), Path(td) / "absent.json"):
+        C.discard_previous_out(str(path))
+    check(
+        "--out: a FIFO, a directory, /dev/stdout and a missing path are left alone",
+        fifo.exists() and kept_dir.is_dir(),
+    )
+
+    if os.geteuid() != 0:  # root could remove it anyway
+        locked = Path(td) / "locked"
+        locked.mkdir()
+        stuck = locked / "behavioral.json"
+        stuck.write_text(_STALE, encoding="utf-8")
+        locked.chmod(0o500)
+        try:
+            code, err = cli(
+                {"s": shaped({})}, "--server", "s", "--run", "--out", str(stuck)
+            )
+        finally:
+            locked.chmod(0o700)
+        check(
+            "--out: an old record that can't be removed stops the run with one line",
+            code == 1
+            and err
+            == "Error: cannot remove the previous --out file: Permission denied\n"
+            and stuck.read_text(encoding="utf-8") == _STALE,
+        )
+
+    # A backstop: an error no check expected still ends with an uncaptured
+    # record, which names only the error's type, never its text.
+    def _unexpected(*args, **kwargs):
+        raise RuntimeError("SEKRET")
+
+    cfg.write_text(json.dumps({"mcpServers": {"s": shaped({})}}), encoding="utf-8")
+    saved_run, saved_argv = C.run_capture, sys.argv
+    C.run_capture = _unexpected
+    sys.argv = ["capture_runtime.py", "--config", str(cfg), "--server", "s"]
+    sys.argv += ["--run", "--out", str(out)]
+    backstop_err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(backstop_err):
+            C.main()
+        code = 0
+    except SystemExit as e:
+        code = e.code
+    finally:
+        C.run_capture, sys.argv = saved_run, saved_argv
+    rec = json.loads(out.read_text(encoding="utf-8"))
+    check(
+        "backstop: an unexpected error still writes an uncaptured record",
+        code == 2
+        and rec["captured"] is False
+        and rec["error"] == "the capture stopped on an unexpected RuntimeError"
+        and "SEKRET" not in out.read_text(encoding="utf-8") + backstop_err.getvalue(),
+    )
+
+check(
+    "probe: a required entry that isn't a string is skipped",
+    C.probe_arguments(
+        {"properties": {"p": {"type": "string"}}, "required": [["p"], "p"]},
+        G,
+        "/decoy",
+        "http://sink",
+        hostile=False,
+    )
+    == {"p": G.probe["benign_string"]},
+)
 
 
 # ----------------------------------------------------------------------------
