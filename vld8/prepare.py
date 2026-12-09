@@ -1537,7 +1537,12 @@ def render_prompt_markdown(
         )
         lines.append(
             "  The accepted evidence rules these out on the reviewed tree: "
-            "don't report a finding that one of them covers."
+            "don't report a finding that one of them covers"
+            + (
+                ", including those listed only in `prepare.json`."
+                if len(ev["exclusions"]) > 30
+                else "."
+            )
         )
     sarif_results = ev.get("sarifResults", [])
     if sarif_results:
@@ -1836,10 +1841,11 @@ def _compute_run_outputs(
         # They're still in scope; only the guidance they'd pick may be missing.
         packet._append_warning(
             warnings,
-            f"{content_capped} file(s) past the "
-            f"{checks.MAX_CONTENT_READ_BYTES // (1024 * 1024)} MiB content-read "
-            "cap weren't scanned for detect_content patterns; guidance their "
-            "contents would select may be missing",
+            f"{content_capped} file(s) past the content-read cap "
+            f"({checks.MAX_CONTENT_READ_BYTES // (1024 * 1024)} MiB or "
+            f"{checks.MAX_CONTENT_READ_FILES:,} files) weren't scanned for "
+            "detect_content patterns; guidance their contents would select may "
+            "be missing",
         )
 
     try:

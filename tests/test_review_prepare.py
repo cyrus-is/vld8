@@ -431,10 +431,40 @@ def test_pr_mode_trust_and_evidence() -> None:
                 spec_path=clone_repo / "SPEC.md",
             )
         fk_prompt = (fk_res.prompt_path or Path()).read_text(encoding="utf-8")
+        many_ev = root / "many.json"
+        many_ev.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": "1.0",
+                    "treeId": pr_tree_id,
+                    "tools": ["ruff"],
+                    "exclusions": [f"ruff:X{i:03d}" for i in range(31)],
+                    "findings": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with mock.patch(
+            "vld8.checks._run_command",
+            side_effect=_make_gh_mock(
+                cross_repo=True, author_obj={"login": "bob", "is_bot": False}
+            ),
+        ):
+            many_res = prepare.prepare_review(
+                repo=clone_repo,
+                pr_number=9,
+                state_dir=state_dir,
+                run_id="pr-fork-many",
+                evidence_paths=[many_ev],
+            )
+        many_prompt = (many_res.prompt_path or Path()).read_text(encoding="utf-8")
         check(
             "the prompt tells the reviewer not to report what an exclusion covers",
             "`ruff:F401`" in fk_prompt
-            and "don't report a finding that one of them covers" in fk_prompt,
+            and "don't report a finding that one of them covers." in fk_prompt
+            and "`ruff:X030`" not in many_prompt
+            and "*(+1 more in `prepare.json`)*" in many_prompt
+            and "covers, including those listed only in `prepare.json`." in many_prompt,
         )
         check(
             "fork PR marks untrusted read-only and accepts only matching-tree evidence",
@@ -4744,6 +4774,28 @@ def test_interrupted_or_oversized_output_leaves_no_run_dir() -> None:
         check(
             "a Ctrl-C as the run dir's removal begins leaves none",
             raised and list(runs.glob("*/rm-int")) == [],
+        )
+
+        # Files past the content-read cap are still reviewed; the guidance
+        # they'd select may be missing, which prepare says.
+        with mock.patch.object(checks, "MAX_CONTENT_READ_FILES", 0):
+            capped = prepare.prepare_review(
+                repo=repo, deep=True, state_dir=state_dir, run_id="cap", lens="security"
+            )
+        uncapped = prepare.prepare_review(
+            repo=repo, deep=True, state_dir=state_dir, run_id="no-cap", lens="security"
+        )
+        check(
+            "prepare warns of files past the content-read cap",
+            any(
+                # The cap here: no file at all.
+                w.startswith("1 file(s) past the content-read cap (64 MiB or 0 files)")
+                for w in capped.prepare_doc["coverage"]["warnings"]
+            )
+            and not any(
+                "content-read cap" in w
+                for w in uncapped.prepare_doc["coverage"]["warnings"]
+            ),
         )
 
         check(

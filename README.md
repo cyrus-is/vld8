@@ -205,7 +205,7 @@ vld8 review size (--diff RANGE | --pr NUMBER) [--repo PATH] [--service-map PATH]
 vld8 review report --findings m.json [--prepare p.json] [--prior old.json] [--repo PATH] [--format md|json|sarif] [--out FILE]  # verify, merge, and render findings
 ```
 
-`vld8 checks --diff` and `vld8 review size` take any directory in the working tree as `--repo` and use its top level, which also names the `repo` in `vld8 checks`' output; a directory in no working tree, such as a bare repository, is used as given. `vld8 checks --changed` paths are relative to `--repo` as given.
+`vld8 checks --diff` and `vld8 review size` take any directory in the working tree as `--repo` and use its top level, which also names the `repo` in `vld8 checks`' output; a directory in no working tree, such as a bare repository, is used as given. `vld8 checks --changed` paths are relative to `--repo` as given. `vld8 checks` reads the changed files a guidance block's `detect_content` patterns apply to, each once, to match them; it lists a file over 1 MiB in `oversizedPaths`, and the files past its content-read cap, 64 MiB or 10,000 files read in a run, in `contentCapPaths`. Neither is scanned, so guidance their contents would select may be missing.
 
 `vld8 review prepare` writes `prepare.json`, and `prompt.md` for `--tier deep`, to a new directory under `<git-common-dir>/vld8/runs/<tree-id>/<run-id>/` (or under `--state-dir`, which must be outside the working tree or in its git common dir). It refuses a `--run-id` that already exists.
 
