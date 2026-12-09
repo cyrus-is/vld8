@@ -2482,6 +2482,10 @@ def test_component_paths_match_vld8_checks() -> None:
         "map validate's path length limit is vld8's",
         SM.MAX_REPO_PATH_CHARS == findings.MAX_PATH_LENGTH,
     )
+    check(
+        "map validate's refused path characters are vld8's",
+        SM._PATH_REFUSED_RANGES == findings.PATH_REFUSED_RANGES,
+    )
 
     # The copied rules agree with vld8's on every code point inside a path:
     # the BMP, the ignorable ranges, and other format characters past it. A
@@ -2519,6 +2523,14 @@ def test_component_paths_match_vld8_checks() -> None:
         "a drive prefix": ("C:/lambda", "starts with a drive prefix"),
         "a control character": ("lambda\x07worker", "has a control character"),
         "a line separator": ("lambda\u2028worker", "has a control character"),
+        "a bidi override": (
+            "lambda\u202eworker",
+            "has a bidi control or tag character",
+        ),
+        "a tag character": (
+            "lambda\U000e0041worker",
+            "has a bidi control or tag character",
+        ),
         "a surrogate": (
             json.loads('"lambda\\udc80"'),
             "has an unpaired UTF-16 surrogate",
