@@ -4128,7 +4128,7 @@ def test_report_failures_exit_2() -> None:
 
 
 def _vld8(
-    args: list[str],
+    args: list[str | bytes],
     *,
     stdout: Any = subprocess.PIPE,
     stderr: Any = subprocess.PIPE,
@@ -4309,6 +4309,10 @@ def test_report_output_failures_exit_2() -> None:
             ("usage", ["checks", "--repo", missing]),
             ("install", ["install", missing]),
             ("map script usage", ["map", "validate", "--repo", missing, "m.json"]),
+            # Not UTF-8: Python reads it as a surrogate, which stderr escapes.
+            ("report, a byte", ["review", "report", b"--bogus\xff"]),
+            ("prepare, a byte", ["review", "prepare", "--deep", b"--bogus\xff"]),
+            ("checks, a byte", ["checks", "--changed", "a.py", b"--bogus\xff"]),
         ):
             rc, out, _ = _vld8(cmd, redirect="2>&-")
             closed_err[label] = (rc, out)
@@ -4321,6 +4325,9 @@ def test_report_output_failures_exit_2() -> None:
                 "usage": (2, b""),
                 "install": (1, b""),
                 "map script usage": (2, b""),
+                "report, a byte": (2, b""),
+                "prepare, a byte": (2, b""),
+                "checks, a byte": (2, b""),
             },
             repr(closed_err),
         )
@@ -4420,30 +4427,77 @@ def test_report_output_failures_exit_2() -> None:
             json.dumps(json_out),
         )
 
-        def without_stderr(close_fd: bool) -> tuple[object, str, bool]:
+        real_open = os.open
+
+        def no_null(path: Any, *args: Any, **kw: Any) -> int:
+            if path == os.devnull:
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, *args, **kw)
+
+        def null_above(path: Any, *args: Any, **kw: Any) -> int:
+            # The null device on another descriptor, as when fd 0 is closed too.
+            fd = real_open(path, *args, **kw)
+            if path != os.devnull:
+                return fd
+            above = os.dup(fd)
+            os.close(fd)
+            return above
+
+        opener = {"no null": no_null, "null above": null_above}
+
+        def without_stderr(fd2: str) -> tuple[object, str, str, str]:
+            """cli.main with sys.stderr None: fd 2 "open" (on a file), "closed",
+            closed with the null device opening on another descriptor ("null
+            above"), or out of reach ("no null")."""
             saved = os.dup(2)
             out_io = io.StringIO()
-            try:
-                if close_fd:
-                    os.close(2)
-                with (
-                    mock.patch.object(sys, "stderr", None),
-                    mock.patch.object(sys, "stdout", out_io),
-                ):
+            with tempfile.TemporaryFile() as err_file:
+                try:
+                    if fd2 == "open":
+                        os.dup2(err_file.fileno(), 2)
+                    else:
+                        os.close(2)
+                    with (
+                        mock.patch.object(sys, "stderr", None),
+                        mock.patch.object(sys, "stdout", out_io),
+                        mock.patch.object(os, "open", opener.get(fd2, real_open)),
+                    ):
+                        try:
+                            result: object = cli.main(["checks", "--repo", str(repo)])
+                        except SystemExit as exc:
+                            result = exc.code
+                        stream = sys.stderr
                     try:
-                        result: object = cli.main(["checks", "--repo", str(repo)])
-                    except SystemExit as exc:
-                        result = exc.code
-                    to_null = os.path.samestat(os.fstat(2), os.stat(os.devnull))
-            finally:
-                os.dup2(saved, 2)
-                os.close(saved)
-            return result, out_io.getvalue(), to_null
+                        st = os.fstat(2)
+                    except OSError:
+                        where = "closed"
+                    else:
+                        where = (
+                            "null"
+                            if os.path.samestat(st, os.stat(os.devnull))
+                            else "file"
+                            if os.path.samestat(st, os.fstat(err_file.fileno()))
+                            else "other"
+                        )
+                finally:
+                    os.dup2(saved, 2)
+                    os.close(saved)
+                err_file.seek(0)
+                written = err_file.read().decode()
+            if isinstance(stream, io.StringIO):
+                written = stream.getvalue()
+            return result, out_io.getvalue(), where, written.partition(" ")[0]
 
         check(
-            "with no stderr, fd 2 goes to the null device and usage stays off stdout",
-            without_stderr(False) == (2, "", True)
-            and without_stderr(True) == (2, "", True),
+            "with no stderr, an open fd 2 is written as it is, a closed one goes "
+            "to the null device, else errors go nowhere; never to stdout",
+            [without_stderr(fd2) for fd2 in ("open", "closed", "null above", "no null")]
+            == [
+                (2, "", "file", "usage:"),
+                (2, "", "null", ""),
+                (2, "", "null", ""),
+                (2, "", "closed", "usage:"),
+            ],
         )
 
 
@@ -4756,30 +4810,22 @@ def test_disk_reads_start_at_the_work_tree_top() -> None:
         )
         plain = root / "plain"
         _write_repo_file(plain, "pkg/a.py", "bad = 1\n")
-        above = [p for p in plain.parents if os.path.lexists(p / ".git")]
-        if above:
-            print(
-                "SKIP outside a working tree: the temporary directory is in "
-                f"one ({above[0]})"
-            )
-            return
         outside = report.build_report(
-            findings_path=current, prior_path=prior, repo_path=plain
+            findings_path=current, prior_path=prior, repo_path=plain / "pkg"
         )
         check(
-            "outside a working tree, --repo itself is the top",
-            report._disk_roots(plain.resolve()) == ([plain.resolve()], True)
-            and outside["errors"]["badCitations"] == []
+            "with no git at all, a subdirectory --repo reads the same",
+            outside["errors"]["badCitations"] == []
             and [p["disposition"] for p in outside["priorDispositions"]]
             == ["still-present"],
             json.dumps(outside["errors"]),
         )
 
 
-def test_disk_reads_use_repo_and_its_checkout_top() -> None:
-    """S6: on disk, a prior finding's code is looked for under --repo and the
-    top of the checkout around it; a citation holds under that top only when
-    the checkout tracks files under --repo."""
+def test_disk_reads_map_paths_onto_repo() -> None:
+    """S6: on disk, a cited path is read under --repo as it is, and with any
+    leading folders that name --repo itself, from above it, dropped. No git is
+    run, and nothing outside --repo is read."""
     with tempfile.TemporaryDirectory(prefix="vld8-roots-") as tmp:
         root = Path(tmp).resolve()
 
@@ -4793,6 +4839,7 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
             prior_file: str,
             current: list[dict[str, Any]] | None = None,
             prepare: dict[str, Any] | None = None,
+            prior_quote: str = "bad = 1",
         ) -> tuple[Any, ...]:
             case = Path(tempfile.mkdtemp(dir=root))
             built = report.build_report(
@@ -4803,7 +4850,8 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
                     None if prepare is None else _write_json(case / "p.json", prepare)
                 ),
                 prior_path=_write_json(
-                    case / "prior.json", _make_doc([cite(prior_file)], tree_id=None)
+                    case / "prior.json",
+                    _make_doc([cite(prior_file, quote=prior_quote)], tree_id=None),
                 ),
                 repo_path=repo_path,
             )
@@ -4815,17 +4863,10 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
                 built["errors"]["inputErrors"],
             )
 
-        def from_top(rel: str) -> tuple[Any, ...]:
-            # The prior's code is still there; a citation from the top fails.
-            return (
-                "INCOMPLETE",
-                2,
-                ["still-present"],
-                [f"cited file not found: {rel}"],
-                [],
-            )
-
         still = ("INCOMPLETE", 2, ["still-present"], [], [])
+        closed = ("APPROVE", 0, ["closed"], [], [])
+        # A cited finding blocks; the prior one, unruled, makes the exit 2.
+        cited_and_still = ("REQUEST CHANGES", 2, ["still-present"], [], [])
         seen: dict[str, tuple[Any, ...]] = {}
         want: dict[str, tuple[Any, ...]] = {}
 
@@ -4858,13 +4899,16 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
         svc_repo = root / "svc"
         _committed_repo(
             svc_repo,
-            {"services/foo/a.py": "bad = 1\n", "services/foo/b.py": "ok = 1\n"},
+            {
+                "README.md": "# top\n",
+                "services/foo/a.py": "bad = 1\n",
+                "services/foo/b.py": "ok = 1\n",
+            },
         )
         foo = svc_repo / "services" / "foo"
         b_cited = [cite("services/foo/b.py", quote="ok = 1", check_id="c1")]
         seen["monorepo service"] = run(foo, "services/foo/a.py", b_cited)
-        # The cited finding blocks; the prior one, unruled, makes the exit 2.
-        want["monorepo service"] = ("REQUEST CHANGES", 2, ["still-present"], [], [])
+        want["monorepo service"] = cited_and_still
         seen["monorepo service, a quote that differs"] = run(
             foo, "services/foo/a.py", [cite("services/foo/b.py")]
         )
@@ -4875,55 +4919,59 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
             ["quote not found in cited lines 1-1"],
             [],
         )
+        # Only folders that are --repo itself drop: the top's own files are
+        # out of reach.
+        seen["monorepo service, the top's README"] = run(
+            foo, "services/foo/a.py", [cite("README.md", quote="# top", check_id="c1")]
+        )
+        want["monorepo service, the top's README"] = (
+            "INCOMPLETE",
+            2,
+            ["still-present"],
+            ["cited file not found: README.md"],
+            [],
+        )
+        # An earlier round's --repo was higher up, or lower down: a path from
+        # higher up still maps; one from lower down names a file --repo
+        # doesn't hold there, so the finding closes.
+        seen["--repo moved deeper"] = run(foo, "foo/a.py")
+        want["--repo moved deeper"] = still
+        seen["--repo moved shallower"] = run(svc_repo / "services", "a.py")
+        want["--repo moved shallower"] = closed
         if (svc_repo / "SERVICES").exists():
-            # On a filesystem that ignores case, git matches the folder as the
-            # index spells it.
+            # The folders are matched by identity, not spelling.
             seen["monorepo service, --repo in another case"] = run(
                 Path(str(svc_repo / "Services" / "Foo")), "services/foo/a.py", b_cited
             )
-            want["monorepo service, --repo in another case"] = want["monorepo service"]
+            want["monorepo service, --repo in another case"] = cited_and_still
         else:
             print("SKIP --repo in another case: this filesystem is case-sensitive")
-        with mock.patch.dict(os.environ, {"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}):
-            refuses = subprocess.run(
-                ["git", "-C", str(svc_repo), "ls-files"],
-                env=checks._scrubbed_git_env(),
-                capture_output=True,
-            ).returncode
-            if refuses:
-                seen["monorepo service, git refuses"] = run(
-                    foo, "services/foo/a.py", b_cited
-                )
-                want["monorepo service, git refuses"] = from_top("services/foo/b.py")
-            else:
-                print("SKIP git refusing an owner: this git has no test switch for it")
-        real_run = checks._run_bounded
-
-        def no_ls_files(argv: list[str], **kw: Any) -> Any:
-            if "ls-files" in argv:
-                raise FileNotFoundError("git")
-            return real_run(argv, **kw)
-
-        with mock.patch.object(checks, "_run_bounded", no_ls_files):
-            seen["monorepo service, no git"] = run(foo, "services/foo/a.py", b_cited)
-            no_git = report._disk_roots(foo)
-        want["monorepo service, no git"] = from_top("services/foo/b.py")
-
-        # Layouts where git says nothing under --repo is tracked: a new
-        # folder, a checkout with no index, and a work tree that config aims
-        # at a subfolder. Prior findings are still looked for at the top.
+        # A folder git doesn't track yet.
         _write_repo_file(svc_repo, "services/new/n.py", "bad = 1\n")
         seen["untracked new folder"] = run(
             svc_repo / "services" / "new",
             "services/new/n.py",
             [cite("services/new/n.py", check_id="c1")],
         )
-        want["untracked new folder"] = from_top("services/new/n.py")
+        want["untracked new folder"] = cited_and_still
+
+        # The same layout with no git at all, and with no index.
+        plain = root / "plain"
+        _write_repo_file(plain, "services/foo/a.py", "bad = 1\n")
+        seen["no git"] = run(
+            plain / "services" / "foo",
+            "services/foo/a.py",
+            [cite("services/foo/a.py", check_id="c1")],
+        )
+        want["no git"] = cited_and_still
         no_index = root / "noindex"
         _committed_repo(no_index, {"services/foo/a.py": "bad = 1\n"})
         (no_index / ".git" / "index").unlink()
         seen["no index"] = run(no_index / "services" / "foo", "services/foo/a.py")
         want["no index"] = still
+
+        # A work tree that config aims at a subfolder, after the first commit
+        # and from the start, when the tree's paths start below services/.
         aimed = root / "aimed"
         _committed_repo(aimed, {"services/foo/a.py": "bad = 1\n"})
         _git(aimed, "config", "core.worktree", str(aimed / "services"))
@@ -4931,22 +4979,41 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
             aimed / "services" / "foo", "services/foo/a.py"
         )
         want["core.worktree at a subfolder"] = still
-
-        (foo / "a.py").unlink()
-        seen["monorepo service, file deleted"] = run(foo, "services/foo/a.py")
-        want["monorepo service, file deleted"] = ("APPROVE", 0, ["closed"], [], [])
-
-        # A folder with a .git that isn't a repository: git can't tell, and
-        # doesn't look above it.
-        odd = root / "odd"
-        (odd / ".git").mkdir(parents=True)
-        _write_repo_file(odd, "sub/a.py", "bad = 1\n")
-        seen["a .git that isn't a repository"] = run(
-            odd / "sub", "sub/a.py", [cite("sub/a.py", check_id="c1")]
+        first = root / "first"
+        _write_repo_file(first, "services/foo/a.py", "bad = 1\n")
+        _git(first, "init", "-q", "-b", "main")
+        _git(first, "config", "core.worktree", str(first / "services"))
+        _git(first, "add", "-A")
+        _git(
+            first,
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=Test User",
+            "commit",
+            "-qm",
+            "reviewed",
         )
-        want["a .git that isn't a repository"] = from_top("sub/a.py")
+        tree_paths = _git(first, "ls-tree", "-r", "--name-only", "HEAD")
+        for label, repo_path in (
+            ("its service", first / "services" / "foo"),
+            ("its top", first / "services"),
+        ):
+            seen[f"core.worktree from the start, {label}"] = run(repo_path, tree_paths)
+            want[f"core.worktree from the start, {label}"] = still
 
-        # The repository's config names another work tree: the walk ignores it.
+        # A .git that isn't a repository, between --repo and the top.
+        stray = root / "stray"
+        _committed_repo(stray, {"services/foo/a.py": "bad = 1\n"})
+        (stray / "services" / ".git").mkdir()
+        seen["a stray .git"] = run(
+            stray / "services" / "foo",
+            "services/foo/a.py",
+            [cite("services/foo/a.py", check_id="c1")],
+        )
+        want["a stray .git"] = cited_and_still
+
+        # The repository's config names another work tree: no git is asked.
         moved = root / "moved"
         _committed_repo(moved, {"a.py": "bad = 1\n"})
         (root / "elsewhere").mkdir()
@@ -4954,7 +5021,33 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
         seen["core.worktree elsewhere"] = run(moved, "a.py")
         want["core.worktree elsewhere"] = still
 
-        # A working tree laid out like a git directory too is still one.
+        # A folder above --repo holds files the review must not see: what
+        # they hold makes no difference.
+        dotfiles = root / "dotfiles"
+        _committed_repo(dotfiles, {".config/tok.yml": "token: one\n"})
+        tarball = dotfiles / "Downloads" / "tarball"
+        _write_repo_file(tarball, "x.py", "ok = 1\n")
+        for label, quote in (("its text", "token: one"), ("other text", "token: two")):
+            seen[f"a file above --repo, {label}"] = run(
+                tarball, ".config/tok.yml", prior_quote=quote
+            )
+            want[f"a file above --repo, {label}"] = closed
+        seen["a file above --repo, cited"] = run(
+            tarball,
+            ".config/tok.yml",
+            [cite(".config/tok.yml", quote="token: one", check_id="c1")],
+            prior_quote="token: one",
+        )
+        want["a file above --repo, cited"] = (
+            "INCOMPLETE",
+            2,
+            ["closed"],
+            ["cited file not found: .config/tok.yml"],
+            [],
+        )
+
+        # A working tree laid out like a git directory too is still one, and
+        # a folder with no .git is one when its HEAD isn't one git takes.
         gitlike = root / "gitlike"
         _committed_repo(
             gitlike,
@@ -4969,6 +5062,11 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
         want["a checkout with HEAD, objects and refs"] = still
         seen["its objects folder"] = run(gitlike / "objects", "objects/k")
         want["its objects folder"] = still
+        lookalike = root / "lookalike"
+        for rel in ("HEAD", "objects/k", "refs/k", "a.py"):
+            _write_repo_file(lookalike, rel, "bad = 1\n")
+        seen["a folder with HEAD, objects and refs"] = run(lookalike, "a.py")
+        want["a folder with HEAD, objects and refs"] = still
 
         # A git directory is refused, with or without a tree id that isn't one.
         def refused(where: str) -> tuple[Any, ...]:
@@ -5009,38 +5107,115 @@ def test_disk_reads_use_repo_and_its_checkout_top() -> None:
             ["cannot verify citation: --repo is unavailable"],
             [report._GIT_DIR_REPO.format("is")],
         )
+
+        (foo / "a.py").unlink()
+        seen["monorepo service, file deleted"] = run(foo, "services/foo/a.py")
+        want["monorepo service, file deleted"] = closed
+
+        # Unicode forms: on a filesystem that doesn't tell them apart, the
+        # folders match whichever form is cited.
+        nfc, nfd = "café", "café"
+        uni = root / "uni"
+        _committed_repo(uni, {f"{nfc}/a.py": "bad = 1\n"})
+        if (uni / nfd).exists():
+            seen["--repo in another Unicode form"] = run(uni / nfd, f"{nfc}/a.py")
+            want["--repo in another Unicode form"] = still
+            seen["a path in another Unicode form"] = run(uni / nfc, f"{nfd}/a.py")
+            want["a path in another Unicode form"] = still
+        else:
+            print("SKIP Unicode forms: this filesystem tells them apart")
         check(
-            "on disk, prior findings are looked for under --repo and its "
-            "checkout's top; citations hold at the top only for tracked files",
+            "on disk, a path from above --repo maps onto it by the folders' "
+            "identity, and nothing outside --repo is read",
             seen == want,
             json.dumps(
                 {k: (seen.get(k), want[k]) for k in want if seen.get(k) != want[k]}
             ),
         )
 
-        # A path separator above the top: git can't be kept from looking past it.
-        colon = root / "a:b" / "mono"
-        colon.parent.mkdir()
-        _committed_repo(colon, {"services/foo/a.py": "bad = 1\n"})
-        colon_foo = colon / "services" / "foo"
-        roots = report._DiskRoots([foo, svc_repo], cite_all=True, fallback=False)
-        only_repo = report._DiskRoots([foo, svc_repo], cite_all=False, fallback=False)
-        (svc_repo / "services" / "foo" / "c.py").symlink_to("b.py")
+        reader = report._DiskReader(foo, fallback=False)
+        (foo / "c.py").symlink_to("b.py")
+        (svc_repo / "alias").symlink_to("services")
+        gone = root / "gone"
+        gone.mkdir()
+        gone_reader = report._DiskReader(gone, fallback=False)
+        gone.rmdir()
+        gone.symlink_to(root / "nowhere")
         check(
-            "with two roots, a region comes from the first that has it, and a "
-            "failure from a root that read the file, else one that couldn't",
-            report._disk_roots(foo) == ([foo, svc_repo], True)
-            and no_git == ([foo, svc_repo], False)
-            and report._disk_roots(colon_foo) == ([colon_foo, colon], False)
-            and roots.read_region("services/foo/b.py", 1, 1) == "ok = 1"
-            and roots.read_region("services/foo/zz.py", 1, 1) is None
-            and only_repo.read_region("services/foo/b.py", 1, 1) is None
-            and roots.verify_site_ref(
+            "folders above --repo match one name at a time, never through a "
+            "symlink or by a name that isn't there",
+            reader.paths("services/foo/b.py") == ["services/foo/b.py", "b.py"]
+            and reader.paths("services/foo/b.py") == ["services/foo/b.py", "b.py"]
+            and reader.paths("foo/x/b.py") == ["foo/x/b.py", "x/b.py"]
+            and reader.paths("README.md") == ["README.md"]
+            and reader.paths("services/bar/b.py") == ["services/bar/b.py"]
+            and reader.paths("alias/foo/b.py") == ["alias/foo/b.py"]
+            and reader.paths("a\0b/c.py") == ["a\0b/c.py"]
+            and gone_reader.paths("gone/a.py") == ["gone/a.py"],
+        )
+        check(
+            "a region comes from the first file that has it, and a failure "
+            "from a file that was read, else one that couldn't be",
+            reader.read_region("services/foo/b.py", 1, 1) == "ok = 1"
+            and reader.read_region("services/foo/zz.py", 1, 1) is None
+            and reader.verify_site_ref(
                 cite("services/foo/c.py", quote="ok = 1"), require_quote=True
             )
-            == "cited path traverses symlink: services/foo/c.py"
-            and roots.verify_site_ref(cite("zz.py"), require_quote=True)
+            == "cited path traverses symlink: c.py"
+            and reader.verify_site_ref(cite("zz.py"), require_quote=True)
             == "cited file not found: zz.py",
+        )
+
+        # What git takes as HEAD makes a folder a git directory.
+        git_dir = root / "git-dir"
+        (git_dir / "objects").mkdir(parents=True)
+        (git_dir / "refs").mkdir()
+        head = git_dir / "HEAD"
+
+        def is_git_dir(content: str | bytes | None, *, link: str = "") -> bool:
+            if head.is_dir() and not head.is_symlink():
+                head.rmdir()
+            elif os.path.lexists(head):
+                head.unlink()
+            if link:
+                head.symlink_to(link)
+            elif content == "dir":
+                head.mkdir()
+            elif content is not None:
+                _write_repo_file(git_dir, "HEAD", content)
+            return report._is_git_dir(git_dir)
+
+        heads = {
+            "a symbolic ref": is_git_dir("ref: refs/heads/main\n"),
+            "a spaced symbolic ref": is_git_dir("ref:  refs/heads/main\n"),
+            "a SHA-1 id": is_git_dir("1" * 40 + "\n"),
+            "a SHA-256 id": is_git_dir("a" * 64 + "\n"),
+            "a long ref": is_git_dir("ref: refs/heads/" + "x" * 400 + "\n"),
+            "a symlink into refs": is_git_dir(None, link="refs/heads/main"),
+            "other text": is_git_dir("x\n"),
+            "a ref outside refs": is_git_dir("ref: heads/main\n"),
+            "a short id": is_git_dir("1" * 39 + "\n"),
+            "a symlink elsewhere": is_git_dir(None, link="heads/main"),
+            "a directory": is_git_dir("dir"),
+            "none": is_git_dir(None),
+        }
+        _write_repo_file(git_dir, "HEAD", "ref: refs/heads/main\n")
+        with mock.patch.object(os, "read", side_effect=OSError(5, "I/O error")):
+            heads["unreadable"] = report._is_git_dir(git_dir)
+        (git_dir / "refs").rmdir()
+        heads["no refs folder"] = report._is_git_dir(git_dir)
+        check(
+            "a folder is a git directory when git would take its HEAD",
+            [label for label, found in heads.items() if found]
+            == [
+                "a symbolic ref",
+                "a spaced symbolic ref",
+                "a SHA-1 id",
+                "a SHA-256 id",
+                "a long ref",
+                "a symlink into refs",
+            ],
+            json.dumps(heads),
         )
 
 
@@ -5125,6 +5300,10 @@ def test_tree_modes_and_disk_directories() -> None:
             ["fifo.py", "strange/x.py", "sub/x.py", "plain.py/x.py", "wide.py"]
         )
         under = "cited path is under a symlink or submodule in the reviewed tree"
+        odd = (
+            "cited path is under a folder with a mode git doesn't recognize in "
+            "the reviewed tree"
+        )
         check(
             "an entry of another type is an error, there or above the path, "
             "whatever object it names",
@@ -5136,7 +5315,7 @@ def test_tree_modes_and_disk_directories() -> None:
                 "tree: fifo.py",
             )
             and cache.get_lines("strange/x.py")
-            == ("error", None, f"{under}: strange/x.py")
+            == ("error", None, f"{odd}: strange/x.py")
             and cache.get_lines("sub/x.py") == ("error", None, f"{under}: sub/x.py")
             and cache.get_lines("wide.py")
             == (
@@ -5145,7 +5324,7 @@ def test_tree_modes_and_disk_directories() -> None:
                 "cited path has a mode git doesn't recognize in the reviewed "
                 "tree: wide.py",
             )
-            and cache.get_lines("wide/x.py") == ("error", None, f"{under}: wide/x.py")
+            and cache.get_lines("wide/x.py") == ("error", None, f"{odd}: wide/x.py")
             and report._mode_type(b"100699") is None
             and report._mode_type(b"") is None
             and cache.get_lines("plain.py/x.py")
@@ -5206,8 +5385,8 @@ def test_prior_code_check_windows_and_budget() -> None:
         def get_lines(self, rel: str) -> tuple[str, list[str] | None, str | None]:
             return self.status, self.lines, None
 
-        def readers(self) -> list[Files]:
-            return [self]
+        def candidates(self, rel: str) -> list[tuple[Files, str]]:
+            return [(self, rel)]
 
     # Indented in the file, dedented in the quote: only a line window matches.
     lines = ["    a", "      b", "    a", "      c"]
@@ -5780,7 +5959,7 @@ def main() -> int:
     test_prior_findings_close_only_when_their_code_is_gone()
     test_a_class_ruling_doesnt_close_a_prior_finding_whose_code_remains()
     test_disk_reads_start_at_the_work_tree_top()
-    test_disk_reads_use_repo_and_its_checkout_top()
+    test_disk_reads_map_paths_onto_repo()
     test_tree_modes_and_disk_directories()
     test_prior_code_check_windows_and_budget()
     test_prior_code_is_read_at_the_reviewed_tree()

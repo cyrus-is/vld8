@@ -23,10 +23,12 @@ def check(name: str, ok: bool) -> None:
     _results.append((name, bool(ok)))
 
 
-def run_shim(*args: str) -> subprocess.CompletedProcess:
+def run_shim(*args: str, close_stderr: bool = False) -> subprocess.CompletedProcess:
     env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(LEGACY), str(ROOT)]))
+    # The shell closes fd 2 before it starts Python.
+    shell = ["/bin/sh", "-c", 'exec "$@" 2>&-', "sh"] if close_stderr else []
     return subprocess.run(
-        [sys.executable, "-m", "scrutineer", *args],
+        [*shell, sys.executable, "-m", "scrutineer", *args],
         capture_output=True,
         text=True,
         env=env,
@@ -61,6 +63,13 @@ def main() -> int:
         "pipx install vld8" in proc.stderr
         and "uv tool install vld8" in proc.stderr
         and "already installed" not in proc.stderr,
+    )
+
+    proc = run_shim("servicemap", "schema", close_stderr=True)
+    out = proc.stdout.strip()
+    check(
+        "with stderr closed, `scrutineer servicemap schema` prints only the path",
+        proc.returncode == 0 and Path(out).is_file() and "\n" not in out,
     )
 
     proc = run_shim("mcp", "analyze", "--help")

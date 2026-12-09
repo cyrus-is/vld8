@@ -34,7 +34,10 @@ def translate(argv: list[str]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    print(NOTICE, file=sys.stderr, flush=True)
+    # Python gives None for a closed stderr, and print would then write the
+    # notice to stdout.
+    if sys.stderr is not None:
+        print(NOTICE, file=sys.stderr, flush=True)
     from vld8.cli import main as vld8_main
 
     return vld8_main(translate(argv))

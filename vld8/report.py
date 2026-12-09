@@ -15,7 +15,6 @@ import math
 import os
 import re
 import stat
-import subprocess
 import sys
 import urllib.parse
 from collections import OrderedDict
@@ -740,9 +739,9 @@ def _dir_state(
     from the top, the state is "listed" when every step is a directory entry
     whose tree was read; "absent" when the tree names a directory but this
     clone lacks its tree object, as in a treeless partial clone; "link" when a
-    symlink, submodule or entry of a mode git doesn't recognize stands on the
-    path, which isn't followed, whatever object it names; and "missing" when
-    nothing or a regular file is there.
+    symlink or submodule stands on the path and "odd" when an entry of a mode
+    git doesn't recognize does, neither of them followed, whatever object it
+    names; and "missing" when nothing or a regular file is there.
     """
     if "" not in listings:
         return "absent"  # The reviewed tree's own object can't be read.
@@ -752,7 +751,9 @@ def _dir_state(
         mode, _ = listings[parent].get(name.encode("utf-8"), (b"", ""))
         kind = _mode_type(mode)
         if kind != stat.S_IFDIR:
-            return "missing" if not mode or kind == stat.S_IFREG else "link"
+            if not mode or kind == stat.S_IFREG:
+                return "missing"
+            return "link" if kind in (stat.S_IFLNK, _S_IFGITLINK) else "odd"
         if child not in listings:
             return "absent"
         parent = child
@@ -790,22 +791,46 @@ _GIT_DIR_REPO = (
     "--repo at one"
 )
 
+# What git takes as HEAD: a symbolic ref under refs/, or an object id. A 64-hex
+# id starts with 40 hex digits, so this covers both lengths.
+_GIT_HEAD_RE = re.compile(rb"ref:[ \t\n\r]*refs/|[0-9a-fA-F]{40}")
+
 
 def _is_git_dir(path: Path) -> bool:
-    """Whether ``path`` is laid out as a git directory: HEAD, objects/ and refs/."""
-    return (
-        os.path.lexists(path / "HEAD")
-        and (path / "objects").is_dir()
-        and (path / "refs").is_dir()
-    )
+    """Whether ``path`` is a git directory, as git tells one.
+
+    It has objects/ and refs/, and a HEAD git would take: a symlink into
+    refs/, or a file that starts with a symbolic ref under refs/ or an
+    object id. Only the first 255 bytes of HEAD count, as with git.
+    """
+    if not ((path / "objects").is_dir() and (path / "refs").is_dir()):
+        return False
+    head = path / "HEAD"
+    try:
+        return os.readlink(head).startswith("refs/")
+    except OSError:
+        pass  # Not a symlink.
+    try:
+        fd = os.open(
+            head,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+    except OSError:
+        return False
+    try:
+        start = os.read(fd, 255) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+    except OSError:
+        start = b""
+    finally:
+        os.close(fd)
+    return _GIT_HEAD_RE.match(start) is not None
 
 
-def _checkout_top(repo_root: Path) -> Path | None:
-    """The nearest of ``repo_root`` and its parents that holds a ``.git`` entry.
+def _refuse_git_dir(repo_root: Path) -> None:
+    """Raise ChecksError when ``repo_root`` is or is inside a git directory.
 
-    Found on the filesystem, without running git, so no repository config
-    (core.worktree, say) can aim it elsewhere. None when no parent holds one.
-    Raises ChecksError when ``repo_root`` is or is inside a git directory.
+    Checked on the filesystem, without running git, from ``repo_root`` up to
+    the nearest folder that holds a ``.git`` entry, the top of its checkout.
     """
     # To be unified with checks.checkout_root once that lands.
     for directory in (repo_root, *repo_root.parents):
@@ -813,67 +838,9 @@ def _checkout_top(repo_root: Path) -> Path | None:
         if checks._names_git(directory.parent, directory.name):
             raise checks.ChecksError(_GIT_DIR_REPO.format(where))
         if os.path.lexists(directory / ".git"):
-            return directory
+            return
         if _is_git_dir(directory):
             raise checks.ChecksError(_GIT_DIR_REPO.format(where))
-    return None
-
-
-def _tracks_files_in(repo_root: Path, top: Path) -> bool:
-    """Whether the checkout at ``top`` tracks a file under its folder ``repo_root``.
-
-    git runs in ``repo_root``, so the folder's name is matched as the index
-    spells it, whatever case or form ``--repo`` gave. It is stopped at the
-    first byte it prints, so a large folder costs no more than a small one.
-    Raises ChecksError when git can't tell.
-    """
-    ceiling = str(top.parent)
-    if os.pathsep in ceiling:
-        # GIT_CEILING_DIRECTORIES is a list; it can't name such a folder.
-        raise checks.ChecksError("the checkout's parent folder has a path separator")
-    argv, env = checks.git_command(repo_root, "ls-files", "-z")
-    # The repository at top, never one above it.
-    env["GIT_CEILING_DIRECTORIES"] = ceiling
-    try:
-        proc = checks._run_bounded(
-            argv,
-            cwd=repo_root,
-            env=env,
-            stdin=None,
-            timeout=checks.MAX_COMMAND_TIMEOUT_S,
-            max_stdout_bytes=0,
-            max_stderr_bytes=checks.MAX_COMMAND_STDERR_BYTES,
-        )
-    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
-        raise checks.ChecksError(
-            f"git ls-files failed: {checks.safe_error_text(exc)}"
-        ) from exc
-    if proc.stdout:
-        return True
-    if proc.returncode != 0:
-        raise checks.ChecksError(f"git ls-files exited with status {proc.returncode}")
-    return False
-
-
-def _disk_roots(repo_root: Path) -> tuple[list[Path], bool]:
-    """Where cited paths are read on disk, and whether citations hold in all.
-
-    Paths are read under ``repo_root`` and, when it is a folder inside a
-    checkout (see _checkout_top), under the checkout's top too, where
-    prepare's paths start. A prior finding's code is looked for under both. A
-    citation holds under the top only when git says the checkout tracks files
-    under ``repo_root``, as in a monorepo (True); when it tracks none or git
-    can't tell, only under ``repo_root``, so a path from the top fails.
-    Raises ChecksError when ``repo_root`` is or is inside a git directory.
-    """
-    top = _checkout_top(repo_root)
-    if top is None or top == repo_root:
-        return [repo_root], True
-    try:
-        tracked = _tracks_files_in(repo_root, top)
-    except checks.ChecksError:
-        tracked = False
-    return [repo_root, top], tracked
 
 
 class _RepoFileCache:
@@ -894,7 +861,7 @@ class _RepoFileCache:
     within ``MAX_CITED_FILE_BYTES``.
     """
 
-    # A file or quote missing here counts; see _DiskRoots for when it doesn't.
+    # A file or quote missing here counts; see _DiskReader for when it doesn't.
     fallback = False
 
     def __init__(self, repo_root: Path, *, tree_id: str | None = None) -> None:
@@ -1112,7 +1079,7 @@ class _RepoFileCache:
         step in one ``git cat-file`` call (contents in runs of at most
         MAX_CACHE_BYTES). A file is "missing" when the tree holds no regular
         file at its path: nothing, a directory or a submodule there. A symlink
-        or an entry of a mode git doesn't recognize there, a symlink or
+        or an entry of a mode git doesn't recognize there or above it, a
         submodule above it, or a tree object this clone lacks is an error: the
         file may be there, out of reach.
         """
@@ -1154,6 +1121,13 @@ class _RepoFileCache:
                         rel,
                         "cited path is under a symlink or submodule in the "
                         f"reviewed tree: {rel}",
+                    )
+                    continue
+                if state == "odd":
+                    fail(
+                        rel,
+                        "cited path is under a folder with a mode git doesn't "
+                        f"recognize in the reviewed tree: {rel}",
                     )
                     continue
                 mode, oid = listings.get(d, {}).get(name.encode("utf-8"), (b"", ""))
@@ -1331,38 +1305,81 @@ class _RepoFileCache:
                     )
         return failures
 
-    def readers(self) -> list[_RepoFileCache]:
-        """The readers a prior finding's code is searched in: this one."""
-        return [self]
+    def candidates(self, rel_file: str) -> list[tuple[_RepoFileCache, str]]:
+        """Where a prior finding's code at ``rel_file`` is looked for: there."""
+        return [(self, rel_file)]
 
 
-class _DiskRoots:
-    """Cited files on disk under one or more roots, as _disk_roots finds them.
+class _DiskReader:
+    """Cited files on disk under ``repo_root``, for paths from above it too.
 
-    A prior finding's code is looked for under every root. A citation holds
-    when the first root, or with ``cite_all`` any root, holds its quoted
-    lines, and a class fix site's lines come from the first of those that has
-    them. With ``fallback``, a file or quote missing under every root says
-    nothing: the disk stands in for a reviewed tree that couldn't be read.
+    A cited path is read under ``repo_root`` as it is, and also with its first
+    k folders dropped, for each k where those folders, taken from the k-th
+    folder above ``repo_root``, lead down to ``repo_root`` itself: a path from
+    the top of a monorepo, or from an earlier round's ``--repo`` higher up,
+    still finds its file. Each folder is matched by its identity, not its
+    spelling, so case and Unicode form don't matter, and one name at a time
+    in a folder above ``repo_root``, never through a symlink, so no path
+    elsewhere is looked up. Nothing outside ``repo_root`` is read.
+
+    A citation holds when any of those files has its quoted lines. With
+    ``fallback``, a file or quote missing in all of them says nothing: the
+    disk stands in for a reviewed tree that couldn't be read.
     """
 
     tree_id = None
 
-    def __init__(self, roots: list[Path], *, cite_all: bool, fallback: bool) -> None:
-        self.caches = [_RepoFileCache(root) for root in roots]
-        self.cite_caches = self.caches if cite_all else self.caches[:1]
+    def __init__(self, repo_root: Path, *, fallback: bool) -> None:
+        self.cache = _RepoFileCache(repo_root)
         self.fallback = fallback
+        # repo_root, then each folder above it, nearest first.
+        self._chain = [self.cache.repo_root, *self.cache.repo_root.parents]
+        self._ids: dict[int, tuple[int, int] | None] = {}
+        # (a folder's index in the chain, a name in it) -> whether that name
+        # is the next folder down the chain.
+        self._steps: dict[tuple[int, str], bool] = {}
 
-    def readers(self) -> list[_RepoFileCache]:
-        """The readers a prior finding's code is searched in: one per root."""
-        return self.caches
+    def _identity(self, index: int) -> tuple[int, int] | None:
+        if index not in self._ids:
+            try:
+                st = os.stat(self._chain[index])
+            except OSError:
+                self._ids[index] = None
+            else:
+                self._ids[index] = (st.st_dev, st.st_ino)
+        return self._ids[index]
+
+    def _leads_down(self, index: int, name: str) -> bool:
+        key = (index, name)
+        if key not in self._steps:
+            try:
+                st = os.lstat(self._chain[index] / name)
+            except OSError, ValueError:
+                self._steps[key] = False
+            else:
+                below = self._identity(index - 1)
+                self._steps[key] = (st.st_dev, st.st_ino) == below
+        return self._steps[key]
+
+    def paths(self, rel_file: str) -> list[str]:
+        """The paths under ``repo_root`` that ``rel_file`` may name."""
+        parts = rel_file.split("/")
+        found = [rel_file]
+        for k in range(1, min(len(parts), len(self._chain))):
+            if all(self._leads_down(k - j, parts[j]) for j in range(k)):
+                found.append("/".join(parts[k:]))
+        return found
+
+    def candidates(self, rel_file: str) -> list[tuple[_RepoFileCache, str]]:
+        """Where a prior finding's code at ``rel_file`` is looked for."""
+        return [(self.cache, rel) for rel in self.paths(rel_file)]
 
     def prefetch(self, rel_files: list[str]) -> None:
         """Nothing to read ahead: a file on disk is read when it's cited."""
 
     def read_region(self, rel_file: str, line_start: int, line_end: int) -> str | None:
-        for cache in self.cite_caches:
-            region = cache.read_region(rel_file, line_start, line_end)
+        for rel in self.paths(rel_file):
+            region = self.cache.read_region(rel, line_start, line_end)
             if region is not None:
                 return region
         return None
@@ -1373,17 +1390,19 @@ class _DiskRoots:
         *,
         require_quote: bool,
     ) -> str | None:
-        """None when a root citations hold in has the cited lines, else why not.
+        """None when a file the cited path may name has the cited lines.
 
-        The reason given is from the first root whose file was read, else the
-        first that failed to read it, else the first root.
+        Else why not: from the first of those files that was read, else the
+        first that couldn't be, else the path as cited.
         """
         failures: list[tuple[int, str]] = []
-        for cache in self.cite_caches:
-            reason = cache.verify_site_ref(site, require_quote=require_quote)
+        for rel in self.paths(site["file"]):
+            reason = self.cache.verify_site_ref(
+                {**site, "file": rel}, require_quote=require_quote
+            )
             if reason is None:
                 return None
-            status = cache.get_lines(site["file"])[0]
+            status = self.cache.get_lines(rel)[0]
             failures.append(({"ok": 0, "error": 1}.get(status, 2), reason))
         return min(failures, key=lambda failure: failure[0])[1]
 
@@ -1391,7 +1410,7 @@ class _DiskRoots:
     verify_finding_citations = _RepoFileCache.verify_finding_citations
 
 
-_CitationReader = _RepoFileCache | _DiskRoots
+_CitationReader = _RepoFileCache | _DiskReader
 
 
 def _split_indent(trimmed_line: str) -> tuple[str, str]:
@@ -2044,16 +2063,16 @@ class _PriorCodeCheck:
     """Tells whether prior findings' quoted code is still in the reviewed files.
 
     Each file is searched whole, so code that moved down when lines were added
-    above it still counts. One file's index is kept per reader at a time, so
-    ask in file order; reads add up to at most MAX_PRIOR_SCAN_CHARS characters.
+    above it still counts. Only the last file's indexes are kept, so ask in
+    file order; reads add up to at most MAX_PRIOR_SCAN_CHARS characters.
     """
 
     def __init__(self, file_cache: _CitationReader | None) -> None:
         self.file_cache = file_cache
         self.budget = MAX_PRIOR_SCAN_CHARS
-        # id(reader) -> (file, its index)
+        # (id(reader), file) -> that file's index, for the files last asked.
         self._indexes: dict[
-            int, tuple[str, tuple[list[str], str, dict[str, list[int]]]]
+            tuple[int, str], tuple[list[str], str, dict[str, list[int]]]
         ] = {}
 
     def _charge(self, chars: int) -> bool:
@@ -2067,16 +2086,21 @@ class _PriorCodeCheck:
         """True if the quote is in the file, False if it or the file is gone.
 
         None when that can't be told: no reviewed files, a file that can't be
-        read, or the read budget spent. On disk under several roots, the quote
-        is there when any root holds it, and gone only when every root reads
-        cleanly without it. When a miss says nothing (a fallback reader, see
-        _DiskRoots), that is None too: only a quote found counts.
+        read, or the read budget spent. On disk, where a path may name more
+        than one file (see _DiskReader), the quote is there when any of them
+        holds it, and gone only when every one reads cleanly without it. When
+        a miss says nothing (a fallback reader), that is None too: only a
+        quote found counts.
         """
         if self.file_cache is None:
             return None
+        candidates = self.file_cache.candidates(prior["file"])
+        keys = {(id(reader), rel) for reader, rel in candidates}
+        for key in [key for key in self._indexes if key not in keys]:
+            del self._indexes[key]
         results: list[bool | None] = []
-        for reader in self.file_cache.readers():
-            found = self._search(reader, prior)
+        for reader, rel in candidates:
+            found = self._search(reader, rel, prior["quote"])
             if found:
                 return True
             results.append(found)
@@ -2084,8 +2108,7 @@ class _PriorCodeCheck:
             return None
         return False
 
-    def _search(self, file_cache: _RepoFileCache, prior: dict[str, Any]) -> bool | None:
-        rel = prior["file"]
+    def _search(self, file_cache: _RepoFileCache, rel: str, quote: str) -> bool | None:
         status, lines, _ = file_cache.get_lines(rel)
         if status == "missing":
             return False
@@ -2094,19 +2117,18 @@ class _PriorCodeCheck:
         # Each search, and the index it may build, reads the whole file.
         if not self._charge(sum(map(len, lines)) + len(lines)):
             return None
-        cached = self._indexes.get(id(file_cache))
-        if cached is None or cached[0] != rel:
+        key = (id(file_cache), rel)
+        if key not in self._indexes:
             # A quote is normalized with each CR as a line break; so is this.
             flat = "\n".join(lines).replace("\r", "\n").split("\n")
             trimmed = [line.rstrip(" \t") for line in flat]
             by_body: dict[str, list[int]] = {}
             for idx, line in enumerate(trimmed):
                 by_body.setdefault(line.lstrip(" \t"), []).append(idx)
-            cached = (rel, (trimmed, "\n".join(trimmed), by_body))
-            self._indexes[id(file_cache)] = cached
-        trimmed, joined, by_body = cached[1]
+            self._indexes[key] = (trimmed, "\n".join(trimmed), by_body)
+        trimmed, joined, by_body = self._indexes[key]
         # A quote passed validation, so it normalizes to text that isn't blank.
-        norm = findings.normalize_code_region(prior["quote"])
+        norm = findings.normalize_code_region(quote)
         if norm in joined:
             return True
         quote_lines = norm.split("\n")
@@ -2475,7 +2497,7 @@ def _citation_reader(
 
     The reviewed tree is read when ``--repo`` has it. When git reports it
     missing, or ``tree_id`` isn't a git object id, the files on disk are read
-    instead (see _disk_roots), with a warning, and only a quote found there
+    instead (see _DiskReader), with a warning, and only a quote found there
     counts. When git itself fails, or ``--repo`` is a git directory, that's an
     input error and None is returned.
     """
@@ -2499,14 +2521,14 @@ def _citation_reader(
             "files on disk"
         )
     try:
-        roots, cite_all = _disk_roots(repo_root)
+        _refuse_git_dir(repo_root)
     except checks.ChecksError as exc:
         errors["inputErrors"].append(
             checks.safe_error_text(str(exc), escape_backslash=False)
         )
         return None
     warnings.append(note)
-    return _DiskRoots(roots, cite_all=cite_all, fallback=True)
+    return _DiskReader(repo_root, fallback=True)
 
 
 def _cited_files(
@@ -2689,13 +2711,13 @@ def build_report(
             )
         elif prepare_doc is None:
             try:
-                roots, cite_all = _disk_roots(resolved_repo)
+                _refuse_git_dir(resolved_repo)
             except checks.ChecksError as exc:
                 errors["inputErrors"].append(
                     checks.safe_error_text(str(exc), escape_backslash=False)
                 )
             else:
-                file_cache = _DiskRoots(roots, cite_all=cite_all, fallback=False)
+                file_cache = _DiskReader(resolved_repo, fallback=False)
                 repo_valid = True
         else:
             file_cache = _citation_reader(

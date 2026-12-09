@@ -10,6 +10,7 @@ Reachable two ways, both running the same shared core:
 """
 
 import argparse
+import io
 import json
 import os
 import signal
@@ -885,18 +886,31 @@ def _passthrough(argv: list[str]) -> int | None:
     return None
 
 
-def main(argv: list[str] | None = None) -> int:
-    if sys.stderr is None:
-        # Python makes it None for a closed fd 2, and print(file=None), as
-        # argparse's usage does, writes to stdout instead, which may be a
-        # program's input. fd 2 goes to the null device, for the scripts and
-        # commands run from here too.
-        null = os.open(os.devnull, os.O_WRONLY)
+def _open_stderr() -> Any:
+    """A stderr for when Python gives None, as it does for a closed fd 2.
+
+    print(file=None), as argparse's usage does, writes to stdout instead,
+    which may be a program's input. An open fd 2 is written as it is. A
+    closed one is pointed at the null device, for the scripts and commands
+    run from here too, and when even that can't be opened, errors go nowhere.
+    """
+    try:
+        os.fstat(2)
+    except OSError:
+        try:
+            null = os.open(os.devnull, os.O_WRONLY)
+        except OSError:
+            return io.StringIO()
         if null != 2:
             os.dup2(null, 2)
             os.close(null)
         os.set_inheritable(2, True)
-        sys.stderr = open(2, "w", encoding="utf-8", closefd=False)
+    return open(2, "w", encoding="utf-8", errors="backslashreplace", closefd=False)
+
+
+def main(argv: list[str] | None = None) -> int:
+    if sys.stderr is None:
+        sys.stderr = _open_stderr()
     argv = sys.argv[1:] if argv is None else argv
     code = _passthrough(argv)
     if code is not None:
