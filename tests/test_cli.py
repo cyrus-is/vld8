@@ -55,7 +55,7 @@ class FakeClaude:
     after SIGTERM time out. ``on_terminate`` runs when it gets SIGTERM, and
     ``on_wait`` when that wait begins. ``events`` lists terminate, wait and
     kill in order. The git vld8 runs before the crawl, to ask its version and
-    name the repository, runs for real.
+    name the repository, runs for real, and is recorded in ``git_calls``.
     """
 
     def __init__(
@@ -71,10 +71,12 @@ class FakeClaude:
         self.act, self.returncode, self.raises = act, returncode, raises
         self.linger, self.on_terminate, self.on_wait = linger, on_terminate, on_wait
         self.calls: list[tuple[list[str], dict]] = []
+        self.git_calls: list[tuple[list[str], dict]] = []
         self.events: list[str] = []
 
     def __call__(self, argv, **kwargs):
         if os.path.basename(argv[0]) == "git":
+            self.git_calls.append((argv, kwargs))
             return _REAL_POPEN(argv, **kwargs)
         self.calls.append((argv, kwargs))
         return self
@@ -2397,11 +2399,15 @@ def main() -> int:
             )
             bare_fake = FakeClaude()
             ran_marker.unlink(missing_ok=True)
+            named_targets: list = []
             with (
                 old_git,
                 mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
                 mock.patch.object(servicemap, "_crawl_go", return_value=(None, True)),
                 mock.patch.object(servicemap.subprocess, "Popen", bare_fake),
+                mock.patch.object(
+                    servicemap, "_crawl_repo_name", side_effect=named_targets.append
+                ),
             ):
                 try:
                     servicemap._crawl(cloned, log=lambda *_: None)
@@ -2419,6 +2425,15 @@ def main() -> int:
                 in bare_refusal
                 and bare_fake.calls == []
                 and not ran_marker.exists(),
+            )
+            # The check comes first: no git runs in the target before it, the
+            # repository name's lookup included, and the git asked its version
+            # is asked from /.
+            check(
+                "the crawl checks its git before it runs any git in the target",
+                named_targets == []
+                and [(argv[1:], kw.get("cwd")) for argv, kw in bare_fake.git_calls]
+                == ([] if reads_safe_bare else [(["version"], "/")]),
             )
 
         # With a git older than 2.38, mocked here, the crawl looks at every
@@ -2498,6 +2513,67 @@ def main() -> int:
                 "as repositories, whose config can name programs for git to run: "
                 "a, b/c, d, e, f\\u202eg and 1 more"
                 + upgrade,
+            )
+            # A filesystem can find an entry by a name its listing doesn't
+            # hold, as HFS+ ignores U+200C: so git, which asks for HEAD by
+            # name, finds this one. Mocked, as the test's filesystem may not.
+            aliased = lay_base / "aliased"
+            layout(aliased / "lib", "HE\u200cAD", "objects", "refs")
+            real_lexists = os.path.lexists
+
+            def hfs_lexists(path) -> bool:
+                return str(path) == str(aliased / "lib" / "HEAD") or real_lexists(path)
+
+            asked_names: list[str] = []
+
+            def asking_lexists(path) -> bool:
+                asked_names.append(os.path.basename(path))
+                return hfs_lexists(path)
+
+            unaliased = servicemap._repository_layouts(aliased, {}, 100)
+            with mock.patch.object(servicemap.os.path, "lexists", asking_lexists):
+                aliased_layouts = servicemap._repository_layouts(aliased, {}, 100)
+            check(
+                "the crawl also asks the filesystem for each entry git asks for, so "
+                "a name the filesystem takes for HEAD counts",
+                unaliased == []
+                and aliased_layouts == ["lib"]
+                and sorted(set(asked_names))
+                == ["HEAD", "commondir", "objects", "refs"],
+            )
+            # A wide directory trips the bound as its listing is read, so the
+            # walk keeps no more directories than the bound.
+            wide = lay_base / "wide"
+            for n in range(40):
+                (wide / f"d{n}").mkdir(parents=True)
+            read_entries: list[str] = []
+            real_scandir = os.scandir
+
+            @contextlib.contextmanager
+            def counted_scandir(path):
+                with real_scandir(path) as scan:
+                    yield (read_entries.append(e.name) or e for e in scan)
+
+            try:
+                with mock.patch.object(servicemap.os, "scandir", counted_scandir):
+                    servicemap._repository_layouts(wide, {}, 10)
+                wide_reason = ""
+            except servicemap._UnfinishedScan as err:
+                wide_reason = str(err)
+            check(
+                "a directory with more subdirectories than the bound trips it before "
+                "the walk keeps them all",
+                wide_reason == "it holds more than 10 directories"
+                and len(read_entries) == 10,
+            )
+            asking_fake = FakeClaude()
+            with mock.patch.object(servicemap.subprocess, "Popen", asking_fake):
+                asked_git = servicemap._crawl_git(servicemap._crawl_env(aliased))
+            check(
+                "the crawl asks its git's version from /, outside the target",
+                [(argv[1:], kw.get("cwd")) for argv, kw in asking_fake.git_calls]
+                == [(["version"], "/")]
+                and asking_fake.git_calls[0][0][0] == asked_git[0],
             )
             bare_target = lay_base / "bare-target"
             _git(lay_base, "init", "-q", "--bare", str(bare_target))

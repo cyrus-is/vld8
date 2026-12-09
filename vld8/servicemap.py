@@ -1287,43 +1287,62 @@ def _opens_as_repository(names: set[str], env: dict) -> bool:
     )
 
 
+# The entries is_git_directory looks for, as git names them.
+REPOSITORY_ENTRIES = ("HEAD", "commondir", "objects", "refs")
+
+
 def _repository_layouts(target: Path, env: dict, max_dirs: int) -> list[str]:
     """The directories in ``target`` that a git could open as a bare repository.
 
     Each is one :func:`_opens_as_repository` takes, given as its path from
-    ``target`` ("." for ``target`` itself). Every directory is looked at but
-    one named ``.git``, in any case, and what it holds: git checks out no path
-    with such a part, so one in ``target`` wasn't cloned but made there, as a
-    clone inside it is, and a git that reads safe.bareRepository opens one
-    too. No link is followed: the directories a link inside ``target`` leads
-    to are looked at where they are. :class:`_UnfinishedScan` when a
-    directory can't be listed, or there are more than ``max_dirs``.
+    ``target`` ("." for ``target`` itself), by the names its listing holds,
+    casefolded, or by those of :data:`REPOSITORY_ENTRIES` the filesystem
+    finds when asked for them, as git asks: a filesystem can find an entry by
+    a name its listing doesn't hold, as HFS+ ignores some invisible
+    characters. Every directory is looked at but one named ``.git``, in any
+    case, and what it holds: git checks out no path with such a part, so any
+    in ``target`` was made there, and a git that reads safe.bareRepository
+    opens one too. No link is followed: the directories a link inside
+    ``target`` leads to are looked at where they are. :class:`_UnfinishedScan`
+    when a directory can't be listed, or ``target`` holds more than
+    ``max_dirs``, counted as they are found, so no more are kept.
     """
-    root = target.resolve()
+    root = str(target.resolve())
+    wanted = {name.casefold() for name in REPOSITORY_ENTRIES}
     found = []
     pending = [root]
-    walked = 0
+    seen = 1
     while pending:
         here = pending.pop()
-        walked += 1
-        if walked > max_dirs:
-            raise _UnfinishedScan(f"it holds more than {max_dirs} directories")
-        place = here.relative_to(root).as_posix()
+        place = "." if here == root else here[len(root) + 1 :].replace(os.sep, "/")
+        listed = set()
         try:
             with os.scandir(here) as scan:
-                entries = [(e.name, e.is_dir(follow_symlinks=False)) for e in scan]
+                for entry in scan:
+                    folded = entry.name.casefold()
+                    if folded in wanted:
+                        listed.add(folded)
+                    if folded != ".git" and entry.is_dir(follow_symlinks=False):
+                        seen += 1
+                        if seen > max_dirs:
+                            raise _UnfinishedScan(
+                                f"it holds more than {max_dirs} directories"
+                            )
+                        pending.append(entry.path)
         except OSError as exc:
             raise _UnfinishedScan(
                 f"{_shown_name(place)} can't be listed: "
                 f"{checks.safe_error_text(exc.strerror or exc)}"
             ) from None
-        if _opens_as_repository({name.casefold() for name, _ in entries}, env):
+        asked = set()
+        if os.path.lexists(os.path.join(here, "HEAD")):
+            asked = {
+                name.casefold()
+                for name in REPOSITORY_ENTRIES
+                if os.path.lexists(os.path.join(here, name))
+            }
+        if _opens_as_repository(listed, env) or _opens_as_repository(asked, env):
             found.append(place)
-        pending.extend(
-            here / name
-            for name, is_dir in entries
-            if is_dir and name.casefold() != ".git"
-        )
     return sorted(found)
 
 
