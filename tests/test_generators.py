@@ -56,6 +56,14 @@ def check(name: str, cond) -> None:
     _results.append((name, bool(cond)))
 
 
+def _git_version() -> tuple[int, int, int]:
+    """The version of the git on PATH, which the tests run."""
+    out = subprocess.run(
+        ["git", "version"], check=True, capture_output=True, text=True
+    ).stdout
+    return checks._parse_git_version(out) or (0, 0, 0)
+
+
 # Git here must not see the host's config, hooks or repository variables. A
 # global core.hooksPath, commit.gpgsign or excludes file on the machine, or a
 # GIT_DIR exported by a hook that runs this suite, would change or break the
@@ -1340,12 +1348,13 @@ def check_git_deadline() -> None:
 
 
 def check_generator_git_lookup() -> None:
-    """The generators run git only from PATH's absolute entries outside the repo.
+    """The generators run git only from PATH's absolute entries outside the checkout.
 
     Each generator's copy of the PATH rule behaves as vld8's
-    servicemap._search_path. A `git` the repo ships, on an empty, relative or
-    in-repo entry, never runs; with no git left on PATH, the index walks, as
-    with no git at all.
+    servicemap._search_path, and its lookup as checks.program_search_path. A
+    `git` the repo ships, on an empty, relative or in-repo entry, never runs,
+    nor one in the checkout above a subdirectory the generator is run on; with
+    no git left on PATH, the index walks, as with no git at all.
     """
     real_git = shutil.which("git")
     with tempfile.TemporaryDirectory(prefix="vld8-gen-git-path-") as tmp:
@@ -1358,13 +1367,22 @@ def check_generator_git_lookup() -> None:
         for rel in ("git", "bin/git", ".venv/bin/git"):
             planted = repo / rel
             planted.parent.mkdir(parents=True, exist_ok=True)
-            planted.write_text(f"#!/bin/sh\ntouch {shlex.quote(str(ran))}\nexit 1\n")
+            # A shell builtin marks the run: the PATHs below may hold no touch.
+            planted.write_text(f"#!/bin/sh\n: > {shlex.quote(str(ran))}\nexit 1\n")
             planted.chmod(0o755)
         (base / "linked-bin").symlink_to(repo / "bin")
         (base / "alias").symlink_to(repo)
         (base / "loop-bin").symlink_to("loop-bin")
         no_git = base / "no-git"
         no_git.mkdir()
+        sub = repo / "src"  # made after the whole-repo listings below
+        # A checkout whose .git sits beside a .GIT: one entry where case folds.
+        cased = base / "cased"
+        (cased / ".git").mkdir(parents=True)
+        (cased / ".GIT").mkdir(exist_ok=True)
+        # A link, outside any checkout, to a directory outside any checkout.
+        (base / "plain").mkdir()
+        (base / "plain-link").symlink_to(base / "plain")
         in_repo = [
             "",
             ".",
@@ -1380,18 +1398,41 @@ def check_generator_git_lookup() -> None:
         entries = [*in_repo, str(repo).swapcase(), *outside]
         for g, path in GENERATORS.items():
             mod = load_generator(path)
+            targets = (
+                repo,
+                sub,
+                sub / ".." / "bin",
+                base / "alias",
+                base / "alias" / "src",
+                repo / ".git",
+                repo / ".GIT" / "config",
+                cased / ".GIT" / "hooks",
+                base / "plain-link",
+                base / "loop-bin",
+                base / "absent",
+            )
             with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(entries)}):
                 same = all(
                     mod._search_path(target) == servicemap._search_path(target)
                     for target in (repo, base / "alias", base / "absent", None)
                 )
+                same_lookup = all(
+                    mod._program_search_path(target)
+                    == checks.program_search_path(target)
+                    for target in targets
+                )
             with mock.patch.dict(
                 os.environ, {"PATH": os.pathsep.join(in_repo + outside)}
             ):
                 searched = mod._search_path(repo)
+                from_sub = mod._program_search_path(sub)
             check(
                 f"{g}: its PATH rule is vld8's, leaving out entries in the repo",
                 same and searched == os.pathsep.join(outside),
+            )
+            check(
+                f"{g}: its git lookup is vld8's, leaving out the whole checkout",
+                same_lookup and from_sub == os.pathsep.join(outside),
             )
 
         # Run from inside the repo, where an empty or relative entry names its files.
@@ -1412,6 +1453,21 @@ def check_generator_git_lookup() -> None:
             check(
                 f"{g}: with git only in the repo, the index walks as with no git [{walked}]",
                 [sorted(w) for w in walked] == [walk, walk] and not ran.exists(),
+            )
+
+        # Run on a subdirectory, with the checkout's own bin/ and .venv/bin on PATH.
+        sub.mkdir()
+        (sub / "app.go").write_text("package app\n")
+        above = isolated_env() | {
+            "PATH": os.pathsep.join(
+                [str(repo / "bin"), str(repo / ".venv" / "bin"), *outside]
+            )
+        }
+        for g, path in GENERATORS.items():
+            _, listed = index_in_child(path, sub, above, cwd=base)
+            check(
+                f"{g}: run on a subdirectory, a git in its checkout never runs [{listed}]",
+                isinstance(listed, list) and "app.go" in listed and not ran.exists(),
             )
 
 
@@ -1510,10 +1566,19 @@ def check_generator_lazy_fetch() -> None:
             )
             unguarded[variant] = marker.exists()
             marker.unlink(missing_ok=True)
-        check(
-            f"an unguarded listing of the partial clones fetches {unguarded}",
-            all(unguarded.values()),
-        )
+        # Before 2.47 (2.31 and 2.38 checked), git reads neither missing blob
+        # for these listings, so there is no fetch to refuse: the generators
+        # must still start none, and git lists the repo.
+        fetches = all(unguarded.values())
+        if not fetches and _git_version() < (2, 47, 0):
+            print(
+                f"SKIP partial-clone fetch fixture: this git fetches nothing {unguarded}"
+            )
+        else:
+            check(
+                f"an unguarded listing of the partial clones fetches {unguarded}",
+                fetches,
+            )
 
         for g, path in GENERATORS.items():
             for variant, clone in fresh_clones(g).items():
@@ -1574,10 +1639,12 @@ def check_generator_lazy_fetch() -> None:
                     v: mod.RepoAnalyzer(str(c)).relative_paths()
                     for v, c in clones.items()
                 }
+                shown = ["new.py", "x.tmp"] if fetches else ["new.py"]
                 check(
-                    f"{g}: a git that ignores GIT_NO_LAZY_FETCH is refused the fetch, and the index walks [{walked}]",
-                    walked
-                    == {"ignore": ["new.py", "x.tmp"], "modules": ["new.py", "x.tmp"]}
+                    f"{g}: a git that ignores GIT_NO_LAZY_FETCH is refused the fetch, and the index walks [{walked}]"
+                    if fetches
+                    else f"{g}: a git that ignores GIT_NO_LAZY_FETCH and needs no missing object lists the repo [{walked}]",
+                    walked == {"ignore": shown, "modules": shown}
                     and not marker.exists(),
                 )
                 marker.unlink(missing_ok=True)
@@ -1723,17 +1790,23 @@ def check_generator_bare_layout() -> None:
             listed(mod, without(ours, fsmonitor_off, bare_off), "layout")
             obeyed = ran.exists()
             ran.unlink(missing_ok=True)
-            check(
-                f"{g}: a directory laid out as a bare repository is walked, its config unread [{strict['layout']}]",
-                sorted(strict["layout"]) == walk
-                and "HEAD" in walk
-                and lax["layout"] == ["planted.go"]
-                and not unpinned_ran,
-            )
-            check(
-                f"{g}: with fsmonitor unpinned, the layout's fsmonitor runs only without the bare-repository setting",
-                refused and obeyed,
-            )
+            # git before 2.38 ignores safe.bareRepository, as the README says.
+            if _git_version() < (2, 38, 0):
+                print(
+                    f"SKIP {g} tracked bare repository: git before 2.38 ignores the pin"
+                )
+            else:
+                check(
+                    f"{g}: a directory laid out as a bare repository is walked, its config unread [{strict['layout']}]",
+                    sorted(strict["layout"]) == walk
+                    and "HEAD" in walk
+                    and lax["layout"] == ["planted.go"]
+                    and not unpinned_ran,
+                )
+                check(
+                    f"{g}: with fsmonitor unpinned, the layout's fsmonitor runs only without the bare-repository setting",
+                    refused and obeyed,
+                )
             check(
                 f"{g}: a repo holding one, its submodule and a linked worktree list as before [{strict['holder']}]",
                 strict["holder"] == lax["holder"]
