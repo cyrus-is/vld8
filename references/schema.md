@@ -678,21 +678,23 @@ still validates. What 2.0.1 refused, or failed on, stays an error at every versi
   a warning.
 - **Ids:** a component's or connection's `id` is a non-empty string, and no two connections share
   one. Below 1.2, an empty id, a connection id that isn't a string and a repeated connection id are
-  warnings; a repeated component id, and an id that isn't a string on a component whose `type` is
-  in the list, stay errors.
+  warnings; a repeated component id, whatever its form (two `""`, or `0` and `false`), and an id
+  that isn't a string on a component whose `type` is in the list, stay errors.
 - **Connections:** `source` and `target` are non-empty strings that match a component `id`, and
   `type` is from the list. Below 1.2, a null or empty `source`, `target` or `type` is a warning
-  (2.0.1 skipped it); one that names no component, or a `type` not in the list, stays an error.
+  (2.0.1 skipped it); one that names no component, or a `type` not in the list, stays an error,
+  and so does a `process`, `ipc` or `file` type, which 1.2 added: declare 1.2.0 to use one.
 - **Components:** `type` is from the list; `endpoints`, when present on a service or app, is an
   array; an endpoint's `authentication.mechanism` and `authorization.type`, when present, are
-  strings. Below 1.2, a null or empty `type` is a warning, unless another component's `type` is
-  named (2.0.1's report failed on the mix); an empty object or string as `endpoints`, and a
+  strings. Below 1.2, an empty `type` is a warning, and so is a null, `false` or `0` `type`,
+  unless another component's `type` is a string, which 2.0.1's report failed to sort with it; an
+  empty object or string as `endpoints`, and a
   mechanism or authorization type that is a number, boolean or empty, are warnings. A `type` not
   in the list, and any other `endpoints` that isn't an array, stay errors, as does a `source_repo`
   that names no repository.
 - **Repositories:** `repositories[].name` (or `repository.name` in 1.0) is a non-empty string.
   Below 1.2, an empty name (and a `source_repo` that matches it) and any 1.0 `repository.name` are
-  warnings; a 1.1 name that isn't a string stays an error.
+  warnings; a 1.1 name that isn't a string, and a repeated name, empty or not, stay errors.
 - **Root:** `schema_version` is semver with ASCII digits and at most 16 digits a segment, and
   `components` and `connections` are arrays. Below 1.2, a version 2.0.1 read (in other Unicode
   digits, or with longer segments) and an empty object or string as `components` or
@@ -700,7 +702,7 @@ still validates. What 2.0.1 refused, or failed on, stays an error at every versi
 - **Values:** `confidence` is a number from 0.0 to 1.0, not a boolean or NaN. A timestamp's `Z`
   follows a time: `2026-03-14T12:00:00Z`, not `2026-03-14Z`. Below 1.2, a boolean or NaN
   confidence and a timestamp 2.0.1 read are warnings; a confidence outside 0.0 to 1.0, or that
-  isn't a number, stays an error.
+  isn't a number, stays an error, as does a timestamp that ends in a lowercase `z`.
 - **Metadata:** `repo_staleness` is an array. Below 1.2, a warning.
 - **1.2 fields:** `evidence[]` entries, `http.via` and an infrastructure connection's `mounts` are
   checked as the sections above describe. Below 1.2, warnings: 2.0.1 ignored these fields.

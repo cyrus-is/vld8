@@ -554,12 +554,17 @@ def test_schema_v12_valid_and_malformed() -> None:
         and any(".authorization.type" in w for w in ep_res.warnings),
     )
 
-    # Lowercase z with time separator works on 3.14; date-only lowercase z fails.
-    m = _base_v12_map()
-    m["generated_at"] = "2026-11-24T12:00:00z"
-    check("timestamp accepts lowercase z with T", not SM.validate_map(m).errors)
-    m["generated_at"] = "2026-11-24z"
-    check("timestamp rejects date-only lowercase z", bool(SM.validate_map(m).errors))
+    # A lowercase z is refused, with or without a time, as 2.0.1 refused it.
+    lower_z = []
+    for version in ("1.1.0", "1.2.0"):
+        for stamp in ("2026-11-24T12:00:00z", "2026-11-24z"):
+            m = _base_v12_map()
+            m["schema_version"] = version
+            m["generated_at"] = stamp
+            lower_z.append(bool(SM.validate_map(m).errors))
+    check(
+        "a timestamp ending in a lowercase z is refused at every version", all(lower_z)
+    )
 
 
 def test_findings_warning_and_terminal_escaping() -> None:
@@ -1328,10 +1333,10 @@ def test_phase_1_service_signals() -> None:
     )
     check(
         "Phase 1 writes every component's path in the form vld8 checks requires",
-        "Write `path` relative to the repository root in the form `vld8 checks` "
-        "requires: forward slashes, no leading `./` or `/`, and no `.`, `..` or empty "
-        "segments (`lambda/worker`, not `./lambda/worker` or `infra/../lambda/worker`)"
-        in flat,
+        "Write `path` relative to the repository root, without a leading `./`, in "
+        "the form `vld8 checks` requires: forward slashes, no leading `/`, and no "
+        "`.`, `..` or empty segments (`lambda/worker`, not `/lambda/worker` or "
+        "`infra/../lambda/worker`)" in flat,
     )
     # The skill's examples agree with the check `vld8 checks` applies to a path.
     from vld8 import checks
@@ -3042,6 +3047,17 @@ def test_credential_warnings() -> None:
     }
     sk_sample = shape_samples["secret key"][1]
     hex32 = "0123456789abcdef" * 2
+    # Keys of other shapes, put together at run time.
+    uuid = "123e4567-" + "e89b-12d3-a456-426614174000"
+    b64_slash = "Ab3/dEf7" + "+gH9iJ0kL1mN2oP3"
+    django_key = "django-insecure-" + "k3x(9+z#m2v!q@p8r$w7t%y6u^i5o&e4w3q2"
+    sendgrid = (
+        "SG."
+        + "Zq9Xw8Vu7Ts6Rp5Ab1Cd2E"
+        + "."
+        + "Fg3Hi4Jk5Lm6No7Pq8Rs9Tu0Vw1Xy2Za3Bc4De5Fg6H"
+    )
+    google = "ya29." + "a0AfH6SMBx3jK9Lm2NpQ7rS4tUvW8xYz1A2bC3dE4fG5hI6jK7lM8nO9pQ0"
     aws_secret = "wJalr" + "XUtnFEMI/K7MDENG/bPxRfiCY" + "EXAMPLEKEY"
     # A token right after an attached short option or a percent-escape.
     attached = (
@@ -3076,6 +3092,20 @@ def test_credential_warnings() -> None:
         ("password setting", 'token: "a password=' + "hun" + 'ter"'),
         ("password setting", 'api_key: "x PASSWORD=' + "change" + 'me"'),
         ("password setting", "secret: none, password=" + sample),
+        # A setting inside a quoted value passed over is still read.
+        ("password setting", 'password: "${DB_PASSWORD} or password=' + sample + '"'),
+        ("password setting", "pwd: '{{ pwd }} pwd=" + sample + "'"),
+        # A UUID, a short base64 key with a `/`, Django's generated key, and
+        # dotted tokens that read like an accessor (`ya29.…`, `SG.….…`).
+        ("secret setting", f"client_secret={uuid}"),
+        ("secret setting", f"HEROKU_API_KEY={uuid}"),
+        ("bearer token", f"Authorization: Bearer {uuid}"),
+        ("secret setting", f"token: {b64_slash}"),
+        ("secret setting", f"SECRET_KEY = '{django_key}'"),
+        ("secret setting", f"SENDGRID_API_KEY={sendgrid}"),
+        ("secret setting", f"access_token: {google}"),
+        ("bearer token", f"Authorization: Bearer {google}"),
+        ("private key", "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----"),
         ("bearer token", f"Authorization: Bearer {hex32}"),
         ("URL with a password", "postgres://app:" + "S3CRETPASS99" + "@db.internal/x"),
         ("URL with a password", "mysql://root:" + "pass.word" + "@db.internal/x"),
@@ -3138,6 +3168,13 @@ def test_credential_warnings() -> None:
         "token: rotated-every-30-days-by-vault",
         "api_key: v2-2026-rotation, access_key: AKIA-style ID in IAM",
         "Authorization: Bearer 2026-11-24-session-id",
+        # Secret-store paths and names made of words, a digit among them.
+        "secret: projects/123456789/secrets/StripeApiKey/versions/3",
+        "token: secret/data/ordersService/prod2026",
+        "api_key: prod/Orders/DbPassword2026/Current",
+        "client_secret: OrdersServiceDatabasePassword2, "
+        "access_token=settings.OrdersServiceToken2",
+        "-----BEGIN PGP PUBLIC KEY BLOCK-----",
         "redis://app:${REDIS_PASSWORD}@cache and redis://app:$REDIS_PASSWORD@cache",
         *token_lookalikes,
     )
@@ -3198,12 +3235,22 @@ def test_credential_warnings() -> None:
     )
     # The same for the settings, the bearer value and the key test.
     setting_runs = ("token=", "a_token", "token: x ", "-token", "Bearer ", "a1")
-    setting_runs += ("password=", "pwd: a ", "x/", "a-1", "arn:")
+    setting_runs += ("password=", "pwd: a ", "x/", "a-1", "arn:", "aB", "AB", "+")
+    setting_runs += ('password: "${X} ', "password: '{{x}} ", 'token: "a ')
+    setting_runs += ("0123456789abcdef-", "django-insecure-", "token=django-")
+    # And one long value of each kind the key test reads.
+    key_values = ("aB", "Ab3/", "0123456789abcdef-", "a.", "Orders", "x:", "a+")
     check(
         "the setting and key tests run in linear time",
         all(
             cpu_seconds(SM.credential_kind, run * (256 * 1024 // len(run))) < 1.0
             for run in setting_runs
+        )
+        and all(
+            cpu_seconds(SM.credential_kind, prefix + run * (256 * 1024 // len(run)))
+            < 1.0
+            for run in key_values
+            for prefix in ("token: ", "Bearer ", 'api_key="')
         ),
     )
 
@@ -3217,7 +3264,10 @@ def test_credential_warnings() -> None:
         "password_hash": sample,
         "requires_password": True,
         "client_secret": "Ab12Cd34Ef56Gh78",
+        "access_token": google,
         "auth_secret": "arn:aws:secretsmanager:us-east-1:123456789012:secret:x-AbCd",
+        "stripe_secret": "projects/123456789/secrets/StripeApiKey/versions/3",
+        "db_secret": "prod/Orders/DbPassword2026/Current",
         "api_key": "STRIPE_API_KEY",
         "auth_token": "short-1",
         "secret_name": "prod/orders/db",
@@ -3230,6 +3280,8 @@ def test_credential_warnings() -> None:
             "WARN: components[0].config.db_password looks like a credential "
             f"(password field); {SM.CREDENTIAL_ADVICE}",
             "WARN: components[0].config.client_secret looks like a credential "
+            f"(secret field); {SM.CREDENTIAL_ADVICE}",
+            "WARN: components[0].config.access_token looks like a credential "
             f"(secret field); {SM.CREDENTIAL_ADVICE}",
         ],
     )
@@ -4118,10 +4170,11 @@ def test_map_hash() -> None:
         "`.`, `_` and `-`; otherwise stop and tell the user."
         in phase3
         and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it "
-        "reports, except drift in a stale component's evidence (see Phase 3), "
-        "rather than shipping a map that only mostly conforms. No valid `sha256` "
-        "on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, "
-        "as Phase 3 says."
+        "reports, except drift in a stale component's evidence (see Phase 3) and a "
+        'break of a 1.2 rule that step 2 of "When an existing servicemap.json is '
+        "found\" leaves in another repository's entries, rather than shipping a map "
+        "that only mostly conforms. No valid `sha256` on an entry `vld8 map hash` "
+        "leaves alone is fixed by deleting that entry, as Phase 3 says."
         in flat_skill
         and "Not updated, not marked stale, not removed, except that an `evidence[]` "
         "entry with no valid `sha256` is deleted and reported, as Phase 3 says."
@@ -4134,15 +4187,23 @@ def test_map_hash() -> None:
         "apart from that same deletion of an `evidence[]` entry with no valid "
         "`sha256`."
         in flat_skill
-        and 'Otherwise set `schema_version` to `"1.2.0"` on the map you write, '
-        "whatever minor version it declared."
+        and "In every other entry (another repository's, or one of this "
+        "repository's that the crawl marks stale) make only these mechanical fixes:"
         in flat_skill
-        and "fix each one it reports, in other repos' entries too (step 5)."
+        and "Don't guess any other value in an entry this crawl didn't find: leave it "
+        "as it is, and keep every `manual_override` field. Then set `schema_version` "
+        'to `"1.2.0"` if no break of a 1.2 rule is left. If one is, keep the '
+        "version the map declared"
         in flat_skill
-        and "The one other change is step 2's: a value the 1.2 rules refuse is put "
-        "in the form they ask for."
+        and "The one other change is step 2's mechanical fixes of a break of a 1.2 "
+        "rule."
         in flat_skill
-        and "It also puts a value the 1.2 rules refuse in the form they ask for"
+        and "Step 2's mechanical fixes apply to them too." in flat_skill
+        and 'It also makes the mechanical fixes of a break of a 1.2 rule that "When '
+        'an existing servicemap.json is found" lists, and no others.'
+        in flat_skill
+        and "- **Breaks of a 1.2 rule left in other repositories' entries**: each "
+        "repository, the rule, and that it needs a re-crawl"
         in flat_skill
         and "- **Evidence entries deleted for having no valid `sha256`**: each one's "
         "position, file and range, and for another repository's entry, that the "
@@ -4394,6 +4455,31 @@ def test_maps_from_2_0_1_keep_validating() -> None:
             [c.update(source_repo=5) for c in m["components"]],
         ),
         "a huge confidence": lambda m: comp0(m).update(confidence=10**400),
+        # 2.0.1 refused a repeated id or repository name whatever its form.
+        "a repeated empty component id": lambda m: [
+            c.update(id="") for c in m["components"][:2]
+        ],
+        "ids 0 and false on null-typed components": lambda m: (
+            [c.update(type=None) for c in m["components"]],
+            m["components"][0].update(id=0),
+            m["components"][1].update(id=False),
+        ),
+        "a repeated id 0 on null-typed components": lambda m: (
+            [c.update(type=None) for c in m["components"]],
+            [c.update(id=0) for c in m["components"][:2]],
+        ),
+        "a repeated empty repository name": lambda m: (
+            m["repositories"].append(dict(m["repositories"][0])),
+            [r.update(name="") for r in m["repositories"]],
+            [c.update(source_repo="") for c in m["components"]],
+            m["metadata"].update(repo_staleness=[]),
+        ),
+        # 2.0.1 didn't know the connection types 1.2 added, nor a lowercase z.
+        "a process connection": lambda m: m.update(connections=[_make_process_conn()]),
+        "an ipc connection": lambda m: m.update(connections=[_make_ipc_conn()]),
+        "a file connection": lambda m: m.update(connections=[_make_file_conn()]),
+        "a lowercase z": lambda m: m.update(generated_at="2026-11-24T12:00:00z"),
+        "a date-only lowercase z": lambda m: m.update(generated_at="2026-11-24z"),
     }
     still = [
         label for label, fn in refused.items() if not SM.validate_map(quirk(fn)).errors
@@ -4706,15 +4792,15 @@ def test_evidence_paths_and_reads() -> None:
         finally:
             tracemalloc.stop()
             SM._read_evidence_file = real_read
-        # What one file's lines take, give or take: four held at once would
-        # take about four times as much.
+        # What one file's lines take, give or take: a run that kept the last
+        # file's lines while it read the next would take nearly twice as much.
         one_file = len(bigs[0].read_bytes().split(b"\n")) * 64
         check(
             "--check-evidence reads a file once however many links cite it, and "
             "holds one file's lines at a time",
             res.evidence_counts["verified"] == 16
             and sorted(p.name for p in reads) == [big.name for big in bigs]
-            and peak < 2 * one_file,
+            and peak < 1.5 * one_file,
         )
 
         # A file swapped in between the stat and the open isn't read.
@@ -4729,7 +4815,20 @@ def test_evidence_paths_and_reads() -> None:
             status == "ok"
             and path is not None
             and identity is not None
-            and SM._read_evidence_file(path, identity) == ("unreadable", None)
+            and SM._read_evidence_file(path, identity) == ("swapped", None)
+            and SM._evidence_report(
+                "component 'svc-api'.evidence[0]",
+                {"file": "swapped.txt", "lines": [1, 1]},
+                "swapped",
+                None,
+                "sample-repo",
+            )
+            == (
+                None,
+                "component 'svc-api'.evidence[0]: cited file 'swapped.txt' changed "
+                "while being read",
+                False,
+            )
             and SM._read_evidence_file(
                 path, SM._evidence_target(repo, "swapped.txt")[2]
             )

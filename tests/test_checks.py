@@ -1912,7 +1912,7 @@ def test_size_pr_mocked_gh() -> None:
             ),
             (b'{"changedFiles": 1} {"x": 1}', "trailing data"),
             (
-                b'{"changedFiles": 1}\u2028'.decode("unicode_escape").encode(),
+                rb'{"changedFiles": 1}\u2028'.decode("unicode_escape").encode(),
                 "U+2028 after it",
             ),
         ]:

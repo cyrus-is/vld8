@@ -108,11 +108,26 @@ token such as a GitHub, GitLab, AWS or Stripe key. The warning names the field a
 credential, never the value, and no other message repeats a value that looks like one. The map
 should name a secret by where it is read from, such as `DATABASE_URL`.
 
-To keep false alarms down, some credentials go unflagged: a password of letters only, written as
-`password: word` with more words after it, reads as prose (`password: hashed with bcrypt`); a
-placeholder word as a URL's password (`postgres://u:changeme@h`) reads as a placeholder; and a
-secret, token or key setting counts only when its value looks like a generated key, not a
-secret-store reference (`arn:aws:…`, `projects/…/secrets/…`) or dashed words.
+To keep false alarms down, some credentials go unflagged:
+
+- a password setting or field (`password:`, `pwd=`, `"db_password": …`) whose value is empty or
+  names where the password comes from: a variable, template, format verb or redaction mark
+  (`${DB_PASSWORD}`, `{{ … }}`, `%s`, `<…>`, `***`), a path, a call or subscript
+  (`os.getenv(…)`), a constant or accessor (`DB_PASSWORD`, `settings.DB_PASSWORD`), or a word
+  such as `true`, `no` or `none`;
+- a password setting written `name: word`, the word letters only and more words after it, which
+  reads as prose (`password: hashed with bcrypt`);
+- a URL's password that is empty or names one: a template, format verb or redaction mark, a
+  variable (`${DB_PASSWORD}`, `$DB_PASSWORD`), an environment variable's name with an underscore
+  (`DB_PASSWORD`), or a placeholder word (`password`, `pass`, `passwd`, `pwd`, `secret`,
+  `changeme`, `xxx`), as in `postgres://u:changeme@h`;
+- a secret, token or key setting or field (`client_secret:`, `api_key=`, `"auth_token": …`, and
+  the value after `Bearer`) unless its value looks like a generated key: a UUID, a Django
+  (`django-insecure-…`), Google OAuth (`ya29.…`) or SendGrid (`SG.….…`) key, or a run of 16 or
+  more letters and digits, both among them, that is hex in one case, has base64's `+` or `=`
+  padding, or doesn't read as words. So a secret-store reference (`arn:aws:…`, `vault:…`,
+  `projects/…/secrets/StripeApiKey/versions/3`), a name such as `OrdersServicePassword2`, dashed
+  words, and the rare random key whose pieces happen to read as words aren't flagged.
 
 A map that declares a schema version below 1.2 is held to the rules 1.2 added only as warnings, so
 a map that validated with an older vld8 still validates; see "Schema 1.2 rules" in the schema.

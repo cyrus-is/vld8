@@ -221,8 +221,8 @@ it if it is absolute or leads outside the repository, through `..` or a symlink.
 
 For each component discovered, record:
 - `name`, `type`, `path`, `language`, `framework`, `platform`. Write `path` relative to the
-  repository root in the form `vld8 checks` requires: forward slashes, no leading `./` or `/`, and
-  no `.`, `..` or empty segments (`lambda/worker`, not `./lambda/worker` or
+  repository root, without a leading `./`, in the form `vld8 checks` requires: forward slashes, no
+  leading `/`, and no `.`, `..` or empty segments (`lambda/worker`, not `/lambda/worker` or
   `infra/../lambda/worker`); `.` alone is the repository root.
 - `confidence`: How certain you are this is correctly classified (0.0–1.0)
 - `discovery_method`: What heuristic identified it (e.g., "Dockerfile present", "Kubernetes Deployment manifest")
@@ -606,9 +606,9 @@ the crawler **adds to it** — it never deletes components from other repos.
 ### Core Principle: Never Delete Unless Explicitly Asked
 
 Running the crawler against repo B does not touch repo A's components, except to delete an
-`evidence[]` entry with no valid `sha256`, as Phase 3 says. It also puts a value the 1.2 rules
-refuse in the form they ask for (see "When an existing servicemap.json is found"). Components are
-never removed from the map automatically. They can only be:
+`evidence[]` entry with no valid `sha256`, as Phase 3 says. It also makes the mechanical fixes of
+a break of a 1.2 rule that "When an existing servicemap.json is found" lists, and no others.
+Components are never removed from the map automatically. They can only be:
 - **Updated** (re-crawled from their source repo)
 - **Marked stale** (not found in their own source repo during a re-crawl)
 - **Explicitly deleted** by the user (e.g., `/vld8-map --remove-repo my-old-repo`)
@@ -617,16 +617,31 @@ never removed from the map automatically. They can only be:
 
 1. Read and parse the existing map.
 2. Check `schema_version` compatibility. If the major version differs, warn the user and offer to
-   regenerate from scratch. Otherwise set `schema_version` to `"1.2.0"` on the map you write,
-   whatever minor version it declared. If `repository` (singular, 1.0 format) exists, migrate to
+   regenerate from scratch. If `repository` (singular, 1.0 format) exists, migrate to
    `repositories[]` array format. The validator picks the required fields by `schema_version`, so
    a migrated map left at `1.0.x` fails it. Then fill what 1.1 made required: `last_crawled` on
    the migrated repository entry (the old map's `generated_at`) and `source_repo` on the
-   carried-over components (that repository's name; `null` for stubs). The validator reports the
-   rules 1.2 added (the schema's "Schema 1.2 rules", such as the `path` form or a repeated
-   connection `id`) as warnings in a map below 1.2 and as errors from 1.2.0, so a carried-over
-   value it only warned about before is now an error: fix each one it reports, in other repos'
-   entries too (step 5).
+   carried-over components (that repository's name; `null` for stubs).
+
+   The validator reports a break of a rule 1.2 added (the schema's "Schema 1.2 rules", such as the
+   `path` form or a repeated connection `id`) as a warning in a map below 1.2 and as an error from
+   1.2.0. The entries this crawl finds, it writes in that form. In every other entry (another
+   repository's, or one of this repository's that the crawl marks stale) make only these
+   mechanical fixes:
+   - in a `path`, `root_path` or `paths[]` entry, drop a leading `./`, write each `\` as `/`, and
+     collapse a `..` segment with the one before it (`infra/../lambda` becomes `lambda`); a `..`
+     with nothing before it to collapse stays;
+   - give a repeated connection `id` a suffix that makes it unique (`-2`, `-3`);
+   - write `{}` or `""` as `[]` where the schema asks for a list;
+   - complete a date-only timestamp that ends in `Z` with a time (`2026-03-14Z` becomes
+     `2026-03-14T00:00:00Z`);
+   - recompute `metadata.repo_staleness` (step 8).
+
+   Don't guess any other value in an entry this crawl didn't find: leave it as it is, and keep
+   every `manual_override` field. Then set `schema_version` to `"1.2.0"` if no break of a 1.2 rule
+   is left. If one is, keep the version the map declared (`"1.1.0"` for a map migrated from 1.0),
+   so the validator still reports it as a warning, and report each repository whose entries hold
+   one as needing a re-crawl.
 3. Identify the current repo (from git remote or working directory name).
 4. Crawl the current repo as normal (all four phases).
 5. Merge strategy:
@@ -636,14 +651,14 @@ never removed from the map automatically. They can only be:
    - **Components from other repos**: left completely untouched. Not updated, not marked stale,
      not removed, except that an `evidence[]` entry with no valid `sha256` is deleted and
      reported, as Phase 3 says. They belong to their source repo's crawl cycle. The one other
-     change is step 2's: a value the 1.2 rules refuse is put in the form they ask for.
+     change is step 2's mechanical fixes of a break of a 1.2 rule.
    - **Manual overrides**: any field with `"manual_override": true` is preserved, not overwritten.
    - **Stub resolution**: if a component discovered in this crawl matches a stub (by ID or name),
      the stub is replaced with the full entry and `source_repo` is set to this repo.
    - **Connections**: connections where the `source` belongs to the current repo are rebuilt from
      the crawl. Connections where the `source` belongs to another repo are preserved, apart from
-     that same deletion of an `evidence[]` entry with no valid `sha256`. Step 2's fix of a value
-     the 1.2 rules refuse applies to them too. Cross-repo
+     that same deletion of an `evidence[]` entry with no valid `sha256`. Step 2's mechanical
+     fixes apply to them too. Cross-repo
      connections (source in one repo, target in another) are rebuilt if the source repo is being
      crawled.
 6. Update `last_crawled` on all components from this repo.
@@ -728,7 +743,7 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 
 Run `vld8 map validate '<location>' --check-evidence --repo '<repository root>'` when you are done,
 where `<location>` is what `vld8 map check-path` printed and the repository root is the one Before
-You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it reports, except drift in a stale component's evidence (see Phase 3), rather than shipping a map that only mostly conforms. No valid `sha256` on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, as Phase 3 says. Keep security/code findings out of `servicemap.json`
+You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Fix what it reports, except drift in a stale component's evidence (see Phase 3) and a break of a 1.2 rule that step 2 of "When an existing servicemap.json is found" leaves in another repository's entries, rather than shipping a map that only mostly conforms. No valid `sha256` on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, as Phase 3 says. Keep security/code findings out of `servicemap.json`
 and list them separately in your final report.
 
 ## Output
@@ -751,6 +766,9 @@ After writing the file, report to the user:
   missing.
 - **Evidence entries deleted for having no valid `sha256`**: each one's position, file and range,
   and for another repository's entry, that the repository needs a re-crawl (see Phase 3).
+- **Breaks of a 1.2 rule left in other repositories' entries**: each repository, the rule, and that
+  it needs a re-crawl before the map can declare `schema_version` `"1.2.0"` (see "When an
+  existing servicemap.json is found").
 
 ## Context Management
 

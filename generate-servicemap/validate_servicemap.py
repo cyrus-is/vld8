@@ -392,10 +392,10 @@ def _is_valid_iso_timestamp(value: object) -> tuple[bool, str]:
     the whole message once, so an escape added here would be escaped again."""
     if not isinstance(value, str):
         return False, f"must be a string, got {type(value).__name__}"
-    # Normalize trailing 'z' to 'Z'; Python 3.14 rejects date-only 'YYYY-MM-DDZ'.
-    normalized = value[:-1] + "Z" if value.endswith("z") else value
+    # A lowercase "z" is refused, as 2.0.1 refused it; fromisoformat refuses it
+    # too, and a date-only "YYYY-MM-DDZ".
     try:
-        datetime.fromisoformat(normalized)
+        datetime.fromisoformat(value)
         return True, ""
     except ValueError:
         return False, f"is not a valid ISO 8601 timestamp: {_shown(value)}"
@@ -764,11 +764,17 @@ class _Validator:
         ctx = f"component '{_shown(comp_id)}'"
         comp_type = comp.get("type")
 
+        # A repeated id is an error whatever its form, as in 2.0.1, which
+        # compared every id it could hold in a set (so 0 repeats false).
         if "id" in comp and _hashable(raw_id):
+            if raw_id in self.legacy_ids and _is_non_empty_str(raw_id):
+                self.error(f"{ctx}: duplicate component ID")
+            elif raw_id in self.legacy_ids:
+                self.error(
+                    f"components[{idx}]: duplicate component ID '{_shown(raw_id)}'"
+                )
             self.legacy_ids.add(raw_id)
         if _is_non_empty_str(raw_id):
-            if raw_id in all_ids:
-                self.error(f"{ctx}: duplicate component ID")
             all_ids.add(raw_id)
         elif "id" in comp:
             # 2.0.1 took any string id, and any other scalar while it didn't
@@ -961,6 +967,12 @@ class _Validator:
                 f"{ctx} type",
                 ok_in_2_0_1=not conn_type,
             )
+            # 1.2 added these types, which 2.0.1 refused.
+            if self.legacy and conn_type in ("process", "ipc", "file"):
+                self.error(
+                    f"{ctx} type '{conn_type}' is new in schema 1.2; declare "
+                    'schema_version "1.2.0" to use it'
+                )
 
         # 2.0.1 skipped an empty endpoint, and matched one against every id
         # it had collected.
@@ -1223,7 +1235,7 @@ class _Validator:
             elif not repos:
                 self.error("repositories must contain at least one entry")
             else:
-                seen_names: set[str] = set()
+                seen_names: set[object] = set()
                 for i, repo in enumerate(repos):
                     rctx = f"repositories[{i}]"
                     if not isinstance(repo, dict):
@@ -1232,17 +1244,22 @@ class _Validator:
                     name = repo.get("name")
                     if "name" not in repo:
                         self.error(f"{rctx}.name is required")
-                    elif not _is_non_empty_str(name):
-                        # 2.0.1 took an empty name; its report failed to list
-                        # one that wasn't a string.
-                        self.refuse(
-                            f"{rctx}.name must be a non-empty string",
-                            ok_in_2_0_1=isinstance(name, str),
-                        )
                     else:
-                        if name in seen_names:
-                            self.error(f"{rctx}.name '{_shown(name)}' is duplicated")
-                        seen_names.add(name)
+                        # A repeated name is an error whatever its form, as
+                        # in 2.0.1.
+                        if _hashable(name):
+                            if name in seen_names:
+                                self.error(
+                                    f"{rctx}.name '{_shown(name)}' is duplicated"
+                                )
+                            seen_names.add(name)
+                        if not _is_non_empty_str(name):
+                            # 2.0.1 took an empty name; its report failed to
+                            # list one that wasn't a string.
+                            self.refuse(
+                                f"{rctx}.name must be a non-empty string",
+                                ok_in_2_0_1=isinstance(name, str),
+                            )
                     if "monorepo" not in repo:
                         self.error(f"{rctx}.monorepo is required")
                     if "last_crawled" not in repo:
@@ -1416,10 +1433,11 @@ def _read_evidence_file(
     refuses a symlink at the last component ("escape"), and fstat sees the
     file that is read: one that isn't a regular file is "nonregular", and one
     that isn't the file ``identity`` (st_dev, st_ino) names, swapped in since
-    the stat, "unreadable". A file over MAX_EVIDENCE_FILE_BYTES is
-    "oversized"; one gone is "missing"; any other failure "unreadable".
+    the stat, "swapped". A file over MAX_EVIDENCE_FILE_BYTES is "oversized";
+    one gone is "missing"; any other failure "unreadable".
     """
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | nofollow
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -1430,8 +1448,11 @@ def _read_evidence_file(
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return "nonregular", None
-        if (st.st_dev, st.st_ino) != identity:
-            return "unreadable", None
+        # Where there is no O_NOFOLLOW (Windows), os.stat may not give the
+        # identity fstat gives for the same file, so there is nothing to
+        # compare.
+        if nofollow and (st.st_dev, st.st_ino) != identity:
+            return "swapped", None
         with os.fdopen(fd, "rb") as fh:
             fd = -1
             raw = fh.read(MAX_EVIDENCE_FILE_BYTES + 1)
@@ -1546,6 +1567,7 @@ _OUTCOME_COUNT = {
     "unreadable": "error",
     "nonregular": "error",
     "oversized": "error",
+    "swapped": "error",
 }
 
 
@@ -1579,6 +1601,8 @@ def _evidence_report(
         return None, f"{ctx}: path '{rel}' is in a .git directory", True
     if status == "missing":
         return None, f"{ctx}: cited file '{rel}' not found (lines {start}-{end})", False
+    if status == "swapped":
+        return None, f"{ctx}: cited file '{rel}' changed while being read", False
     if status == "budget":
         return (
             None,
@@ -1815,16 +1839,28 @@ SECRET_SETTING_RE = _setting_re(SECRET_NAME)
 PASSWORD_KEY_RE = re.compile(PASSWORD_NAME + r"\Z", re.IGNORECASE)
 # A map field whose own name ends in one of these holds a secret.
 SECRET_KEY_RE = re.compile(SECRET_NAME + r"\Z", re.IGNORECASE)
-# What makes a secret's value look like a generated key (_looks_like_key): a
-# run of 16 or more letters and digits (`+` and `=` too, as base64 has) with
-# both in it, or, where a `/` splits it, a base64 run of 32 or more with upper
-# and lower case and a digit. A value that starts with a scheme or ARN
-# (`arn:aws:…`, `vault:…`) names a secret store, and a path or dashed words
-# (`projects/1/secrets/db/versions/latest`, `rotated-every-30-days`) don't hold
-# such a run.
+# What makes a secret's value look like a generated key (_looks_like_key). A
+# word that is a UUID, or starts as a Django (`django-insecure-…`), Google
+# OAuth (`ya29.…`) or SendGrid (`SG.….…`) key does, is one. Otherwise a run of
+# base64 characters (KEY_RUN_RE) with 16 or more letters and digits, both in
+# it, is one when it is hex in one case, has base64's `+` or `=` padding, or
+# doesn't read as words (_reads_as_words). A word that starts with a scheme or
+# ARN (`arn:aws:…`, `vault:…`) names a secret store, and so does a path of
+# words such as `projects/1/secrets/StripeApiKey/versions/3`; dashed words
+# (`rotated-every-30-days`) hold no such run.
 KEY_SCHEME_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
-KEY_RUN_RE = re.compile(r"[A-Za-z0-9+=]{16,}")
-KEY_BASE64_RE = re.compile(r"[A-Za-z0-9+/]{32,}={0,2}")
+KEY_RUN_RE = re.compile(r"[A-Za-z0-9+/=]{16,}")
+KEY_HEX_RE = re.compile(r"[0-9a-f]+|[0-9A-F]+")
+KEY_UUID_RE = re.compile(
+    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+)
+KEY_PREFIX_RE = re.compile(
+    r"django-insecure-.|ya29\.[\w-]{20}|SG\.[\w-]{16,}\.[\w-]{16}"
+)
+# The mean length a piece of a run that reads as words reaches: camelCase and
+# path names (`OrdersServicePassword2`, `prod/Orders/DbPassword2026`) are made
+# of words, where a random key's pieces are a character or two long.
+WORD_PIECE_MEAN = 3.5
 # One word of prose after `name:`, with more to follow, as in "password: hashed
 # with bcrypt" or "pwd: current working directory": a description, not a value.
 PROSE_WORD_RE = re.compile(r"[A-Za-z]+")
@@ -1844,7 +1880,7 @@ URL_PLACEHOLDER_RE = re.compile(
     r"\$(?:\{[^}]*\}|[A-Z_][A-Z0-9_]*)|[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+"
     r"|(?i:pass(?:word|wd)?|pwd|secret|changeme|x{3,})"
 )
-PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----")
+PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY(?: BLOCK)?-----")
 # Where a token may start: not after a letter, digit, `_` or `-`, except right
 # after an attached short option (`-k`) or a percent-escape (`%20`, `%3D`). No
 # token's run of characters can then start inside another's, so the token
@@ -1918,26 +1954,69 @@ def _url_password_names_no_secret(value: str) -> bool:
     )
 
 
+def _reads_as_words(run: str) -> bool:
+    """True if the letters and digits of ``run`` split into pieces, at each
+    change between upper case, lower case and digits (a capital starting a
+    lower-case word stays with it), WORD_PIECE_MEAN or more long on average."""
+    chars = pieces = upper_run = 0
+    prev = ""
+    for ch in run:
+        if not ch.isalnum():
+            prev, upper_run = "", 0
+            continue
+        kind = "d" if ch.isdigit() else "u" if ch.isupper() else "l"
+        chars += 1
+        if kind != prev and not (prev == "u" and kind == "l" and upper_run == 1):
+            pieces += 1
+        upper_run = upper_run + 1 if kind == "u" else 0
+        prev = kind
+    return pieces > 0 and chars >= WORD_PIECE_MEAN * pieces
+
+
 def _looks_like_key(value: str) -> bool:
     """True if a word of ``value`` looks like a generated API key, token or
-    client secret, as KEY_SCHEME_RE, KEY_RUN_RE and KEY_BASE64_RE describe."""
+    client secret, as the comment above KEY_SCHEME_RE describes."""
     for word in value.split():
-        if KEY_SCHEME_RE.match(word):
-            continue
-        if (
-            KEY_BASE64_RE.fullmatch(word)
-            and any(ch.isupper() for ch in word)
-            and any(ch.islower() for ch in word)
-            and any(ch.isdigit() for ch in word)
-        ):
+        if KEY_PREFIX_RE.match(word) or KEY_UUID_RE.fullmatch(word):
             return True
-        if "/" in word:
+        if KEY_SCHEME_RE.match(word):
             continue
         for run in KEY_RUN_RE.finditer(word):
             text = run[0]
-            if any(ch.isdigit() for ch in text) and any(ch.isalpha() for ch in text):
+            if (
+                sum(ch.isalnum() for ch in text) >= 16
+                and any(ch.isdigit() for ch in text)
+                and any(ch.isalpha() for ch in text)
+                and (
+                    KEY_HEX_RE.fullmatch(text)
+                    or "+" in text
+                    or text.endswith("=")
+                    or not _reads_as_words(text)
+                )
+            ):
                 return True
     return False
+
+
+def _setting_values(pattern: re.Pattern[str], text: str):
+    """Each match of the setting ``pattern`` in ``text``, and its value.
+
+    After a quoted value the search goes on from the value's start, so a
+    setting inside a value passed over is still seen (`password: "${X} or
+    password=…"`). The search only moves forward, and a quoted value ends at
+    its quote, so no character is searched more than twice.
+    """
+    pos = 0
+    while (m := pattern.search(text, pos)) is not None:
+        if m["dq"] is not None:
+            yield m, m["dq"]
+            pos = m.start("dq")
+        elif m["sq"] is not None:
+            yield m, m["sq"]
+            pos = m.start("sq")
+        else:
+            yield m, m["bare"]
+            pos = m.end()
 
 
 def credential_kind(text: str) -> str | None:
@@ -1946,30 +2025,29 @@ def credential_kind(text: str) -> str | None:
         not _url_password_names_no_secret(m[1]) for m in URL_PASSWORD_RE.finditer(text)
     ):
         return "URL with a password"
-    for kind, pattern in (
-        ("password setting", PASSWORD_SETTING_RE),
-        ("secret setting", SECRET_SETTING_RE),
-    ):
-        for m in pattern.finditer(text):
-            value = next(v for v in (m["dq"], m["sq"], m["bare"]) if v is not None)
-            if _names_no_secret(value):
-                continue
-            if (
-                m["sep"] == ":"
-                and m["bare"] is not None
-                and PROSE_WORD_RE.fullmatch(value)
-                and PROSE_NEXT_RE.match(text, m.end())
-            ):
-                continue
-            if pattern is PASSWORD_SETTING_RE or _looks_like_key(value):
-                return kind
+    for m, value in _setting_values(PASSWORD_SETTING_RE, text):
+        if _names_no_secret(value):
+            continue
+        if (
+            m["sep"] == ":"
+            and m["bare"] is not None
+            and PROSE_WORD_RE.fullmatch(value)
+            and PROSE_NEXT_RE.match(text, m.end())
+        ):
+            continue
+        return "password setting"
+    # A key is a key even where it reads as an accessor (`ya29.…`, `SG.….…`)
+    # or holds a `(`, so the key test comes first, and is the only one.
+    for _, value in _setting_values(SECRET_SETTING_RE, text):
+        if _looks_like_key(value):
+            return "secret setting"
     if PRIVATE_KEY_RE.search(text):
         return "private key"
     for kind, pattern in TOKEN_PATTERNS:
         if pattern.search(text):
             return kind
     for m in BEARER_RE.finditer(text):
-        if _looks_like_key(m[1]) and not _names_no_secret(m[1]):
+        if _looks_like_key(m[1]):
             return "bearer token"
     return None
 
@@ -1983,11 +2061,10 @@ def _check_credentials(validator: _Validator, data: object) -> None:
     id or a name, which could hold the credential themselves; a field name that
     looks like one is warned about at its object and called ``<field>`` below
     it. A field whose own name ends in password, passwd or pwd is warned about
-    when it holds a value that _names_no_secret passes over, and one named for
-    a secret, token or key (SECRET_KEY_RE) when that value also looks like a
-    generated key (_looks_like_key). Like
-    _nests_deeper_than, the walk keeps one iterator per open
-    container, and it goes no deeper than main() allows.
+    when its value names no source (_names_no_secret), and one named for a
+    secret, token or key (SECRET_KEY_RE) when its value looks like a generated
+    key (_looks_like_key). Like _nests_deeper_than, the walk keeps one
+    iterator per open container, and it goes no deeper than main() allows.
     """
 
     def members(value: dict | list, path: str):
@@ -2013,11 +2090,14 @@ def _check_credentials(validator: _Validator, data: object) -> None:
         for path, child, key in stack[-1]:
             if isinstance(child, str):
                 kind = credential_kind(child)
-                if not kind and not _names_no_secret(child):
-                    if PASSWORD_KEY_RE.search(key):
-                        kind = "password field"
-                    elif SECRET_KEY_RE.search(key) and _looks_like_key(child):
-                        kind = "secret field"
+                if not kind and SECRET_KEY_RE.search(key) and _looks_like_key(child):
+                    kind = "secret field"
+                elif (
+                    not kind
+                    and PASSWORD_KEY_RE.search(key)
+                    and not _names_no_secret(child)
+                ):
+                    kind = "password field"
                 if kind:
                     validator.warn(
                         f"{_clip_middle(path, MAX_FIELD_PATH_CHARS)} looks like a "

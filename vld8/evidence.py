@@ -226,6 +226,7 @@ def _cited_lines(validator, root: Path, rel: str) -> list[str]:
         "escape": "the file leads outside the repository",
         "gitdir": "the file is in a .git directory",
         "nonregular": "the file is not a regular file",
+        "swapped": "the file changed while being read",
         "oversized": "the file is larger than "
         f"{validator.MAX_EVIDENCE_FILE_BYTES} bytes, the most "
         "`vld8 map validate --check-evidence` reads",
