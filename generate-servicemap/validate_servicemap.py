@@ -1833,28 +1833,45 @@ SECRET_NAME = (
 )
 
 
-def _setting_re(name: str, sep: str, bare_end: str) -> re.Pattern[str]:
-    """A setting whose name ends in ``name``, then ``sep``, and its value, which
-    runs to a quote or, unquoted, to whitespace or a character of ``bare_end``.
-    A name right after `${` is a variable's, as in compose's
-    `${DB_PASSWORD:-…}`, not a setting."""
+def _setting_re(name: str, sep: str, bare: str) -> re.Pattern[str]:
+    """A setting whose name ends in ``name``, then ``sep``, and its value: up to
+    a quote, or ``bare`` unquoted. A name right after `${` is a variable's, as
+    in compose's `${DB_PASSWORD:-…}`, not a setting."""
     return re.compile(
         r"(?<![\w-])(?<!\$\{)(?P<name>(?:[\w-]*[_-])?" + name + r")[\"']?\s*"
         r"(?P<sep>" + sep + r")\s*"
-        r"(?:\"(?P<dq>[^\"\n]*)\"|'(?P<sq>[^'\n]*)'|(?P<bare>[^\s" + bare_end + r"]+))",
+        r"(?:\"(?P<dq>[^\"\n]*)\"|'(?P<sq>[^'\n]*)'|(?P<bare>" + bare + r"))",
         re.IGNORECASE,
     )
 
 
+# A Django secret key, as get_random_secret_key() makes it: 50 characters from
+# this alphabet. It may hold `&`, `=` or `&&`, so it is judged whole, and it
+# is a key when DJANGO_KEY_SYMBOLS or more of its characters are symbols other
+# than `-` and `_`, as all but about one in eight thousand are.
+DJANGO_KEY = r"(?-i:[a-z0-9!@#$%^&*(\-_=+)]{50})"
+DJANGO_KEY_SYMBOLS = 3
+# Where a query string's next parameter (`&name=`) or a shell's next command
+# (`&&`) starts.
+PARAM_START = r"&(?:&|[\w.\-]+=)"
 # Each is searched on its own, so a secret setting passed over, as a value
 # that names no secret is, can't hide a password setting inside its value
-# (`token: "a password=…"`). A comparison (`==`) isn't a password setting. An
-# unquoted value ends at a `;`, `,`, `}` or quote, and a password's at a `&`
-# too, as in a query string. A secret's value runs on past a `&`, and may
-# start with `=`, as a Django key may: only a value that looks like a key
-# counts there, so a comparison passes anyway.
-PASSWORD_SETTING_RE = _setting_re(PASSWORD_NAME, r"=>|=(?!=)|:(?!:)", ";&,'\"}")
-SECRET_SETTING_RE = _setting_re(SECRET_NAME, r"=>|=|:(?!:)", ";,'\"}")
+# (`token: "a password=…"`). A comparison (`==`) isn't a password setting, and
+# Go's and make's `:=` sets one, as `=` does. An unquoted value ends at
+# whitespace, a `;`, `,`, `}` or quote, and a password's at a `&` too. A
+# secret's ends at a PARAM_START, after which the search goes on, so each
+# parameter of a query string is judged on its own (`?token=…&api_key=…`),
+# unless the value is a whole DJANGO_KEY. A secret's value may start with `=`,
+# as a Django key may: only a value that looks like a key counts there, so a
+# comparison passes anyway.
+PASSWORD_SETTING_RE = _setting_re(
+    PASSWORD_NAME, r"=>|:=|=(?!=)|:(?!:)", r"[^\s;&,'\"}]+"
+)
+SECRET_SETTING_RE = _setting_re(
+    SECRET_NAME,
+    r"=>|:=|=|:(?!:)",
+    DJANGO_KEY + r"(?![^\s;,'\"}])|(?:[^\s;,'\"}&]|(?!" + PARAM_START + r")&)+",
+)
 # A setting or map field whose own name ends in one of these holds a password.
 PASSWORD_KEY_RE = re.compile(PASSWORD_NAME + r"\Z", re.IGNORECASE)
 # A map field whose own name ends in one of these holds a secret.
@@ -1863,21 +1880,23 @@ SECRET_KEY_RE = re.compile(SECRET_NAME + r"\Z", re.IGNORECASE)
 # rule was chosen by measurement: tests/test_servicemap.py's key benchmark
 # holds it to its recall bar and its list of values that must pass.
 #
-# A word of the value that names where a secret is kept is passed over: one
-# that starts with a secret store's scheme (KEY_STORE_RE: `arn:`, `vault:`, …)
-# or holds a URL or a digest (KEY_LINK_RE: `https://…`, `…@sha256:…`). Any
-# other word is a key when it holds a UUID, starts with a known key prefix
-# (Django's `django-insecure-`, Google's `ya29.` and `GOCSPX-`, SendGrid's
-# `SG.`, Mailgun's `key-`, Okta's 42-character `00…`), mixes three or more
-# kinds of KEY_SYMBOLS with 16 or more letters and digits, as Django's
-# generated keys do, or doesn't read as words (_key_run).
+# The value splits into words at whitespace, and a word ends at a
+# PARAM_START, unless it is a whole DJANGO_KEY. A word that names where a
+# secret is kept is passed over: one that starts with a secret store's scheme
+# (KEY_STORE_RE: `arn:`, `vault:`, …) or holds a URL or a digest (KEY_LINK_RE:
+# `https://…`, `s3://…`, `…@sha256:…`; `base64://…` is Laravel's `base64:`
+# key, not a URL). Any other word is a key when it holds a UUID, starts with a
+# known key prefix (Django's `django-insecure-`, Google's `ya29.` and
+# `GOCSPX-`, SendGrid's `SG.`, Mailgun's `key-`, Okta's 42-character `00…`),
+# is a DJANGO_KEY with DJANGO_KEY_SYMBOLS symbols, or doesn't read as words
+# (_key_run).
 KEY_STORE_RE = re.compile(
     r"(?:arn|vault|ssm|sm|secretsmanager|gcp|gcpsm|azure|azurekv|keyvault|env|file"
     r"|k8s|kubernetes):",
     re.IGNORECASE,
 )
 KEY_LINK_RE = re.compile(
-    r"(?<![A-Za-z0-9+.\-])[A-Za-z][A-Za-z+.\-]*://"
+    r"(?<![A-Za-z0-9+.\-])(?!base64:)[A-Za-z][A-Za-z0-9+.\-]*://"
     r"|(?<![A-Za-z0-9])(?:sha1|sha256|sha384|sha512|md5):",
     re.IGNORECASE,
 )
@@ -1889,6 +1908,8 @@ KEY_PREFIX_RE = re.compile(
     r"django-insecure-.|ya29\.[\w-]{20}|GOCSPX-[\w-]{20}|SG\.[\w-]{16,}\.[\w-]{16}"
     r"|key-[0-9a-z]{32}|00[\w-]{40}(?![\w-])"
 )
+DJANGO_KEY_RE = re.compile(DJANGO_KEY)
+PARAM_START_RE = re.compile(PARAM_START)
 # Parentheses count as one kind, so a call (`f(a=b)`) has two at most.
 KEY_SYMBOLS = frozenset("!#$%^&*=+")
 # A word splits into segments of letters and digits, and a segment into pieces
@@ -1898,11 +1919,22 @@ KEY_SYMBOLS = frozenset("!#$%^&*=+")
 KEY_SEGMENT_RE = re.compile(r"[A-Za-z0-9]+")
 KEY_PIECE_RE = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 KEY_HEX_RE = re.compile(r"[0-9a-f]+|[0-9A-F]+")
-# A key holds this many letters and digits in segments that don't read as
-# words, one after another; or, in a word with KEY_LONG or more of them and at
-# most one other character for every KEY_LONG_SPACING of them, two fifths of
-# them, as a long key with a segment that happens to read as words still does.
+KEY_UPPER_RE = re.compile(r"[A-Z]")
+KEY_LOWER_RE = re.compile(r"[a-z]")
+# A mixed-case key of KEY_RUN or more characters has a digit or one of these
+# (base64's `+`, `/` and `=`, url-safe base64's `-`, and `.` and `~`).
+KEY_MARK_RE = re.compile(r"[0-9+/=.~\-]")
+# A key holds a stretch of KEY_RUN or more characters of segments that don't
+# read as words, with one other character between each two of them, and one
+# at the word's start or end; or, in a word of KEY_RUN or more characters with
+# both cases, a KEY_MARK_RE and at most one other character for every
+# KEY_SHORT_SPACING letters and digits, half of its letters and digits, as a
+# short key with a segment that happens to read as words still does; or, in a
+# word with KEY_LONG or more letters and digits and at most one other character
+# for every KEY_LONG_SPACING of them, two fifths of them. `=` padding at the
+# end doesn't count as a character for either share.
 KEY_RUN = 16
+KEY_SHORT_SPACING = 4
 KEY_LONG = 32
 KEY_LONG_SPACING = 8
 # A segment whose pieces are shorter than this on average doesn't read as
@@ -1915,6 +1947,13 @@ WORD_CONSONANT_RUN = 6
 # needs no vowel.
 WORD_ACRONYM = 5
 VOWELS = frozenset("aeiouyAEIOUY")
+# Pairs of letters that no English word holds, less those common in software
+# names (`sql`, `json`, `recv`, `kvm`, `jsx`), checked in lower case: a piece
+# of letters with one doesn't read as a word.
+RARE_PAIRS = frozenset(
+    "bx cj cx fq gq gx hx jc jf jg jx jz kx pz qb qc qd qf qg qh qj qk qm qp qv qw"
+    " qx qy qz vh vj vq vt vw vx wx xj zj zq zx".split()
+)
 # One word of prose after `name:`, with more to follow, as in "password: hashed
 # with bcrypt" or "pwd: current working directory": a description, not a value.
 PROSE_WORD_RE = re.compile(r"[A-Za-z]+")
@@ -2009,12 +2048,18 @@ def _url_password_names_no_secret(value: str) -> bool:
 
 
 def _piece_reads_as_word(piece: str) -> bool:
-    """True unless ``piece`` is four or more letters with no vowel, or with a
-    run of WORD_CONSONANT_RUN consonants. A capitals-only piece of up to
-    WORD_ACRONYM letters is an acronym, which needs no vowel."""
-    if len(piece) < 4 or not piece.isalpha():
+    """True unless ``piece`` holds one of RARE_PAIRS, or is four or more letters
+    with no vowel, or with a run of WORD_CONSONANT_RUN consonants. A
+    capitals-only piece of up to WORD_ACRONYM letters is an acronym, which
+    needs neither."""
+    if not piece.isalpha():
         return True
     if piece.isupper() and len(piece) <= WORD_ACRONYM:
+        return True
+    lower = piece.lower()
+    if any(lower[i : i + 2] in RARE_PAIRS for i in range(len(lower) - 1)):
+        return False
+    if len(piece) < 4:
         return True
     run = 0
     vowel = False
@@ -2032,21 +2077,22 @@ def _segment_reads_as_words(segment: str) -> bool:
     """True if ``segment``, a run of letters and digits, reads as words or a
     number rather than as part of a key.
 
-    One of one to three characters does when it is two or three lower-case
-    letters with a vowel (`api`, `us`). A longer one does when it is all
+    One of one to three characters does when it is two or three letters of one
+    case with a vowel (`api`, `us`, `IF`). A longer one does when it is all
     digits, a number; or when it isn't hex in one case with a digit in it
     (`7f9c8d6b5`) and its pieces (KEY_PIECE_RE) are WORD_PIECE_MEAN or more
-    characters long on average, no digits sit between letters except a
-    version's (`DbV2Credentials`), no two pieces of a mixed-case segment are
-    capitals only (`HTTPToHTTPS`), no single capital comes before letters
-    (`ATimer`), and each piece reads as a word (_piece_reads_as_word).
+    characters long on average, it doesn't start with digits before letters
+    (`3des`), no digits sit between letters except a version's
+    (`DbV2Credentials`), no two pieces of a mixed-case segment are capitals
+    only (`HTTPToHTTPS`), no single capital comes before letters (`ATimer`),
+    and each piece reads as a word (_piece_reads_as_word).
     """
     if len(segment) < 4:
         return (
             len(segment) >= 2
             and segment.isalpha()
-            and segment.islower()
-            and any(ch in "aeiou" for ch in segment)
+            and (segment.islower() or segment.isupper())
+            and any(ch in "aeiouAEIOU" for ch in segment)
         )
     if segment.isdigit():
         return True
@@ -2058,6 +2104,8 @@ def _segment_reads_as_words(segment: str) -> bool:
         return False
     pieces = KEY_PIECE_RE.findall(segment)
     if len(segment) < WORD_PIECE_MEAN * len(pieces):
+        return False
+    if pieces[0].isdigit():
         return False
     if any(
         pieces[i][0].isdigit() and pieces[i - 1] not in ("v", "V")
@@ -2076,26 +2124,43 @@ def _segment_reads_as_words(segment: str) -> bool:
 
 def _key_run(word: str) -> bool:
     """True if ``word`` mixes three or more kinds of KEY_SYMBOLS with KEY_RUN
-    or more letters and digits; or if its segments of letters and digits that
-    don't read as words (_segment_reads_as_words) hold KEY_RUN or more of them
-    one after another, or two fifths of a word with KEY_LONG or more and at
-    most one other character for every KEY_LONG_SPACING of them."""
-    segments = KEY_SEGMENT_RE.findall(word)
-    chars = sum(map(len, segments))
-    if chars < KEY_RUN:
+    or more letters and digits, as Django's generated keys do; or if its
+    segments of letters and digits that don't read as words
+    (_segment_reads_as_words) make a stretch of KEY_RUN or more characters, or
+    the share of a short or long key that the comment above KEY_RUN gives."""
+    if len(word) < KEY_RUN:
         return False
-    if len(KEY_SYMBOLS.intersection(word)) + ("(" in word or ")" in word) >= 3:
+    segments = list(KEY_SEGMENT_RE.finditer(word))
+    chars = sum(len(m[0]) for m in segments)
+    if (
+        chars >= KEY_RUN
+        and len(KEY_SYMBOLS.intersection(word)) + ("(" in word or ")" in word) >= 3
+    ):
         return True
-    run = keyish = 0
-    for segment in segments:
-        if _segment_reads_as_words(segment):
-            run = 0
-            continue
-        run += len(segment)
-        keyish += len(segment)
-        if run >= KEY_RUN:
-            return True
+    keyish = 0
+    start = None
+    last_end = 0
+    for m in segments:
+        if _segment_reads_as_words(m[0]):
+            start = None
+        else:
+            keyish += len(m[0])
+            if start is None or m.start() - last_end > 1:
+                start = 0 if m.start() == 1 else m.start()
+            stop = len(word) if m.end() == len(word) - 1 else m.end()
+            if stop - start >= KEY_RUN:
+                return True
+        last_end = m.end()
     others = len(word.rstrip("=")) - chars
+    if (
+        chars + others >= KEY_RUN
+        and others * KEY_SHORT_SPACING <= chars
+        and 2 * keyish >= chars
+        and KEY_UPPER_RE.search(word)
+        and KEY_LOWER_RE.search(word)
+        and KEY_MARK_RE.search(word)
+    ):
+        return True
     return (
         chars >= KEY_LONG
         and others * KEY_LONG_SPACING <= chars
@@ -2107,6 +2172,11 @@ def _looks_like_key(value: str) -> bool:
     """True if a word of ``value`` looks like a generated API key, token or
     client secret, as the comment above KEY_STORE_RE describes."""
     for word in value.split():
+        if DJANGO_KEY_RE.fullmatch(word):
+            if sum(ch in "!@#$%^&*(=+)" for ch in word) >= DJANGO_KEY_SYMBOLS:
+                return True
+        elif param := PARAM_START_RE.search(word):
+            word = word[: param.start()]
         if KEY_STORE_RE.match(word) or KEY_LINK_RE.search(word):
             continue
         if KEY_PREFIX_RE.match(word) or KEY_UUID_RE.search(word) or _key_run(word):

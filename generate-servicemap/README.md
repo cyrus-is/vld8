@@ -125,50 +125,80 @@ To keep false alarms down, some credentials go unflagged:
   Azure's `AccountKey=` and `SharedAccessKey=`, and the value after `Bearer`) unless its value
   looks like a generated key, as below.
 
-A secret's value is split at whitespace into words. A word that names where a secret is kept is
-passed over: one that starts with `arn:`, `vault:`, `ssm:`, `sm:`, `secretsmanager:`, `gcp:`,
-`gcpsm:`, `azure:`, `azurekv:`, `keyvault:`, `env:`, `file:`, `k8s:` or `kubernetes:` (in any
-case), or that holds a URL (`<scheme>://`) or a digest (`sha1:`, `sha256:`, `sha384:`, `sha512:`,
-`md5:`). Any other prefix, such as `prod:` or `base64:`, is judged with the rest of the word. Any
-other word looks like a key when it:
+A setting is a name, then `=`, `:`, `=>` or Go's and make's `:=`, then its value. A quoted value
+runs to its quote. An unquoted one ends at whitespace, `;`, `,`, `}` or a quote, and a password's
+at `&` too. A secret's ends where a query string's next parameter (`&name=`) or a shell's next
+command (`&&`) starts, and each later parameter is judged as a setting of its own, so a key in
+`?callback=https://…&api_key=…` is flagged and `?api_key=$API_KEY&q=a+b` isn't. The one exception
+is a value of Django's key shape, 50 characters of `get_random_secret_key()`'s alphabet, which may
+hold `&` and is judged whole.
+
+A secret's value is split at whitespace into words, and a word is cut at the same `&name=` or `&&`
+unless it has Django's key shape. A word that names where a secret is kept is passed over: one that
+starts with `arn:`, `vault:`, `ssm:`, `sm:`, `secretsmanager:`, `gcp:`, `gcpsm:`, `azure:`,
+`azurekv:`, `keyvault:`, `env:`, `file:`, `k8s:` or `kubernetes:` (in any case), or that holds a
+URL (`<scheme>://`, the scheme a letter then letters, digits, `+`, `.` or `-`, as in `s3://` or
+`h2c://`, except `base64://`, which is Laravel's `base64:` key) or a digest (`sha1:`, `sha256:`,
+`sha384:`, `sha512:`, `md5:`). Any other prefix, such as `prod:` or `base64:`, is judged with the
+rest of the word. Any other word looks like a key when it:
 
 - holds a UUID, or starts with a known key's prefix: `django-insecure-`, Google's `ya29.` and
   `GOCSPX-`, SendGrid's `SG.`, Mailgun's `key-` and 32 more characters, or Okta's `00` and 40 more;
+- has Django's key shape and three or more of its symbols other than `-` and `_`;
 - has 16 or more letters and digits and three or more kinds of symbol among `!`, `#`, `$`, `%`,
-  `^`, `&`, `*`, `=`, `+` and parentheses, which count as one, as Django's generated keys do;
-- has 16 or more letters and digits in a row of segments that don't read as words, a segment being
-  a run of letters and digits between any other characters; or
+  `^`, `&`, `*`, `=`, `+` and parentheses, which count as one;
+- has a stretch of 16 or more characters made of segments that don't read as words, a segment
+  being a run of letters and digits: two segments are in one stretch when a single other character
+  stands between them, and a stretch takes in a single other character at the word's start or end;
+- has 16 or more characters, capitals and lower case, a digit or one of `+`, `/`, `=`, `-`, `.`
+  and `~`, at most one other character for every 4 letters and digits (`=` padding at the end not
+  counted in either), and half of its letters and digits in segments that don't read as words; or
 - has 32 or more letters and digits, at most one other character for every 8 of them (`=` padding
   at the end not counted), and two fifths of them in segments that don't read as words.
 
-A segment reads as words when it is a number, or two or three lower-case letters with a vowel
-(`api`, `us`). A longer one reads as words when it isn't hex in one case with a digit in it, and
-its pieces, split where it changes between capitals, lower case and digits (`DbPassword2026` is
-`Db`, `Password`, `2026`), average 3.5 characters or more; no digits sit between letters except a
+A segment of one to three characters reads as words only when it is two or three letters of one
+case with a vowel (`api`, `us`, `IF`), so a number of up to three digits doesn't. A longer one
+reads as words when it is all digits, a number; or when it isn't hex in one case with a digit in it
+and eight or more characters long, and its pieces, split where it changes between capitals, lower
+case and digits (`DbPassword2026` is `Db`, `Password`, `2026`), average 3.5 characters or more; it
+doesn't start with digits before letters (`3des`); no digits sit between letters except a
 version's (`DbV2Credentials`); at most one piece is two or more capitals, unless the segment is all
-capitals; no single capital comes before letters (`ATimer`); and no piece of four or more letters
-lacks a vowel (`y` counting as one) or has six consonants in a row, except an acronym of up to
-five capitals (`HTTPS`).
+capitals; no single capital comes before letters (`ATimer`); and no piece of letters holds a pair
+of letters that no English word does, lacks a vowel (`y` counting as one) at four or more letters,
+or has six consonants in a row, except an acronym of up to five capitals (`HTTPS`), which may. The
+pairs are `bx`, `cj`, `cx`, `fq`, `gq`, `gx`, `hx`, `jc`, `jf`, `jg`, `jx`, `jz`, `kx`, `pz`,
+`qb`, `qc`, `qd`, `qf`, `qg`, `qh`, `qj`, `qk`, `qm`, `qp`, `qv`, `qw`, `qx`, `qy`, `qz`, `vh`,
+`vj`, `vq`, `vt`, `vw`, `vx`, `wx`, `xj`, `zj`, `zq` and `zx`, in either case; pairs common in
+software names, such as the `ql` of `sql` and the `js` of `json`, are left out. A key of letters of
+one case only can't be told from words, so it isn't held to the bar below: of 32 random lower-case
+letters, a few in a hundred are missed.
 
-Measured with `tests/test_servicemap.py`'s key benchmark, which runs on every test run with fixed
-seeds and fails above 2% missed in a class: of 1,000 random keys in each class, it misses 8 of
-`secrets.token_urlsafe(16)`'s, 4 of 16 lower-case letters and digits, 2 of 16 base62 characters,
-1 of `token_urlsafe(32)`'s, and none of 32 lower-case letters and digits, 24 or 32 base62
-characters, 32 or 40 hex digits, Mailgun's `key-` keys, Django's `get_random_secret_key()` or
-Google's `GOCSPX-` secrets. At 20,000 keys a class, the worst was `token_urlsafe(16)`, at 1.3%. It
-misses no key of the known shapes the benchmark generates (npm, Twilio, SendGrid, Google OAuth,
-AWS secret access keys, Okta, Shopify, DigitalOcean, Azure storage keys, Linear, Discord bot
-tokens, UUIDs, GUIDs in braces, Laravel's `base64:` keys, and a key behind a word such as
-`prod:`), and flags none of its 48 secret-store references, URLs, names, image tags and versions,
-among them `projects/…/secrets/StripeApiKey/versions/3`, `secret/data/ordersService/prod2026`,
-ARNs, `${…}` forms, Kubernetes pod names and `OrdersServicePassword2`.
+Measured with `tests/test_servicemap.py`'s key benchmark, which runs on every test run, draws its
+keys from SHA-256 so they are the same on every Python, and fails above 2% missed in a class. Of
+1,000 random keys in each of its 27 classes, it misses at most 16 (16 letters of both cases), 70
+in all, and none in 11 of the classes. The classes are 16 or 32 lower-case letters and digits; 16,
+24 or 32 base62 characters; 32 or 40 hex digits; 16 to 21 url-safe base64 characters, and 16 to 21
+base64 characters; 16 base32 characters; 16 letters of both cases; 20 characters of PagerDuty's
+alphabet; `secrets.token_urlsafe(16)` and `token_urlsafe(32)`; Mailgun's `key-` keys; Django's
+`get_random_secret_key()`; and Google's `GOCSPX-` secrets. In a run of 20,000 keys a class, the
+worst were 16 letters of both cases, at 1.3%, and 16 base32 characters, at 0.9%. It misses no key
+of the known shapes the benchmark generates (npm, Twilio, SendGrid, Google OAuth, AWS secret access
+keys, Okta, Shopify, DigitalOcean, Azure storage keys, Linear, Discord bot tokens, UUIDs, GUIDs in
+braces, Laravel's `base64:` keys, and a key behind a word such as `prod:`), as a field, a setting
+or a query string's parameter; in a run of 400,000 AWS secret access keys, it missed 3, about one
+in 130,000. It flags none of its 51 secret-store references, URLs, names, image tags and
+versions, among them `projects/…/secrets/StripeApiKey/versions/3`,
+`secret/data/ordersService/prod2026`, ARNs, `s3://` URLs, `${…}` forms, Kubernetes pod names and
+`OrdersServicePassword2`, nor any of its 18 query strings and shell lines whose secret settings hold
+a variable, a placeholder or a comparison.
 
 It does flag some values that are no key, when one is the value of a secret: a name with digits
 between letters or many short pieces (`AWSAccessKeyIdForOrders2`, `OrdersDB2024Q3RotationKey`,
 `SimpleXMLRPCServer`), a call with short names (`base64url(sha256(x))`), hex such as a commit
-hash, and base64 of text. Of the 14,120 distinct identifiers of 12 or more characters in CPython
-3.14's standard library outside its tests, it flags 48 (0.34%), 21 of them with no digit; of the
-library's 656 module paths there, none.
+hash, base64 of text, and a run of the alphabet. Of the 14,120 distinct identifiers of 12 or more
+characters in CPython 3.14's standard library outside its tests, it flags 59 (0.42%), 27 of them
+with no digit; ten of the 59 are runs of the alphabet such as `abcdefghijklmnopqrstuvwxyz`. Of the
+library's 656 module paths there, it flags none.
 
 A map that declares a schema version below 1.2 is held to the rules 1.2 added only as warnings, so
 a map that validated with an older vld8 still validates; see "Schema 1.2 rules" in the schema.

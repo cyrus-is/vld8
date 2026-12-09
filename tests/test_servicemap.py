@@ -13,11 +13,11 @@ from __future__ import annotations
 import base64
 import contextlib
 import errno
+import hashlib
 import importlib.util
 import io
 import json
 import os
-import random
 import re
 import shlex
 import shutil
@@ -3153,6 +3153,52 @@ def test_credential_warnings() -> None:
         ("secret setting", f"SECRET_KEY = '{django_plain}'"),
         ("secret setting", f"SECRET_KEY={django_plain}"),
         ("secret setting", f'token: "${{TOKEN:-{base62_32}}}"'),
+        # A key in a query string, before or after a parameter that holds a URL,
+        # a digest or a store reference: each parameter is judged on its own.
+        (
+            "secret setting",
+            f"https://api.example.com/v1/geocode?api_key={base62_32}"
+            "&callback=https://app.example.com/cb",
+        ),
+        (
+            "secret setting",
+            f"https://maps.example.com/embed?key=x&access_token={base62_32}"
+            "&redirect_uri=https://app.example.com/",
+        ),
+        (
+            "secret setting",
+            f"GET /hooks?token={hex32}&url=http://orders.internal/notify",
+        ),
+        (
+            "secret setting",
+            f"wss://stream.example.com/ws?access_token={base62_32}"
+            "&origin=https://app.example.com",
+        ),
+        (
+            "secret setting",
+            f"https://api.example.com/v1/x?api_key={base62_32}&digest=sha256:abc",
+        ),
+        ("secret setting", f"token=env:API_TOKEN&api_key={base62_32}"),
+        ("secret setting", f"secret=vault:kv/orders&api_key={base62_32}"),
+        (
+            "secret setting",
+            f"token=x&next=https://app.example.com/cb&api_key={base62_32}",
+        ),
+        (
+            "secret setting",
+            "https://api.example.com/v1?client_secret=sha256:abc"
+            f"&access_token={base62_32}",
+        ),
+        (
+            "secret setting",
+            "https://api.example.com/v1?state_token=xyz&redirect="
+            f"https://cb.example.com&access_token={base62_32}",
+        ),
+        # Go's and make's `:=`.
+        ("secret setting", f'apiKey := "{base62_32}"'),
+        ("secret setting", f"API_KEY := {base62_32}"),
+        ("password setting", 'password := "hunter2"'),
+        ("password setting", "DB_PASSWORD := hunter2"),
         ("URL with a password", "postgres://app:" + "S3CRETPASS99" + "@db.internal/x"),
         ("URL with a password", "mysql://root:" + "pass.word" + "@db.internal/x"),
         ("URL with a password", "redis://app:" + "$ecr3tP4ss" + "@cache.internal"),
@@ -3237,6 +3283,10 @@ def test_credential_warnings() -> None:
         "secret: orders-payments-gateway-api-5d8f9c7b6-x2k4p",
         "api_key: @Microsoft.KeyVault(VaultName=orders-kv;SecretName=StripeApiKey)",
         "https://api.example.com/v1/orders?access_token=${TOKEN}&page=2",
+        # `:=` with a value that names where the secret comes from.
+        'password := os.Getenv("DB_PASSWORD")',
+        "DB_PASSWORD := $(shell cat /run/secrets/db_password)",
+        'apiKey := os.Getenv("API_KEY")',
         *token_lookalikes,
     )
     check(
@@ -3300,10 +3350,13 @@ def test_credential_warnings() -> None:
     setting_runs += ('password: "${X} ', "password: '{{x}} ", 'token: "a ')
     setting_runs += ("0123456789abcdef-", "django-insecure-", "token=django-")
     setting_runs += ("${token=", "token==", "token=&", "api_key=00", "key-0")
+    setting_runs += ("token=a&", "token=&a", "&a.b-c", "token=a&&", "pwd:=", "x:=")
+    setting_runs += ("token=" + "a!" * 25 + "&", "token=" + "a" * 49)
     # And one long value of each kind the key test reads.
     key_values = ("aB", "Ab3/", "0123456789abcdef-", "a.", "Orders", "x:", "a+")
     key_values += ("!#$", "a(", "00", "key-a", "GOCSPX-", "SG.", "a://", "sha256:")
     key_values += ("12345678-1234-", "ABcd", "HTTPa", "bcdfgh", "1v2", "AaB1")
+    key_values += ("&a", "&a=", "a&b", "Ab-", "aB+1/", "3abc", "qz", "a!" * 25)
     check(
         "the setting and key tests run in linear time",
         all(
@@ -3450,6 +3503,40 @@ def test_credential_warnings() -> None:
     )
 
 
+class _KeyStream:
+    """Random draws for the key benchmark that are the same on every Python.
+
+    The `random` module promises the same sequence across versions only for
+    random(), not for choice(), randbytes() or getrandbits(), and CI runs more
+    than one Python. So the benchmark draws from SHA-256 over its seed and a
+    counter, and its numbers, which the README quotes, never move.
+    """
+
+    def __init__(self, seed: str) -> None:
+        self._seed = seed.encode()
+        self._counter = 0
+        self._pool = b""
+
+    def bytes(self, n: int) -> bytes:
+        while len(self._pool) < n:
+            block = self._seed + b"\0" + str(self._counter).encode()
+            self._pool += hashlib.sha256(block).digest()
+            self._counter += 1
+        out, self._pool = self._pool[:n], self._pool[n:]
+        return out
+
+    def below(self, n: int) -> int:
+        """A number from 0 to ``n - 1``, each as likely."""
+        size = (n.bit_length() + 7) // 8 + 1
+        limit = 256**size // n * n
+        while (x := int.from_bytes(self.bytes(size))) >= limit:
+            pass
+        return x % n
+
+    def text(self, alphabet: str, n: int) -> str:
+        return "".join(alphabet[self.below(len(alphabet))] for _ in range(n))
+
+
 def test_key_benchmark() -> None:
     """The key test's recall, and the values it must pass, measured.
 
@@ -3457,94 +3544,107 @@ def test_key_benchmark() -> None:
     a secret, token or key, or a bearer token, is a generated key. Its rule was
     chosen against this benchmark, which holds it to its bar, and
     generate-servicemap/README.md quotes the numbers it prints. The keys come
-    from fixed seeds, so a run repeats and this file holds no key.
+    from _KeyStream, so every run on every Python draws the same ones, and this
+    file holds no key.
     """
     a62 = string.ascii_letters + string.digits
     lc36 = string.ascii_lowercase + string.digits
     url64 = a62 + "-_"
+    std64 = a62 + "+/"
     # The characters Django's get_random_secret_key() draws from.
     django = lc36 + "!@#$%^&*(-_=+)"
 
-    def rand(rng: random.Random, alphabet: str, n: int) -> str:
-        return "".join(rng.choice(alphabet) for _ in range(n))
+    def b64(r: _KeyStream, n: int) -> str:
+        return base64.b64encode(r.bytes(n)).decode()
 
-    def b64(rng: random.Random, n: int) -> str:
-        return base64.b64encode(rng.randbytes(n)).decode()
+    def urlsafe(r: _KeyStream, n: int) -> str:
+        return base64.urlsafe_b64encode(r.bytes(n)).rstrip(b"=").decode()
 
-    def urlsafe(rng: random.Random, n: int) -> str:
-        return base64.urlsafe_b64encode(rng.randbytes(n)).rstrip(b"=").decode()
+    def drawn(alphabet: str, n: int):
+        return lambda r: r.text(alphabet, n)
 
     # Random keys of 16 or more characters: at most 2% of each class missed.
+    # Keys of one case and letters only aren't among them: they can't be told
+    # from words.
     classes = {
-        "lower case and digits, 16": lambda r: rand(r, lc36, 16),
-        "lower case and digits, 32": lambda r: rand(r, lc36, 32),
-        "base62, 16": lambda r: rand(r, a62, 16),
-        "base62, 24": lambda r: rand(r, a62, 24),
-        "base62, 32": lambda r: rand(r, a62, 32),
-        "hex, 32": lambda r: r.randbytes(16).hex(),
-        "hex, 40": lambda r: r.randbytes(20).hex(),
-        "Mailgun key-": lambda r: "key-" + rand(r, lc36, 32),
-        "Django get_random_secret_key()": lambda r: rand(r, django, 50),
-        "token_urlsafe(16)": lambda r: urlsafe(r, 16),
-        "token_urlsafe(32)": lambda r: urlsafe(r, 32),
-        "Google GOCSPX-": lambda r: "GOCSPX-" + rand(r, url64, 28),
+        "16 lower-case letters and digits": drawn(lc36, 16),
+        "32 lower-case letters and digits": drawn(lc36, 32),
+        "16 base62 characters": drawn(a62, 16),
+        "24 base62 characters": drawn(a62, 24),
+        "32 base62 characters": drawn(a62, 32),
+        "32 hex digits": lambda r: r.bytes(16).hex(),
+        "40 hex digits": lambda r: r.bytes(20).hex(),
+        "Mailgun's `key-` keys": lambda r: "key-" + r.text(lc36, 32),
+        "Django's `get_random_secret_key()`": drawn(django, 50),
+        "`secrets.token_urlsafe(16)`": lambda r: urlsafe(r, 16),
+        "`token_urlsafe(32)`": lambda r: urlsafe(r, 32),
+        "Google's `GOCSPX-` secrets": lambda r: "GOCSPX-" + r.text(url64, 28),
+        **{f"{n} url-safe base64 characters": drawn(url64, n) for n in range(16, 22)},
+        **{f"{n} base64 characters": drawn(std64, n) for n in range(16, 22)},
+        "16 base32 characters": drawn(string.ascii_uppercase + "234567", 16),
+        "16 letters of both cases": drawn(string.ascii_letters, 16),
+        "20 characters of PagerDuty's alphabet": drawn(a62 + "_-+", 20),
     }
     missed = {}
-    for seed, (name, make) in enumerate(classes.items()):
-        rng = random.Random(seed)
-        missed[name] = sum(not SM._looks_like_key(make(rng)) for _ in range(1000))
+    for name, make in classes.items():
+        r = _KeyStream(f"class {name}")
+        missed[name] = sum(not SM._looks_like_key(make(r)) for _ in range(1000))
+    most = max(missed.values())
     check(
         "the key test misses at most 2% of each class of 1,000 random keys "
         f"(missed: {missed})",
-        max(missed.values()) <= 20,
+        most <= 20,
     )
 
     # Keys of known services' shapes: none missed, as a setting, a field or a
     # value of the key test.
     shapes = {
-        "npm": lambda r: "npm_" + rand(r, a62, 36),
-        "Twilio": lambda r: r.randbytes(16).hex(),
-        "SendGrid": lambda r: "SG." + rand(r, url64, 22) + "." + rand(r, url64, 43),
-        "Google OAuth": lambda r: "ya29." + rand(r, url64, 100),
+        "npm": lambda r: "npm_" + r.text(a62, 36),
+        "Twilio": lambda r: r.bytes(16).hex(),
+        "SendGrid": lambda r: "SG." + r.text(url64, 22) + "." + r.text(url64, 43),
+        "Google OAuth": lambda r: "ya29." + r.text(url64, 100),
         "AWS secret access key": lambda r: b64(r, 30),
-        "Okta": lambda r: "00" + rand(r, url64, 40),
-        "Shopify": lambda r: "shpat_" + r.randbytes(16).hex(),
-        "DigitalOcean": lambda r: "dop_v1_" + r.randbytes(32).hex(),
+        "Okta": lambda r: "00" + r.text(url64, 40),
+        "Shopify": lambda r: "shpat_" + r.bytes(16).hex(),
+        "DigitalOcean": lambda r: "dop_v1_" + r.bytes(32).hex(),
         "Azure storage key": lambda r: b64(r, 64),
-        "Linear": lambda r: "lin_api_" + rand(r, a62, 40),
+        "Linear": lambda r: "lin_api_" + r.text(a62, 40),
         "Discord bot token": lambda r: (
-            base64.b64encode(str(r.randrange(10**17, 10**18)).encode())
+            base64.b64encode(str(10**17 + r.below(9 * 10**17)).encode())
             .decode()
             .rstrip("=")
-            + f".{rand(r, url64, 6)}.{rand(r, url64, 27)}"
+            + f".{r.text(url64, 6)}.{r.text(url64, 27)}"
         ),
-        "UUID": lambda r: str(uuid.UUID(int=r.getrandbits(128), version=4)),
+        "UUID": lambda r: str(uuid.UUID(bytes=r.bytes(16), version=4)),
         "GUID in braces": lambda r: (
-            "{" + str(uuid.UUID(int=r.getrandbits(128), version=4)).upper() + "}"
+            "{" + str(uuid.UUID(bytes=r.bytes(16), version=4)).upper() + "}"
         ),
         "Laravel base64:": lambda r: "base64:" + b64(r, 32),
-        "a key behind a word": lambda r: "prod:" + rand(r, a62, 32),
+        "a key behind a word": lambda r: "prod:" + r.text(a62, 32),
         **{
             name: classes[name]
             for name in (
-                "Mailgun key-",
-                "Django get_random_secret_key()",
-                "token_urlsafe(32)",
-                "Google GOCSPX-",
+                "Mailgun's `key-` keys",
+                "Django's `get_random_secret_key()`",
+                "`token_urlsafe(32)`",
+                "Google's `GOCSPX-` secrets",
             )
         },
     }
     shape_misses = []
-    for seed, (name, make) in enumerate(shapes.items(), start=100):
-        rng = random.Random(seed)
+    for name, make in shapes.items():
+        r = _KeyStream(f"shape {name}")
         for _ in range(500):
-            key = make(rng)
+            key = make(r)
             fields = SM._Validator()
             SM._check_credentials(fields, {"config": {"api_key": key}})
+            # In a URL, a Django key's `&` would be written `%26`.
+            in_url = f"https://api.example.com/v1?api_key={key}&q=a"
             if not (
                 SM._looks_like_key(key)
                 and fields.warnings
                 and SM.credential_kind(f"API_KEY={key}")
+                and ("&" in key or SM.credential_kind(in_url))
             ):
                 shape_misses.append(name)
                 break
@@ -3584,6 +3684,9 @@ def test_key_benchmark() -> None:
         + "0123456789abcdef" * 2,
         "https://secretmanager.googleapis.com/v1/projects/acme/secrets/stripe/"
         "versions/3:access",
+        "s3://acme-config/prod/9f86d081884c7d659a2feaa0c55ad015/config.json",
+        "s3a://acme-secrets/orders/5d8f9c7b6a4e3d2c1b0a9f8e/key",
+        "h2c://orders-grpc.internal:8443/9f86d081884c7d659a2feaa0c55ad015",
         "orders-db-credentials-7f9c8d6b5",
         "orders-payments-gateway-api-5d8f9c7b6-x2k4p",
         "kubernetes-secrets/orders-api-5d8f9c7b6-x2k4p",
@@ -3618,6 +3721,38 @@ def test_key_benchmark() -> None:
         f"{flagged}",
         not flagged,
     )
+    # Query strings and shell lines whose secret settings hold no key, nor any
+    # other credential: a variable, a placeholder, a comparison, and later
+    # parameters that are no secret's.
+    quiet = [
+        "https://api.example.com/search?api_key=$API_KEY&q=hello+world&page=2",
+        "https://api.example.com/search?api_key=${API_KEY}&q=hello+world&page=2",
+        "https://api.example.com/search?api_key=YOUR_API_KEY&q=hello+world&page=2",
+        "https://auth.example.com/authorize?id_token=abc&redirect_uri="
+        "https%3A%2F%2Fapp.example.com%2Fcb&scope=openid",
+        "GET /v1/orders?access_token=REDACTED&filter=status%3Dopen&sort=-created",
+        "GET /v1/orders?access_token=<token>&include=items,customer&page[size]=50",
+        "curl 'https://api.example.com/x?token=$TOKEN&q=a+b&sort=desc'",
+        "requests.get(url, params='token=' + tok + '&q=a+b')",
+        "?api_key=xxx&query=SELECT+*+FROM+orders&format=json",
+        "token=abc&limit=100&offset=200&sort=created_at&order=desc&fields=id,name",
+        "webhook?secret=$WEBHOOK_SECRET&event=order.created&retry=3"
+        "&backoff=exponential",
+        "API_TOKEN=$VAULT_TOKEN&&COUNT=$((COUNT+1))",
+        "token=$(vault read -field=token secret/orders)&&run",
+        "token==${EXPECTED_TOKEN}&&curl",
+        "if (token===process.env.API_TOKEN_2026)",
+        "x if access_key==AKIA_PLACEHOLDER_KEY_NAME_2026 else y",
+        "token=='abc' and api_key=='def'",
+        "token=>$token",
+    ]
+    loud = []
+    for text in quiet:
+        fields = SM._Validator()
+        SM._check_credentials(fields, {"config": {"notes": text}})
+        if SM.credential_kind(text) or fields.warnings:
+            loud.append(text)
+    check(f"query strings and shell lines with no key pass {loud}", not loud)
     # What it flags that is no key, as the README says: a name with digits
     # between letters or many short pieces, a call with short names, a commit
     # hash, base64 of text.
@@ -3641,22 +3776,14 @@ def test_key_benchmark() -> None:
     )
     check(
         "the README quotes the benchmark's numbers",
-        f"it misses {missed['token_urlsafe(16)']} of `secrets.token_urlsafe(16)`'s, "
-        f"{missed['lower case and digits, 16']} of 16 lower-case letters and digits, "
-        f"{missed['base62, 16']} of 16 base62 characters, "
-        f"{missed['token_urlsafe(32)']} of `token_urlsafe(32)`'s, and none of"
+        f"Of 1,000 random keys in each of its {len(classes)} classes, it misses at "
+        f"most {most} ("
+        + " and ".join(name for name, n in missed.items() if n == most)
+        + f"), {sum(missed.values())} in all, and none in "
+        f"{sum(not n for n in missed.values())} of the classes."
         in readme
-        and sum(missed.values())
-        == sum(
-            missed[name]
-            for name in (
-                "token_urlsafe(16)",
-                "lower case and digits, 16",
-                "base62, 16",
-                "token_urlsafe(32)",
-            )
-        )
-        and f"flags none of its {len(passes)} secret-store references" in readme,
+        and f"flags none of its {len(passes)} secret-store references" in readme
+        and f"nor any of its {len(quiet)} query strings and shell lines" in readme,
     )
 
 
