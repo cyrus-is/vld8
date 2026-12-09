@@ -8,6 +8,7 @@ partitioning.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import functools
 import itertools
@@ -17,13 +18,14 @@ import re
 import shlex
 import stat
 import subprocess
-import unicodedata
+import threading
+import time
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import IO, Any
 
 import yaml
 
@@ -104,7 +106,6 @@ CONTENT_EXTS = frozenset(
 _NON_PLATFORM_SECTIONS = frozenset({"cross_cutting", "verification"})
 _MILESTONE_RE = re.compile(r"^\d+\.\d+\Z", re.ASCII)
 _GIT_OID_RE = re.compile(r"^[0-9a-f]{40,64}\Z")
-_SHELL_SAFE_RE = re.compile(r"^[A-Za-z0-9._-]*\Z", re.ASCII)
 
 
 class ChecksError(ValueError):
@@ -123,41 +124,21 @@ class _FileStat:
     binary: bool = False
 
 
-# Characters that hide text or change how it reads: controls, format
-# characters (bidi marks, zero-width spaces, tag characters), surrogates and
-# line or paragraph separators, and the rest of Unicode 16's
-# Default_Ignorable_Code_Point ranges, inclusive, such as variation selectors
-# and Hangul fillers, which render as nothing, so two names that differ by one
-# look the same. The standalone generators keep a copy, as _ESCAPED_CATEGORIES
-# and _IGNORABLE_RANGES, which tests/test_generators.py holds equal to these.
-HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
-IGNORABLE_RANGES = (
-    (0x00AD, 0x00AD),
-    (0x034F, 0x034F),
-    (0x061C, 0x061C),
-    (0x115F, 0x1160),
-    (0x17B4, 0x17B5),
-    (0x180B, 0x180F),
-    (0x200B, 0x200F),
-    (0x202A, 0x202E),
-    (0x2060, 0x206F),
-    (0x3164, 0x3164),
-    (0xFE00, 0xFE0F),
-    (0xFEFF, 0xFEFF),
-    (0xFFA0, 0xFFA0),
-    (0xFFF0, 0xFFF8),
-    (0x1BCA0, 0x1BCA3),
-    (0x1D173, 0x1D17A),
-    (0xE0000, 0xE0FFF),
-)
+@dataclass(frozen=True)
+class _UnsafeStats:
+    """Changed files left out of a listing: their names aren't safe to print."""
+
+    files: int = 0
+    additions: int = 0
+    deletions: int = 0
+    binary: int = 0
 
 
-def is_hidden_char(ch: str) -> bool:
-    """True if ``ch`` hides text or changes how it reads (see HIDDEN_CATEGORIES)."""
-    code = ord(ch)
-    return unicodedata.category(ch) in HIDDEN_CATEGORIES or any(
-        lo <= code <= hi for lo, hi in IGNORABLE_RANGES
-    )
+# Characters that hide text or change how it reads. findings.py defines them,
+# for findings._safe_label; these names stay for the callers that use checks.
+HIDDEN_CATEGORIES = findings.HIDDEN_CATEGORIES
+IGNORABLE_RANGES = findings.IGNORABLE_RANGES
+is_hidden_char = findings.is_hidden_char
 
 
 def safe_error_text(
@@ -179,6 +160,18 @@ def validate_repo_relative_path(path_str: Any) -> str:
     if not findings._validate_repo_relative_path(path_str, "path", errors):
         raise ChecksError(errors[0])
     return str(path_str)
+
+
+def _is_safe_repo_path(path_str: str) -> bool:
+    """Whether validate_repo_relative_path accepts a path git listed.
+
+    git allows names it refuses: names vld8 won't print, or that aren't plain
+    repo-relative paths, such as one with a control character, a backslash, a
+    drive prefix, bytes that aren't UTF-8, or more than
+    findings.MAX_PATH_LENGTH characters. Listings skip and count such a path,
+    so one name in a pull request can't stop its review.
+    """
+    return findings._validate_repo_relative_path(path_str, "path", [])
 
 
 def validate_git_ref_or_range(value: Any) -> str:
@@ -204,6 +197,21 @@ def validate_git_ref_or_range(value: Any) -> str:
     return value
 
 
+def _validate_diff_range(value: Any) -> str:
+    """validate_git_ref_or_range, refusing ":" as well.
+
+    ``<rev>:<path>`` names a tree inside a commit, whose paths are relative to
+    that subdirectory rather than the top level, and ``:/<text>`` searches
+    commit messages. vld8 needs neither.
+    """
+    validate_git_ref_or_range(value)
+    if ":" in value:
+        raise ChecksError(
+            f"ref/range: ':' is not allowed (got {safe_error_text(value)})"
+        )
+    return value
+
+
 def validate_pr_number(value: Any) -> int:
     """Validate a GitHub PR number (>= 1, non-bool int)."""
     if not findings._is_strict_int(value) or value < 1:
@@ -213,8 +221,19 @@ def validate_pr_number(value: Any) -> int:
     return int(value)
 
 
-def resolve_repo_root(repo: str | Path) -> tuple[Path, str]:
-    """Validate ``--repo`` directory exists and return (resolved_path, safe_label)."""
+def resolve_repo_root(
+    repo: str | Path,
+    *,
+    toplevel: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, str]:
+    """Validate ``--repo`` directory exists and return (resolved_path, safe_label).
+
+    With ``toplevel`` the path is the top level of the git working tree that
+    holds ``repo``, as the paths git prints are relative to it; a ``--repo``
+    naming a subdirectory would otherwise read each file under that
+    subdirectory instead. The label then names the top level too.
+    """
     if isinstance(repo, Path):
         raw = str(repo)
     elif isinstance(repo, str):
@@ -235,6 +254,8 @@ def resolve_repo_root(repo: str | Path) -> tuple[Path, str]:
             f"cannot access repo directory {safe_error_text(raw)}: "
             f"{safe_error_text(exc)}"
         ) from exc
+    if toplevel:
+        resolved = _git_toplevel(resolved, env)
     label = (
         "."
         if raw == "."
@@ -245,12 +266,164 @@ def resolve_repo_root(repo: str | Path) -> tuple[Path, str]:
     return resolved, label
 
 
+def _git_toplevel(repo: Path, env: Mapping[str, str] | None) -> Path:
+    """The top level of the git working tree that holds ``repo``, else ``repo``.
+
+    A directory in no working tree, such as a bare repository or a .git
+    directory, is used as given: a range diff reads only objects, and gh can
+    find its repository from GH_REPO. A git that can't run fails the next
+    command just the same.
+    """
+    argv, git_env = git_command(repo, "rev-parse", "--show-toplevel", env=env)
+    try:
+        out = _run_command(argv, cwd=repo, env=git_env)
+    except ChecksError:
+        return repo
+    raw = os.fsdecode(out.removesuffix(b"\n"))
+    if not raw or findings._has_control_char(raw) or findings._has_surrogate(raw):
+        raise ChecksError("git printed an unusable working tree top level")
+    try:
+        return Path(raw).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise ChecksError(
+            f"cannot resolve the working tree top level: {safe_error_text(exc)}"
+        ) from exc
+
+
 def _as_bytes(data: bytes | str | None) -> bytes:
     if data is None:
         return b""
     if isinstance(data, bytes):
         return data
     return data.encode("utf-8", "surrogateescape")
+
+
+_PIPE_READ_CHUNK = 64 * 1024
+
+
+def _read_pipe_capped(
+    pipe: IO[bytes], cap: int, out: bytearray, *, stop_at_cap: bool
+) -> None:
+    """Read ``pipe`` to EOF into ``out``, keeping at most ``cap + 1`` bytes.
+
+    With ``stop_at_cap`` the read ends once ``out`` passes ``cap``. Without it
+    the rest is read and dropped, so a command that writes more isn't left
+    blocked on a full pipe. The pipe is closed either way.
+    """
+    with pipe:
+        while chunk := pipe.read1(_PIPE_READ_CHUNK):
+            if len(out) <= cap:
+                out += chunk[: cap + 1 - len(out)]
+            if stop_at_cap and len(out) > cap:
+                return
+
+
+def _write_stdin(pipe: IO[bytes], data: bytes) -> None:
+    try:
+        pipe.write(data)
+    except OSError:
+        pass  # The command exited without reading all of it.
+    finally:
+        with contextlib.suppress(OSError):
+            pipe.close()
+
+
+def _run_bounded(
+    argv: list[str],
+    *,
+    cwd: Path,
+    env: Mapping[str, str] | None,
+    stdin: bytes | None,
+    timeout: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run ``argv``, holding at most ``max + 1`` bytes of each output stream.
+
+    Output is read as it arrives. Once stdout passes its cap the command is
+    killed and the call returns, so a command that prints without end costs
+    neither memory nor the whole timeout; stderr past its cap is read and
+    dropped. Raises what Popen raises, RuntimeError when a reader thread can't
+    start, and TimeoutExpired when the command or its output outlasts
+    ``timeout``. Whatever is raised, the command is killed and reaped first. A
+    pipe a lingering child still holds open is left to its thread, which
+    closes it when that child is done.
+    """
+    deadline = time.monotonic() + timeout
+    proc = subprocess.Popen(
+        argv,
+        cwd=str(cwd),
+        env=env,
+        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    assert proc.stdout is not None and proc.stderr is not None
+    out, err = bytearray(), bytearray()
+    # (pipe, thread) pairs; a thread that never started holds its pipe open.
+    jobs: list[tuple[IO[bytes], threading.Thread]] = []
+
+    def left() -> float:
+        return max(deadline - time.monotonic(), 0.0)
+
+    try:
+        jobs.append(
+            (
+                proc.stdout,
+                threading.Thread(
+                    target=_read_pipe_capped,
+                    args=(proc.stdout, max_stdout_bytes, out),
+                    kwargs={"stop_at_cap": True},
+                    daemon=True,
+                ),
+            )
+        )
+        jobs.append(
+            (
+                proc.stderr,
+                threading.Thread(
+                    target=_read_pipe_capped,
+                    args=(proc.stderr, max_stderr_bytes, err),
+                    kwargs={"stop_at_cap": False},
+                    daemon=True,
+                ),
+            )
+        )
+        if stdin is not None:
+            assert proc.stdin is not None
+            jobs.append(
+                (
+                    proc.stdin,
+                    threading.Thread(
+                        target=_write_stdin, args=(proc.stdin, stdin), daemon=True
+                    ),
+                )
+            )
+        for _, thread in jobs:
+            thread.start()
+        reader = jobs[0][1]
+        reader.join(left())
+        if len(out) > max_stdout_bytes:
+            # Over the cap: the result is an error whatever else is written,
+            # so nothing waits for the other streams.
+            proc.kill()
+            returncode = proc.wait()
+        else:
+            for _, thread in jobs[1:]:
+                thread.join(left())
+            if any(thread.is_alive() for _, thread in jobs):
+                raise subprocess.TimeoutExpired(argv, timeout)
+            returncode = proc.wait(left())
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    finally:
+        for pipe, thread in jobs:
+            if not thread.is_alive():
+                with contextlib.suppress(OSError):
+                    pipe.close()
+    return subprocess.CompletedProcess(argv, returncode, bytes(out), bytes(err))
 
 
 def _run_command(
@@ -267,7 +440,9 @@ def _run_command(
 
     ``stdin`` is written to the command's standard input; without it the
     command reads an empty one, so a config file naming /dev/stdin can't stall
-    it. git and ssh ask for credentials on the terminal, not on stdin.
+    it. git asks for credentials on the terminal, not on stdin; git_command()
+    turns git's terminal prompts off, while ssh's and an askpass program's
+    still apply.
     """
     if (
         not isinstance(argv, list)
@@ -279,26 +454,28 @@ def _run_command(
         raise ChecksError("command arguments must not contain NUL bytes")
     cmd_name = safe_error_text(argv[0])
     try:
-        proc = subprocess.run(
+        proc = _run_bounded(
             argv,
-            cwd=str(cwd),
+            cwd=cwd,
             env=env,
-            **(
-                {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
-            ),
-            capture_output=True,
+            stdin=stdin,
             timeout=timeout,
-            check=False,
+            max_stdout_bytes=max_stdout_bytes,
+            max_stderr_bytes=max_stderr_bytes,
         )
     except FileNotFoundError as exc:
         raise ChecksError(f"required command not found: {cmd_name}") from exc
     except subprocess.TimeoutExpired as exc:
         raise ChecksError(f"{cmd_name} timed out after {timeout:.0f}s") from exc
-    except (OSError, subprocess.SubprocessError) as exc:
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
+        # RuntimeError: a reader thread couldn't start.
         raise ChecksError(f"{cmd_name} failed: {safe_error_text(exc)}") from exc
 
     stdout = _as_bytes(proc.stdout)
     stderr = _as_bytes(proc.stderr)
+    # Checked first: a command killed for its output exits with a signal.
+    if len(stdout) > max_stdout_bytes:
+        raise ChecksError(f"{cmd_name} output exceeds max {max_stdout_bytes} bytes")
     if proc.returncode != 0:
         err_slice = stderr[:max_stderr_bytes].decode("utf-8", "replace").strip()
         detail = safe_error_text(err_slice, max_len=240) if err_slice else ""
@@ -306,11 +483,6 @@ def _run_command(
         if detail:
             msg = f"{msg}: {detail}"
         raise ChecksError(msg)
-    if len(stdout) > max_stdout_bytes:
-        raise ChecksError(
-            f"{cmd_name} output ({len(stdout)} bytes) exceeds "
-            f"max {max_stdout_bytes} bytes"
-        )
     return stdout
 
 
@@ -412,8 +584,6 @@ _GIT_LAZY_FETCH_FIXES = {39: 4, 40: 2, 41: 1, 42: 2, 43: 4, 44: 1, 45: 1}
 # keychain credential helper).
 _GIT_REPO_SCOPES = frozenset({"local", "worktree"})
 _GIT_FILTER_COMMANDS = ("clean", "smudge", "process")
-# The most -c options a printed checkout command carries.
-_MAX_CHECKOUT_PINS = 32
 
 
 @dataclass(frozen=True)
@@ -652,6 +822,10 @@ def git_command(
     git_env["GIT_ALLOW_PROTOCOL"] = ":".join(allowed)
     # A checkout by any caller leaves LFS files as pointers and downloads nothing.
     git_env["GIT_LFS_SKIP_SMUDGE"] = "1"
+    # A credential prompt would wait out the command's timeout: fail at once.
+    # GCM_INTERACTIVE does the same for Git Credential Manager's dialogs.
+    git_env["GIT_TERMINAL_PROMPT"] = "0"
+    git_env["GCM_INTERACTIVE"] = "never"
     # Every command, since any that reads an object may start a fetch for it.
     scan = _scan_git_config(repo, git_env)
     if scan.names_uploadpack:
@@ -685,40 +859,6 @@ def git_command(
 def is_partial_clone(repo: Path, env: Mapping[str, str] | None = None) -> bool:
     """Whether the repo's config names a promisor remote, which lazily fetches."""
     return _scan_git_config(repo, _scrubbed_git_env(env)).partial_clone
-
-
-def checkout_config_args(
-    repo: Path, env: Mapping[str, str] | None = None
-) -> tuple[list[str], bool] | None:
-    """What a `git worktree add` someone runs by hand needs to run nothing.
-
-    Returns the ``key=value`` settings for -c that switch off the repo's hooks
-    and filter drivers, and whether LFS downloads must be skipped because the
-    repo's config names a credential helper, askPass or sshCommand that a
-    download would run. Only names and values made of letters, digits, ".", "_"
-    and "-" are rendered, at most _MAX_CHECKOUT_PINS of them. None when anything
-    else would be needed: a conditional include, or a partial clone, whose
-    checkout fetches missing files with the repo's uploadpack, transports and
-    helpers, which -c options can't all cancel.
-    """
-    scan = _scan_git_config(repo, _scrubbed_git_env(env))
-    if scan.conditional_include or scan.partial_clone:
-        return None
-    pins = [
-        (key, value)
-        for key, value in scan.overrides
-        if key.startswith(("hook.", "filter."))
-    ]
-    # A key can't hold "=", which ends the key in -c.
-    if len(pins) > _MAX_CHECKOUT_PINS or not all(
-        _SHELL_SAFE_RE.match(key) and _SHELL_SAFE_RE.match(value) for key, value in pins
-    ):
-        return None
-    downloads_run_repo_commands = any(
-        key.startswith("credential.") or key in ("core.askpass", "core.sshcommand")
-        for key, _ in scan.overrides
-    )
-    return [f"{key}={value}" for key, value in pins], downloads_run_repo_commands
 
 
 def _read_fd_bounded(
@@ -772,6 +912,51 @@ def read_regular_file_nofollow(path: Path, *, max_bytes: int) -> bytes:
     if raw is None:
         raise ValueError("it is not a regular file, or reading it failed")
     return raw
+
+
+def atomic_write_bytes(out_path: Path, data: bytes) -> None:
+    """Write ``data`` to ``out_path`` through a new sibling file and a rename.
+
+    A symlink at ``out_path`` is refused rather than replaced, and so is a
+    directory. The rename never writes through a link that appears after the
+    check: it replaces the link. An existing file keeps its mode; a new one
+    gets the umask's. A failed write leaves any old file whole and removes the
+    temp file. Raises ValueError for a path vld8 won't write, and OSError when
+    the write fails.
+    """
+    raw = os.fspath(out_path)
+    if (
+        not raw.strip()
+        or findings._has_control_char(raw)
+        or findings._has_surrogate(raw)
+    ):
+        raise ValueError("invalid output file path")
+    name = safe_error_text(out_path.name or raw)
+    try:
+        mode: int | None = os.lstat(out_path).st_mode
+    except FileNotFoundError:
+        mode = None
+    except OSError as exc:
+        raise ValueError(f"cannot inspect {name}: {safe_error_text(exc)}") from exc
+    if mode is not None and stat.S_ISLNK(mode):
+        raise ValueError(f"{name} must not be a symlink")
+    if mode is not None and stat.S_ISDIR(mode):
+        raise ValueError(f"{name} must not be a directory")
+    tmp = out_path.with_name(f".vld8-tmp-{os.urandom(8).hex()}.tmp")
+    fd = os.open(
+        tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o666
+    )
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            if mode is not None:
+                os.fchmod(handle.fileno(), stat.S_IMODE(mode))
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, out_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def repo_relative(path: Path, root: Path) -> Path | None:
@@ -888,7 +1073,8 @@ def _read_explicit_regular_file(
         st = file_path.lstat()
     except FileNotFoundError as exc:
         raise ChecksError(f"{label} not found: {safe_name}") from exc
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
+        # ValueError: a NUL byte in the path, which no file name holds.
         raise ChecksError(
             f"cannot access {label} {safe_name}: {safe_error_text(exc)}"
         ) from exc
@@ -1037,18 +1223,45 @@ def _load_guidance(path: Path) -> dict[str, Any]:
     return filtered
 
 
-def _diff_target_tree_ref(diff_range: str) -> str | None:
-    """Return right-hand tree ref for range diffs, or None for working-tree diff."""
-    if "..." in diff_range:
-        _, rhs = diff_range.split("...", 1)
-        target = rhs or "HEAD"
-    elif ".." in diff_range:
-        _, rhs = diff_range.split("..", 1)
-        target = rhs or "HEAD"
-    else:
-        return None
-    validate_git_ref_or_range(target)
-    return target
+def _resolve_commit(
+    repo_root: Path, ref: str, *, env: dict[str, str] | None = None
+) -> str:
+    """The commit id ``ref`` names now, so later reads can't see it move."""
+    _validate_diff_range(ref)
+    argv, git_env = git_command(
+        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", env=env
+    )
+    try:
+        out = _run_command(argv, cwd=repo_root, env=git_env)
+    except ChecksError as exc:
+        raise ChecksError(f"cannot resolve {safe_error_text(ref)} to a commit") from exc
+    oid = out.decode("ascii", "replace").strip()
+    if not _GIT_OID_RE.match(oid):
+        raise ChecksError(f"unexpected commit id for {safe_error_text(ref)}")
+    return oid
+
+
+def _pin_diff_range(
+    repo_root: Path, diff_range: str, *, env: dict[str, str] | None = None
+) -> tuple[str, str | None]:
+    """``diff_range`` with each side resolved to a commit id, and its target.
+
+    Every command for one diff then names the same commits, whatever a fetch
+    does to the refs meanwhile. The target is the right-hand side, whose files
+    a range diff reads; a single ref diffs the working tree, so it has none.
+    """
+    _validate_diff_range(diff_range)
+    for sep in ("...", ".."):
+        if sep in diff_range:
+            lhs, rhs = diff_range.split(sep, 1)
+            if ".." in lhs or ".." in rhs:
+                raise ChecksError(
+                    f"invalid git diff range: {safe_error_text(diff_range)}"
+                )
+            base = _resolve_commit(repo_root, lhs or "HEAD", env=env)
+            target = _resolve_commit(repo_root, rhs or "HEAD", env=env)
+            return f"{base}{sep}{target}", target
+    return _resolve_commit(repo_root, diff_range, env=env), None
 
 
 def _read_git_tree_regular_file(
@@ -1060,13 +1273,16 @@ def _read_git_tree_regular_file(
     raise_on_oversized: bool = False,
     env: dict[str, str] | None = None,
 ) -> bytes | None:
-    """Read a regular non-symlink blob from ``tree_ref`` bounded by ``max_bytes``."""
+    """Read a regular non-symlink blob from ``tree_ref`` bounded by ``max_bytes``.
+
+    ls-tree runs without -r, so a path that is a directory at ``tree_ref``
+    lists as one tree entry, not as its whole subtree.
+    """
     validate_repo_relative_path(rel_path)
     argv, git_env = git_command(
         repo_root,
         "ls-tree",
         "--full-tree",
-        "-r",
         "-z",
         "-l",
         tree_ref,
@@ -1126,24 +1342,35 @@ class _BoundedTextCache:
         self.env = env
         self._cache: OrderedDict[str, tuple[str | None, int]] = OrderedDict()
         self._cached_bytes = 0
+        # Paths whose content was over MAX_CONTENT_FILE_BYTES, so never scanned.
+        self.oversized: set[str] = set()
 
     def get_text(self, rel_path: str) -> str | None:
         if rel_path in self._cache:
             text, size = self._cache.pop(rel_path)
             self._cache[rel_path] = (text, size)
             return text
-        if self.tree_ref is not None:
-            raw = _read_git_tree_regular_file(
-                self.repo_root,
-                self.tree_ref,
-                rel_path,
-                max_bytes=MAX_CONTENT_FILE_BYTES,
-                env=self.env,
-            )
-        else:
-            raw = _read_repo_regular_file(
-                self.repo_root, rel_path, max_bytes=MAX_CONTENT_FILE_BYTES
-            )
+        try:
+            if self.tree_ref is not None:
+                raw = _read_git_tree_regular_file(
+                    self.repo_root,
+                    self.tree_ref,
+                    rel_path,
+                    max_bytes=MAX_CONTENT_FILE_BYTES,
+                    raise_on_oversized=True,
+                    env=self.env,
+                )
+            else:
+                raw = _read_repo_regular_file(
+                    self.repo_root,
+                    rel_path,
+                    max_bytes=MAX_CONTENT_FILE_BYTES,
+                    raise_on_oversized=True,
+                )
+        except OversizedFileError:
+            # Reported, not fatal: a large lock file is common in a diff.
+            self.oversized.add(rel_path)
+            raw = None
         if raw is None:
             text: str | None = None
             size = 0
@@ -1335,22 +1562,24 @@ def _git_changed_paths(
     diff_range: str,
     *,
     env: dict[str, str] | None = None,
-) -> list[str]:
-    validate_git_ref_or_range(diff_range)
+) -> tuple[list[str], int]:
+    """The paths the diff changes, and how many it left out (_is_safe_repo_path)."""
+    _validate_diff_range(diff_range)
     argv, git_env = git_command(
         repo_root, "diff", "--name-only", "-z", diff_range, "--", env=env
     )
     raw = _run_command(argv, cwd=repo_root, env=git_env)
-    if not raw:
-        return []
-    tokens = raw.split(b"\x00")
-    if tokens and tokens[-1] == b"":
-        tokens = tokens[:-1]
-    paths_out = [
-        validate_repo_relative_path(tok.decode("utf-8", "surrogateescape"))
-        for tok in tokens
-    ]
-    return sorted(set(paths_out))
+    safe: set[str] = set()
+    unsafe = 0
+    for tok in raw.split(b"\x00"):
+        if not tok:
+            continue
+        rel = tok.decode("utf-8", "surrogateescape")
+        if _is_safe_repo_path(rel):
+            safe.add(rel)
+        else:
+            unsafe += 1
+    return sorted(safe), unsafe
 
 
 def select_checks(
@@ -1371,23 +1600,26 @@ def select_checks(
             f"expected one of: {', '.join(sorted(VALID_LENSES))}"
         )
 
-    repo_root, repo_label = resolve_repo_root(repo)
+    repo_root, repo_label = resolve_repo_root(
+        repo, toplevel=diff_range is not None, env=env
+    )
+    unsafe_paths = 0
     if changed is not None:
         if not changed:
             raise ChecksError("changed must include at least one path")
         mode = "changed"
-        effective_tree_ref: str | None = None
-        if tree_ref is not None:
-            validate_git_ref_or_range(tree_ref)
-            effective_tree_ref = tree_ref
         changed_paths = sorted({validate_repo_relative_path(p) for p in changed})
+        # Pinned once, so every file is read from the same commit.
+        effective_tree_ref = (
+            None if tree_ref is None else _resolve_commit(repo_root, tree_ref, env=env)
+        )
     else:
         assert diff_range is not None
         if tree_ref is not None:
             raise ChecksError("tree_ref cannot be combined with diff_range")
         mode = "diff"
-        effective_tree_ref = _diff_target_tree_ref(diff_range)
-        changed_paths = _git_changed_paths(repo_root, diff_range, env=env)
+        pinned, effective_tree_ref = _pin_diff_range(repo_root, diff_range, env=env)
+        changed_paths, unsafe_paths = _git_changed_paths(repo_root, pinned, env=env)
 
     guidance_sources: list[tuple[str, Path]] = []
     if lens in ("code", "both"):
@@ -1429,6 +1661,10 @@ def select_checks(
         "repo": repo_label,
         "changedPaths": changed_paths,
         "unmatchedPaths": unmatched_paths,
+        # Changed paths left out because their names aren't safe to print.
+        "unsafePathCount": unsafe_paths,
+        # Changed files too large to scan for detect_content patterns.
+        "oversizedPaths": sorted(text_cache.oversized),
         "blocks": blocks,
     }
 
@@ -1447,10 +1683,15 @@ def _parse_numstat_int(token: bytes, *, path_hint: str) -> int:
     return value
 
 
-def _parse_git_numstat_z(raw: bytes) -> list[_FileStat]:
-    """Parse ``git diff --numstat -z`` output including rename/copy records."""
+def _parse_git_numstat_z(raw: bytes) -> tuple[list[_FileStat], _UnsafeStats]:
+    """Parse ``git diff --numstat -z`` output including rename/copy records.
+
+    A file whose (new) name _is_safe_repo_path refuses isn't listed; it is
+    counted, with its lines, in the second value.
+    """
+    unsafe = _UnsafeStats()
     if not raw:
-        return []
+        return [], unsafe
     tokens = raw.split(b"\x00")
     if tokens and tokens[-1] == b"":
         tokens = tokens[:-1]
@@ -1467,33 +1708,34 @@ def _parse_git_numstat_z(raw: bytes) -> list[_FileStat]:
         if path_tok == b"":
             if idx + 2 >= total:
                 raise ChecksError("truncated rename record in git diff --numstat -z")
-            old_path = tokens[idx + 1].decode("utf-8", "surrogateescape")
-            new_path = tokens[idx + 2].decode("utf-8", "surrogateescape")
-            validate_repo_relative_path(old_path)
-            rel_path = validate_repo_relative_path(new_path)
+            # The old name of a rename or copy is never shown.
+            rel_path = tokens[idx + 2].decode("utf-8", "surrogateescape")
             idx += 3
         else:
-            rel_path = validate_repo_relative_path(
-                path_tok.decode("utf-8", "surrogateescape")
-            )
+            rel_path = path_tok.decode("utf-8", "surrogateescape")
             idx += 1
+        safe = _is_safe_repo_path(rel_path)
+        hint = rel_path if safe else "a path with an unsafe name"
 
         if add_tok == b"-" and del_tok == b"-":
-            entries.append(
-                _FileStat(path=rel_path, additions=0, deletions=0, binary=True)
-            )
+            stat_entry = _FileStat(path=rel_path, additions=0, deletions=0, binary=True)
         else:
-            additions = _parse_numstat_int(add_tok, path_hint=rel_path)
-            deletions = _parse_numstat_int(del_tok, path_hint=rel_path)
-            entries.append(
-                _FileStat(
-                    path=rel_path,
-                    additions=additions,
-                    deletions=deletions,
-                    binary=False,
-                )
+            stat_entry = _FileStat(
+                path=rel_path,
+                additions=_parse_numstat_int(add_tok, path_hint=hint),
+                deletions=_parse_numstat_int(del_tok, path_hint=hint),
+                binary=False,
             )
-    return entries
+        if safe:
+            entries.append(stat_entry)
+        else:
+            unsafe = _UnsafeStats(
+                files=unsafe.files + 1,
+                additions=unsafe.additions + stat_entry.additions,
+                deletions=unsafe.deletions + stat_entry.deletions,
+                binary=unsafe.binary + stat_entry.binary,
+            )
+    return entries, unsafe
 
 
 def _git_diff_stats(
@@ -1501,20 +1743,25 @@ def _git_diff_stats(
     diff_range: str,
     *,
     env: dict[str, str] | None = None,
-) -> tuple[list[_FileStat], int]:
-    validate_git_ref_or_range(diff_range)
+) -> tuple[list[_FileStat], int, _UnsafeStats]:
+    """Per-file stats, the commit count, and the files left out as unsafe."""
+    _validate_diff_range(diff_range)
+    single_ref = ".." not in diff_range
+    # A single ref diffs the working tree; its commits are counted up to the
+    # HEAD of this moment, which can't move between the two commands.
+    head = _resolve_commit(repo_root, "HEAD", env=env) if single_ref else None
     argv, git_env = git_command(
         repo_root, "diff", "--numstat", "-z", diff_range, "--", env=env
     )
     numstat_raw = _run_command(argv, cwd=repo_root, env=git_env)
-    entries = _parse_git_numstat_z(numstat_raw)
+    entries, unsafe = _parse_git_numstat_z(numstat_raw)
 
     if "..." in diff_range:
         rev_args = ["--right-only", diff_range, "--"]
-    elif ".." in diff_range:
+    elif not single_ref:
         rev_args = [diff_range, "--"]
     else:
-        rev_args = [f"{diff_range}..HEAD", "--"]
+        rev_args = [f"{diff_range}..{head}", "--"]
     argv, git_env = git_command(repo_root, "rev-list", "--count", *rev_args, env=env)
     count_raw = _run_command(argv, cwd=repo_root, env=git_env)
     count_str = count_raw.decode("utf-8", "replace").strip()
@@ -1526,7 +1773,23 @@ def _git_diff_stats(
         ) from exc
     if commits < 0:
         raise ChecksError("git rev-list returned negative commit count")
-    return entries, commits
+    return entries, commits, unsafe
+
+
+# Duplicate keys and NaN or Infinity are refused, as findings files refuse them.
+_STRICT_JSON = json.JSONDecoder(
+    object_pairs_hook=findings._reject_duplicate_keys,
+    parse_constant=findings._reject_json_constant,
+)
+
+
+def _loads_strict(text: str) -> Any:
+    """json.loads, refusing duplicate keys and NaN or Infinity."""
+    return json.loads(
+        text,
+        object_pairs_hook=findings._reject_duplicate_keys,
+        parse_constant=findings._reject_json_constant,
+    )
 
 
 def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
@@ -1537,7 +1800,7 @@ def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
             f"gh api output is not valid UTF-8: {safe_error_text(exc)}"
         ) from exc
 
-    decoder = json.JSONDecoder()
+    decoder = _STRICT_JSON
     idx = 0
     length = len(text)
     items: list[dict[str, Any]] = []
@@ -1548,7 +1811,7 @@ def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
             break
         try:
             page, next_idx = decoder.raw_decode(text, idx)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ChecksError(
                 f"invalid JSON from gh api: {safe_error_text(exc)}"
             ) from exc
@@ -1569,9 +1832,16 @@ def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
 def _gh_pr_stats(
     repo_root: Path,
     pr_number: int,
-) -> tuple[int, int, int, int, list[_FileStat]]:
+) -> tuple[int, int, int, int, list[_FileStat], int]:
+    """The PR's totals, its listed files, and how many files were left out.
+
+    A file whose name _is_safe_repo_path refuses isn't listed but is counted.
+    """
     validate_pr_number(pr_number)
     pr_str = str(pr_number)
+    # gh runs git to find the repository, so the caller's GIT_DIR and the
+    # like would point it at another one.
+    gh_env = _scrubbed_git_env()
 
     view_raw = _run_command(
         [
@@ -1583,10 +1853,11 @@ def _gh_pr_stats(
             "changedFiles,additions,deletions,commits",
         ],
         cwd=repo_root,
+        env=gh_env,
     )
     try:
-        view_data = json.loads(view_raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        view_data = _loads_strict(view_raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         raise ChecksError(
             f"invalid JSON from gh pr view: {safe_error_text(exc)}"
         ) from exc
@@ -1625,11 +1896,18 @@ def _gh_pr_stats(
         ],
         cwd=repo_root,
         max_stdout_bytes=MAX_PR_API_BYTES,
+        env=gh_env,
     )
     page_items = _parse_concatenated_json_arrays(files_raw)
     entries: list[_FileStat] = []
+    unsafe = 0
     for item in page_items:
-        filename = validate_repo_relative_path(item.get("filename"))
+        filename = item.get("filename")
+        if not isinstance(filename, str):
+            raise ChecksError("gh api PR file entry has no filename string")
+        if not _is_safe_repo_path(filename):
+            unsafe += 1
+            continue
         add = item.get("additions", 0)
         delete = item.get("deletions", 0)
         if not findings._is_strict_int(add) or add < 0:
@@ -1648,13 +1926,14 @@ def _gh_pr_stats(
         int(total_deletions),
         commits,
         entries,
+        unsafe,
     )
 
 
 def _parse_service_map_json(raw: bytes, label: str) -> dict[str, Any]:
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        data = _loads_strict(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         raise ChecksError(f"invalid JSON in {label}: {safe_error_text(exc)}") from exc
     if not isinstance(data, dict):
         raise ChecksError(f"{label} root must be a JSON object")
@@ -1676,8 +1955,12 @@ def _load_service_map(
             raw, safe_error_text(sm_path.name or str(sm_path))
         )
 
+    # Oversized is an error, as invalid JSON is, not a map silently ignored.
     raw = _read_repo_regular_file(
-        repo_root, paths.SERVICEMAP_FILE, max_bytes=MAX_SERVICEMAP_BYTES
+        repo_root,
+        paths.SERVICEMAP_FILE,
+        max_bytes=MAX_SERVICEMAP_BYTES,
+        raise_on_oversized=True,
     )
     if raw is None:
         return None
@@ -1729,28 +2012,43 @@ def _extract_component_prefixes(
 
         for raw_prefix in candidates:
             cleaned = raw_prefix.strip().rstrip("/")
-            if not cleaned or cleaned == ".":
+            if not cleaned:
+                continue
+            if cleaned == ".":
+                # A component at the repository root: "" holds every path.
+                prefixes.append(("", label))
                 continue
             validate_repo_relative_path(cleaned)
             prefixes.append((cleaned, label))
     return prefixes
 
 
+def in_component(rel_path: str, prefix: str) -> bool:
+    """Whether ``rel_path`` lies under a component prefix; "" is the root."""
+    return not prefix or rel_path == prefix or rel_path.startswith(prefix + "/")
+
+
 def _match_component(
     rel_path: str,
     prefixes: list[tuple[str, str]],
 ) -> str | None:
+    """The label of the longest prefix holding ``rel_path``; None outside all.
+
+    A path only a root component ("") holds is partitioned by directory, as
+    if no component held it, so a map of one root component still splits a
+    large diff: its label isn't returned for that path.
+    """
     best_len = -1
     best_label: str | None = None
     for prefix, label in prefixes:
-        if rel_path == prefix or rel_path.startswith(prefix + "/"):
+        if in_component(rel_path, prefix):
             plen = len(prefix)
             if plen > best_len or (
                 plen == best_len and (best_label is None or label < best_label)
             ):
                 best_len = plen
                 best_label = label
-    return best_label
+    return best_label if best_len > 0 else None
 
 
 def _default_partition_key(rel_path: str) -> str:
@@ -1771,6 +2069,7 @@ def _build_partitions(
         [_match_component(e.path, prefixes) for e in entries] if prefixes else []
     )
     use_service_map = any(m is not None for m in matched_components)
+    has_root = any(not prefix for prefix, _ in prefixes)
     matched_names = {m for m in matched_components if m is not None}
     fallback_name = "other"
     if fallback_name in matched_names:
@@ -1782,9 +2081,13 @@ def _build_partitions(
 
     buckets: dict[str, dict[str, Any]] = {}
     for idx, entry in enumerate(entries):
-        if use_service_map:
-            name = matched_components[idx] or fallback_name
+        if use_service_map and matched_components[idx] is not None:
+            name = matched_components[idx]
+        elif use_service_map and not has_root:
+            name = fallback_name
         else:
+            # Outside every component's prefix but under the root component,
+            # or no component matched at all: split by directory.
             name = _default_partition_key(entry.path)
         bucket = buckets.get(name)
         if bucket is None:
@@ -1833,29 +2136,31 @@ def size_review(
     if (diff_range is None) == (pr_number is None):
         raise ChecksError("exactly one of diff_range or pr_number must be provided")
 
-    repo_root, _ = resolve_repo_root(repo)
+    repo_root, _ = resolve_repo_root(repo, toplevel=True)
     service_map_data = _load_service_map(repo_root, service_map)
 
     if diff_range is not None:
         mode = "diff"
         target = diff_range
-        entries, commits = _git_diff_stats(repo_root, diff_range)
-        files = len(entries)
-        listed_files = files
+        pinned, _ = _pin_diff_range(repo_root, diff_range)
+        entries, commits, unsafe = _git_diff_stats(repo_root, pinned)
+        unsafe_paths = unsafe.files
+        listed_files = len(entries)
+        files = listed_files + unsafe_paths
         files_truncated = False
-        binary_files = sum(1 for e in entries if e.binary)
-        additions = sum(e.additions for e in entries)
-        deletions = sum(e.deletions for e in entries)
+        binary_files = sum(1 for e in entries if e.binary) + unsafe.binary
+        additions = sum(e.additions for e in entries) + unsafe.additions
+        deletions = sum(e.deletions for e in entries) + unsafe.deletions
     else:
         assert pr_number is not None
         mode = "pr"
         validate_pr_number(pr_number)
         target = str(pr_number)
-        files, additions, deletions, commits, entries = _gh_pr_stats(
+        files, additions, deletions, commits, entries, unsafe_paths = _gh_pr_stats(
             repo_root, pr_number
         )
         listed_files = len(entries)
-        files_truncated = files > listed_files
+        files_truncated = files > listed_files + unsafe_paths
         binary_files = 0
 
     tier, strategy, partition_recommended, reasons = _classify_size(files, commits)
@@ -1868,6 +2173,8 @@ def size_review(
         "files": files,
         "listedFiles": listed_files,
         "filesTruncated": files_truncated,
+        # Files counted but not listed: their names aren't safe to print.
+        "unsafePathCount": unsafe_paths,
         "binaryFiles": binary_files,
         "additions": additions,
         "deletions": deletions,

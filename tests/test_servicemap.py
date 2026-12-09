@@ -2396,6 +2396,225 @@ def test_api_and_cli_edge_cases() -> None:
             SM.MAX_TOTAL_EXACT_HASH_LINES = orig_exact
 
 
+def test_hidden_characters_and_header_bounds() -> None:
+    from vld8 import checks
+
+    check(
+        "sanitize_terminal escapes vld8's hidden characters (copy held equal)",
+        SM._ESCAPED_CATEGORIES == checks.HIDDEN_CATEGORIES
+        and SM._IGNORABLE_RANGES == checks.IGNORABLE_RANGES,
+    )
+    sample = [chr(c) for c in range(0x10000) if not 0xD800 <= c <= 0xDFFF]
+    sample += [chr(c) for lo, hi in checks.IGNORABLE_RANGES for c in range(lo, hi + 1)]
+    check(
+        "sanitize_terminal escapes exactly the hidden characters and backslash",
+        all(
+            (SM.sanitize_terminal(ch) != ch)
+            == (ch == "\\" or checks.is_hidden_char(ch))
+            for ch in sample
+        ),
+    )
+    check(
+        "sanitize_terminal escapes zero-width, joiner, BOM, tag and filler characters",
+        SM.sanitize_terminal("a\u200bb\u200dc\u2060d\u2064e\ufefff\U000e0041g\u3164")
+        == "a\\u200bb\\u200dc\\u2060d\\u2064e\\ufefff\\U000e0041g\\u3164"
+        and SM.sanitize_terminal("soft\u00adhyphen") == "soft\\xadhyphen",
+    )
+
+    # The header and the timestamp error repeat at most a clipped value.
+    long_ts = "2026-" + "9" * 5000
+    m = _base_v12_map(multi_repo=True)
+    m["generated_at"] = long_ts
+    m["repositories"][0]["name"] = "r" * 5000
+    m["repositories"] += [
+        {
+            "name": f"repo-{i:03d}-" + "x" * 50,
+            "monorepo": False,
+            "last_crawled": "2026-11-24T12:00:00Z",
+        }
+        for i in range(40)
+    ]
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-hdr-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    lines = out.splitlines()
+    gen = next((ln for ln in lines if ln.startswith("  Generated at:")), "")
+    repo_line = next((ln for ln in lines if ln.startswith("  Repository:")), "")
+    ts_err = next((ln for ln in lines if "generated_at is not a valid" in ln), "")
+    check(
+        "the report header and timestamp error clip a long value",
+        rc == 1
+        and gen == f"  Generated at:   {long_ts[: SM.MAX_CLIP_CHARS - 3]}..."
+        and repo_line.endswith("...")
+        and len(repo_line) == len("  Repository:     ") + SM.MAX_REPO_LABEL_CHARS
+        and ts_err.endswith(f"{long_ts[: SM.MAX_CLIP_CHARS - 3]}...")
+        and "9" * SM.MAX_CLIP_CHARS not in out
+        and "r" * SM.MAX_CLIP_CHARS not in out,
+    )
+    v10 = {
+        "schema_version": "1.0.0",
+        "generated_at": {"when": "x" * 5000},
+        "repository": {"name": ["n" * 5000], "monorepo": False},
+        "components": [],
+        "connections": [],
+    }
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-hdr-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        map_path.write_text(json.dumps(v10), encoding="utf-8")
+        rc, out = _run_main(str(map_path))
+    check(
+        "a 1.0 header clips a non-string generated_at and repository name",
+        rc == 1
+        and "x" * SM.MAX_CLIP_CHARS not in out
+        and "n" * SM.MAX_CLIP_CHARS not in out,
+    )
+
+
+def _path_errors(res) -> list[str]:
+    return [e for e in res.errors if "vld8 checks needs a path relative" in e]
+
+
+def test_component_paths_match_vld8_checks() -> None:
+    from vld8 import checks, findings
+
+    check(
+        "map validate's path length limit is vld8's",
+        SM.MAX_REPO_PATH_CHARS == findings.MAX_PATH_LENGTH,
+    )
+    check(
+        "map validate's refused path characters are vld8's",
+        SM._PATH_REFUSED_RANGES == findings.PATH_REFUSED_RANGES,
+    )
+
+    # The copied rules agree with vld8's on every code point inside a path:
+    # the BMP, the ignorable ranges, and other format characters past it. A
+    # rule either side adds or drops for one character fails here. The extra
+    # strings check the length limit and the drive prefix.
+    codes = [*range(0x10000), *range(0x13430, 0x13440), 0x110BD, 0x110CD]
+    codes += [c for lo, hi in checks.IGNORABLE_RANGES for c in range(lo, hi + 1)]
+    strings = [f"a{chr(c)}b" for c in codes]
+    strings += ["a" * 1024, "a" * 1025, "a/" * 512, "c:/x", "C:/x", "1:/x"]
+    disagree = [
+        p
+        for p in strings
+        if (SM._repo_path_error(p) is None)
+        != findings._validate_repo_relative_path(p, "p", [])
+    ]
+    check(
+        "map validate's path rules match vld8's for every code point",
+        not disagree,
+    )
+
+    def checks_refuses(comp: dict) -> bool:
+        try:
+            checks._extract_component_prefixes({"components": [comp]})
+        except checks.ChecksError:
+            return True
+        return False
+
+    bad = {
+        "absolute": ("/opt/lambda", "starts or ends with '/'"),
+        "a '..' path": ("../../services/worker", "has an empty, '.' or '..' segment"),
+        "a leading './'": ("./lambda", "has an empty, '.' or '..' segment"),
+        "a '..' segment": ("infra/../lambda", "has an empty, '.' or '..' segment"),
+        "a backslash": ("lambda\\worker", "has a backslash"),
+        "an empty segment": ("lambda//worker", "has an empty, '.' or '..' segment"),
+        "a drive prefix": ("C:/lambda", "starts with a drive prefix"),
+        "a control character": ("lambda\x07worker", "has a control character"),
+        "a line separator": ("lambda\u2028worker", "has a control character"),
+        "a bidi override": (
+            "lambda\u202eworker",
+            "has a bidi control or tag character",
+        ),
+        "a tag character": (
+            "lambda\U000e0041worker",
+            "has a bidi control or tag character",
+        ),
+        "a surrogate": (
+            json.loads('"lambda\\udc80"'),
+            "has an unpaired UTF-16 surrogate",
+        ),
+        "too many characters": ("a/" * 600 + "b", "is longer than 1024 characters"),
+    }
+    for label, (path, reason) in bad.items():
+        m = _base_v12_map()
+        m["components"][0]["path"] = path
+        errs = _path_errors(SM.validate_map(m))
+        check(
+            f"map validate refuses a component path with {label}",
+            len(errs) == 1
+            and errs[0].startswith("ERROR: component 'svc-api'.path '")
+            and f" {reason}; " in errs[0],
+        )
+    good = [
+        "services/api",
+        "services/api/",
+        "  services/api  ",
+        "a" * 1024,
+        ".",
+        "./",
+        "",
+    ]
+    for path in good:
+        m = _base_v12_map()
+        m["components"][0]["path"] = path
+        check(
+            f"map validate accepts the component path {path[:20]!r}",
+            not _path_errors(SM.validate_map(m)),
+        )
+
+    # The same paths, under each key vld8 checks reads, give the same verdict.
+    samples = [p for p, _ in bad.values()] + good + [" ../x ", "x/./y", "x/ "]
+    samples += ["a" * 1025, "c:/x"]
+    # A hidden character inside a path: each end of every ignorable range, a
+    # bidi override, NEL and a line separator. If vld8 starts refusing these,
+    # the copy has to follow.
+    hidden = [c for lo, hi in checks.IGNORABLE_RANGES for c in (lo, hi)]
+    samples += [f"a{chr(c)}b" for c in (*hidden, 0x202E, 0x85, 0x2028)]
+    agree = True
+    for key in ("path", "root_path", "paths"):
+        for path in samples:
+            comp = dict(_base_v12_map()["components"][0])
+            comp.pop("path")
+            comp[key] = [7, path] if key == "paths" else path
+            m = _base_v12_map()
+            m["components"][0] = comp
+            if bool(_path_errors(SM.validate_map(m))) != checks_refuses(comp):
+                agree = False
+    check("map validate refuses exactly the component paths vld8 checks refuses", agree)
+    m = _base_v12_map()
+    m["components"][0]["paths"] = ["ok", "../bad"]
+    errs = _path_errors(SM.validate_map(m))
+    check(
+        "a bad paths[] entry is named by its index",
+        len(errs) == 1
+        and errs[0].startswith("ERROR: component 'svc-api'.paths[1] '../bad' has"),
+    )
+    # vld8 checks skips stubs and external components, and so does the check.
+    m = _base_v12_map()
+    m["components"][0].update(
+        stub=True, stub_reason="todo", path="/abs", confidence=0.2
+    )
+    m["components"][1].update(type="external", id="ext-worker", path="../x")
+    check(
+        "stub and external component paths aren't checked, as vld8 checks skips them",
+        not _path_errors(SM.validate_map(m)),
+    )
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-path-") as tmp:
+        map_path = Path(tmp) / "servicemap.json"
+        m = _base_v12_map()
+        m["components"][0]["path"] = "../../services/worker"
+        map_path.write_text(json.dumps(m), encoding="utf-8")
+        proc = run_validate_cli(str(map_path))
+    check(
+        "vld8 map validate exits 1 on a component path vld8 checks refuses",
+        proc.returncode == 1
+        and "component 'svc-api'.path '../../services/worker' has an empty"
+        in proc.stdout,
+    )
+
+
 def _run_main(*argv: str) -> tuple[int | None, str]:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -2708,7 +2927,8 @@ def test_map_hash() -> None:
         (repo / "src" / "a:b.py").write_text("x = 1\ny = 2\n", encoding="utf-8")
         (repo / "-dash.py").write_text("one\ntwo\n", encoding="utf-8")
         (repo / "naïve.py").write_text("ü = 1\n", encoding="utf-8")
-        (repo / "a‮b.py").write_text("bidi\n", encoding="utf-8")
+        # A ZWNJ is legal in a path, and is printed escaped.
+        (repo / "a\u200cb.py").write_text("zwnj\n", encoding="utf-8")
         (repo / "inner.py").symlink_to("src/a.py")
         check(
             "the tricky fixture's line breaks are ones a plain split on LF misses",
@@ -2729,7 +2949,7 @@ def test_map_hash() -> None:
                 _cite("naïve.py", 1, 1),
                 _cite("inner.py", 1, 2),
                 _cite("src/a.py", 1, 2),
-                _cite("a‮b.py", 1, 1),
+                _cite("a\u200cb.py", 1, 1),
             ],
         )
         map_file = repo / "servicemap.json"
@@ -2779,7 +2999,7 @@ def test_map_hash() -> None:
                 "naïve.py:1-1",
                 "inner.py:1-2",
                 "src/a.py:1-2",
-                "a\\u202eb.py:1-1",
+                "a\\u200cb.py:1-1",
             ]
             and all(len(p) == 3 and SM.SHA256_RE.match(p[0]) for p in printed),
         )
@@ -3496,6 +3716,8 @@ def main() -> int:
     test_backward_compat()
     test_schema_v12_valid_and_malformed()
     test_findings_warning_and_terminal_escaping()
+    test_hidden_characters_and_header_bounds()
+    test_component_paths_match_vld8_checks()
     test_offline_drift_and_security()
     test_docs_and_skill_alignment()
     test_phase_1_service_signals()

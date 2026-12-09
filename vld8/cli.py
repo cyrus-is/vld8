@@ -484,7 +484,11 @@ def _add_checks_parser(sub: argparse._SubParsersAction) -> None:
         "--repo",
         default=".",
         metavar="PATH",
-        help="Repository root directory (default: current directory).",
+        help=(
+            "Repository directory (default: current directory). With --diff, "
+            "any directory in the working tree; its top level is used and "
+            "named. --changed paths are relative to PATH as given."
+        ),
     )
     p.set_defaults(func=_cmd_checks)
 
@@ -664,7 +668,10 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "--repo",
         default=".",
         metavar="PATH",
-        help="Repository root directory (default: current directory).",
+        help=(
+            "Any directory in the repository's working tree; its top level is "
+            "used (default: current directory)."
+        ),
     )
     size_p.add_argument(
         "--service-map",
@@ -679,34 +686,41 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "report",
         help="Verify, merge, and render a review report.",
         description=(
-            "Check candidate accounting, verify citations against --repo, "
-            "enforce rubric form, merge code and model findings, and render "
-            "md, json, or sarif."
+            "Check candidate accounting, verify citations against the reviewed "
+            "tree in --repo, enforce rubric form, merge code and model findings, "
+            "and render md, json, or sarif."
         ),
     )
     rep.add_argument(
         "--findings",
         metavar="PATH",
         default=None,
-        help="Model findings JSON file (Findings Contract v1).",
+        help="Model findings JSON file (Findings Contract v1); not a symlink.",
     )
     rep.add_argument(
         "--prepare",
         metavar="PATH",
         default=None,
-        help="Optional prepare.json file from `vld8 review prepare`.",
+        help="Optional prepare.json file from `vld8 review prepare`; not a symlink.",
     )
     rep.add_argument(
         "--prior",
         metavar="PATH",
         default=None,
-        help="Optional prior findings JSON file for re-review dispositions.",
+        help=(
+            "Optional prior findings JSON file for re-review dispositions; "
+            "not a symlink."
+        ),
     )
     rep.add_argument(
         "--repo",
         metavar="PATH",
         default=".",
-        help="Repository root for citation checks (default: current directory).",
+        help=(
+            "Repository for citation checks (default: current directory). With "
+            "--prepare, cited files are read from its git objects at the reviewed "
+            "tree; without it, or if the repository lacks that tree, from disk."
+        ),
     )
     rep.add_argument(
         "--format",
@@ -718,7 +732,11 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "--out",
         metavar="FILE",
         default=None,
-        help="Write rendered report atomically to FILE instead of stdout.",
+        help=(
+            "Write rendered report atomically to FILE instead of stdout. FILE "
+            "must not be a symlink or a directory, or contain control "
+            "characters; an existing FILE keeps its mode."
+        ),
     )
     rep.set_defaults(func=_cmd_review_report)
 
