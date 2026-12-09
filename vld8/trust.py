@@ -1,23 +1,20 @@
-"""Trust boundaries, external run state, PR worktrees, config, and evidence (#128).
+"""Trust boundaries, external run state, PR fetches, config, and evidence (#128).
 
 Implements design §6 (``<git-common-dir>/vld8`` state directory), §9/§10
-(PR checkout at ``headRefOid``, fork/bot detection, base-ref/external TOML
-config loading, ``--evidence`` tree-id enforcement, and trusted command guard)
-using the Python 3.14 standard library plus :mod:`vld8.checks` and
-:mod:`vld8.findings`.
+(fetching a PR's ``headRefOid`` as git objects, fork/bot detection,
+base-ref/external TOML config loading, ``--evidence`` tree-id enforcement, and
+trusted command guard) using the Python 3.14 standard library plus
+:mod:`vld8.checks` and :mod:`vld8.findings`.
 """
 
+import errno
 import json
 import os
 import re
 import secrets
-import shutil
 import stat
 import subprocess
-import tempfile
 import tomllib
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,6 +29,8 @@ MAX_EVIDENCE_BYTES = findings.MAX_FINDINGS_BYTES
 MAX_EVIDENCE_ITEMS = 10_000
 MAX_SARIF_RUNS = 32
 MAX_REMOTE_URL_LENGTH = 2048
+# Linux's limit on symlinks followed while resolving one path.
+_MAX_SYMLINK_HOPS = 40
 
 _SSH_SCP_URL_RE = re.compile(
     r"^git@[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9._/@-]+\Z", re.ASCII
@@ -43,7 +42,7 @@ _EVIDENCE_DOC_KEYS = frozenset(
 
 
 class TrustError(ValueError):
-    """Raised when a trust, state-dir, worktree, config, or evidence check fails."""
+    """Raised when a trust, state-dir, PR fetch, config, or evidence check fails."""
 
 
 @dataclass(frozen=True)
@@ -80,19 +79,6 @@ class PRMetadata:
             "trusted": self.trusted,
             "untrustedReasons": list(self.untrusted_reasons),
         }
-
-
-@dataclass(frozen=True)
-class WorktreeHandle:
-    """Result yielded by :func:`checkout_pr_worktree`."""
-
-    path: Path | None
-    available: bool
-    tree_id: str | None
-    head_oid: str
-    fetch_source: str | None
-    submodules_initialized: bool
-    reason: str | None = None
 
 
 def _scrubbed_git_env() -> dict[str, str]:
@@ -251,27 +237,112 @@ def _ensure_safe_dir_tree(
     return resolved_cur
 
 
-def _path_reaches_repo(candidate: Path, resolved_repo: Path) -> bool:
-    """True when the path, or any directory on the way to it, resolves in the repo.
+def _dir_identity(path: Path) -> tuple[int, int]:
+    """The device and inode of ``path``. Raises OSError."""
+    st = os.stat(path)
+    return st.st_dev, st.st_ino
 
-    Catches what lexical and final-target checks miss: an in-repo symlink to
-    somewhere else (``<repo>/link -> /elsewhere``), reached through a
-    symlinked prefix of the repo itself (``/tmp`` -> ``/private/tmp``).
+
+def _ancestor_with_identity(resolved: Path, identity: tuple[int, int]) -> Path | None:
+    """The first of ``resolved`` and its parents that is the directory ``identity``.
+
+    Compared by device and inode, not by spelling, so another spelling of the
+    directory on a case-insensitive file system still matches. A path that
+    can't be stat'ed is skipped: it can't be opened through either.
     """
-    abs_candidate = Path(os.path.abspath(candidate))
-    for path in (abs_candidate, *abs_candidate.parents):
+    for path in (resolved, *resolved.parents):
         try:
-            if path.resolve().is_relative_to(resolved_repo):
-                return True
-        except OSError, RuntimeError:
+            st = os.stat(path)
+        except OSError:
             continue
+        if (st.st_dev, st.st_ino) == identity:
+            return path
+    return None
+
+
+def _follows_repo_symlink(candidate: Path, repo_identity: tuple[int, int]) -> bool:
+    """True when reaching ``candidate`` follows a symlink that sits in the repo.
+
+    Walks the path as realpath does: one component at a time, ``..`` included
+    (``os.path.abspath`` would drop a symlink together with the ``..`` after
+    it), splicing in each symlink's target, where an absolute target restarts
+    from the root. Every symlink followed counts, whether the path names it or
+    another link's target leads to it. A missing component is taken as a plain
+    name, as :meth:`Path.resolve` takes it. Raises OSError when an entry can't
+    be inspected, or past ``_MAX_SYMLINK_HOPS`` links.
+    """
+    absolute = candidate.absolute()
+    current = Path(absolute.anchor)
+    pending = list(reversed(absolute.parts[1:]))
+    hops = 0
+    while pending:
+        name = pending.pop()
+        if name == os.pardir:
+            current = current.parent
+            continue
+        entry = current / name
+        try:
+            mode = os.lstat(entry).st_mode
+        except FileNotFoundError, NotADirectoryError:
+            current = entry
+            continue
+        if not stat.S_ISLNK(mode):
+            current = entry
+            continue
+        if _ancestor_with_identity(current, repo_identity) is not None:
+            return True
+        hops += 1
+        if hops > _MAX_SYMLINK_HOPS:
+            raise OSError(errno.ELOOP, "too many levels of symbolic links")
+        target = Path(os.readlink(entry))
+        if target.is_absolute():
+            current = Path(target.anchor)
+            pending.extend(reversed(target.parts[1:]))
+        else:
+            pending.extend(reversed(target.parts))
     return False
+
+
+def _path_reaches_repo(candidate: Path, resolved_repo: Path) -> bool:
+    """True when the path leads into the reviewed repository, or through it.
+
+    That is, when its target, or a directory it names on the way (with ``..``
+    removed), resolves in the repo, or when reaching it follows a symlink the
+    repo holds: even one that a later ``..`` steps back out of, or one that
+    another link's target leads to (:func:`_follows_repo_symlink`). Directories are
+    compared by identity, so on a case-insensitive file system a path that
+    spells the repo in another case still counts. Fails closed: a path that
+    can't be inspected counts as reaching the repo.
+    """
+    try:
+        repo_identity = _dir_identity(resolved_repo)
+        abs_candidate = Path(os.path.abspath(candidate))
+        targets = (Path(candidate), abs_candidate, *abs_candidate.parents)
+        if any(
+            _ancestor_with_identity(path.resolve(), repo_identity) is not None
+            for path in targets
+        ):
+            return True
+        return _follows_repo_symlink(Path(candidate), repo_identity)
+    except OSError, RuntimeError:
+        return True
+
+
+def _repo_relative_path(resolved: Path, resolved_repo: Path) -> str | None:
+    """``resolved`` relative to the repo's top level, or None when it's outside.
+
+    The top level is found by identity, as in :func:`_path_reaches_repo`.
+    """
+    try:
+        top = _ancestor_with_identity(resolved, _dir_identity(resolved_repo))
+    except OSError:
+        return None
+    return None if top is None else resolved.relative_to(top).as_posix()
 
 
 def _validate_external_path(
     raw_path: str | Path,
     resolved_repo: Path,
-    raw_repo_root: str | Path,
     *,
     label: str,
 ) -> tuple[Path, Path]:
@@ -280,55 +351,22 @@ def _validate_external_path(
     candidate = Path(raw)
     _reject_symlink(candidate, label=label)
     resolved_candidate = _safe_resolve(candidate, label=label)
-    abs_candidate = Path(os.path.abspath(candidate))
-    abs_repo = Path(os.path.abspath(raw_repo_root))
-    if (
-        resolved_candidate.is_relative_to(resolved_repo)
-        or abs_candidate.is_relative_to(resolved_repo)
-        or abs_candidate.is_relative_to(abs_repo)
-        or _path_reaches_repo(candidate, resolved_repo)
-    ):
+    if _path_reaches_repo(candidate, resolved_repo):
         raise TrustError(f"{label} must reside outside the reviewed repository")
     return candidate, resolved_candidate
 
 
 def _atomic_write_bytes(out_path: Path, data: bytes) -> None:
-    """Atomically write ``data`` to ``out_path`` via a sibling tempfile."""
-    raw_str = os.fspath(out_path)
-    if (
-        not raw_str.strip()
-        or findings._has_control_char(raw_str)
-        or findings._has_surrogate(raw_str)
-    ):
-        raise TrustError("invalid output file path")
-    _reject_symlink(out_path, label=checks.safe_error_text(out_path.name or "output"))
-    if out_path.exists() and out_path.is_dir():
-        raise TrustError("output path must not be a directory")
-    tmp_name: str | None = None
+    """Atomically write ``data`` to ``out_path`` (checks.atomic_write_bytes)."""
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=out_path.parent,
-            prefix=".vld8-tmp-",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
-            tmp_name = handle.name
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, out_path)
-        tmp_name = None
+        checks.atomic_write_bytes(out_path, data)
+    except ValueError as exc:
+        raise TrustError(str(exc)) from exc
     except OSError as exc:
+        name = checks.safe_error_text(out_path.name)
         raise TrustError(
-            f"cannot write output file: {checks.safe_error_text(exc)}"
+            f"cannot write output file {name}: {checks.safe_error_text(exc)}"
         ) from exc
-    finally:
-        if tmp_name is not None:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
 
 
 def atomic_write_text(out_path: Path, text: str) -> None:
@@ -360,14 +398,79 @@ def atomic_write_json(out_path: Path, data: Any) -> None:
     atomic_write_text(out_path, rendered)
 
 
+def _git_common_dir(resolved_repo: Path) -> Path:
+    """The repository's resolved git common dir, which must not be a symlink."""
+    raw_out = _run_git(
+        resolved_repo, "rev-parse", "--path-format=absolute", "--git-common-dir"
+    )
+    common_str = raw_out.decode("utf-8", errors="replace").strip()
+    if not common_str:
+        raise TrustError("git rev-parse --git-common-dir returned empty output")
+    common_path = Path(common_str)
+    raw_common = (
+        common_path if common_path.is_absolute() else resolved_repo / common_path
+    )
+    _reject_symlink(raw_common, label="git-common-dir")
+    return _safe_resolve(raw_common, label="git-common-dir")
+
+
+def _in_git_dir_outside_worktree(
+    candidate: Path, resolved: Path, resolved_repo: Path
+) -> bool:
+    """Whether ``resolved``, which ``candidate`` names, is in the git common dir
+    and not in the worktree.
+
+    The common dir must be the inner of the two, since a worktree nested in a
+    bare repository's directory is still the worktree, and it must be reached
+    without following a symlink in the repository. Raises OSError or TrustError
+    when that can't be worked out.
+    """
+    repo_identity = _dir_identity(resolved_repo)
+    common_top = _ancestor_with_identity(
+        resolved, _dir_identity(_git_common_dir(resolved_repo))
+    )
+    repo_top = _ancestor_with_identity(resolved, repo_identity)
+    return (
+        common_top is not None
+        and (repo_top is None or common_top.is_relative_to(repo_top))
+        and not _follows_repo_symlink(candidate, repo_identity)
+    )
+
+
+def _state_dir_allowed(candidate: Path, resolved: Path, resolved_repo: Path) -> bool:
+    """Whether review state may go in ``resolved``, which ``candidate`` names.
+
+    It must be outside the reviewed repository, or in its git common dir and not
+    in the worktree; and the worktree must not sit at or under the ``runs`` dir
+    that run directories are made in. Fails closed.
+    """
+    try:
+        try:
+            runs_identity = _dir_identity(resolved / "runs")
+        except FileNotFoundError, NotADirectoryError:
+            pass
+        else:
+            if _ancestor_with_identity(resolved_repo, runs_identity) is not None:
+                return False
+        if not _path_reaches_repo(candidate, resolved_repo):
+            return True
+        return _in_git_dir_outside_worktree(candidate, resolved, resolved_repo)
+    except OSError, RuntimeError, TrustError:
+        return False
+
+
 def resolve_state_dir(
     repo_root: str | Path,
     state_dir: str | Path | None = None,
 ) -> Path:
-    """Resolve external state directory (``<git-common-dir>/vld8`` by default).
+    """Resolve the state directory (``<git-common-dir>/vld8`` by default).
 
-    When ``--state-dir`` is provided explicitly, rejects symlinks and rejects
-    any path inside ``repo_root`` so review state never lands in the worktree.
+    An explicit ``--state-dir`` must not be a symlink, and must be outside the
+    reviewed repository or in its git common dir, where the default lives,
+    reached without following a symlink in the repository. A worktree nested in
+    the common dir's directory doesn't count as the common dir, and no state
+    dir may hold the worktree in its ``runs`` dir, the default included. So
+    review state never lands in the worktree.
     """
     try:
         resolved_repo, _ = checks.resolve_repo_root(repo_root)
@@ -375,26 +478,26 @@ def resolve_state_dir(
         raise TrustError(str(exc)) from exc
 
     if state_dir is None:
-        raw_out = _run_git(
-            resolved_repo, "rev-parse", "--path-format=absolute", "--git-common-dir"
-        )
-        common_str = raw_out.decode("utf-8", errors="replace").strip()
-        if not common_str:
-            raise TrustError("git rev-parse --git-common-dir returned empty output")
-        common_path = Path(common_str)
-        raw_common = (
-            common_path if common_path.is_absolute() else resolved_repo / common_path
-        )
-        _reject_symlink(raw_common, label="git-common-dir")
-        resolved_common = _safe_resolve(raw_common, label="git-common-dir")
-        target = resolved_common / "vld8"
+        target = _git_common_dir(resolved_repo) / "vld8"
         _reject_symlink(target, label="state-dir")
+        if not _state_dir_allowed(target, target, resolved_repo):
+            raise TrustError(
+                "the default state dir, <git-common-dir>/vld8, would put review "
+                "runs in the reviewed worktree; pass --state-dir outside it"
+            )
         return target
 
-    _, resolved_explicit = _validate_external_path(
-        state_dir, resolved_repo, repo_root, label="state-dir"
+    raw = _validate_path_string(state_dir, label="state-dir")
+    candidate = Path(raw)
+    _reject_symlink(candidate, label="state-dir")
+    resolved = _safe_resolve(candidate, label="state-dir")
+    if _state_dir_allowed(candidate, resolved, resolved_repo):
+        return resolved
+    raise TrustError(
+        "state-dir must reside outside the reviewed repository, or in its git "
+        "common dir without passing through a symlink, and must not hold the "
+        "worktree in its runs dir"
     )
-    return resolved_explicit
 
 
 def prepare_run_dir(
@@ -646,17 +749,30 @@ def _try_fetch_pr_ref(
         or any(ch.isspace() for ch in remote_or_url)
     ):
         return False, "invalid git remote or URL"
-    refspec = f"pull/{pr_number}/head"
+    # A private, per-run ref instead of FETCH_HEAD, which a concurrent fetch in
+    # the same repo can overwrite; --refmap= keeps a configured refs/pull/*
+    # refspec from also moving the user's remote-tracking refs.
+    tmp_ref = f"refs/vld8/tmp/pr-{pr_number}-{secrets.token_hex(8)}"
     try:
-        _run_git(repo_root, "fetch", "--no-tags", remote_or_url, refspec)
-        out = _run_git(repo_root, "rev-parse", "--verify", "FETCH_HEAD")
+        _run_git(
+            repo_root,
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--refmap=",
+            remote_or_url,
+            f"+refs/pull/{pr_number}/head:{tmp_ref}",
+        )
+        out = _run_git(repo_root, "rev-parse", "--verify", tmp_ref)
     except TrustError as exc:
         return False, str(exc)
+    finally:
+        _run_git_quietly(repo_root, "update-ref", "-d", tmp_ref)
     fetched_oid = out.decode("utf-8", errors="replace").strip()
     if fetched_oid != expected_oid:
         return (
             False,
-            f"FETCH_HEAD ({checks.safe_error_text(fetched_oid)}) "
+            f"the fetched PR head ({checks.safe_error_text(fetched_oid)}) "
             f"did not match headRefOid ({expected_oid})",
         )
     return True, None
@@ -724,103 +840,6 @@ def _fetch_pr_head(
     return False, None, reason
 
 
-@contextmanager
-def checkout_pr_worktree(
-    repo_root: str | Path,
-    meta: PRMetadata,
-) -> Iterator[WorktreeHandle]:
-    """Check out ``meta.head_ref_oid`` into an isolated temporary worktree.
-
-    Never falls back to the user's checkout when fetch fails, initializes
-    submodules only for trusted same-repo PRs, and guarantees cleanup on exit.
-    """
-    try:
-        resolved_repo, _ = checks.resolve_repo_root(repo_root)
-        valid_pr = checks.validate_pr_number(meta.number)
-    except checks.ChecksError as exc:
-        raise TrustError(str(exc)) from exc
-
-    if not checks._GIT_OID_RE.match(meta.head_ref_oid):
-        raise TrustError("PRMetadata head_ref_oid is invalid")
-
-    fetched, source, fetch_err = _fetch_pr_head(
-        resolved_repo, valid_pr, meta.head_ref_oid
-    )
-    if not fetched:
-        yield WorktreeHandle(
-            path=None,
-            available=False,
-            tree_id=None,
-            head_oid=meta.head_ref_oid,
-            fetch_source=None,
-            submodules_initialized=False,
-            reason=fetch_err,
-        )
-        return
-
-    tmp_root = tempfile.mkdtemp(prefix="vld8-wt-")
-    submodules_ok = False
-    reason: str | None = None
-    added = False
-    wt_dir: Path | None = None
-
-    try:
-        wt_dir = _safe_resolve(Path(tmp_root), label="worktree") / "tree"
-        _run_git_quietly(resolved_repo, "worktree", "prune")
-        try:
-            _run_git(
-                resolved_repo,
-                "worktree",
-                "add",
-                "--detach",
-                str(wt_dir),
-                meta.head_ref_oid,
-            )
-            added = True
-        except TrustError as exc:
-            yield WorktreeHandle(
-                path=None,
-                available=False,
-                tree_id=None,
-                head_oid=meta.head_ref_oid,
-                fetch_source=source,
-                submodules_initialized=False,
-                reason=str(exc),
-            )
-            return
-
-        tree_id = compute_tree_id(wt_dir, meta.head_ref_oid)
-        if (
-            can_run_repo_tools(meta.trusted)
-            and meta.is_cross_repository is False
-            and meta.author_is_bot is False
-        ):
-            try:
-                status_raw = _run_git(wt_dir, "submodule", "status")
-                if status_raw.strip():
-                    _run_git(wt_dir, "submodule", "update", "--init", "--recursive")
-                    submodules_ok = True
-            except TrustError as exc:
-                reason = f"submodule init skipped: {exc}"
-
-        yield WorktreeHandle(
-            path=wt_dir,
-            available=True,
-            tree_id=tree_id,
-            head_oid=meta.head_ref_oid,
-            fetch_source=source,
-            submodules_initialized=submodules_ok,
-            reason=reason,
-        )
-    finally:
-        if added:
-            _run_git_quietly(
-                resolved_repo, "worktree", "remove", "--force", str(wt_dir)
-            )
-        shutil.rmtree(tmp_root, ignore_errors=True)
-        _run_git_quietly(resolved_repo, "worktree", "prune")
-
-
 def _parse_toml_bytes(raw: bytes, *, source_label: str) -> dict[str, Any]:
     try:
         return tomllib.loads(raw.decode("utf-8"))
@@ -848,12 +867,7 @@ def load_trusted_file(
         raise TrustError(str(exc)) from exc
 
     if external_path is not None:
-        ext_path, _ = _validate_external_path(
-            external_path,
-            resolved_repo,
-            repo_root,
-            label=label,
-        )
+        ext_path, _ = _validate_external_path(external_path, resolved_repo, label=label)
         try:
             raw = checks._read_explicit_regular_file(
                 ext_path, max_bytes=max_bytes, label=label
@@ -927,68 +941,41 @@ def load_trusted_config(
     return _parse_toml_bytes(raw, source_label=source_label), prov
 
 
-def _validate_dest_dir(
-    dest_dir: str | Path,
-    resolved_repo: Path,
-    raw_repo_root: str | Path,
-) -> Path:
-    """Allow external dest dirs or validated ``<git-common-dir>/vld8/runs/...``."""
+def _validate_dest_dir(dest_dir: str | Path, resolved_repo: Path) -> Path:
+    """Allow external dest dirs or ones in ``<git-common-dir>/vld8/runs``.
+
+    A dest dir that reaches the repository must be in the runs dir, compared by
+    identity once it exists, and pass the same rule as a state dir in the git
+    common dir, so files written there can't land in ``.git/hooks`` or the
+    worktree.
+    """
     raw = _validate_path_string(dest_dir, label="dest-dir")
     dest_path = Path(raw)
     _reject_symlink(dest_path, label="dest-dir")
     resolved_dest = _safe_resolve(dest_path, label="dest-dir")
-    abs_dest = Path(os.path.abspath(dest_path))
-    abs_repo = Path(os.path.abspath(raw_repo_root))
-    in_repo = (
-        resolved_dest.is_relative_to(resolved_repo)
-        or abs_dest.is_relative_to(resolved_repo)
-        or abs_dest.is_relative_to(abs_repo)
-    )
-    if not in_repo:
+    if not _path_reaches_repo(dest_path, resolved_repo):
         return resolved_dest
 
-    default_state_dir = resolve_state_dir(resolved_repo, state_dir=None)
-    runs_dir = default_state_dir / "runs"
+    runs_dir = resolve_state_dir(resolved_repo, state_dir=None) / "runs"
     _reject_symlink(runs_dir, label="runs-dir")
-    runs_root = _safe_resolve(runs_dir, label="runs-dir")
-    if not resolved_dest.is_relative_to(runs_root):
+    try:
+        try:
+            in_runs = (
+                _ancestor_with_identity(resolved_dest, _dir_identity(runs_dir))
+                is not None
+            )
+        except FileNotFoundError:
+            # No runs dir yet, so nothing to compare with but its spelling.
+            in_runs = resolved_dest.is_relative_to(runs_dir.resolve())
+        allowed = in_runs and _in_git_dir_outside_worktree(
+            dest_path, resolved_dest, resolved_repo
+        )
+    except OSError, RuntimeError, TrustError:
+        allowed = False
+    if not allowed:
         raise TrustError(
             "dest-dir must reside outside repo_root or under <git-common-dir>/vld8/runs"
         )
-
-    runs_anc = next(
-        (
-            cand
-            for cand in (abs_dest, *abs_dest.parents)
-            if _safe_resolve(cand, label="dest-dir") == runs_root
-        ),
-        None,
-    )
-    if runs_anc is None or len(runs_anc.parts) < 3:
-        raise TrustError(
-            "dest-dir must reside outside repo_root or under <git-common-dir>/vld8/runs"
-        )
-    vld8_anc = runs_anc.parent
-    common_anc = vld8_anc.parent
-    _reject_symlink(runs_anc, label="runs-dir")
-    _reject_symlink(vld8_anc, label="state-dir")
-    _reject_symlink(common_anc, label="git-common-dir")
-    if (
-        _safe_resolve(vld8_anc, label="state-dir") != runs_root.parent
-        or _safe_resolve(common_anc, label="git-common-dir") != runs_root.parent.parent
-    ):
-        raise TrustError("dest-dir traverses invalid state-dir components")
-    repo_anc = common_anc.parent
-    if _safe_resolve(repo_anc, label="repo") == resolved_repo and (
-        (repo_anc != abs_repo and repo_anc.is_relative_to(abs_repo))
-        or (repo_anc != resolved_repo and repo_anc.is_relative_to(resolved_repo))
-    ):
-        raise TrustError("dest-dir traverses invalid repository subpath")
-
-    cur = runs_anc
-    for segment in abs_dest.relative_to(runs_anc).parts:
-        cur = cur / segment
-        _reject_symlink(cur, label=f"dest-dir/{segment}")
     return resolved_dest
 
 
@@ -1005,7 +992,7 @@ def extract_base_tool_config(
     except checks.ChecksError as exc:
         raise TrustError(str(exc)) from exc
     clean_base = _validate_single_git_ref(base_ref, label="baseRef")
-    resolved_dest = _validate_dest_dir(dest_dir, resolved_repo, repo_root)
+    resolved_dest = _validate_dest_dir(dest_dir, resolved_repo)
 
     try:
         raw = checks._read_git_tree_regular_file(

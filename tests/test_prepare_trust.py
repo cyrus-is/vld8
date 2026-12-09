@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for trust boundaries, external state, PR worktrees, and evidence (#128).
+"""Tests for trust boundaries, external state, PR fetches, and evidence (#128).
 
 Dependency-free (no pytest): run from the repo root with
 
@@ -220,7 +220,7 @@ def test_state_dir_run_dir_and_atomic_writes() -> None:
         )
 
 
-def test_pr_metadata_fork_bot_and_worktree() -> None:
+def test_pr_metadata_fork_bot_and_fetch() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-trust-pr-") as tmp:
         root = Path(tmp)
         upstream_bare = root / "upstream.git"
@@ -352,116 +352,51 @@ def test_pr_metadata_fork_bot_and_worktree() -> None:
                     8,
                 )
 
-        # checkout_pr_worktree validates wrong origin OID -> falls back to upstream
-        # -> checks out external detached worktree at pr_oid -> cleans up on error.
-        wt_seen: Path | None = None
-        try:
-            with trust.checkout_pr_worktree(clone_repo, meta_same) as wt:
-                wt_seen = wt.path
-                check(
-                    "worktree checks out exact headRefOid outside clone via upstream",
-                    wt.available is True
-                    and wt.fetch_source == "upstream"
-                    and wt.path is not None
-                    and wt.path.is_dir()
-                    and not wt.path.is_relative_to(clone_repo.resolve())
-                    and _git(wt.path, "rev-parse", "HEAD") == pr_oid,
-                )
-                raise RuntimeError("boom during review")
-        except RuntimeError:
-            pass
+        # origin's pull/7/head is another commit, so the head fetch falls back to
+        # upstream. Each fetch goes to a private ref, deleted afterwards: never
+        # FETCH_HEAD, which a concurrent run can overwrite, and never a
+        # remote-tracking ref, even with a refs/pull/* refspec configured.
+        _git(
+            clone_repo,
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/pull/*/head:refs/remotes/origin/pr/*",
+        )
+        fetch_head = clone_repo / ".git" / "FETCH_HEAD"
+        fetch_head.write_text(f"{base_oid}\t\tsentinel\n", encoding="utf-8")
+        mismatch = trust._try_fetch_pr_ref(clone_repo, "origin", 7, pr_oid)
         check(
-            "worktree and tempdir removed cleanly after exception",
-            wt_seen is not None
-            and not wt_seen.exists()
-            and not wt_seen.parent.exists()
-            and str(wt_seen) not in _git(clone_repo, "worktree", "list"),
+            "a fetched PR head that isn't headRefOid is refused",
+            mismatch[0] is False
+            and f"the fetched PR head ({wrong_oid})" in (mismatch[1] or ""),
+        )
+        fetched = trust._fetch_pr_head(clone_repo, 7, pr_oid)
+        check(
+            "the PR head fetch checks headRefOid and falls back to upstream",
+            fetched == (True, "upstream", None)
+            and _git(clone_repo, "cat-file", "-t", pr_oid) == "commit",
+        )
+        check(
+            "the PR head fetch leaves FETCH_HEAD, remote-tracking refs and no temp ref",
+            fetch_head.read_text(encoding="utf-8") == f"{base_oid}\t\tsentinel\n"
+            and _git(clone_repo, "for-each-ref", "refs/remotes/origin/pr") == ""
+            and _git(clone_repo, "for-each-ref", "refs/vld8") == "",
         )
 
-        # Untrusted fork and same-repo bot PRs with .gitmodules skip submodules.
-        _git(work_repo, "checkout", "-q", "feat")
-        sub_gm_oid = _commit_files(
-            work_repo,
-            {
-                ".gitmodules": (
-                    '[submodule "ext"]\n'
-                    "\tpath = ext\n"
-                    "\turl = https://example.invalid/sub.git\n"
-                )
-            },
-            "pr with gitmodules",
-        )
-        _git(work_repo, "push", "-q", "origin", f"{sub_gm_oid}:refs/pull/77/head")
-        orig_run = checks._run_command
-        for kind, is_cross, is_bot, reasons in [
-            ("fork", True, False, ("fork",)),
-            ("same-repo bot", False, True, ("bot",)),
-        ]:
-            untrusted_meta = trust.PRMetadata(
-                number=77,
-                title=f"{kind} PR",
-                body="",
-                url="https://github.com/org/repo/pull/77",
-                author_login="dependabot[bot]" if is_bot else "bob",
-                author_is_bot=is_bot,
-                head_ref_name="feat",
-                head_ref_oid=sub_gm_oid,
-                base_ref_name="main",
-                is_cross_repository=is_cross,
-                trusted=False,
-                untrusted_reasons=reasons,
-            )
-            seen_cmds: list[list[str]] = []
-
-            def _make_spy(cmd_log: list[list[str]]) -> Any:
-                def _spy(argv: list[str], **kwargs: Any) -> bytes:
-                    cmd_log.append(list(argv))
-                    return orig_run(argv, **kwargs)
-
-                return _spy
-
-            with mock.patch(
-                "vld8.checks._run_command", side_effect=_make_spy(seen_cmds)
-            ):
-                with trust.checkout_pr_worktree(clone_repo, untrusted_meta) as wt_u:
-                    check(
-                        f"{kind} PR worktree checks out without submodules",
-                        wt_u.available is True
-                        and wt_u.path is not None
-                        and (wt_u.path / ".gitmodules").is_file()
-                        and wt_u.submodules_initialized is False,
-                    )
-            check(
-                f"{kind} PR never executes git submodule command",
-                not any("submodule" in cmd for cmd in seen_cmds),
-            )
-
-        # Unfetchable headRefOid fails gracefully with available=False (never fallback).
-        missing_meta = trust.PRMetadata(
-            number=999,
-            title="Missing",
-            body="",
-            url="https://github.com/org/repo/pull/999",
-            author_login="alice",
-            author_is_bot=False,
-            head_ref_name="feat",
-            head_ref_oid="deadbeef" * 5,
-            base_ref_name="main",
-            is_cross_repository=False,
-            trusted=True,
-            untrusted_reasons=(),
-        )
+        # An unfetchable headRefOid fails with a reason; nothing falls back.
         with mock.patch(
             "vld8.trust._resolve_gh_repo_url",
             return_value=None,
         ):
-            with trust.checkout_pr_worktree(clone_repo, missing_meta) as wt_missing:
-                check(
-                    "unfetchable PR yields available=False instead of user checkout",
-                    wt_missing.available is False
-                    and wt_missing.path is None
-                    and wt_missing.reason is not None,
-                )
+            missing = trust._fetch_pr_head(clone_repo, 999, "deadbeef" * 5)
+        check(
+            "an unfetchable PR head fails with a reason for each remote tried",
+            missing[:2] == (False, None)
+            and "origin: " in (missing[2] or "")
+            and "upstream: " in (missing[2] or "")
+            and _git(clone_repo, "for-each-ref", "refs/vld8") == "",
+        )
 
         # Trusted base-ref config ignores PR branch's modified .vld8.toml (`max = 999`).
         _git(work_repo, "push", "-q", "upstream", "main")
@@ -881,16 +816,15 @@ def test_extended_trust_and_edge_branches() -> None:
                 trust._resolve_gh_repo_url(repo) == "https://github.com/org/repo",
             )
 
-        # checkout_pr_worktree origin direct hit + gh-url fallback + trusted submodule.
+        # _fetch_pr_head: origin direct hit, then the gh-url fallback.
         origin_bare = root / "org_direct.git"
         _git(root, "init", "-q", "--bare", str(origin_bare))
         _git(repo, "remote", "add", "origin", str(origin_bare))
         _git(repo, "push", "-q", "origin", f"{head_oid}:refs/pull/12/head")
-        with trust.checkout_pr_worktree(repo, valid_meta) as wt_orig:
-            check(
-                "checkout_pr_worktree succeeds directly via origin",
-                wt_orig.available is True and wt_orig.fetch_source == "origin",
-            )
+        check(
+            "_fetch_pr_head succeeds directly via origin",
+            trust._fetch_pr_head(repo, 12, head_oid) == (True, "origin", None),
+        )
 
         with (
             mock.patch(
@@ -907,85 +841,6 @@ def test_extended_trust_and_edge_branches() -> None:
                 "_fetch_pr_head falls back to gh-url cleanly",
                 ok_gh is True and src_gh == "gh-url",
             )
-
-        # Trusted submodule failure is non-fatal (recorded in reason).
-        sub_mod_repo = root / "sub_mod_repo"
-        _init_git_repo(sub_mod_repo)
-        sub_oid = _commit_files(sub_mod_repo, {"lib.py": "v = 1\n"}, "sub")
-        (repo / ".gitmodules").write_text(
-            '[submodule "ext"]\n\tpath = ext\n\turl = file:///nonexistent/sub.git\n',
-            encoding="utf-8",
-        )
-        _git(repo, "add", ".gitmodules")
-        _git(repo, "commit", "-qm", "add broken gitmodules")
-        gm_oid = _git(repo, "rev-parse", "HEAD")
-        _git(repo, "push", "-q", "origin", f"{gm_oid}:refs/pull/13/head")
-        meta_sub = trust.PRMetadata(
-            number=13,
-            title="Sub",
-            body="",
-            url="https://github.com/org/repo/pull/13",
-            author_login="alice",
-            author_is_bot=False,
-            head_ref_name="feat",
-            head_ref_oid=gm_oid,
-            base_ref_name="main",
-            is_cross_repository=False,
-            trusted=True,
-            untrusted_reasons=(),
-        )
-        orig_run = trust._run_git_or_gh
-
-        def _submodule_runner(should_fail: bool) -> Any:
-            def _runner(argv: list[str], *, cwd: Path, **kwargs: Any) -> bytes:
-                if "submodule" in argv:
-                    if "status" in argv:
-                        return b"-" + sub_oid.encode("utf-8") + b" ext\n"
-                    if "update" in argv:
-                        if should_fail:
-                            raise trust.TrustError("submodule fetch failed")
-                        return b""
-                return orig_run(argv, cwd=cwd, **kwargs)
-
-            return _runner
-
-        with (
-            mock.patch(
-                "vld8.trust._try_fetch_pr_ref",
-                return_value=(True, None),
-            ),
-            mock.patch.object(
-                trust,
-                "_run_git_or_gh",
-                side_effect=_submodule_runner(True),
-            ),
-        ):
-            with trust.checkout_pr_worktree(repo, meta_sub) as wt_sub:
-                check(
-                    "submodule init failure is non-fatal and recorded in reason",
-                    wt_sub.available is True
-                    and wt_sub.submodules_initialized is False
-                    and "submodule init skipped" in (wt_sub.reason or ""),
-                )
-
-        with (
-            mock.patch(
-                "vld8.trust._try_fetch_pr_ref",
-                return_value=(True, None),
-            ),
-            mock.patch.object(
-                trust,
-                "_run_git_or_gh",
-                side_effect=_submodule_runner(False),
-            ),
-        ):
-            with trust.checkout_pr_worktree(repo, meta_sub) as wt_sub_ok:
-                check(
-                    "trusted non-fork PR with submodules sets submodules_initialized",
-                    wt_sub_ok.available is True
-                    and wt_sub_ok.submodules_initialized is True
-                    and wt_sub_ok.reason is None,
-                )
 
         # State/atomic/config/evidence edge error paths.
         _expect_error(
@@ -1020,6 +875,34 @@ def test_extended_trust_and_edge_branches() -> None:
             trust.atomic_write_text,
             root / "x.txt",
             123,  # type: ignore[arg-type]
+        )
+        link_target = root / "link-target.txt"
+        link_target.write_text("kept", encoding="utf-8")
+        (root / "out-link.txt").symlink_to(link_target)
+        _expect_error(
+            "atomic_write_text refuses a symlink and leaves its target alone",
+            trust.atomic_write_text,
+            root / "out-link.txt",
+            "abc",
+            needle="out-link.txt must not be a symlink",
+        )
+        check(
+            "the refused symlink's target is unchanged",
+            link_target.read_text(encoding="utf-8") == "kept",
+        )
+        _expect_error(
+            "atomic_write_text wraps a failed write into TrustError",
+            trust.atomic_write_text,
+            root / "no-such-dir" / "x.txt",
+            "abc",
+            needle="cannot write output file x.txt: ",
+        )
+        _expect_error(
+            "atomic_write_text names a path it can't inspect",
+            trust.atomic_write_text,
+            link_target / "x.txt",
+            "abc",
+            needle="cannot inspect x.txt: ",
         )
 
         # load_trusted_config requires explicit base_ref XOR external_config.
@@ -1157,26 +1040,6 @@ def test_extended_trust_and_edge_branches() -> None:
 
         ok_flag, _ = trust._try_fetch_pr_ref(repo, "-evil", 12, head_oid)
         check("_try_fetch_pr_ref rejects leading-dash remote", not ok_flag)
-
-        bad_pr_meta = trust.PRMetadata(
-            number=0,
-            title="Zero PR",
-            body="",
-            url="https://github.com/org/repo/pull/12",
-            author_login="alice",
-            author_is_bot=False,
-            head_ref_name="feat",
-            head_ref_oid=head_oid,
-            base_ref_name="main",
-            is_cross_repository=False,
-            trusted=True,
-            untrusted_reasons=(),
-        )
-        try:
-            with trust.checkout_pr_worktree(repo, bad_pr_meta):
-                check("checkout_pr_worktree rejects non-positive PR number", False)
-        except trust.TrustError:
-            check("checkout_pr_worktree rejects non-positive PR number", True)
 
         outside_dir = root / "outside_target"
         outside_dir.mkdir()
@@ -1512,24 +1375,6 @@ def test_extended_trust_and_edge_branches() -> None:
                 and "\n\tLine 2" in san_dict["body"],
             )
 
-        # checkout_pr_worktree removes tmp_root even if git worktree remove times out.
-        orig_subproc_run = trust.subprocess.run
-
-        def _timeout_remove(argv: list[str], **kwargs: Any) -> Any:
-            if len(argv) >= 5 and argv[3] == "worktree" and argv[4] == "remove":
-                raise trust.subprocess.TimeoutExpired(argv, 1.0)
-            return orig_subproc_run(argv, **kwargs)
-
-        timed_out_wt: Path | None = None
-        with mock.patch("vld8.trust.subprocess.run", side_effect=_timeout_remove):
-            with trust.checkout_pr_worktree(repo, valid_meta) as wt_to:
-                timed_out_wt = wt_to.path
-                check("worktree created before timeout probe", wt_to.available)
-        check(
-            "checkout_pr_worktree removes tempdir even when worktree remove times out",
-            timed_out_wt is not None and not timed_out_wt.parent.exists(),
-        )
-
         # GIT_DIR override in env must not hijack resolve_state_dir / compute_tree_id.
         expected_cur_tree = trust.compute_tree_id(repo, "HEAD")
         other_repo = root / "other_git_env_repo"
@@ -1671,50 +1516,333 @@ def test_extended_trust_and_edge_branches() -> None:
                 "(+" in msg and "more)" in msg,
             )
 
-        orig_checks_run = checks._run_command
-        for kind, spoof_trusted, is_bot in [
-            ("truthy non-bool trusted", 1, False),
-            ("bot flag with trusted=True", True, True),
-        ]:
-            spoof_meta = trust.PRMetadata(
-                number=13,
-                title=kind,
-                body="",
-                url="https://github.com/org/repo/pull/13",
-                author_login="bot" if is_bot else "alice",
-                author_is_bot=is_bot,
-                head_ref_name="feat",
-                head_ref_oid=gm_oid,
-                base_ref_name="main",
-                is_cross_repository=False,
-                trusted=spoof_trusted,  # type: ignore[arg-type]
-                untrusted_reasons=(),
+
+def test_outside_repo_checks_follow_the_path_as_walked() -> None:
+    """#172: the outside-the-repository checks see what the OS walks through."""
+    with tempfile.TemporaryDirectory(prefix="vld8-trust-walk-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        head_oid = _commit_files(repo, {"pyproject.toml": "[x]\nv = 1\n"}, "init")
+        far = root / "far" / "a" / "b"
+        far.mkdir(parents=True)
+        (root / "cfg.toml").write_text("[ok]\nx = 1\n", encoding="utf-8")
+        (repo / "sub").mkdir()
+        # lnk/../../.. leaves the repo by the symlink's target, not by the repo.
+        (repo / "lnk").symlink_to(far, target_is_directory=True)
+        through_link = repo / "lnk" / ".." / ".." / ".."
+        check(
+            "the test path reaches a file outside the repo, through an in-repo link",
+            (through_link / "cfg.toml").resolve() == (root / "cfg.toml").resolve(),
+        )
+        _expect_error(
+            "--state-dir with .. after an in-repo symlink is refused",
+            trust.resolve_state_dir,
+            repo,
+            through_link / "state",
+            needle="outside",
+        )
+        _expect_error(
+            "--config with .. after an in-repo symlink is refused",
+            trust.load_trusted_config,
+            repo,
+            external_config=through_link / "cfg.toml",
+            needle="outside",
+        )
+        _expect_error(
+            "a dest dir with .. after an in-repo symlink is refused",
+            trust.extract_base_tool_config,
+            repo,
+            head_oid,
+            "pyproject.toml",
+            through_link / "dest",
+            needle="outside",
+        )
+        _expect_error(
+            "a missing directory and .. before an in-repo symlink are walked too",
+            trust.resolve_state_dir,
+            repo,
+            repo / "missing" / ".." / "lnk" / ".." / ".." / ".." / "state",
+            needle="outside",
+        )
+        cfg, _ = trust.load_trusted_config(
+            repo, external_config=repo / "sub" / ".." / ".." / "cfg.toml"
+        )
+        check("a .. out of a real in-repo directory is still accepted", cfg != {})
+        prev_cwd = os.getcwd()
+        os.chdir(repo)
+        try:
+            rel_state = trust.resolve_state_dir(repo, "../rel-state")
+        finally:
+            os.chdir(prev_cwd)
+        check(
+            "a relative --state-dir of ../ from the repo's top level is accepted",
+            rel_state == (root / "rel-state").resolve(),
+        )
+
+        # The repo named by its resolved path, the files through an alias of it.
+        alias = root / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+        _expect_error(
+            "--state-dir through an aliased repo prefix and an in-repo link is refused",
+            trust.resolve_state_dir,
+            repo.resolve(),
+            alias / "repo" / "lnk" / "state",
+            needle="outside",
+        )
+        _expect_error(
+            "--config through an aliased repo prefix and an in-repo link is refused",
+            trust.load_trusted_config,
+            repo.resolve(),
+            external_config=alias / "repo" / "sub" / "cfg.toml",
+            needle="outside",
+        )
+
+        # The git common dir is where the default state dir lives.
+        git_state = repo / ".git" / "vld8-alt"
+        check(
+            "--state-dir in the git common dir is accepted",
+            trust.resolve_state_dir(repo, git_state) == git_state.resolve()
+            and trust.resolve_state_dir(repo, repo / ".git")
+            == (repo / ".git").resolve(),
+        )
+        (repo / "to-git").symlink_to(repo / ".git", target_is_directory=True)
+        _expect_error(
+            "--state-dir into the git common dir through an in-repo symlink is refused",
+            trust.resolve_state_dir,
+            repo,
+            repo / "to-git" / "vld8-alt",
+            needle="git common dir",
+        )
+        _expect_error(
+            "--state-dir that .. takes from .git back into the worktree is refused",
+            trust.resolve_state_dir,
+            repo,
+            repo / ".git" / ".." / "inside",
+            needle="outside the reviewed repository",
+        )
+        with mock.patch(
+            "vld8.trust._git_common_dir", side_effect=trust.TrustError("no git dir")
+        ):
+            _expect_error(
+                "--state-dir in the repo is refused when the git dir can't be read",
+                trust.resolve_state_dir,
+                repo,
+                git_state,
+                needle="outside",
             )
-            seen_spoof_cmds: list[list[str]] = []
-
-            def _make_spoof_spy(cmd_log: list[list[str]]) -> Any:
-                def _spy(argv: list[str], **kwargs: Any) -> bytes:
-                    cmd_log.append(list(argv))
-                    return orig_checks_run(argv, **kwargs)
-
-                return _spy
-
-            with (
-                mock.patch("vld8.trust._try_fetch_pr_ref", return_value=(True, None)),
-                mock.patch(
-                    "vld8.checks._run_command",
-                    side_effect=_make_spoof_spy(seen_spoof_cmds),
-                ),
-            ):
-                with trust.checkout_pr_worktree(repo, spoof_meta) as wt_sp:
-                    check(
-                        f"checkout_pr_worktree skips submodules for {kind}",
-                        wt_sp.available is True
-                        and wt_sp.submodules_initialized is False,
-                    )
+        wt_path = root / "linked-wt"
+        _git(repo, "worktree", "add", "-q", "--detach", str(wt_path), "HEAD")
+        try:
             check(
-                f"checkout_pr_worktree avoids git submodule for {kind}",
-                not any("submodule" in cmd for cmd in seen_spoof_cmds),
+                "a linked worktree may keep state in the shared git common dir",
+                trust.resolve_state_dir(wt_path, git_state) == git_state.resolve(),
+            )
+        finally:
+            _git(repo, "worktree", "remove", "--force", str(wt_path))
+
+        # Another spelling of the repo on a case-insensitive file system.
+        upper = root / "REPO"
+        if upper.exists():
+            _expect_error(
+                "--state-dir that spells the repo in another case is refused",
+                trust.resolve_state_dir,
+                repo,
+                upper / "state",
+                needle="outside",
+            )
+            _expect_error(
+                "--config that spells the repo in another case is refused",
+                trust.load_trusted_config,
+                repo,
+                external_config=upper / "pyproject.toml",
+                needle="outside",
+            )
+            check(
+                "the repo-relative path of another spelling is found by identity",
+                trust._repo_relative_path(upper.resolve() / "sub" / "x.md", repo)
+                == "sub/x.md",
+            )
+        else:
+            print("SKIP the file system is case-sensitive")
+
+        # Symlink chains: an outside link whose target is, or passes through, a
+        # symlink the repo holds. The tree's link decides what's read.
+        elsewhere = root / "elsewhere" / "d"
+        (elsewhere / "sub").mkdir(parents=True)
+        for name in ("map.json", "sub/map.json"):
+            (elsewhere / name).write_text('{"components": []}', encoding="utf-8")
+        (elsewhere / "cfg.toml").write_text("[ok]\nx = 1\n", encoding="utf-8")
+        (repo / "configs").symlink_to(
+            os.path.relpath(elsewhere, repo), target_is_directory=True
+        )
+        out = root / "out"
+        out.mkdir()
+        (out / "lnk").symlink_to(repo / "configs", target_is_directory=True)
+        (out / "lnk2").symlink_to(repo / "configs" / "sub", target_is_directory=True)
+        (out / "plain").symlink_to(elsewhere, target_is_directory=True)
+        # Relative targets are spliced in where the link sits; a later .. then
+        # steps out of the target, not out of the link's own directory.
+        (out / "rel").symlink_to(
+            os.path.relpath(repo / "configs", out), target_is_directory=True
+        )
+        (out / "rel2").symlink_to(
+            os.path.relpath(repo / "sub", out), target_is_directory=True
+        )
+        check(
+            "an outside link to an in-repo symlink reaches the repo",
+            trust._path_reaches_repo(out / "lnk" / "map.json", repo) is True
+            and trust._path_reaches_repo(out / "lnk2" / "map.json", repo) is True,
+        )
+        check(
+            "an outside relative link to an in-repo symlink reaches the repo",
+            trust._path_reaches_repo(out / "rel" / "map.json", repo) is True
+            and trust._path_reaches_repo(
+                out / "rel2" / ".." / "configs" / "map.json", repo
+            )
+            is True,
+        )
+        _expect_error(
+            "--config through an outside relative link to an in-repo link is refused",
+            trust.load_trusted_config,
+            repo,
+            external_config=out / "rel" / "cfg.toml",
+            needle="outside",
+        )
+        _expect_error(
+            "--config through an outside link to an in-repo symlink is refused",
+            trust.load_trusted_config,
+            repo,
+            external_config=out / "lnk" / "cfg.toml",
+            needle="outside",
+        )
+        plain_cfg, _ = trust.load_trusted_config(
+            repo, external_config=out / "plain" / "cfg.toml"
+        )
+        check("an outside link chain that never enters the repo is accepted", plain_cfg)
+        (out / "loop1").symlink_to(out / "loop2")
+        (out / "loop2").symlink_to(out / "loop1")
+        check(
+            "a symlink loop fails closed",
+            trust._path_reaches_repo(out / "loop1" / "x", repo) is True,
+        )
+        try:
+            trust._follows_repo_symlink(out / "loop1" / "x", trust._dir_identity(repo))
+            check("the symlink walk stops after its hop limit", False)
+        except OSError:
+            check("the symlink walk stops after its hop limit", True)
+
+        # Fail closed: a path that can't be inspected counts as in the repo.
+        with mock.patch("vld8.trust._dir_identity", side_effect=OSError("gone")):
+            check(
+                "_path_reaches_repo fails closed when the repo can't be stat'ed",
+                trust._path_reaches_repo(root / "elsewhere", repo) is True,
+            )
+            check(
+                "_repo_relative_path is None when the repo can't be stat'ed",
+                trust._repo_relative_path(repo / "a.md", repo) is None,
+            )
+        real_lstat = os.lstat
+
+        def _denied_lstat(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if Path(path).name == "lnk":
+                raise PermissionError("denied")
+            return real_lstat(path, *args, **kwargs)
+
+        with mock.patch("vld8.trust.os.lstat", side_effect=_denied_lstat):
+            check(
+                "_path_reaches_repo fails closed when an in-repo entry can't be read",
+                trust._path_reaches_repo(through_link / "cfg.toml", repo) is True,
+            )
+        std_runs = trust.prepare_run_dir(trust.resolve_state_dir(repo), "a" * 40, "r")
+        real_walk = trust._follows_repo_symlink
+
+        def _denied_dest_walk(candidate: Path, identity: Any) -> bool:
+            if "dest" in candidate.parts:
+                raise PermissionError("denied")
+            return real_walk(candidate, identity)
+
+        with mock.patch(
+            "vld8.trust._follows_repo_symlink", side_effect=_denied_dest_walk
+        ):
+            _expect_error(
+                "a dest dir in the runs dir is refused when its path can't be walked",
+                trust.extract_base_tool_config,
+                repo,
+                head_oid,
+                "pyproject.toml",
+                std_runs / "dest",
+                needle="vld8/runs",
+            )
+
+
+def test_state_in_a_worktree_nested_in_the_git_dir() -> None:
+    """A worktree inside a bare repository's directory is still the worktree."""
+    with tempfile.TemporaryDirectory(prefix="vld8-trust-bare-") as tmp:
+        root = Path(tmp)
+        src = root / "src"
+        _init_git_repo(src)
+        _commit_files(src, {"a.py": "x = 1\n"}, "init")
+        bare = root / "repo.git"
+        _git(root, "clone", "-q", "--bare", str(src), str(bare))
+        main = bare / "main"
+        _git(bare, "worktree", "add", "-q", str(main), "main")
+        check(
+            "a nested worktree's default state dir is in the bare repository",
+            trust.resolve_state_dir(main) == bare.resolve() / "vld8",
+        )
+        for label, state in (("in", main / "state"), ("at the top of", main)):
+            _expect_error(
+                f"--state-dir {label} a worktree nested in the git dir is refused",
+                trust.resolve_state_dir,
+                main,
+                state,
+                needle="outside",
+            )
+        check(
+            "--state-dir in the bare repository beside its nested worktree is accepted",
+            trust.resolve_state_dir(main, bare / "vld8-alt")
+            == (bare / "vld8-alt").resolve(),
+        )
+
+        # A worktree that is, or sits in, the state dir or its runs dir would
+        # receive run directories, the default state dir's included.
+        layouts = (
+            ("vld8", "vld8/runs/x"),
+            ("vld8/runs", "vld8/runs/x"),
+            ("vld8/runs/wt", "vld8/runs/wt/x"),
+        )
+        for idx, (layout, dest) in enumerate(layouts):
+            layout_bare = root / f"layout{idx}.git"
+            _git(root, "clone", "-q", "--bare", str(src), str(layout_bare))
+            wt = layout_bare / layout
+            wt.parent.mkdir(parents=True, exist_ok=True)
+            _git(layout_bare, "worktree", "add", "-q", "--detach", str(wt), "main")
+            _expect_error(
+                f"the default state dir is refused for a worktree at <common>/{layout}",
+                trust.resolve_state_dir,
+                wt,
+                needle="pass --state-dir",
+            )
+            _expect_error(
+                f"--state-dir <common>/vld8 is refused for a worktree at {layout}",
+                trust.resolve_state_dir,
+                wt,
+                layout_bare / "vld8",
+                needle="runs dir",
+            )
+            _expect_error(
+                f"a dest dir at <common>/{dest} is refused for a worktree at {layout}",
+                trust.extract_base_tool_config,
+                wt,
+                "HEAD",
+                "a.py",
+                layout_bare / dest,
+            )
+            check(
+                f"an external --state-dir still works for a worktree at {layout}",
+                trust.resolve_state_dir(wt, root / f"ext-{idx}")
+                == (root / f"ext-{idx}").resolve(),
             )
 
 
@@ -1734,7 +1862,7 @@ def test_unreadable_repo_config_fails_closed() -> None:
             needle="git exited with status",
         )
         try:
-            trust._run_git_quietly(repo, "worktree", "prune")
+            trust._run_git_quietly(repo, "update-ref", "-d", "refs/vld8/tmp/x")
             check("a cleanup git command ignores an unreadable repo config", True)
         except checks.ChecksError:
             check("a cleanup git command ignores an unreadable repo config", False)
@@ -1743,9 +1871,11 @@ def test_unreadable_repo_config_fails_closed() -> None:
 def main() -> int:
     os.environ.pop("GIT_DIR", None)
     test_state_dir_run_dir_and_atomic_writes()
-    test_pr_metadata_fork_bot_and_worktree()
+    test_pr_metadata_fork_bot_and_fetch()
     test_config_evidence_and_trusted_execution()
     test_extended_trust_and_edge_branches()
+    test_outside_repo_checks_follow_the_path_as_walked()
+    test_state_in_a_worktree_nested_in_the_git_dir()
     test_unreadable_repo_config_fails_closed()
 
     passed = sum(1 for _, ok in _results if ok)

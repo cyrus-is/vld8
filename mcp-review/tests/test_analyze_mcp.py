@@ -1399,6 +1399,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             _vcode == 0
             and _rlink.is_symlink()
             and "validation" in json.loads(_rreal.read_text(encoding="utf-8"))
+            and _rreal.read_text(encoding="utf-8").endswith("}\n")
             and stat.S_IMODE(_rreal.stat().st_mode) == 0o640,
         )
         # A trailing separator names a directory: refused, nothing created.
@@ -1435,11 +1436,10 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         check(
             "validator: is_fd_alias matches only descriptor aliases",
             all(
-                V.is_fd_alias(p)
+                A.is_fd_alias(p)
                 for p in (
                     "/dev/stdout",
                     "/dev/stderr",
-                    "/dev/stdin",
                     "/dev/fd/1",
                     "/proc/self/fd/1",
                     "/proc/thread-self/fd/2",
@@ -1449,12 +1449,16 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
                 )
             )
             and not any(
-                V.is_fd_alias(p)
+                A.is_fd_alias(p)
                 for p in (
                     "/dev/shm/x",
                     "/dev/null",
                     "/dev/fd/",
                     "/dev/stdout2",
+                    "/dev/stdin",
+                    "/dev/fd/0",
+                    "/proc/self/fd/0",
+                    "/proc/self/task/1/fd/0",
                     "/proc/self/fd/x",
                     "/proc/self/environ",
                     "dev/stdout",
@@ -1781,6 +1785,371 @@ try:
         check("behavioral: unknown schema refused", True)
 finally:
     _tmp.unlink(missing_ok=True)
+
+# --- terminal-safe text: vld8's hidden characters, held equal to its table ---
+sys.path.insert(0, str(ROOT.parent))
+from vld8 import checks  # noqa: E402
+
+check(
+    "terminal_safe escapes vld8's hidden characters (copy held equal)",
+    A._ESCAPED_CATEGORIES == checks.HIDDEN_CATEGORIES
+    and A._IGNORABLE_RANGES == checks.IGNORABLE_RANGES,
+)
+_hidden = [chr(c) for c in range(0x10000) if not 0xD800 <= c <= 0xDFFF]
+_hidden += [chr(c) for lo, hi in checks.IGNORABLE_RANGES for c in range(lo, hi + 1)]
+check(
+    "terminal_safe escapes every hidden character",
+    all(A.terminal_safe(ch) != ch for ch in _hidden if checks.is_hidden_char(ch)),
+)
+check(
+    "terminal_safe escapes zero-width, BOM, tag, filler and variation characters",
+    A.terminal_safe("a\u200bb\ufeffc\U000e0041d\u3164e\ufe0ff\\")
+    == "a\\u200bb\\ufeffc\\U000e0041d\\u3164e\\ufe0ff\\\\",
+)
+check(
+    "terminal_safe keeps printable text and marks a cut",
+    A.terminal_safe("h\u00e9llo w\u00f6rld", 5) == "h\u00e9llo...",
+)
+
+with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
+    _sdir = Path(_stmp)
+    _tools = str(FIX / "sample_tools.json")
+    _hostile = str(_sdir / "no\x1b[31m\u202e.json")
+    _shown = A.terminal_safe(_hostile)
+    for _flag, _what in (
+        ("--config", "config"),
+        ("--tools-list", "tools-list"),
+        ("--behavioral", "behavioral record"),
+        ("--allowlist", "allowlist"),
+        ("--guidance", "guidance file"),
+    ):
+        _argv = ["--tools-list", _tools] if _flag != "--tools-list" else []
+        _acode, _aout, _aerr = _amain(*_argv, _flag, _hostile)
+        check(
+            f"analyzer CLI: a missing {_flag} path is printed escaped",
+            _acode == 1
+            and _aerr == f"Error: {_what} not found: {_shown}\n"
+            and "\\x1b[31m\\u202e" in _aerr
+            and "\x1b" not in _aerr,
+        )
+
+    # Suppressions of the wrong shape are one line, not a traceback in reconcile.
+    _sfile = _sdir / "suppressions.json"
+    for _label, _body, _expected in (
+        ("a number", "5", "--suppressions file must hold a JSON array of suppressions"),
+        (
+            "an object whose suppressions is a number",
+            '{"suppressions": 5}',
+            "--suppressions file must hold a JSON array of suppressions",
+        ),
+        (
+            "a number entry",
+            "[1]",
+            "--suppressions entry 0 must be an object whose scope, code and digest "
+            "are strings",
+        ),
+        (
+            "an entry with a list scope",
+            '[{"scope": "tool", "code": "x", "digest": null}, {"scope": []}]',
+            "--suppressions entry 1 must be an object whose scope, code and digest "
+            "are strings",
+        ),
+    ):
+        _sfile.write_text(_body, encoding="utf-8")
+        _acode, _aout, _aerr = _amain(
+            "--tools-list", _tools, "--suppressions", str(_sfile)
+        )
+        check(
+            f"analyzer CLI: suppressions holding {_label} exit 1 with one line",
+            _acode == 1 and _aerr == f"Error: {_expected}\n",
+        )
+    _sfile.write_text("{}", encoding="utf-8")
+    _acode, _aout, _aerr = _amain("--tools-list", _tools, "--suppressions", str(_sfile))
+    check(
+        "analyzer CLI: an object without suppressions suppresses nothing",
+        _acode == 0 and json.loads(_aout)["stale_suppressions"] == [],
+    )
+
+    # A behavioral record of the wrong shape is one line, and its schema is
+    # repeated clipped and escaped.
+    _bfile = _sdir / "behavioral.json"
+    _unusable = "Error: behavioral record is unusable: "
+    for _label, _record, _expected in (
+        (
+            "observed_capabilities of 0",
+            {"observed_capabilities": 0},
+            "observed_capabilities must be a list of strings",
+        ),
+        (
+            "findings of an empty string",
+            {"findings": ""},
+            "findings must be a list of objects with a string severity",
+        ),
+        (
+            "findings of an empty object",
+            {"findings": {}},
+            "findings must be a list of objects with a string severity",
+        ),
+        (
+            "mixed-type observed_capabilities",
+            {"observed_capabilities": ["file_read", 1]},
+            "observed_capabilities must be a list of strings",
+        ),
+        (
+            "findings that aren't a list",
+            {"findings": 5},
+            "findings must be a list of objects with a string severity",
+        ),
+        (
+            "a finding that isn't an object",
+            {"findings": [1]},
+            "findings must be a list of objects with a string severity",
+        ),
+        (
+            "a finding with a list severity",
+            {"captured": True, "findings": [{"severity": None}, {"severity": []}]},
+            "findings must be a list of objects with a string severity",
+        ),
+        (
+            "a schema of another type",
+            {"schema": {"a": 1}},
+            "unsupported behavioral schema of type dict "
+            "(expected 'mcp-review/behavioral@1')",
+        ),
+        (
+            "a long, hostile schema",
+            {"schema": "\x1b[2J" + "x" * 100_000},
+            "unsupported behavioral schema '\\x1b[2J"
+            + "x" * 60
+            + "...' (expected 'mcp-review/behavioral@1')",
+        ),
+    ):
+        _bfile.write_text(json.dumps(_record), encoding="utf-8")
+        _acode, _aout, _aerr = _amain(
+            "--tools-list", _tools, "--behavioral", str(_bfile)
+        )
+        check(
+            f"analyzer CLI: a behavioral record with {_label} exits 1 with one line",
+            _acode == 1 and _aerr == f"{_unusable}{_expected}\n",
+        )
+
+    # Guidance of the wrong shape, a bad regex and a base-60 integer are one line.
+    _gfile = _sdir / "guidance.yaml"
+    _mapping = "must be a mapping with string keys"
+    for _label, _yaml_text, _expected in (
+        ("lists as a list", "lists: []\n", f"lists {_mapping}"),
+        (
+            "a list that is a string",
+            "lists:\n  shell_binaries: sh\n",
+            "lists.shell_binaries must be a list of strings",
+        ),
+        ("a number key", "config_smells:\n  1: {}\n", f"config_smells {_mapping}"),
+        (
+            "an entry that is a number",
+            "dangerous_capabilities:\n  x: 5\n",
+            f"dangerous_capabilities.x {_mapping}",
+        ),
+        (
+            "a list severity",
+            "dangerous_capabilities:\n  x:\n    severity: [HIGH]\n",
+            "dangerous_capabilities.x.severity must be a string",
+        ),
+        (
+            "a bad capability regex",
+            "dangerous_capabilities:\n  x:\n    patterns: ['a', '(b']\n",
+            "dangerous_capabilities.x.patterns[1] is not a valid regex (",
+        ),
+        (
+            "a bad env-key regex",
+            "sensitive_env_key_patterns: ['[']\n",
+            "sensitive_env_key_patterns[0] is not a valid regex (",
+        ),
+        (
+            "tool_injection as a number",
+            "tool_injection: 5\n",
+            f"tool_injection {_mapping}",
+        ),
+        (
+            "a bad probe regex",
+            "behavioral_probe:\n  url_param_patterns: ['(?P<']\n",
+            "behavioral_probe.url_param_patterns[0] is not a valid regex (",
+        ),
+        (
+            "a probe filler that isn't a string",
+            "behavioral_probe:\n  benign_string: 5\n",
+            "behavioral_probe.benign_string must be a string",
+        ),
+        (
+            "an argument name that isn't a string",
+            "tool_schema_signals:\n  arbitrary_arg_names: [1]\n",
+            "tool_schema_signals.arbitrary_arg_names must be a list of strings",
+        ),
+        (
+            "a hostile entry name",
+            'data_sensitivity:\n  "a\\e[31m": 5\n',
+            f"data_sensitivity.a\\x1b[31m {_mapping}",
+        ),
+    ):
+        _gfile.write_text(_yaml_text, encoding="utf-8")
+        _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+        # A regex error ends with re's own reason, so only its start is pinned.
+        check(
+            f"analyzer CLI: guidance with {_label} exits 1 with one line",
+            _acode == 1
+            and _aerr.startswith(f"Error: guidance file: {_expected}")
+            and _aerr.endswith(")\n" if _expected.endswith("(") else f"{_expected}\n")
+            and _aerr.count("\n") == 1,
+        )
+    # re's message can quote the pattern: it's escaped and clipped. A pattern
+    # too large or nested too deeply for re is one line too. re's own wording
+    # isn't pinned, only that the quoted part comes out escaped.
+    for _label, _pattern, _expected in (
+        ("an escape", "(?<\\e[31mRED", "\\x1b"),
+        ("a bidi override", "(?\\u202eevil", "\\u202e"),
+        ("a long group name", "(?P<" + "a" * 100_000 + "->x)", "..."),
+        ("a huge repeat", "a{4294967296}", "(too large or nested too deeply)\n"),
+        ("deep nesting", "(" * 1000 + ")" * 1000, "(too large or nested too deeply)\n"),
+    ):
+        _gfile.write_text(
+            f'sensitive_env_key_patterns: ["{_pattern}"]\n', encoding="utf-8"
+        )
+        _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+        check(
+            f"analyzer CLI: a guidance regex with {_label} is one short, inert line",
+            _acode == 1
+            and _aerr.startswith(
+                "Error: guidance file: sensitive_env_key_patterns[0] is not a valid "
+                "regex ("
+            )
+            and _expected in _aerr
+            and _aerr.count("\n") == 1
+            and len(_aerr) < 300
+            and "\x1b" not in _aerr
+            and "\u202e" not in _aerr,
+        )
+    # A null section, entry or field reads as absent, as a blank field did.
+    _gfile.write_text(
+        "config_smells:\n  shell_wrapper:\n"
+        "dangerous_capabilities:\n  x:\n    recommendation:\n    patterns: [zzz]\n"
+        "behavioral_findings:\n  manifest_drift:\n"
+        "behavioral_probe:\n  decoy_files:\n  benign_string:\n",
+        encoding="utf-8",
+    )
+    _gnull = A.Guidance(_gfile)
+    _gcfg = _sdir / "shell.json"
+    _gcfg.write_text(
+        json.dumps({"mcpServers": {"s": {"command": "bash", "args": ["-c", "x"]}}}),
+        encoding="utf-8",
+    )
+    _acode, _aout, _aerr = _amain("--config", str(_gcfg), "--guidance", str(_gfile))
+    _gsmells = [
+        f for s in json.loads(_aout or "{}").get("servers", []) for f in s["findings"]
+    ]
+    check(
+        "analyzer CLI: null guidance entries and fields read as absent",
+        _acode == 0
+        and any(
+            f["code"] == "shell_wrapper" and f["title"] == "shell_wrapper"
+            for f in _gsmells
+        )
+        and _gnull.observed("manifest_drift", "d")["severity"] == "MEDIUM"
+        and _gnull.capabilities["x"] == {"patterns": ["zzz"]}
+        and _gnull.probe == {},
+    )
+    # A behavioral finding with a null severity is counted as MEDIUM.
+    _bnull = _sdir / "null-severity.json"
+    _counts = []
+    for _findings in ([], [{"code": "x", "severity": None}]):
+        _bnull.write_text(
+            json.dumps({"captured": True, "findings": _findings}), encoding="utf-8"
+        )
+        _acode, _aout, _aerr = _amain(
+            "--tools-list", _tools, "--behavioral", str(_bnull)
+        )
+        _counts.append(json.loads(_aout)["summary"]["severity_counts"])
+    check(
+        "analyzer CLI: a behavioral finding with a null severity counts as MEDIUM",
+        _counts[1]["MEDIUM"] == _counts[0]["MEDIUM"] + 1 and "null" not in _counts[1],
+    )
+    # PyYAML builds a base-60 integer in quadratic time, so it is refused.
+    for _label, _yaml_text in (
+        ("a long base-60 integer", "n: " + "1:" * 80_000 + "0\n"),
+        ("an explicit base-60 integer", "n: !!int '1:0'\n"),
+    ):
+        _gfile.write_text(_yaml_text, encoding="utf-8")
+        _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+        check(
+            f"analyzer CLI: guidance with {_label} is refused at its position",
+            _acode == 1
+            and _aerr
+            == "Error: guidance file has a base-60 integer at line 1 column 4\n",
+        )
+    _gfile.write_text(
+        "n: 10\nf: 1:30.5\nlists:\n  shell_binaries: [sh]\n", encoding="utf-8"
+    )
+    _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+    check(
+        "analyzer CLI: guidance with only some sections, and other numbers, runs",
+        _acode == 0 and json.loads(_aout)["summary"]["tool_count"] > 0,
+    )
+
+    # --out: a symlink to /dev/stdout, and stdout's own file, are appended to
+    # when stdout is a file, so a >> redirect keeps its earlier content.
+    _wlog = _sdir / "log.json"
+    _wlog.write_text("earlier\n", encoding="utf-8")
+    _winode = _wlog.stat().st_ino
+    _wlink = _sdir / "out.json"
+    _wlink.symlink_to("/dev/stdout")
+    sys.stdout.flush()
+    _saved_fd1 = os.dup(1)
+    with open(_wlog, "ab") as _wfh:
+        os.dup2(_wfh.fileno(), 1)
+    try:
+        A.write_atomic(str(_wlink), "through the link\n")
+        A.write_atomic(str(_wlog), "by its own name\n")
+    finally:
+        os.dup2(_saved_fd1, 1)
+        os.close(_saved_fd1)
+    check(
+        "write_atomic appends to the file stdout has open, by any name",
+        _wlog.read_text(encoding="utf-8")
+        == "earlier\nthrough the link\nby its own name\n"
+        and _wlog.stat().st_ino == _winode
+        and _wlink.is_symlink()
+        and not [p for p in _sdir.iterdir() if p.name.startswith(".vld8-")],
+    )
+    # The file stdin reads is replaced, not appended to: `--out x < x`. By a
+    # stdin alias it's replaced too, or refused where its realpath is
+    # /dev/fd/0 (macOS); either way it is never appended to.
+    _wstdin = _sdir / "stdin.json"
+    _wstdin_link = _sdir / "stdin-link.json"
+    _wstdin_link.symlink_to("/dev/stdin")
+    _wstdin_text = []
+    for _wname in (str(_wstdin), "/dev/stdin", str(_wstdin_link)):
+        _wstdin.write_text("old\n", encoding="utf-8")
+        _saved_fd0 = os.dup(0)
+        with open(_wstdin, "rb") as _wfh:
+            os.dup2(_wfh.fileno(), 0)
+        try:
+            A.write_atomic(_wname, "new\n")
+        except OSError:
+            pass
+        finally:
+            os.dup2(_saved_fd0, 0)
+            os.close(_saved_fd0)
+        _wstdin_text.append(_wstdin.read_text(encoding="utf-8"))
+    check(
+        "write_atomic never appends to the file stdin has open",
+        _wstdin_text[0] == "new\n"
+        and all(t in ("old\n", "new\n") for t in _wstdin_text),
+    )
+    check(
+        "is_fd_alias matches a thread's descriptor under /proc",
+        A.is_fd_alias("/proc/self/task/123/fd/1")
+        and A.is_fd_alias("/proc/42/task/7/fd/2")
+        and not A.is_fd_alias("/proc/self/task/x/fd/1")
+        and not A.is_fd_alias("/proc/self/task/1/environ"),
+    )
 
 # --- suppression reconcile / stale exposure ---
 fs_only = [A.analyze_server("filesystem", A.find_server_map(cfg)["filesystem"], G)]

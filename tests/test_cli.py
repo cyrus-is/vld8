@@ -365,7 +365,14 @@ def main() -> int:
         )
 
         mcp_actions = set(paths.MCP_SCRIPTS)
-        servicemap_actions = {"validate", "schema", "skill", "check-path", "links"}
+        servicemap_actions = {
+            "validate",
+            "hash",
+            "schema",
+            "skill",
+            "check-path",
+            "links",
+        }
         for f in sorted(expected):
             text = (cmd_dir / f).read_text()
             check(f"{f}: no clone-only venv path", ".venv/bin/python" not in text)
