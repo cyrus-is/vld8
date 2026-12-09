@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -4156,6 +4156,8 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from vld8 import checks
 
+# Python ignores Ctrl-C in a job started in the background.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 repo, case = Path(sys.argv[2]), sys.argv[3]
 PAUSE = "import signal\nwhile True: signal.pause()\n"
 
@@ -4203,6 +4205,16 @@ with checks._cleanup_on_sigterm():
         with checks._sigterm_held():
             Collected()
             print("lost", flush=True)
+    elif case == "term-sweep":
+        make_ref()
+        real_delete = checks._delete_ref_quietly
+
+        def term_then_delete(*args):
+            os.kill(os.getpid(), signal.SIGTERM)
+            sum(range(1000))
+            return real_delete(*args)
+
+        checks._delete_ref_quietly = term_then_delete
 print("still running", flush=True)
 """
 
@@ -4214,7 +4226,8 @@ def test_signals_are_held_and_temporary_refs_deleted() -> None:
         _init_git_repo(repo)
         _commit_files(repo, {"a.py": "a = 1\n"}, "init")
         ends: dict[str, tuple[int, list[str], bool]] = {}
-        for case in ("popen", "term-ref", "int-ref", "int-held", "lost", "lost-held"):
+        cases = ("popen", "term-ref", "int-ref", "int-held", "lost", "lost-held")
+        for case in (*cases, "term-sweep"):
             child = subprocess.run(
                 [sys.executable, "-c", _SIGNAL_CHILD, str(ROOT), str(repo), case],
                 env=dict(os.environ, PYTHONPATH=str(ROOT)),
@@ -4253,6 +4266,10 @@ def test_signals_are_held_and_temporary_refs_deleted() -> None:
             and ends["int-ref"] == (-signal.SIGINT, [], True),
         )
         check(
+            "a SIGTERM as the last refs are deleted waits for them, then ends the run",
+            ends["term-sweep"] == (-signal.SIGTERM, [], True),
+        )
+        check(
             "a Ctrl-C waits for the end of a held block",
             ends["int-held"] == (-signal.SIGINT, ["held"], True),
         )
@@ -4266,6 +4283,8 @@ def test_signals_are_held_and_temporary_refs_deleted() -> None:
         # In the test's own process: handlers put back, the registry emptied.
         hook = sys.unraisablehook
         name = "refs/vld8/tmp/inline"
+        # As in a job started in the background, where Ctrl-C is ignored.
+        prior_int = signal.signal(signal.SIGINT, signal.default_int_handler)
         try:
             with checks._cleanup_on_sigterm():
                 inner = signal.getsignal(signal.SIGINT)
@@ -4274,10 +4293,12 @@ def test_signals_are_held_and_temporary_refs_deleted() -> None:
                 raise KeyboardInterrupt
         except KeyboardInterrupt:
             pass
+        restored = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, prior_int)
         check(
             "Ctrl-C's handler is set and put back, and a recorded ref is deleted",
             inner is not signal.default_int_handler
-            and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+            and restored is signal.default_int_handler
             and sys.unraisablehook is hook
             and name not in checks._temporary_refs
             and not (repo / ".git" / name).exists(),
@@ -4290,9 +4311,116 @@ def test_signals_are_held_and_temporary_refs_deleted() -> None:
             "other unraisable exceptions still go to the hook that was set",
             len(seen) == 1 and isinstance(seen[0].exc_value, ValueError),
         )
+        seen_kwargs: dict[str, Any] = {}
+
+        def failing_run(argv: list[str], **kwargs: Any) -> Any:
+            seen_kwargs.update(kwargs)
+            return subprocess.CompletedProcess(argv, 1, b"", b"")
+
+        with mock.patch.object(subprocess, "run", failing_run):
+            failed = checks._delete_ref_quietly(repo, name, None)
         with mock.patch.object(subprocess, "run", side_effect=OSError("gone")):
-            checks._delete_ref_quietly(repo, name, None)
-        check("a ref deletion that fails raises nothing", True)
+            gone = checks._delete_ref_quietly(repo, name, None)
+        check(
+            "a ref deletion runs git in a process group of its own, and one that "
+            "fails raises nothing",
+            seen_kwargs.get("process_group") == 0 and failed is False and gone is False,
+        )
+
+        # A signal sent to vld8's whole process group ends a git deleting a
+        # ref as well: the ref stays recorded, for one more try as vld8 ends,
+        # and a Ctrl-C then waits for that try.
+        group_ref = "refs/vld8/tmp/group"
+        tries: list[str] = []
+        real_delete = checks._delete_ref_quietly
+
+        def ended_once(repo_: Path, name_: str, env_: Any) -> bool:
+            tries.append(name_)
+            if len(tries) == 1:
+                return False
+            os.kill(os.getpid(), signal.SIGINT)
+            sum(range(1000))
+            return real_delete(repo_, name_, env_)
+
+        prior_int = signal.signal(signal.SIGINT, signal.default_int_handler)
+        kept = ended = False
+        try:
+            with mock.patch.object(checks, "_delete_ref_quietly", ended_once):
+                with checks._cleanup_on_sigterm():
+                    checks.register_temporary_ref(repo, group_ref)
+                    _git(repo, "update-ref", group_ref, "HEAD")
+                    checks.delete_temporary_ref(group_ref)
+                    kept = group_ref in checks._temporary_refs
+        except KeyboardInterrupt:
+            ended = True
+        restored = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, prior_int)
+        check(
+            "a ref git didn't delete stays recorded and is deleted as vld8 ends, "
+            "and a Ctrl-C meanwhile waits for that",
+            kept
+            and ended
+            and tries == [group_ref, group_ref]
+            and group_ref not in checks._temporary_refs
+            and not (repo / ".git" / group_ref).exists()
+            and restored is signal.default_int_handler
+            and sys.unraisablehook is hook,
+        )
+
+        # A second signal taken as _run_held starts, before its hold, where
+        # a command is killed or a temporary index removed: done all the same.
+        def taken_at_start(action: Callable[[], object]) -> None:
+            raise KeyboardInterrupt
+
+        def stop(chunk: bytes) -> None:
+            raise ValueError("stop")
+
+        started: list[subprocess.Popen[bytes]] = []
+        real_popen = subprocess.Popen
+
+        def recording_popen(*args: Any, **kwargs: Any) -> Any:
+            proc = real_popen(*args, **kwargs)
+            started.append(proc)
+            return proc
+
+        waits = "print(1, flush=True)\nimport signal\nwhile True: signal.pause()\n"
+        killed = False
+        with (
+            mock.patch.object(subprocess, "Popen", recording_popen),
+            mock.patch.object(checks, "_run_held", taken_at_start),
+        ):
+            try:
+                checks._run_command(
+                    [sys.executable, "-c", waits], cwd=repo, stdout_sink=stop
+                )
+            except KeyboardInterrupt:
+                killed = started[0].returncode == -signal.SIGKILL
+        for proc in started:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        made: list[str] = []
+        real_mkdtemp = tempfile.mkdtemp
+
+        def recording_mkdtemp(*args: Any, **kwargs: Any) -> str:
+            made.append(real_mkdtemp(*args, **kwargs))
+            return made[-1]
+
+        removed = False
+        with (
+            mock.patch.object(tempfile, "mkdtemp", recording_mkdtemp),
+            mock.patch.object(checks, "_run_held", taken_at_start),
+        ):
+            try:
+                with checks.index_copy(repo):
+                    pass
+            except KeyboardInterrupt:
+                removed = bool(made) and not any(os.path.exists(d) for d in made)
+        check(
+            "a command is killed, and a temporary index removed, even if a "
+            "second signal comes as that begins",
+            killed and removed,
+        )
 
 
 def test_tracked_bare_repository_is_not_used() -> None:

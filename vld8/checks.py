@@ -561,7 +561,13 @@ def _run_bounded(
     except BaseException:
         if proc is not None:
             started = proc
-            _run_held(lambda: (started.kill(), started.wait()))
+            try:
+                _run_held(lambda: (started.kill(), started.wait()))
+            except _Terminated, KeyboardInterrupt:
+                # Taken at _run_held's own start, before its hold.
+                started.kill()
+                started.wait()
+                raise
         raise
     finally:
         for pipe, thread in jobs:
@@ -1500,7 +1506,12 @@ def index_copy(
         finally:
             if tmp is not None:
                 removed = tmp
-                _run_held(lambda: shutil.rmtree(removed, ignore_errors=True))
+                try:
+                    _run_held(lambda: shutil.rmtree(removed, ignore_errors=True))
+                except _Terminated, KeyboardInterrupt:
+                    # Taken at _run_held's own start, before its hold.
+                    shutil.rmtree(removed, ignore_errors=True)
+                    raise
 
 
 def _copy_index(index: Path, copy: Path) -> bool:
@@ -1597,6 +1608,9 @@ def _cleanup_on_sigterm() -> Iterator[None]:
         yield
         return
     received = False
+    # Set as the cleanup at the end begins: a signal then only records itself.
+    ending = False
+    interrupted_late = False
     hold_sigint = signal.getsignal(signal.SIGINT) is signal.default_int_handler
     prior_hook = sys.unraisablehook
 
@@ -1605,6 +1619,8 @@ def _cleanup_on_sigterm() -> Iterator[None]:
         nonlocal received
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         received = True
+        if ending:
+            return
         if _sigterm_holds:
             _sigterm_waiting = True
             return
@@ -1619,12 +1635,15 @@ def _cleanup_on_sigterm() -> Iterator[None]:
 
     def interrupt(signum: int, frame: object) -> None:
         global _sigint_waiting
+        nonlocal interrupted_late
+        if ending:
+            interrupted_late = True
+            return
         if _sigterm_holds:
             _sigint_waiting = True
             return
         raise KeyboardInterrupt
 
-    interrupted: KeyboardInterrupt | None = None
     try:
         sys.unraisablehook = unraisable
         signal.signal(signal.SIGTERM, terminate)
@@ -1632,27 +1651,20 @@ def _cleanup_on_sigterm() -> Iterator[None]:
             signal.signal(signal.SIGINT, interrupt)
         yield
     finally:
-        # Run again until it runs to its end: a SIGTERM is passed on below,
-        # by ending vld8, and a Ctrl-C once this is done.
-        while True:
-            try:
-                _run_held(lambda: _delete_temporary_refs(threading.get_ident()))
-                # Setting a handler first runs a pending one, which may raise.
-                with _sigterm_blocked():
-                    if hold_sigint:
-                        signal.signal(signal.SIGINT, signal.default_int_handler)
-                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                break
-            except _Terminated:
-                pass
-            except KeyboardInterrupt as exc:
-                interrupted = exc
+        # From here a SIGTERM or Ctrl-C only records itself, so nothing below
+        # is cut short, and each is passed on at the end.
+        ending = True
+        _delete_temporary_refs(threading.get_ident())
         sys.unraisablehook = prior_hook
         _sigterm_lost = False
+        with _sigterm_blocked():
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            if hold_sigint:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
         if received:
             os.kill(os.getpid(), signal.SIGTERM)
-        if interrupted is not None:
-            raise interrupted
+        if interrupted_late:
+            raise KeyboardInterrupt
 
 
 # While a _sigterm_held() block runs in the main thread, a SIGTERM that
@@ -1757,14 +1769,16 @@ def register_temporary_ref(
 def delete_temporary_ref(name: str) -> None:
     """Delete a ref register_temporary_ref recorded, if it exists, and forget it.
 
-    A SIGTERM or Ctrl-C can't cut it short (see :func:`_run_held`). A failure
-    is ignored: the ref is then one a later ``--pr`` run sweeps.
+    A SIGTERM or Ctrl-C can't cut it short (see :func:`_run_held`). If git
+    doesn't delete it, as when a signal sent to vld8's whole process group
+    ends git, it stays recorded, and :func:`_cleanup_on_sigterm` tries again
+    as it ends; a ref that still isn't deleted is one a later ``--pr`` run
+    sweeps.
     """
 
     def delete() -> None:
         entry = _temporary_refs.get(name)
-        if entry is not None:
-            _delete_ref_quietly(entry[0], name, entry[1])
+        if entry is not None and _delete_ref_quietly(entry[0], name, entry[1]):
             _temporary_refs.pop(name, None)
 
     _run_held(delete)
@@ -1774,21 +1788,23 @@ def _delete_temporary_refs(thread: int) -> None:
     """Delete the temporary refs ``thread`` recorded and didn't delete."""
     for name, (repo, env, owner) in list(_temporary_refs.items()):
         if owner == thread:
+            # Forgotten even if it fails: this is the last try.
             _delete_ref_quietly(repo, name, env)
             _temporary_refs.pop(name, None)
 
 
-def _delete_ref_quietly(repo: Path, name: str, env: Mapping[str, str] | None) -> None:
-    """``git update-ref --no-deref -d name``, ignoring any failure.
+def _delete_ref_quietly(repo: Path, name: str, env: Mapping[str, str] | None) -> bool:
+    """``git update-ref --no-deref -d name``; whether git deleted it, or found none.
 
     --no-deref: were the ref a symbolic one, the ref itself is deleted, never
-    the branch it names.
+    the branch it names. git runs in a process group of its own, so a Ctrl-C
+    at the terminal, or a signal sent to vld8's group, doesn't end it.
     """
     try:
         argv, git_env = git_command(
             repo, "update-ref", "--no-deref", "-d", name, env=env
         )
-        subprocess.run(
+        done = subprocess.run(
             argv,
             cwd=str(repo),
             env=git_env,
@@ -1796,9 +1812,11 @@ def _delete_ref_quietly(repo: Path, name: str, env: Mapping[str, str] | None) ->
             capture_output=True,
             check=False,
             timeout=MAX_COMMAND_TIMEOUT_S,
+            process_group=0,
         )
     except OSError, subprocess.SubprocessError, ChecksError:
-        pass
+        return False
+    return done.returncode == 0
 
 
 @contextmanager

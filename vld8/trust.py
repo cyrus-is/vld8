@@ -778,8 +778,10 @@ def new_tmp_ref(
     ``kind`` is ``base`` or ``pr-<number>``. The stamp tells
     sweep_stale_tmp_refs a ref a run left behind from one a run still holds.
     The name is recorded before any fetch can write it (see
-    checks.register_temporary_ref), so the ref is deleted however the run
-    ends, short of SIGKILL.
+    checks.register_temporary_ref), so the ref is deleted as the run ends,
+    on SIGTERM or Ctrl-C too, with one more try if git doesn't delete it
+    the first time. One SIGKILL or a failed delete leaves is swept by a
+    later run (see sweep_stale_tmp_refs).
     """
     name = f"{TMP_REF_PREFIX}{kind}-{int(time.time())}-{secrets.token_hex(8)}"
     return checks.register_temporary_ref(repo_root, name, env=env)

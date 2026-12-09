@@ -4707,6 +4707,8 @@ def test_interrupted_or_oversized_output_leaves_no_run_dir() -> None:
             sum(range(1000))
             return made
 
+        # Python ignores Ctrl-C in a job started in the background.
+        prior_int = signal.signal(signal.SIGINT, signal.default_int_handler)
         with mock.patch.object(trust, "prepare_run_dir", make_then_interrupt):
             try:
                 prepare.prepare_review(
@@ -4715,11 +4717,33 @@ def test_interrupted_or_oversized_output_leaves_no_run_dir() -> None:
                 raised = False
             except KeyboardInterrupt:
                 raised = True
+        restored = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, prior_int)
         check(
             "a Ctrl-C as the run dir is made leaves none",
             raised
             and list(runs.glob("*/mkdir-int")) == []
-            and signal.getsignal(signal.SIGINT) is signal.default_int_handler,
+            and restored is signal.default_int_handler,
+        )
+
+        # A second Ctrl-C, taken as the removal begins, before its hold.
+        def taken_at_start(run_dir: Path) -> None:
+            raise KeyboardInterrupt
+
+        with (
+            mock.patch.object(trust, "atomic_write_text", interrupted),
+            mock.patch.object(prepare, "_remove_run_dir", taken_at_start),
+        ):
+            try:
+                prepare.prepare_review(
+                    repo=repo, deep=True, state_dir=state_dir, run_id="rm-int"
+                )
+                raised = False
+            except KeyboardInterrupt:
+                raised = True
+        check(
+            "a Ctrl-C as the run dir's removal begins leaves none",
+            raised and list(runs.glob("*/rm-int")) == [],
         )
 
         check(

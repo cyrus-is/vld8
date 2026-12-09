@@ -2083,7 +2083,12 @@ def _compute_run_outputs(
         # fast-tier run; remove it, however the write was cut short, so a
         # retry with the same --run-id works.
         if run_dir is not None:
-            _remove_run_dir(run_dir)
+            try:
+                _remove_run_dir(run_dir)
+            except checks._Terminated, KeyboardInterrupt:
+                # Taken as the removal began, before its hold.
+                shutil.rmtree(run_dir, ignore_errors=True)
+                raise
         if isinstance(exc, trust.TrustError):
             raise PrepareError(str(exc)) from exc
         raise
