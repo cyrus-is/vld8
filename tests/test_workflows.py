@@ -507,10 +507,16 @@ def _check_publish_jobs(publish: dict) -> None:
     )
     upload = build_steps[-1] if build_steps else {}
     check(
-        "publish.yml: the build's last step uploads dist/, failing if it is empty",
+        "publish.yml: the build's last step uploads dist/, failing if it is empty "
+        "and replacing an earlier attempt's",
         _uses(upload).startswith("actions/upload-artifact@")
         and upload.get("with")
-        == {"name": "dist", "path": "dist/", "if-no-files-found": "error"},
+        == {
+            "name": "dist",
+            "path": "dist/",
+            "if-no-files-found": "error",
+            "overwrite": True,
+        },
     )
 
     pub_steps = pub.get("steps") or []

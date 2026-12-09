@@ -137,6 +137,9 @@ jobs:
           name: dist
           path: dist/
           if-no-files-found: error
+          # Artifact names are per run, so a re-run's upload replaces the last
+          # attempt's. Only this job uploads, and attempts run one at a time.
+          overwrite: true
 
   publish:
     needs: build
