@@ -533,7 +533,7 @@ Links any component or connection to exact source lines so `vld8 map validate --
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `repo` | string | yes | Repository name matching `repositories[].name`. Citations to other repos are reported as unverifiable when validating one checkout. |
-| `file` | string | yes | Path relative to repo root, in the form a component `path` takes, but with no leading `./`: no leading `/`, no backslash or drive prefix, no `.`, `..` or empty segment, no control, bidi or tag character, at most 1024 characters. |
+| `file` | string | yes | Path relative to repo root, in the form a component `path` takes: no leading `/`, no backslash or drive prefix, no `.`, `..` or empty segment, no control, bidi or tag character, at most 1024 characters. A leading `./` names the same path and is dropped. |
 | `lines` | `[int, int]` | yes | 1-based inclusive `[start, end]` line range (`1 <= start <= end`). Lines are numbered as git, `grep -n` and `cat -n` number them: a line ends at `\n` only, so a lone `\r`, a form feed or U+2028 stays inside its line. |
 | `sha256` | string | yes | 64-char lowercase hex SHA-256 of `"\n".join(lines[start-1:end]).encode("utf-8")`, where `lines` is the file decoded with `.decode("utf-8", errors="replace")`, split on `"\n"` only, with a `"\r"` at the end of each line dropped and no empty line after a final `"\n"`. `vld8 map hash` computes it; a crawl never hashes by hand. |
 
@@ -686,12 +686,11 @@ still validates. What 2.0.1 refused, or failed on, stays an error at every versi
   and so does a `process`, `ipc` or `file` type, which 1.2 added: declare 1.2.0 to use one.
 - **Components:** `type` is from the list; `endpoints`, when present on a service or app, is an
   array; an endpoint's `authentication.mechanism` and `authorization.type`, when present, are
-  strings. Below 1.2, an empty `type` is a warning, and so is a null, `false` or `0` `type`,
-  unless another component's `type` is a string, which 2.0.1's report failed to sort with it; an
-  empty object or string as `endpoints`, and a
-  mechanism or authorization type that is a number, boolean or empty, are warnings. A `type` not
-  in the list, and any other `endpoints` that isn't an array, stay errors, as does a `source_repo`
-  that names no repository.
+  strings. Below 1.2, an empty, null, `false` or `0` `type` is a warning, unless the map mixes a
+  string `type` with a null, `false` or `0` one, which 2.0.1's report failed to sort; an empty
+  object or string as `endpoints`, and a mechanism or authorization type that is a number, boolean
+  or empty, are warnings. A `type` not in the list, and any other `endpoints` that isn't an array,
+  stay errors, as does a `source_repo` that names no repository.
 - **Repositories:** `repositories[].name` (or `repository.name` in 1.0) is a non-empty string.
   Below 1.2, an empty name (and a `source_repo` that matches it) and any 1.0 `repository.name` are
   warnings; a 1.1 name that isn't a string, and a repeated name, empty or not, stay errors.
@@ -702,7 +701,8 @@ still validates. What 2.0.1 refused, or failed on, stays an error at every versi
 - **Values:** `confidence` is a number from 0.0 to 1.0, not a boolean or NaN. A timestamp's `Z`
   follows a time: `2026-03-14T12:00:00Z`, not `2026-03-14Z`. Below 1.2, a boolean or NaN
   confidence and a timestamp 2.0.1 read are warnings; a confidence outside 0.0 to 1.0, or that
-  isn't a number, stays an error, as does a timestamp that ends in a lowercase `z`.
+  isn't a number, stays an error, as does a timestamp that ends in a lowercase `z` or has a `Z`
+  between the date and the time (`2026-03-14Z12:00:00`).
 - **Metadata:** `repo_staleness` is an array. Below 1.2, a warning.
 - **1.2 fields:** `evidence[]` entries, `http.via` and an infrastructure connection's `mounts` are
   checked as the sections above describe. Below 1.2, warnings: 2.0.1 ignored these fields.

@@ -173,6 +173,9 @@ def _map_citations(
                 if entry["repo"] != current:
                     continue
                 rel = entry.get("file")
+                if isinstance(rel, str):
+                    # A leading "./" names the same path, as the validator reads it.
+                    rel = validator.LEADING_DOT_SLASH_RE.sub("", rel)
                 try:
                     checks.validate_repo_relative_path(rel)
                 except checks.ChecksError as exc:

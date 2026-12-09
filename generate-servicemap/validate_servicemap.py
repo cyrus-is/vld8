@@ -393,12 +393,16 @@ def _is_valid_iso_timestamp(value: object) -> tuple[bool, str]:
     if not isinstance(value, str):
         return False, f"must be a string, got {type(value).__name__}"
     # A lowercase "z" is refused, as 2.0.1 refused it; fromisoformat refuses it
-    # too, and a date-only "YYYY-MM-DDZ".
+    # too, and a date-only "YYYY-MM-DDZ". fromisoformat takes any one character
+    # between the date and the time, a "Z" too, which 2.0.1 refused, as it read
+    # every "Z" as "+00:00": so 2.0.1's reading must pass as well.
     try:
         datetime.fromisoformat(value)
-        return True, ""
     except ValueError:
         return False, f"is not a valid ISO 8601 timestamp: {_shown(value)}"
+    if not _iso_timestamp_2_0_1(value):
+        return False, f"is not a valid ISO 8601 timestamp: {_shown(value)}"
+    return True, ""
 
 
 def _iso_timestamp_2_0_1(value: object) -> bool:
@@ -700,11 +704,12 @@ class _Validator:
                     f"{ectx}.repo '{_shown(repo_val)}' does not match any declared "
                     "repository"
                 )
-            # The rule component paths follow and `vld8 map hash` applies.
+            # The rule component paths follow and `vld8 map hash` applies,
+            # with a leading "./" dropped (_evidence_file).
             file_val = entry.get("file")
             if not isinstance(file_val, str):
                 problems.append(f"{ectx}.file must be a string")
-            elif (reason := _repo_path_error(file_val)) is not None:
+            elif (reason := _repo_path_error(_evidence_file(entry))) is not None:
                 problems.append(
                     f"{ectx}.file {reason}; it must be a path relative to the "
                     "repository root"
@@ -1381,6 +1386,12 @@ def _names_git(parent: Path, name: str) -> bool:
         return False
 
 
+def _evidence_file(entry: dict) -> str:
+    """An evidence entry's string ``file``, without a leading "./", which
+    names the same path (LEADING_DOT_SLASH_RE), as in a component path."""
+    return LEADING_DOT_SLASH_RE.sub("", entry["file"])
+
+
 def _evidence_target(
     repo_root: Path, rel_posix: str
 ) -> tuple[str, Path | None, tuple[int, int] | None]:
@@ -1748,7 +1759,7 @@ def _run_evidence_checks(
     for i, (_, entry, _) in enumerate(refs):
         if current_repo is None or entry["repo"] != current_repo:
             continue
-        rel = entry["file"]
+        rel = _evidence_file(entry)
         if rel not in targets:
             targets[rel] = _evidence_target(repo_root, rel)
         status, _, identity = targets[rel]
@@ -1760,7 +1771,7 @@ def _run_evidence_checks(
     exact_budget = [0]
     move_budget = [0]
     for identity, indices in by_file.items():
-        path = targets[refs[indices[0]][1]["file"]][1]
+        path = targets[_evidence_file(refs[indices[0]][1])][1]
         assert path is not None
         status, raw = _read_evidence_file(path, identity)
         if raw is None:

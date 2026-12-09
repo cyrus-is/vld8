@@ -554,16 +554,34 @@ def test_schema_v12_valid_and_malformed() -> None:
         and any(".authorization.type" in w for w in ep_res.warnings),
     )
 
-    # A lowercase z is refused, with or without a time, as 2.0.1 refused it.
+    # A lowercase z is refused, with or without a time, as 2.0.1 refused it,
+    # and so is a Z between the date and the time.
     lower_z = []
     for version in ("1.1.0", "1.2.0"):
-        for stamp in ("2026-11-24T12:00:00z", "2026-11-24z"):
+        for stamp in (
+            "2026-11-24T12:00:00z",
+            "2026-11-24z",
+            "2026-11-24Z12:00:00",
+            "20261124Z1200",
+        ):
             m = _base_v12_map()
             m["schema_version"] = version
             m["generated_at"] = stamp
             lower_z.append(bool(SM.validate_map(m).errors))
     check(
-        "a timestamp ending in a lowercase z is refused at every version", all(lower_z)
+        "a timestamp ending in a lowercase z, or with a Z between the date and the "
+        "time, is refused at every version",
+        all(lower_z),
+    )
+    # 2.0.1 took any other single character there, a lowercase z too.
+    other_sep = []
+    for stamp in ("2026-11-24z12:00:00", "2026-11-24 12:00:00Z"):
+        m = _base_v12_map()
+        m["generated_at"] = stamp
+        other_sep.append(SM.validate_map(m).errors)
+    check(
+        "a timestamp with another character between the date and the time passes",
+        other_sep == [[], []],
     )
 
 
@@ -4496,12 +4514,16 @@ def test_maps_from_2_0_1_keep_validating() -> None:
             [c.update(source_repo="") for c in m["components"]],
             m["metadata"].update(repo_staleness=[]),
         ),
-        # 2.0.1 didn't know the connection types 1.2 added, nor a lowercase z.
+        # 2.0.1 didn't know the connection types 1.2 added, nor a lowercase z, nor
+        # a Z between the date and the time.
         "a process connection": lambda m: m.update(connections=[_make_process_conn()]),
         "an ipc connection": lambda m: m.update(connections=[_make_ipc_conn()]),
         "a file connection": lambda m: m.update(connections=[_make_file_conn()]),
         "a lowercase z": lambda m: m.update(generated_at="2026-11-24T12:00:00z"),
         "a date-only lowercase z": lambda m: m.update(generated_at="2026-11-24z"),
+        "a Z between date and time": lambda m: m.update(
+            generated_at="2026-11-24Z12:00:00"
+        ),
     }
     still = [
         label for label, fn in refused.items() if not SM.validate_map(quirk(fn)).errors
@@ -4590,6 +4612,24 @@ def test_evidence_line_rule() -> None:
             and not res.errors,
         )
 
+        # A leading "./" names the same file, for both.
+        m = _evidence_map([_cite("./src/lib.c", 3, 3)])
+        map_file.write_text(json.dumps(m), encoding="utf-8")
+        rc, out, err = _run_hash("--repo", str(repo), "--map", str(map_file))
+        m["components"][0]["evidence"][0]["sha256"] = out.split("  ")[0]
+        res = SM.validate_map(
+            m, check_evidence=True, repo_path=repo, repo_name="sample-repo", strict=True
+        )
+        check(
+            "`vld8 map hash` and --check-evidence read an evidence file with a "
+            "leading ./ as the same file",
+            rc == 0
+            and out == f"{digest}  components[0].evidence[0]  src/lib.c:3-3\n"
+            and res.evidence_counts["verified"] == 1
+            and not res.errors
+            and not res.warnings,
+        )
+
 
 def test_evidence_paths_and_reads() -> None:
     """Evidence files follow the component path rule, and read each file once."""
@@ -4606,6 +4646,10 @@ def test_evidence_paths_and_reads() -> None:
         "src/a\U000e0041.py",
         json.loads('"src/a\\ud800.py"'),
         "./src/a.py",
+        "././src/a.py",
+        ".//src/a.py",
+        "./",
+        "src/./a.py",
         "src/",
         "",
         "C:/a.py",
@@ -4613,20 +4657,31 @@ def test_evidence_paths_and_reads() -> None:
         "src/a\u200cb.py",
     ]
     disagree = []
+    refused_paths = []
     for path in samples:
         m = _base_v12_map()
         m["components"][0]["evidence"] = [
             {"repo": "sample-repo", "file": path, "lines": [1, 1], "sha256": "a" * 64}
         ]
         refused = any(".file " in e for e in SM.validate_map(m).errors)
+        if refused:
+            refused_paths.append(path)
+        # `vld8 map hash` drops a leading "./" too.
         try:
-            checks.validate_repo_relative_path(path)
+            checks.validate_repo_relative_path(SM.LEADING_DOT_SLASH_RE.sub("", path))
             hash_refuses = False
         except checks.ChecksError:
             hash_refuses = True
         if refused != hash_refuses:
             disagree.append(repr(path))
     check(f"evidence files follow `vld8 map hash`'s path rule {disagree}", not disagree)
+    check(
+        "an evidence file with a leading ./ passes, as a component path does; an "
+        "empty or '.' segment elsewhere is still refused",
+        "./src/a.py" not in refused_paths
+        and "././src/a.py" not in refused_paths
+        and {".//src/a.py", "./", "src/./a.py"} <= set(refused_paths),
+    )
 
     with tempfile.TemporaryDirectory(prefix="vld8-sm-evread-") as tmp:
         tmp_path = Path(tmp).resolve()
