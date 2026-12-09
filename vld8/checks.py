@@ -564,7 +564,8 @@ def _run_bounded(
             try:
                 _run_held(lambda: (started.kill(), started.wait()))
             except _Terminated, KeyboardInterrupt:
-                # Taken at _run_held's own start, before its hold.
+                # Taken at _run_held's own start, before its hold, if the
+                # command is still running; killing it again does nothing.
                 started.kill()
                 started.wait()
                 raise
@@ -1509,8 +1510,10 @@ def index_copy(
                 try:
                     _run_held(lambda: shutil.rmtree(removed, ignore_errors=True))
                 except _Terminated, KeyboardInterrupt:
-                    # Taken at _run_held's own start, before its hold.
-                    shutil.rmtree(removed, ignore_errors=True)
+                    # Still there if the signal was taken at _run_held's own
+                    # start, before its hold.
+                    if os.path.lexists(removed):
+                        shutil.rmtree(removed, ignore_errors=True)
                     raise
 
 

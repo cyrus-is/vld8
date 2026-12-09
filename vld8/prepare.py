@@ -2092,8 +2092,10 @@ def _compute_run_outputs(
             try:
                 _remove_run_dir(run_dir)
             except checks._Terminated, KeyboardInterrupt:
-                # Taken as the removal began, before its hold.
-                shutil.rmtree(run_dir, ignore_errors=True)
+                # Still there if the signal was taken as the removal began,
+                # before its hold.
+                if run_dir.exists(follow_symlinks=False):
+                    shutil.rmtree(run_dir, ignore_errors=True)
                 raise
         if isinstance(exc, trust.TrustError):
             raise PrepareError(str(exc)) from exc
