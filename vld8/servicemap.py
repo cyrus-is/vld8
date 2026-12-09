@@ -1292,10 +1292,12 @@ def _repository_layouts(target: Path, env: dict, max_dirs: int) -> list[str]:
 
     Each is one :func:`_opens_as_repository` takes, given as its path from
     ``target`` ("." for ``target`` itself). Every directory is looked at but
-    ``target``'s own ``.git``, and no link is followed: the directories a
-    link inside ``target`` leads to are looked at where they are.
-    :class:`_UnfinishedScan` when a directory can't be listed, or there are
-    more than ``max_dirs``.
+    one named ``.git``, in any case, and what it holds: git checks out no path
+    with such a part, so one in ``target`` wasn't cloned but made there, as a
+    clone inside it is, and a git that reads safe.bareRepository opens one
+    too. No link is followed: the directories a link inside ``target`` leads
+    to are looked at where they are. :class:`_UnfinishedScan` when a
+    directory can't be listed, or there are more than ``max_dirs``.
     """
     root = target.resolve()
     found = []
@@ -1320,7 +1322,7 @@ def _repository_layouts(target: Path, env: dict, max_dirs: int) -> list[str]:
         pending.extend(
             here / name
             for name, is_dir in entries
-            if is_dir and not (here == root and name == ".git")
+            if is_dir and name.casefold() != ".git"
         )
     return sorted(found)
 

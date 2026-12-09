@@ -2425,6 +2425,8 @@ def main() -> int:
         # directory in the target, without following links, for one git would
         # open as a repository, as is_git_directory does: one holding a HEAD
         # and objects and refs, or a commondir, of any type and in any case.
+        # A .git directory, in any case, and what it holds, aren't looked at:
+        # no clone makes one, and a nested clone is one.
         with tempfile.TemporaryDirectory(prefix="vld8-cli-layouts-") as lay_tmp:
             lay_base = Path(lay_tmp).resolve()
 
@@ -2446,7 +2448,16 @@ def main() -> int:
             (planted_tree / "e" / "objects").symlink_to("../a/objects")
             (planted_tree / "e" / "refs").symlink_to("../a/refs")
             layout(planted_tree / "f\u202eg", "HEAD", "objects", "refs")
-            layout(planted_tree / "sub" / ".git", "HEAD", "objects", "refs")
+            layout(planted_tree / "z", "HEAD", "objects", "refs")
+            # A clone inside the target, with a repository in its .git.
+            (planted_tree / "sub").mkdir()
+            _git(planted_tree / "sub", "init", "-q")
+            layout(
+                planted_tree / "sub" / ".git" / "modules" / "x",
+                "HEAD",
+                "objects",
+                "refs",
+            )
             # Not a repository to git: a part is missing.
             layout(planted_tree / "n1", "HEAD")
             layout(planted_tree / "n2", "objects", "refs")
@@ -2478,9 +2489,10 @@ def main() -> int:
             check(
                 "with a git older than 2.38, the crawl refuses a target holding "
                 "directories git would open as repositories, naming them escaped, "
-                "whatever the case or type of their entries",
+                "whatever the case or type of their entries, and a clone inside it "
+                "doesn't hide them",
                 servicemap._repository_layouts(planted_tree, {}, 100)
-                == ["a", "b/c", "d", "e", "f\u202eg", "sub/.git"]
+                == ["a", "b/c", "d", "e", "f\u202eg", "z"]
                 and planted_refusal
                 == f"{old_prefix}, which would treat these directories in the target "
                 "as repositories, whose config can name programs for git to run: "
@@ -2505,6 +2517,15 @@ def main() -> int:
             (clean_tree / "src" / "HEAD").write_text("x\n")
             _git(clean_tree, "init", "-q")
             (clean_tree / "elsewhere").symlink_to(outside_layout)
+            (clean_tree / "vendor" / "lib").mkdir(parents=True)
+            _git(clean_tree / "vendor" / "lib", "init", "-q")
+            layout(
+                clean_tree / "vendor" / "lib" / ".git" / "modules" / "x",
+                "HEAD",
+                "objects",
+                "refs",
+            )
+            layout(clean_tree / "other" / ".GIT", "HEAD", "objects", "refs")
             with old_crawl_git:
                 clean_refusal = crawl_git_refusal(clean_tree)
             with mock.patch.object(
@@ -2512,9 +2533,12 @@ def main() -> int:
             ):
                 new_git_refusal = crawl_git_refusal(planted_tree)
             check(
-                "the crawl starts in a target that holds no such directory but its "
-                "own .git and a link to one, and with git 2.38 or later in any target",
-                clean_refusal == "" and new_git_refusal == "",
+                "the crawl starts in a target that holds no such directory but .git "
+                "directories, in any case and wherever they are, what they hold, "
+                "and a link to one, and with git 2.38 or later in any target",
+                clean_refusal == ""
+                and servicemap._repository_layouts(clean_tree, {}, 100) == []
+                and new_git_refusal == "",
             )
             with (
                 old_crawl_git,
