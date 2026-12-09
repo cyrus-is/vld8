@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import errno
+import hashlib
 import json
 import os
 import re
@@ -1262,8 +1263,43 @@ def test_resolve_commit_object_ids_and_spellings() -> None:
             checks.resolve_commit,
             repo,
             described,
-            needle=f"it can mean refs/tags/{described} or an object id in git "
+            needle=f"it can mean refs/tags/{described} or a commit id in git "
             "describe form",
+        )
+        # git reads describe output only as a commit, so a branch whose name
+        # ends like one is no less unique for a blob whose id starts the same;
+        # nor is a branch named in hex that starts no object's id.
+        _git(repo, "update-ref", "refs/heads/ci-gcc13", base)
+        _git(repo, "update-ref", "refs/heads/decafbad0000", base)
+        check(
+            "branches named like describe output or an id that no object has resolve",
+            checks.resolve_commit(repo, "ci-gcc13")
+            == checks.ResolvedCommit(base, "refs/heads/ci-gcc13")
+            and checks.resolve_commit(repo, "decafbad0000")
+            == checks.ResolvedCommit(base, "refs/heads/decafbad0000"),
+        )
+        data = b""
+        for i in range(1_000_000):
+            data = b"blob %d\n" % i
+            header = b"blob %d\0" % len(data)
+            if hashlib.sha1(header + data).hexdigest().startswith("cc13"):
+                break
+        blob = (
+            subprocess.run(
+                ["git", "hash-object", "-w", "--stdin"],
+                cwd=repo,
+                input=data,
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode()
+            .strip()
+        )
+        check(
+            "a branch named like describe output, with only a blob of that id",
+            blob.startswith("cc13")
+            and checks.resolve_commit(repo, "ci-gcc13")
+            == checks.ResolvedCommit(base, "refs/heads/ci-gcc13"),
         )
 
         # A name no ref has exactly, which a case-insensitive file system

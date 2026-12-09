@@ -2125,20 +2125,12 @@ def resolve_commit(
         names = [safe_error_text(full) for full, _ in exact]
         if len(exact) == 1:
             full, target = exact[0]
-            if (
-                abbrev is not None
-                and _resolve_git(
-                    repo_root,
-                    ("rev-parse", f"--disambiguate={abbrev.lower()}"),
-                    env,
-                    what,
-                ).strip()
+            if abbrev == name and _object_ids(repo_root, abbrev, env, what):
+                names.append("an abbreviated object id")
+            elif abbrev not in (None, name) and _commit_starts(
+                repo_root, abbrev, env, what
             ):
-                names.append(
-                    "an abbreviated object id"
-                    if abbrev == name
-                    else "an object id in git describe form"
-                )
+                names.append("a commit id in git describe form")
             elif _symbolic_full_name(repo_root, name, env, what) != (target or full):
                 # git's own lookup ends elsewhere: at a file of that name in
                 # the git directory, or at a ref whose name differs only in
@@ -2186,6 +2178,35 @@ def _object_id_length(repo_root: Path, env: Mapping[str, str] | None, what: str)
     if length is None:
         raise ChecksError(f"cannot resolve {what} to a commit: unknown object format")
     return length
+
+
+def _object_ids(
+    repo_root: Path, abbrev: str, env: Mapping[str, str] | None, what: str
+) -> list[str]:
+    """The ids of the objects whose ids start with ``abbrev``."""
+    args = ("rev-parse", f"--disambiguate={abbrev.lower()}")
+    return _resolve_git(repo_root, args, env, what).split()
+
+
+def _commit_starts(
+    repo_root: Path, abbrev: str, env: Mapping[str, str] | None, what: str
+) -> bool:
+    """Whether a commit's id starts with ``abbrev``.
+
+    git reads describe output only as a commit's id, so other objects whose
+    ids start the same don't count.
+    """
+    ids = _object_ids(repo_root, abbrev, env, what)
+    if not ids:
+        return False
+    types = _resolve_git(
+        repo_root,
+        ("cat-file", "--batch-check=%(objecttype)"),
+        env,
+        what,
+        stdin="".join(f"{oid}\n" for oid in ids).encode("ascii"),
+    )
+    return "commit" in types.split()
 
 
 def _symbolic_full_name(
@@ -2243,7 +2264,12 @@ def _ascii_fold(text: str) -> bytes:
 
 
 def _resolve_git(
-    repo_root: Path, args: tuple[str, ...], env: Mapping[str, str] | None, what: str
+    repo_root: Path,
+    args: tuple[str, ...],
+    env: Mapping[str, str] | None,
+    what: str,
+    *,
+    stdin: bytes | None = None,
 ) -> str:
     """One git command's output for resolve_commit; a failure names ``what``.
 
@@ -2252,7 +2278,7 @@ def _resolve_git(
     """
     try:
         argv, git_env = git_command(repo_root, *args, env=env)
-        out = _run_command(argv, cwd=repo_root, env=git_env)
+        out = _run_command(argv, cwd=repo_root, env=git_env, stdin=stdin)
     except CommandFailedError as exc:
         text = exc.stderr.decode("utf-8", "replace")
         line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
