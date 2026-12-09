@@ -2113,16 +2113,24 @@ def main() -> int:
             mock.patch.object(
                 servicemap, "_crawl_go", return_value=(str(goroot / "bin"), False)
             ),
-            mock.patch.dict(os.environ, {"GOTOOLCHAIN": "auto"}),
+            mock.patch.dict(os.environ, {"GOTOOLCHAIN": "auto", "GOFLAGS": "-mod=mod"}),
         ):
             crawl_log.clear()
             _made, go_argv, go_kwargs = crawl_once()
             go_line = crawl_log[0]
         with (
+            mock.patch.object(
+                servicemap, "_crawl_go", return_value=(str(goroot / "bin"), False)
+            ),
+            mock.patch.dict(os.environ),
+        ):
+            os.environ.pop("GOFLAGS", None)
+            _made, _argv, plain_go_kwargs = crawl_once()
+        with (
             mock.patch.object(servicemap, "_crawl_go", return_value=(None, True)),
             mock.patch.dict(os.environ),
         ):
-            for name in servicemap.GO_ENV:
+            for name in (*servicemap.GO_ENV, "GOFLAGS"):
                 os.environ.pop(name, None)
             crawl_log.clear()
             _made, denied_argv, denied_kwargs = crawl_once()
@@ -2156,6 +2164,15 @@ def main() -> int:
             {k: go_kwargs["env"].get(k) for k in servicemap.GO_ENV}
             == {"GOTOOLCHAIN": "local", "GOPROXY": "off", "GONOPROXY": "none"}
             and not set(servicemap.GO_ENV) & set(denied_kwargs["env"]),
+        )
+        # A go the user's settings allow stamps no version-control information,
+        # which would run git; the user's own GOFLAGS stay, ahead of it.
+        check(
+            "the crawl puts -buildvcs=false after the user's GOFLAGS when it lets go "
+            "run, and only then",
+            go_kwargs["env"]["GOFLAGS"] == "-mod=mod -buildvcs=false"
+            and plain_go_kwargs["env"]["GOFLAGS"] == "-buildvcs=false"
+            and "GOFLAGS" not in denied_kwargs["env"],
         )
         # The crawl allows the skill's go list exactly as the skill writes it.
         check(
@@ -2759,6 +2776,14 @@ def main() -> int:
         odd_origin = servicemap._crawl_repo_name(named)
         set_origin("https://example.invalid/acme/..")
         dots_origin = servicemap._crawl_repo_name(named)
+        # A name that starts with `-` could read as one of the skill's options.
+        option_origins = []
+        for url in (
+            "https://example.invalid/acme/--run-build-tools",
+            "https://example.invalid/acme/-cool.git",
+        ):
+            set_origin(url)
+            option_origins.append(servicemap._crawl_repo_name(named))
         with mock.patch(
             "vld8.evidence._map_validator", side_effect=ValueError("missing")
         ):
@@ -2766,17 +2791,80 @@ def main() -> int:
         (Path(tmp) / "My Repo").mkdir()
         check(
             "the crawl names the repository by its origin remote, else by its "
-            "directory, and gives no name the skill can't pass on",
+            "directory, and gives no name the skill can't pass on, or that starts "
+            "with anything but a letter or digit",
             by_origin == "widget-svc"
             and odd_origin == "checkout"
             and dots_origin == "checkout"
+            and option_origins == ["checkout", "checkout"]
             and no_validator == "checkout"
             and servicemap._crawl_repo_name(Path(tmp) / "discord.py") == "discord.py"
             and servicemap._crawl_repo_name(Path(tmp) / "My Repo") is None
+            and servicemap._crawl_repo_name(Path(tmp) / "-cool") is None
+            and servicemap._crawl_repo_name(Path(tmp) / "_x") is None
             and "--repo-name" not in servicemap._crawl_args(False, Path(tmp) / "x")
             and servicemap._crawl_args(False, Path("/r"), "widget-svc")
             == "--path servicemap.json --repo /r --repo-name widget-svc",
         )
+        # The lookup runs git in the crawl's environment: found on its PATH,
+        # which leaves out the repository and relative entries, and with
+        # safe.bareRepository=explicit.
+        set_origin("https://example.invalid/acme/widget-svc.git")
+        lookups: list[dict] = []
+        real_run = checks._run_command
+
+        def spy_run(argv, **kwargs):
+            lookups.append(kwargs.get("env") or {})
+            return real_run(argv, **kwargs)
+
+        planted_path = os.pathsep.join(
+            [str(named / "bin"), ".", "", os.environ.get("PATH", "")]
+        )
+        with (
+            mock.patch.dict(os.environ, {"PATH": planted_path}),
+            mock.patch.object(checks, "_run_command", spy_run),
+        ):
+            spied_name = servicemap._crawl_repo_name(named)
+        check(
+            "the crawl's name lookup runs git on the crawl's PATH, with "
+            "safe.bareRepository=explicit",
+            spied_name == "widget-svc"
+            and len(lookups) >= 1
+            and all(
+                not any(
+                    entry in ("", ".") or entry.startswith(str(named))
+                    for entry in env["PATH"].split(os.pathsep)
+                )
+                and ("safe.bareRepository", "explicit")
+                in [
+                    (env[f"GIT_CONFIG_KEY_{n}"], env[f"GIT_CONFIG_VALUE_{n}"])
+                    for n in range(int(env["GIT_CONFIG_COUNT"]))
+                ]
+                for env in lookups
+            ),
+        )
+        # A name a deny rule would match, such as one holding `-vettool`, is
+        # dropped, not a reason to refuse the crawl: the skill takes the
+        # directory's.
+        set_origin("https://example.invalid/acme/x-vettool.git")
+        vettool_fake = FakeClaude(lambda: (named / "servicemap.json").write_text("{}"))
+        with (
+            mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+            mock.patch.object(servicemap, "_crawl_go", return_value=(None, True)),
+            mock.patch.object(servicemap.subprocess, "Popen", vettool_fake),
+        ):
+            vettool_map = servicemap._crawl(named, log=lambda *_: None)
+        vettool_input = vettool_fake.calls[0][1]["input"].decode("utf-8")
+        check(
+            "a name a deny rule would match is left out of the crawl's arguments, "
+            "and the crawl runs",
+            servicemap._crawl_repo_name(named) == "x-vettool"
+            and vettool_map == (named / "servicemap.json").resolve()
+            and vettool_input.endswith(
+                f"ARGUMENTS: --path servicemap.json --repo {named}\n"
+            ),
+        )
+        (named / "servicemap.json").unlink()
         failed = crawl_stopped(
             FakeClaude(lambda: made_map.write_text("{}"), returncode=3)
         )

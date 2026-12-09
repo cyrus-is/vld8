@@ -12,6 +12,7 @@ import functools
 import importlib.util
 import json
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 from . import checks, paths
@@ -83,19 +84,22 @@ def _load_map(validator, location: Path) -> object:
     return data
 
 
-def _origin_repo_name(validator, root: Path) -> str | None:
+def _origin_repo_name(
+    validator, root: Path, env: Mapping[str, str] | None = None
+) -> str | None:
     """The repository name ``root``'s origin remote points at, or None.
 
     The validator's own lookup, but with git run through
     :func:`checks.git_command`, as vld8's other commands run it in a
-    repository it doesn't trust. None when there is no ``.git``, no origin, or
-    git refuses or fails, as the validator's lookup returns.
+    repository it doesn't trust, starting from ``env`` (default: vld8's
+    own). None when there is no ``.git``, no origin, or git refuses or fails,
+    as the validator's lookup returns.
     """
     if not (root / ".git").exists():
         return None
     try:
-        argv, env = checks.git_command(root, "remote", "get-url", "origin")
-        out = checks._run_command(argv, cwd=root, env=env, timeout=5)
+        argv, git_env = checks.git_command(root, "remote", "get-url", "origin", env=env)
+        out = checks._run_command(argv, cwd=root, env=git_env, timeout=5)
     except checks.ChecksError:
         return None
     return validator._repo_name_from_url(out.decode("utf-8", "replace"))

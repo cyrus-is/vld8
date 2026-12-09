@@ -432,6 +432,9 @@ GO_LIST_COMMAND = (
     "-f '{{.ImportPath}}: {{join .Imports \" \"}}' ./..."
 )
 GO_ENV = {"GOTOOLCHAIN": "local", "GOPROXY": "off", "GONOPROXY": "none"}
+# Flags for a go run some other way, put after the user's GOFLAGS, where the
+# last wins: go stamps no version-control information, which would run git.
+GO_FLAGS = "-buildvcs=false"
 RUN_BUILD_TOOLS_ARG = "--run-build-tools"
 
 # A deep crawl of a large repo can take an hour or more. One still running
@@ -629,9 +632,11 @@ def _denied_skill_command(
     """What makes one of ``argv``'s deny rules deny a command the skill runs.
 
     Said as what brings it about, vld8's command or the repository's path,
-    and the rule; None when no rule denies one. ``repo_name`` is the name the
-    crawl gives the repository (see :func:`_crawl_repo_name`), which no rule
-    can match.
+    and the rule; None when no rule denies one. With ``repo_name``, the name
+    the crawl gives the repository (see :func:`_crawl_repo_name`), the
+    commands that pass it as ``--repo-name`` count too, and a rule can match
+    one for the name alone, though it is then said to be the path's doing:
+    :func:`_crawl` asks with no name for that.
     """
     start = argv.index("--disallowedTools") + 1
     rules = [arg[len("Bash(") : -1] for arg in argv[start:]]
@@ -668,8 +673,10 @@ def _crawl_args(
     return f"{args} {RUN_BUILD_TOOLS_ARG}" if run_build_tools else args
 
 
-# A name the skill may pass to `vld8 map hash --repo-name`, as it says.
-REPO_NAME = re.compile(r"[A-Za-z0-9._-]+")
+# A name the crawl gives the skill as `--repo-name`: one the skill may pass to
+# `vld8 map hash --repo-name`, as it says, that starts with a letter or digit,
+# so it can't read as an option.
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
 
 def _crawl_repo_name(target: Path) -> str | None:
@@ -678,20 +685,27 @@ def _crawl_repo_name(target: Path) -> str | None:
     The crawl runs no git (see :data:`GIT_RULES`), so vld8 names the
     repository for the skill, as `vld8 map hash` would: by the repository its
     origin remote names, with git run as vld8 runs it in a repository it
-    doesn't trust, or else by the root's directory. Only a name the skill
-    may pass on as ``--repo-name`` is given, one of :data:`REPO_NAME`'s
-    characters and not all dots; with none, the skill takes the directory's.
+    doesn't trust, in the crawl's environment (see :func:`_crawl_env`). Only
+    a name :data:`REPO_NAME` matches is given; with none, the skill takes the
+    directory's.
     """
     # evidence imports this module, so it is imported here.
     from . import evidence
 
     root = target.resolve()
+    # git_command finds git on the PATH of the environment it is given, here
+    # the crawl's, which leaves out the repository, and safe.bareRepository
+    # holds. Its version check (checks._git_lazy_fetch_is_safe) still asks the
+    # git on vld8's own PATH, and its config scan has checks' own timeout, not
+    # this lookup's 5 seconds, until checks resolves git that way itself.
     try:
-        origin = evidence._origin_repo_name(evidence._map_validator(), root)
+        origin = evidence._origin_repo_name(
+            evidence._map_validator(), root, env=_crawl_env(root)
+        )
     except ValueError:
         origin = None
     for name in (origin, root.name):
-        if name and REPO_NAME.fullmatch(name) and name.strip("."):
+        if name and REPO_NAME.fullmatch(name):
             return name
     return None
 
@@ -1199,9 +1213,10 @@ def _crawl_env(target: Path | None = None, go_dir: str | None = None) -> dict:
     """The crawl's environment: :func:`_search_path`, and no PYTHONPATH.
 
     ``go_dir``, the real ``go``'s directory (see :func:`_crawl_go`), goes
-    first in PATH, ahead of any version manager's shim, and :data:`GO_ENV` is
-    set, so a ``go`` run without the skill's settings still runs that Go, no
-    toolchain a ``go.mod`` names, and downloads nothing. Git runs with
+    first in PATH, ahead of any version manager's shim, :data:`GO_ENV` is
+    set, and :data:`GO_FLAGS` goes after any GOFLAGS, so a ``go`` run without
+    the skill's settings still runs that Go, no toolchain a ``go.mod`` names,
+    downloads nothing, and runs no git to stamp a build. Git runs with
     :data:`CRAWL_GIT_CONFIG` (see :func:`_add_git_config`). A shell profile
     can add PYTHONPATH back, so the vld8 commands don't rest on this: an
     installed vld8 runs with ``-E``, and a clone sets its own.
@@ -1211,6 +1226,8 @@ def _crawl_env(target: Path | None = None, go_dir: str | None = None) -> dict:
     env["PATH"] = os.pathsep.join(filter(None, (go_dir, search)))
     if go_dir is not None:
         env.update(GO_ENV)
+        user_flags = env.get("GOFLAGS", "").strip()
+        env["GOFLAGS"] = f"{user_flags} {GO_FLAGS}" if user_flags else GO_FLAGS
     _add_git_config(env)
     return env
 
@@ -1415,16 +1432,22 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
         )
     go_dir, deny_go = _crawl_go(target)
     argv = _crawl_argv(claude, run_build_tools, deny_go=deny_go, target=target)
-    repo_name = _crawl_repo_name(target)
     # Some deny rules match text anywhere in a command, and each of the
     # skill's vld8 commands names vld8 and the target, so a path holding such
     # text would have them denied.
-    denied = _denied_skill_command(argv, target, not deny_go, repo_name)
+    denied = _denied_skill_command(argv, target, not deny_go)
     if denied is not None:
         raise RuntimeError(
             f"{denied} a command the map skill runs, so the headless crawl couldn't "
             "run it; map the repo with /vld8-setup in Claude Code instead"
         )
+    repo_name = _crawl_repo_name(target)
+    if repo_name is not None and _denied_skill_command(
+        argv, target, not deny_go, repo_name
+    ):
+        # A rule would deny a command for the name alone, such as one holding
+        # `-vettool`: the skill goes without it, and takes the directory's.
+        repo_name = None
     if go_dir is not None:
         go_note = f", and its go as {shlex.quote(os.path.join(go_dir, 'go'))}"
     elif deny_go:
