@@ -73,6 +73,7 @@ Then fold the record into the review — the analyzer reads it, never runs it:
 """
 
 import argparse
+import collections
 import json
 import os
 import queue
@@ -243,6 +244,117 @@ MAX_TOOLS_LIST_CHARS = 64 * 1024 * 1024  # all pages' responses together
 # A line of server output longer than this ends the capture (16 MiB of ASCII).
 MAX_MESSAGE_CHARS = 16 * 1024 * 1024
 _OVERSIZE = object()  # queued by _drain_stdout for a line past MAX_MESSAGE_CHARS
+# The most server output held unread (see _Lines). Past this the reader waits,
+# so the server's stdout pipe fills and the server stalls.
+MAX_QUEUED_LINES = 10_000
+MAX_QUEUED_CHARS = 2 * MAX_MESSAGE_CHARS
+
+
+_KEEP_ALL = object()  # _Lines holds every line, not only one id's response
+
+
+def _answers(line: str, rid) -> bool:
+    """True if ``line`` is a JSON-RPC response to request ``rid``."""
+    if rid is None:
+        return False
+    try:
+        msg = json.loads(line)
+    except ValueError, RecursionError:
+        return False
+    return isinstance(msg, dict) and msg.get("id") == rid
+
+
+class _Lines:
+    """Server output lines, in order, from the stdout reader to the session.
+
+    put() waits while max_lines lines, or max_chars characters, are held (a
+    line is always let into an empty buffer). A server that floods its output
+    then makes the reader stop reading, its stdout pipe fill and itself stall,
+    so memory stays bounded. MCPSession._await reads and discards noise while
+    it waits for a response.
+
+    While a send waits for the server to read (MCPSession._send), keep_only()
+    drops every line held or arriving that isn't a response to the message
+    being sent: the server hasn't read that message whole, so other lines are
+    noise to _await too, and dropping them lets a server stalled on its own
+    output go on to read its input. A response is never dropped, even one
+    that comes just as the send completes. The high-water marks are kept, to
+    show the bound holds.
+    """
+
+    def __init__(self, max_lines: int, max_chars: int):
+        self.max_lines, self.max_chars = max_lines, max_chars
+        self._items: collections.deque = collections.deque()
+        self._chars = 0
+        self._cond = threading.Condition()
+        self._closed = False
+        self._only = _KEEP_ALL
+        self.peak_lines = self.peak_chars = self.total = 0
+
+    @staticmethod
+    def _size(item) -> int:
+        return len(item) if isinstance(item, str) else 0
+
+    def _unwanted(self, item) -> bool:
+        return (
+            self._only is not _KEEP_ALL
+            and isinstance(item, str)
+            and not _answers(item, self._only)
+        )
+
+    def put(self, item) -> None:
+        """Add a line, or the None/_OVERSIZE end marker, once there is room."""
+        size = self._size(item)
+        with self._cond:
+            self.total += 1
+            while True:
+                if self._closed or self._unwanted(item):
+                    return
+                if (
+                    not self._items
+                    or len(self._items) < self.max_lines
+                    and self._chars + size <= self.max_chars
+                ):
+                    break
+                self._cond.wait()
+            self._items.append(item)
+            self._chars += size
+            self.peak_lines = max(self.peak_lines, len(self._items))
+            self.peak_chars = max(self.peak_chars, self._chars)
+            self._cond.notify_all()
+
+    def get(self, timeout: float):
+        """The next item; queue.Empty if none comes within ``timeout``."""
+        with self._cond:
+            if not self._cond.wait_for(lambda: self._items, timeout):
+                raise queue.Empty
+            item = self._items.popleft()
+            self._chars -= self._size(item)
+            self._cond.notify_all()
+            return item
+
+    def keep_only(self, rid) -> None:
+        """Hold only responses to ``rid`` (None: no line) and end markers,
+        dropping the rest, until keep_all()."""
+        with self._cond:
+            self._only = rid
+            self._items = collections.deque(
+                i for i in self._items if not self._unwanted(i)
+            )
+            self._chars = sum(self._size(i) for i in self._items)
+            self._cond.notify_all()
+
+    def keep_all(self) -> None:
+        with self._cond:
+            self._only = _KEEP_ALL
+
+    def close(self) -> None:
+        """Hold nothing more, and release a waiting put()."""
+        with self._cond:
+            self._closed = True
+            self._items.clear()
+            self._chars = 0
+            self._cond.notify_all()
 
 
 def _rpc_result(resp: dict, method: str) -> dict:
@@ -274,7 +386,7 @@ class MCPSession:
         self.cwd = cwd
         self.timeout = timeout
         self.proc: subprocess.Popen | None = None
-        self._q: queue.Queue = queue.Queue()
+        self._lines = _Lines(MAX_QUEUED_LINES, MAX_QUEUED_CHARS)
         self._stderr: list[str] = []
         self._next_id = 0
         # The length of the last response _await returned, for list_tools.
@@ -317,6 +429,7 @@ class MCPSession:
     def close(self):
         if not self.proc:
             return
+        self._lines.close()  # a reader waiting for room reads on, to EOF
         for finish in (self.proc.terminate, self.proc.kill):
             try:
                 finish()
@@ -337,13 +450,13 @@ class MCPSession:
         try:
             while line := self.proc.stdout.readline(MAX_MESSAGE_CHARS + 1):
                 if len(line) > MAX_MESSAGE_CHARS:
-                    self._q.put(_OVERSIZE)  # and read no further
+                    self._lines.put(_OVERSIZE)  # and read no further
                     return
-                self._q.put(line)
+                self._lines.put(line)
         except OSError, ValueError:
             pass
         finally:
-            self._q.put(None)
+            self._lines.put(None)
 
     def _drain_stderr(self):
         try:
@@ -360,9 +473,10 @@ class MCPSession:
     # -- JSON-RPC -----------------------------------------------------------
     def _send(self, msg: dict, deadline: float):
         """Write one message to the server's stdin. The pipe is non-blocking:
-        while it's full, the write waits for room only until ``deadline``. A
-        server that stops reading its input then gets SendTimeout, and close()
-        stops it."""
+        while it's full, the write waits for room only until ``deadline``,
+        dropping the server's output meanwhile, except a response to this
+        message (_Lines.keep_only). A server that stops reading its input then
+        gets SendTimeout, and close() stops it."""
         data = memoryview((json.dumps(msg) + "\n").encode("utf-8"))
         try:
             fd = self.proc.stdin.fileno()
@@ -370,24 +484,30 @@ class MCPSession:
             raise SessionError("server closed stdin") from e
         with selectors.DefaultSelector() as room:
             room.register(fd, selectors.EVENT_WRITE)
-            while data:
-                try:
-                    data = data[os.write(fd, data) :]
-                    continue
-                except BlockingIOError:
-                    pass
-                except OSError as e:
-                    raise SessionError(f"server closed stdin: {e}") from e
-                remaining = deadline - time.time()
-                if remaining <= 0 or not room.select(remaining):
-                    raise SendTimeout(
-                        "timeout sending to the server: it stopped reading its input"
-                    )
+            try:
+                while data:
+                    try:
+                        data = data[os.write(fd, data) :]
+                        continue
+                    except BlockingIOError:
+                        pass
+                    except OSError as e:
+                        raise SessionError(f"server closed stdin: {e}") from e
+                    # Waiting: let a server stalled on its own output read on.
+                    self._lines.keep_only(msg.get("id"))
+                    remaining = deadline - time.time()
+                    if remaining <= 0 or not room.select(remaining):
+                        raise SendTimeout(
+                            "timeout sending to the server: "
+                            "it stopped reading its input"
+                        )
+            finally:
+                self._lines.keep_all()
 
     def _await(self, want_id: int, deadline: float) -> dict:
         while time.time() < deadline:
             try:
-                line = self._q.get(timeout=0.25)
+                line = self._lines.get(0.25)
             except queue.Empty:
                 continue
             if line is None:

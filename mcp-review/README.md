@@ -176,7 +176,9 @@ and never part of the default review.
 
    `--timeout` (30 seconds by default) bounds the `initialize` handshake, and separately the whole
    `tools/list`, every page together. `--call-timeout` bounds each probe call. Each includes sending to
-   the server.
+   the server. Output the server writes before capture reads it is held up to 10,000 lines or
+   33,554,432 characters. Past that capture reads no more until it has room, so a server that floods
+   its output stalls, rather than filling memory, and runs into the timeout.
 
    With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
    starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink to

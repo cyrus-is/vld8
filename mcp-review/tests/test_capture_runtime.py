@@ -21,6 +21,7 @@ import contextlib
 import io
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -795,7 +796,7 @@ def _await(*lines):
     """Feed lines to a session's reader queue and await response id 1."""
     s = C.MCPSession("unused", [], {})
     for line in (*lines, None):
-        s._q.put(line)
+        s._lines.put(line)
     try:
         return s._await(1, time.time() + 60)
     except C.SessionError as e:
@@ -944,7 +945,9 @@ for line in sys.stdin:
 """
 # A server that stops reading its input ("pages": every page answered at once,
 # each with a SIZE-character cursor; "name": one tool whose name is SIZE
-# characters), or ("endless") answers each tools/list page with another cursor.
+# characters), or ("endless") answers each tools/list page with another cursor,
+# or ("spew") writes short lines forever and answers nothing, or ("chatty")
+# follows page 1, whose cursor is SIZE characters, with 20,000 lines of noise.
 _STUCK_SERVER = """
 import json, sys, threading
 MODE, SIZE = sys.argv[1], int(sys.argv[2])
@@ -952,12 +955,21 @@ def out(msg_id, result):
     sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg_id, "result": result}))
     sys.stdout.write("\\n")
     sys.stdout.flush()
+while MODE == "spew":
+    sys.stdout.write("noise\\n")
 for line in sys.stdin:
     msg = json.loads(line)
     if msg.get("method") == "initialize":
         out(msg["id"], {"capabilities": {"tools": {}}})
     elif msg.get("method") == "tools/list" and MODE == "endless":
         out(msg["id"], {"tools": [], "nextCursor": f"c{msg['id']}"})
+    elif msg.get("method") == "tools/list" and MODE == "chatty":
+        if msg["params"].get("cursor"):
+            out(msg["id"], {"tools": [{"name": "b"}]})
+        else:
+            out(msg["id"], {"tools": [{"name": "a"}], "nextCursor": "c" * SIZE})
+            sys.stdout.write("noise\\n" * 20000)
+            sys.stdout.flush()
     elif msg.get("method") == "tools/list":
         if MODE == "pages":
             for k in range(50):
@@ -1292,6 +1304,96 @@ with tempfile.TemporaryDirectory() as td:
         "send: to a server that has exited, or after close, fails at once",
         after_exit.startswith("server closed stdin: ")
         and after_close == "server closed stdin",
+    )
+    # Output the session hasn't read is held up to a bound, past which the
+    # reader waits and the server stalls; nothing is dropped for room. A
+    # server that floods its output can't grow memory.
+    saved_bounds = C.MAX_QUEUED_LINES, C.MAX_QUEUED_CHARS
+    spewed = []
+    try:
+        # Bounded by lines (8 of "noise\n"), then by characters (60: 10 lines).
+        for lines, chars in ((8, saved_bounds[1]), (10_000, 60)):
+            C.MAX_QUEUED_LINES, C.MAX_QUEUED_CHARS = lines, chars
+            spew = C.MCPSession(
+                sys.executable, [str(stuck_server), "spew", "0"], {}, timeout=1
+            )
+            with spew:
+                held, bound = spew._lines, min(lines, chars // 6)
+                with held._cond:
+                    filled = held._cond.wait_for(
+                        lambda held=held, bound=bound: len(held._items) >= bound, 30
+                    )
+                try:
+                    spew.initialize()
+                    outcome = "answered"
+                except C.SessionError as e:
+                    outcome = str(e)
+            spewed.append(
+                filled
+                and held.peak_lines == bound
+                and held.peak_chars <= chars
+                and held.total > held.peak_lines
+                and outcome == "timeout waiting for response id=1"
+            )
+        C.MAX_QUEUED_LINES, C.MAX_QUEUED_CHARS = 8, saved_bounds[1]
+        # While a send waits for a server stalled on its own output, lines
+        # that can't answer it are dropped, so the server reads on.
+        chatty, elapsed = stuck("chatty", C.MAX_CURSOR_CHARS)
+    finally:
+        C.MAX_QUEUED_LINES, C.MAX_QUEUED_CHARS = saved_bounds
+    check(
+        "lines: a server spewing output fills the buffer to its bound, never past",
+        spewed == [True, True],
+    )
+    # End to end, that server gets an uncaptured record within the timeout.
+    spew_cfg = Path(td) / "spew.json"
+    spew_entry = {"command": sys.executable, "args": [str(stuck_server), "spew", "0"]}
+    spew_cfg.write_text(json.dumps({"mcpServers": {"s": spew_entry}}), encoding="utf-8")
+    started = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, str(ROOT / "capture_runtime.py"), "--config", str(spew_cfg)]
+        + ["--server", "s", "--run", "--timeout", "1"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    spew_record = json.loads(proc.stdout)
+    check(
+        "lines: a server spewing output and answering nothing is uncaptured in time",
+        proc.returncode == 2
+        and spew_record["captured"] is False
+        and spew_record["error"] == "timeout waiting for response id=1"
+        and time.monotonic() - started < 15,
+    )
+    check(
+        "lines: a request sent while the server floods its output still goes",
+        isinstance(chatty, dict) and chatty["tools_observed"] == ["a", "b"],
+    )
+    # keep_only never drops a response to the message being sent, held or
+    # arriving, nor the end-of-output marker; keep_only(None) keeps no line.
+    held = C._Lines(10, 1000)
+    for item in ("noise\n", '{"id": 7, "result": {}}\n', '{"id": 6}\n'):
+        held.put(item)
+    held.keep_only(7)
+    for item in ("{not json\n", '{"id": 7, "result": 1}\n', '{"id": 8}\n', None):
+        held.put(item)
+    held.keep_all()
+    held.put("after\n")
+    kept = []
+    while True:
+        try:
+            kept.append(held.get(0))
+        except queue.Empty:
+            break
+    held.put("x\n")
+    held.keep_only(None)
+    held.put('{"id": null}\n')
+    held.keep_all()
+    check(
+        "lines: keep_only keeps responses to the id being sent, and end markers",
+        kept
+        == ['{"id": 7, "result": {}}\n', '{"id": 7, "result": 1}\n', None, "after\n"]
+        and len(held._items) == 0,
     )
     # The whole tools/list has one deadline, not one per page.
     saved_pages = C.MAX_TOOL_PAGES
