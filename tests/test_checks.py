@@ -1219,14 +1219,20 @@ def test_toplevel_and_pinned_refs() -> None:
             big_tree["oversizedPaths"] == ["app/auth.py"]
             and not any(b["key"] == "jwt" for b in big_tree["blocks"]),
         )
+        # The repo's own map, too large, is ignored with a warning, as `review
+        # prepare` ignores it: sizing goes on by directory.
         with mock.patch.object(checks, "MAX_SERVICEMAP_BYTES", 8):
-            _expect_error(
-                "an oversized in-repo service map is an error, not ignored",
-                checks.size_review,
-                diff_range="HEAD~1..HEAD",
-                repo=repo,
-                needle="exceeds max 8 bytes",
+            big_res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "an oversized in-repo service map is ignored with a warning naming it",
+            big_res["serviceMap"]["source"] == "none"
+            and len(big_res["warnings"]) == 1
+            and big_res["warnings"][0].startswith(
+                "ignored base-ref service map: git tree file servicemap.json "
             )
+            and "exceeds max 8 bytes" in big_res["warnings"][0]
+            and {p["name"] for p in big_res["partitions"]} == {"app/auth.py", "top.py"},
+        )
         dup_map = Path(tmp) / "dup.json"
         dup_map.write_text('{"components": [], "components": []}', encoding="utf-8")
         _expect_error(
@@ -1236,6 +1242,27 @@ def test_toplevel_and_pinned_refs() -> None:
             repo=repo,
             service_map=dup_map,
             needle="duplicate JSON key",
+        )
+        # A map below schema 1.2 is read as 2.0.1 read it, with a warning, as
+        # `vld8 map validate` warns.
+        dup_map.write_text(
+            '{"schema_version": "1.1.0", "components": [], '
+            '"components": [{"name": "app", "path": "app"}]}',
+            encoding="utf-8",
+        )
+        dup_res = checks.size_review(
+            diff_range="HEAD~1..HEAD", repo=repo, service_map=dup_map
+        )
+        check(
+            "a duplicate key in a map below schema 1.2 is a warning; the last value "
+            "is read",
+            dup_res["warnings"]
+            == [
+                "dup.json has a duplicate JSON key components, which schema 1.2 "
+                "refuses; as it declares an older schema, it is read as 2.0.1 read "
+                "it, with the key's last value"
+            ]
+            and {p["name"] for p in dup_res["partitions"]} == {"app", "other"},
         )
         _expect_error(
             "a NUL byte in an explicit file path is a ChecksError",
@@ -1384,8 +1411,23 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
                 },
             ],
         }
+        # The repo's own map is read where `review prepare` reads it: at the
+        # diff's base, main here, not in the working tree.
         sm_file = repo / "servicemap.json"
-        sm_file.write_text(json.dumps(sm_payload), encoding="utf-8")
+        _git(repo, "checkout", "-q", "main")
+        _commit_files(repo, {"servicemap.json": json.dumps(sm_payload)}, "map")
+        _git(repo, "checkout", "-q", "feat")
+        main_oid = subprocess.run(
+            ["git", "rev-parse", "main"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        sm_file.write_text(
+            json.dumps({"components": [{"name": "unused", "path": "apps"}]}),
+            encoding="utf-8",
+        )
         sm_res = checks.size_review(diff_range="main...feat", repo=repo)
         sm_parts = {p["name"]: p for p in sm_res["partitions"]}
         check(
@@ -1395,8 +1437,24 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
             and sm_parts["worker"]["files"] == 1
             and sm_parts["other"]["files"] == 3,
         )
+        check(
+            "size reads the map at the diff's base, as prepare does, not the "
+            "working tree's",
+            sm_res["serviceMap"]
+            == {"source": "base-ref", "ref": main_oid, "path": "servicemap.json"}
+            and sm_res["warnings"] == [],
+        )
+        sm_file.unlink()
+        rev_res = checks.size_review(diff_range="feat..main", repo=repo)
+        check(
+            "a base without a map sizes by directory, and says no map was read",
+            rev_res["serviceMap"]["source"] == "none"
+            and rev_res["warnings"] == []
+            and "other" not in {p["name"] for p in rev_res["partitions"]},
+        )
 
-        # Auto-discovered symlinked servicemap.json is ignored safely.
+        # A symlinked servicemap.json at the base is ignored, with a warning:
+        # no vld8 command reads a map through one.
         outside_sm = Path(tmp) / "outside_sm.json"
         outside_sm.write_text(
             json.dumps(
@@ -1412,14 +1470,23 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
             ),
             encoding="utf-8",
         )
+        _git(repo, "checkout", "-q", "main")
         sm_file.unlink()
         sm_file.symlink_to(outside_sm)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "map link")
+        _git(repo, "checkout", "-q", "feat")
         sym_res = checks.size_review(diff_range="main...feat", repo=repo)
         check(
-            "auto-discovered symlinked servicemap.json is not followed",
-            all(p["name"] != "leaked-svc" for p in sym_res["partitions"]),
+            "a symlinked servicemap.json at the base is not followed, and says so",
+            all(p["name"] != "leaked-svc" for p in sym_res["partitions"])
+            and sym_res["serviceMap"]["source"] == "none"
+            and sym_res["warnings"]
+            == [
+                "ignored base-ref service map: servicemap.json is a symlink, "
+                "and vld8 reads no service map through one"
+            ],
         )
-        sm_file.unlink()
 
         # Explicit --service-map with root_path/paths + error cases.
         explicit_sm = Path(tmp) / "explicit.json"
@@ -1480,17 +1547,29 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
             [(p["name"], p["files"]) for p in dot_res["partitions"]]
             == [(p["name"], p["files"]) for p in exp_res["partitions"]],
         )
+        # A path vld8 won't take is left out of its component, with a warning
+        # that names the map, the component and the path; sizing goes on.
         for bad_dot in ("./../escape", ".//services/api"):
             dot_sm.write_text(
-                json.dumps({"components": [{"id": "x", "name": "x", "path": bad_dot}]}),
+                json.dumps(
+                    {
+                        "components": [
+                            {"id": "x", "name": "x", "paths": [bad_dot, "apps"]}
+                        ]
+                    }
+                ),
                 encoding="utf-8",
             )
-            _expect_error(
-                f"service map with component path {bad_dot!r} fails",
-                checks.size_review,
-                diff_range="main...feat",
-                repo=repo,
-                service_map=dot_sm,
+            bad_dot_res = checks.size_review(
+                diff_range="main...feat", repo=repo, service_map=dot_sm
+            )
+            check(
+                f"service map component path {bad_dot!r} is ignored with a warning",
+                len(bad_dot_res["warnings"]) == 1
+                and bad_dot_res["warnings"][0].startswith(
+                    f"dot.json: ignored components[0].paths[0] {bad_dot}: path must "
+                )
+                and {p["name"] for p in bad_dot_res["partitions"]} == {"x", "other"},
             )
 
         _expect_error(
@@ -1520,15 +1599,29 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
         )
         bad_prefix_sm = Path(tmp) / "bad_prefix.json"
         bad_prefix_sm.write_text(
-            json.dumps({"components": [{"id": "x", "name": "x", "path": "../escape"}]}),
+            json.dumps(
+                {
+                    "components": [
+                        {"id": "x", "name": "x", "path": "../escape"},
+                        {"id": "w", "name": "worker", "path": "apps/worker"},
+                    ]
+                }
+            ),
             encoding="utf-8",
         )
-        _expect_error(
-            "service map with '../' component path fails",
-            checks.size_review,
-            diff_range="main...feat",
-            repo=repo,
-            service_map=bad_prefix_sm,
+        bad_prefix_res = checks.size_review(
+            diff_range="main...feat", repo=repo, service_map=bad_prefix_sm
+        )
+        check(
+            "service map with '../' component path: the path is ignored, with a "
+            "warning, and the other components are used",
+            bad_prefix_res["warnings"]
+            == [
+                "bad_prefix.json: ignored components[0].path ../escape: path must "
+                "not contain empty, '.', or '..' segments"
+            ]
+            and {p["name"] for p in bad_prefix_res["partitions"]}
+            == {"worker", "other"},
         )
         dir_sm = Path(tmp) / "dir_sm"
         dir_sm.mkdir()
@@ -1540,13 +1633,40 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
             service_map=dir_sm,
         )
         big_sm = Path(tmp) / "big_sm.json"
-        big_sm.write_bytes(b" " * (checks.MAX_SERVICEMAP_BYTES + 1))
+        big_sm.write_bytes(b" " * 65)
+        with mock.patch.object(checks, "MAX_SERVICEMAP_BYTES", 64):
+            _expect_error(
+                "oversized --service-map rejected",
+                checks.size_review,
+                diff_range="main...feat",
+                repo=repo,
+                service_map=big_sm,
+            )
+        deep_sm = Path(tmp) / "deep_sm.json"
+        deep_sm.write_text(
+            '{"components": '
+            + "[" * checks.MAX_SERVICEMAP_DEPTH
+            + "]" * checks.MAX_SERVICEMAP_DEPTH
+            + "}",
+            encoding="utf-8",
+        )
         _expect_error(
-            "oversized --service-map rejected",
+            "a --service-map nested past the validator's depth cap is refused",
             checks.size_review,
             diff_range="main...feat",
             repo=repo,
-            service_map=big_sm,
+            service_map=deep_sm,
+            needle=f"deep_sm.json nests more than {checks.MAX_SERVICEMAP_DEPTH} levels",
+        )
+        deep_sm.write_text("[" * 100_000 + "]" * 100_000, encoding="utf-8")
+        _expect_error(
+            "a --service-map nested past the recursion limit is refused, not a "
+            "traceback",
+            checks.size_review,
+            diff_range="main...feat",
+            repo=repo,
+            service_map=deep_sm,
+            needle="nests more than",
         )
         list_sm = Path(tmp) / "list_sm.json"
         list_sm.write_text("[]", encoding="utf-8")
@@ -1681,6 +1801,121 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
         )
 
 
+def test_service_map_policy() -> None:
+    """The one map policy every review command reads a service map by.
+
+    A map of several repositories is narrowed to this checkout's components,
+    named as `vld8 map hash` names the checkout; each component, path or map
+    left out is named in a warning; a map without components is no
+    components; and the repo's own map is read at the base, never through a
+    symlink, nor when it is anything but a regular file.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-policy-") as tmp:
+        repo = Path(tmp) / "alpha"
+        _init_git_repo(repo)
+        _commit_files(
+            repo, {"services/api/a.py": "a\n", "apps/web/w.ts": "w\n"}, "base"
+        )
+        _commit_files(
+            repo, {"services/api/a.py": "a\nb\n", "apps/web/w.ts": "w\nx\n"}, "change"
+        )
+        two_repos = {
+            "schema_version": "1.2.0",
+            "repositories": [{"name": "alpha"}, {"name": "beta"}],
+            "components": [
+                {"id": "svc-api", "name": "api", "path": "services/api"},
+                {
+                    "id": "app-web",
+                    "name": "web",
+                    "source_repo": "beta",
+                    "path": "apps/web",
+                },
+                {
+                    "id": "svc-a",
+                    "name": "alpha-web",
+                    "source_repo": "alpha",
+                    "path": "apps/web",
+                },
+            ],
+        }
+        sm = Path(tmp) / "two.json"
+        sm.write_text(json.dumps(two_repos), encoding="utf-8")
+        res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo, service_map=sm)
+        check(
+            "another repository's components are ignored, with a counted warning",
+            {p["name"] for p in res["partitions"]} == {"api", "alpha-web"}
+            and res["warnings"]
+            == [
+                "two.json: ignored 1 component(s) of other repositories than this "
+                "one (alpha)"
+            ],
+        )
+        # The origin remote names the checkout first, as `vld8 map hash` names it.
+        _git(repo, "remote", "add", "origin", "https://example.invalid/org/beta.git")
+        res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo, service_map=sm)
+        check(
+            "the origin remote names this checkout among the map's repositories",
+            {p["name"] for p in res["partitions"]} == {"api", "web"}
+            and res["warnings"][0].endswith("than this one (beta)"),
+        )
+        _git(repo, "remote", "remove", "origin")
+        two_repos["repositories"] = [{"name": "beta"}, {"name": "gamma"}]
+        sm.write_text(json.dumps(two_repos), encoding="utf-8")
+        res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo, service_map=sm)
+        check(
+            "a checkout the map can't name keeps every component, with a warning",
+            {p["name"] for p in res["partitions"]} == {"api", "alpha-web"}
+            and res["warnings"]
+            == [
+                "two.json names several repositories, and vld8 can't tell which one "
+                "this checkout is from its origin remote or its directory's name, so "
+                "the components of every repository are used"
+            ],
+        )
+        # Below schema 1.1, there is one repository, so nothing is left out.
+        two_repos["schema_version"] = "1.0.0"
+        sm.write_text(json.dumps(two_repos), encoding="utf-8")
+        res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo, service_map=sm)
+        check(
+            "a map below schema 1.1 isn't narrowed by repository",
+            res["warnings"] == [],
+        )
+
+        # Past MAX_SERVICEMAP_NAMED, what is left out is counted, not named.
+        many = {
+            "components": [
+                {"id": f"c{i}", "name": f"c{i}", "path": f"../x{i}"} for i in range(13)
+            ]
+        }
+        sm.write_text(json.dumps(many), encoding="utf-8")
+        res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo, service_map=sm)
+        check(
+            "warnings name the first components left out and count the rest",
+            len(res["warnings"]) == checks.MAX_SERVICEMAP_NAMED + 1
+            and res["warnings"][-1]
+            == "two.json: ignored 3 more component(s) or component path(s)"
+            and {p["name"] for p in res["partitions"]} == {"services/api", "apps/web"},
+        )
+        sm.write_text('{"schema_version": "1.2.0"}', encoding="utf-8")
+        res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo, service_map=sm)
+        check(
+            "a map without components has none, as the generators read it",
+            res["warnings"] == []
+            and {p["name"] for p in res["partitions"]} == {"services/api", "apps/web"},
+        )
+
+        # The repo's own map, at the base, as a directory: ignored, and said.
+        _commit_files(repo, {"servicemap.json/x": "x\n"}, "dir map")
+        _commit_files(repo, {"services/api/a.py": "c\n"}, "change 2")
+        res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "a servicemap.json that is a directory at the base is ignored, and said",
+            res["warnings"]
+            == ["ignored base-ref service map: servicemap.json is not a regular file"]
+            and res["serviceMap"]["source"] == "none",
+        )
+
+
 def test_size_pr_mocked_gh() -> None:
     with (
         tempfile.TemporaryDirectory(prefix="vld8-size-pr-") as tmp,
@@ -1698,6 +1933,8 @@ def test_size_pr_mocked_gh() -> None:
             rc_view: int = 0,
             rc_files: int = 0,
             view_bytes: bytes | None = None,
+            base_obj: object = None,
+            rc_base: int = 0,
         ):
             def fake_run(argv, **kwargs):
                 if os.path.basename(argv[0]) == "git":
@@ -1705,6 +1942,13 @@ def test_size_pr_mocked_gh() -> None:
                 gh_envs.append(kwargs.get("env"))
                 gh_programs.add(argv[0])
                 argv = ["gh", *argv[1:]]
+                if argv[:3] == ["gh", "pr", "view"] and argv[-1] == "baseRefOid":
+                    return subprocess.CompletedProcess(
+                        argv,
+                        rc_base,
+                        json.dumps(base_obj).encode("utf-8"),
+                        b"base err\n" if rc_base else b"",
+                    )
                 if argv[:3] == ["gh", "pr", "view"]:
                     return subprocess.CompletedProcess(
                         argv,
@@ -1754,7 +1998,7 @@ def test_size_pr_mocked_gh() -> None:
             res = checks.size_review(pr_number=123, repo=repo)
         check(
             "gh runs without the caller's GIT_DIR, which would aim its git elsewhere",
-            len(gh_envs) == 2
+            len(gh_envs) == 3
             and all(env is not None and "GIT_DIR" not in env for env in gh_envs)
             and gh_programs == {str(fake_gh)},
         )
@@ -1786,6 +2030,98 @@ def test_size_pr_mocked_gh() -> None:
                 "additions": 50,
                 "deletions": 7,
             },
+        )
+
+        check(
+            "a PR whose base gh doesn't name is sized without a map, and says so",
+            res["serviceMap"] == {"source": "none", "ref": None, "path": None}
+            and res["warnings"]
+            == [
+                "gh named no base commit for the PR, so no service map was read "
+                "from it; pass --service-map to use one"
+            ],
+        )
+
+        # The map is read at the PR's base commit, as prepare reads it at the
+        # base branch it fetches, when the clone has that commit.
+        _commit_files(
+            repo,
+            {
+                paths.SERVICEMAP_FILE: json.dumps(
+                    {"components": [{"name": "api", "path": "services/api"}]}
+                )
+            },
+            "map",
+        )
+        base_oid = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        view = {"changedFiles": 3, "additions": 170, "deletions": 7, "commits": 1}
+        cases = {
+            "known": ({"baseRefOid": base_oid}, 0),
+            "unknown": ({"baseRefOid": "f" * 40}, 0),
+            "not an oid": ({"baseRefOid": "main"}, 0),
+            "gh fails": (None, 1),
+        }
+        pr_maps = {}
+        for name, (base_obj, rc_base) in cases.items():
+            gh_envs.clear()
+            with mock.patch(
+                "vld8.checks._run_bounded",
+                side_effect=make_gh_mock(
+                    view, page1 + page2, base_obj=base_obj, rc_base=rc_base
+                ),
+            ):
+                pr_maps[name] = checks.size_review(pr_number=7, repo=repo)
+        check(
+            "a PR is sized by the service map at its base commit",
+            pr_maps["known"]["serviceMap"]
+            == {"source": "base-ref", "ref": base_oid, "path": "servicemap.json"}
+            and pr_maps["known"]["warnings"] == []
+            and {p["name"] for p in pr_maps["known"]["partitions"]} == {"api", "other"},
+        )
+        check(
+            "a PR base commit the clone lacks, or gh can't name, warns and sizes "
+            "without a map",
+            pr_maps["unknown"]["warnings"]
+            == [
+                "the PR's base commit ffffffffffff isn't in this clone, so no "
+                "service map was read from it; fetch the PR's base branch, or "
+                "pass --service-map"
+            ]
+            and pr_maps["not an oid"]["warnings"]
+            == pr_maps["known"]["warnings"] + res["warnings"]
+            and pr_maps["gh fails"]["warnings"][0].startswith(
+                "can't tell the PR's base commit, so no service map was read from it: "
+            )
+            and all(
+                r["serviceMap"]["source"] == "none"
+                and "api" not in {p["name"] for p in r["partitions"]}
+                for name, r in pr_maps.items()
+                if name != "known"
+            ),
+        )
+        named_sm = Path(tmp) / "named.json"
+        named_sm.write_text(
+            json.dumps({"components": [{"name": "web", "path": "apps/web"}]}),
+            encoding="utf-8",
+        )
+        gh_envs.clear()
+        with mock.patch(
+            "vld8.checks._run_bounded",
+            side_effect=make_gh_mock(view, page1 + page2),
+        ):
+            named_res = checks.size_review(pr_number=7, repo=repo, service_map=named_sm)
+        check(
+            "a named --service-map is used for a PR, and gh isn't asked for the base",
+            len(gh_envs) == 2
+            and named_res["serviceMap"]
+            == {"source": "external", "ref": None, "path": "named.json"}
+            and {p["name"] for p in named_res["partitions"]} == {"web", "other"},
         )
 
         # Medium PR with integer commits.
@@ -2210,70 +2546,101 @@ def test_round1_review_regressions() -> None:
             and "\\x9b" in ctrl_checks["repo"],
         )
 
-        # Finding 1: servicemap labels reject controls, surrogates, and length.
+        # Finding 1: a component whose label has a control or a surrogate, or is
+        # too long, is ignored with a warning that names it by its index, never
+        # by the label; the run goes on with the map's other components.
         bad_labels = [
-            ("\ud800evil", "surrogate name"),
-            ("evil\u009b31m\u007f\u2028", "C1/DEL/U+2028 name"),
-            ("\x1b[31m", "ANSI name"),
-            ("a" * (findings.MAX_IDENTIFIER_LENGTH + 1), "oversized name"),
+            ("\ud800evil", "surrogate name", "has an unpaired UTF-16 surrogate"),
+            (
+                "evil\u009b31m\u007f\u2028",
+                "C1/DEL/U+2028 name",
+                "has a control character",
+            ),
+            ("tab\tname", "tab name", "has a control character"),
+            ("\x1b[31m", "ANSI name", "has a control character"),
+            (
+                "a" * (findings.MAX_IDENTIFIER_LENGTH + 1),
+                "oversized name",
+                f"is longer than {findings.MAX_IDENTIFIER_LENGTH} characters",
+            ),
         ]
-        for idx, (bad_name, desc) in enumerate(bad_labels):
+        for idx, (bad_name, desc, why) in enumerate(bad_labels):
             bad_sm = root / f"bad_label_{idx}.json"
             bad_sm.write_text(
                 json.dumps(
                     {
                         "components": [
-                            {"id": "svc-1", "name": bad_name, "path": "auth.py"}
+                            {"id": "svc-1", "name": bad_name, "path": "auth.py"},
+                            {"id": "svc-2", "name": "kept", "path": "big.py"},
                         ]
-                    },
-                    ensure_ascii=False,
+                    }
                 ),
                 encoding="utf-8",
-                errors="surrogatepass",
             )
-            try:
-                checks.size_review(
-                    diff_range="main...feat", repo=repo, service_map=bad_sm
-                )
-                check(f"reject unsafe component label ({desc})", False)
-            except checks.ChecksError:
-                check(f"reject unsafe component label ({desc})", True)
+            label_res = checks.size_review(
+                diff_range="main...feat", repo=repo, service_map=bad_sm
+            )
+            check(
+                f"an unsafe component label is ignored with a warning ({desc})",
+                label_res["warnings"]
+                == [f"bad_label_{idx}.json: ignored components[0]: its name {why}"]
+                and "kept" in {p["name"] for p in label_res["partitions"]}
+                and not any(
+                    bad_name.strip() in p["name"] for p in label_res["partitions"]
+                ),
+            )
 
         id_bad_sm = root / "bad_id_only.json"
         id_bad_sm.write_text(
             json.dumps({"components": [{"id": "evil\x9b31m", "path": "auth.py"}]}),
             encoding="utf-8",
         )
-        _expect_error(
-            "reject unsafe component id when name is omitted",
-            checks.size_review,
-            diff_range="main...feat",
-            repo=repo,
-            service_map=id_bad_sm,
+        id_bad_res = checks.size_review(
+            diff_range="main...feat", repo=repo, service_map=id_bad_sm
+        )
+        check(
+            "an unsafe component id, with no name, is ignored with a warning",
+            id_bad_res["warnings"]
+            == [
+                "bad_id_only.json: ignored components[0]: its id has a control "
+                "character"
+            ],
         )
 
-        # Also test auto-discovered servicemap with C1 CSI fails CLI cleanly (exit 1).
-        (repo / "servicemap.json").write_text(
-            json.dumps(
-                {
-                    "components": [
-                        {"id": "svc-bad", "name": "evil\x9b31m", "path": "auth.py"}
-                    ]
-                }
-            ),
-            encoding="utf-8",
+        # The repo's own map at the base, with a C1 CSI in a label: the CLI
+        # warns on stderr and sizes on, with no control character printed.
+        _git(repo, "checkout", "-q", "main")
+        _commit_files(
+            repo,
+            {
+                "servicemap.json": json.dumps(
+                    {
+                        "components": [
+                            {"id": "svc-bad", "name": "evil\x9b31m", "path": "auth.py"}
+                        ]
+                    }
+                )
+            },
+            "bad label map",
         )
+        _git(repo, "checkout", "-q", "feat")
         p_bad_label = _run_cli(
             "review", "size", "--diff", "main...feat", "--repo", str(repo)
         )
         check(
-            "CLI size exits 1 with clean error on unsafe servicemap label",
-            p_bad_label.returncode == 1
-            and "ERROR:" in p_bad_label.stderr
+            "CLI size warns on an unsafe servicemap label and sizes without it",
+            p_bad_label.returncode == 0
+            and p_bad_label.stderr
+            == "WARNING: servicemap.json: ignored components[0]: its name has a "
+            "control character\n"
+            and json.loads(p_bad_label.stdout)["warnings"]
+            == [
+                "servicemap.json: ignored components[0]: its name has a control "
+                "character"
+            ]
             and "\x9b" not in p_bad_label.stdout
             and "\x9b" not in p_bad_label.stderr,
         )
-        (repo / "servicemap.json").unlink()
 
         # Finding 6: fallback bucket disambiguates component named 'other'.
         other_sm = root / "other_sm.json"
@@ -3974,6 +4341,7 @@ def main() -> int:
     test_run_command_bounds_output()
     test_format_characters_in_git_paths()
     test_size_diff_tiers_renames_binary_and_servicemap()
+    test_service_map_policy()
     test_size_pr_mocked_gh()
     test_unsafe_paths_and_root_component()
     test_toplevel_and_pinned_refs()

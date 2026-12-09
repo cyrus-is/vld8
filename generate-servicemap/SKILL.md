@@ -76,7 +76,7 @@ below.
    without changing directory, run `vld8 map check-path --repo '<repository root>' -- '<path>'`,
    with `<path>` exactly as given (`servicemap.json` by default). Run it from that directory each
    time this skill says to run it again. A cloned repo can carry links that point anywhere, and this
-   check applies the rule `vld8 install` uses:
+   check applies the rule every vld8 command holds the repo's own map to:
    - It refuses a `--path` that is a symlink, even one that names nothing, or isn't a regular file.
    - It refuses a relative `--path`, the default included, or an absolute one inside the
      repository, that leads outside the repository or into its `.git/`, through `..` or links.

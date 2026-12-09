@@ -1361,6 +1361,127 @@ def test_run_dir_reuse_and_internal_errors() -> None:
         check("an unexpected error exits 2, not 1", rc == 2, str(rc))
 
 
+def test_service_map_policy_in_prepare() -> None:
+    """What prepare leaves out of the service map is said.
+
+    The base-ref map is read by the same policy as `review size`: a component
+    whose label or path vld8 won't use is ignored with a warning, in
+    prepare.json, in the prompt's warnings, in the summary, and on stderr;
+    --component naming it says why rather than matching nothing.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-smpol-") as tmp:
+        root = Path(tmp)
+        state_dir = root / "state"
+        repo = root / "repo"
+        _init_git_repo(repo)
+        _commit_files(
+            repo,
+            {
+                "src/a.py": "A = 1\n",
+                "lib/b.py": "def v(t, k):\n    return jwt.verify(t, k)\n",
+                "servicemap.json": json.dumps(
+                    {
+                        "schema_version": "1.2.0",
+                        "repositories": [{"name": "repo"}, {"name": "beta"}],
+                        "components": [
+                            {
+                                "id": "app-web",
+                                "name": "web",
+                                "source_repo": "beta",
+                                "path": "src",
+                            },
+                            {"id": "svc-src", "name": "src", "path": "src"},
+                            {"id": "svc-bad", "name": "tab\there", "path": "lib"},
+                            {
+                                "id": "svc-lib",
+                                "name": "lib",
+                                "paths": ["../x", "lib"],
+                            },
+                        ],
+                    }
+                ),
+            },
+        )
+        map_warnings = [
+            "servicemap.json: ignored 1 component(s) of other repositories than "
+            "this one (repo)",
+            "servicemap.json: ignored components[2]: its name has a control character",
+            "servicemap.json: ignored components[3].paths[0] ../x: path must not "
+            "contain empty, '.', or '..' segments",
+        ]
+        _expect_error(
+            "--component naming another repository's component says so",
+            prepare.prepare_review,
+            repo=repo,
+            component="web",
+            state_dir=state_dir,
+            needle="component web is in the service map, but vld8 ignored it: it "
+            "belongs to beta",
+        )
+        _expect_error(
+            "--component naming an ignored component says why",
+            prepare.prepare_review,
+            repo=repo,
+            component="svc-bad",
+            state_dir=state_dir,
+            needle="component svc-bad is in the service map, but vld8 ignored it: "
+            "its name has a control character",
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.object(checks, "MAX_CONTENT_FILE_BYTES", 8),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+        ):
+            rc = prepare.run_prepare(
+                repo=repo,
+                deep=True,
+                lens="security",
+                state_dir=state_dir,
+                run_id="smpol",
+            )
+        summary = json.loads(out.getvalue())
+        doc = json.loads(Path(summary["preparePath"]).read_text(encoding="utf-8"))
+        prompt = Path(summary["promptPath"]).read_text(encoding="utf-8")
+        check(
+            "the map's ignored component and path are warnings, everywhere",
+            rc == 0
+            and all(w in doc["coverage"]["warnings"] for w in map_warnings)
+            # The prompt escapes Markdown's brackets.
+            and all(
+                "- " + w.replace("[", "\\[").replace("]", "\\]") + "\n" in prompt
+                for w in map_warnings
+            )
+            and summary["warnings"][:3] == map_warnings
+            and err.getvalue().splitlines()[:3]
+            == [f"WARNING: {w}" for w in map_warnings]
+            and doc["coverage"]["serviceMap"]["source"] == "base-ref",
+            err.getvalue(),
+        )
+
+        # A base-ref map vld8 won't read leaves --component a path, and the
+        # no-match error says why the map wasn't used.
+        link_repo = root / "link-repo"
+        _init_git_repo(link_repo)
+        (link_repo / "docs").mkdir()
+        (link_repo / "docs" / "map.json").write_text(
+            json.dumps({"components": [{"name": "api", "path": "src"}]}),
+            encoding="utf-8",
+        )
+        (link_repo / "servicemap.json").symlink_to(Path("docs") / "map.json")
+        _commit_files(link_repo, {"src/a.py": "A = 1\n"})
+        _expect_error(
+            "--component with an ignored map says the map was ignored, and why",
+            prepare.prepare_review,
+            repo=link_repo,
+            component="api",
+            state_dir=state_dir,
+            needle="component matched no tracked files: api (ignored base-ref "
+            "service map: servicemap.json is a symlink, and vld8 reads no service "
+            "map through one)",
+        )
+
+
 def test_config_service_map_and_component_branches() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-prep-cfg-") as tmp:
         root = Path(tmp)
@@ -3822,6 +3943,7 @@ def main() -> int:
     test_skipped_context_marks_partial()
     test_run_dir_reuse_and_internal_errors()
     test_config_service_map_and_component_branches()
+    test_service_map_policy_in_prepare()
     test_unsafe_paths_are_counted_not_fatal()
     test_format_characters_in_tracked_paths()
     test_pr_mode_reads_objects_and_fetches_base()

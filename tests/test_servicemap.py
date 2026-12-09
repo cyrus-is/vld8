@@ -2582,6 +2582,134 @@ def _path_errors(res) -> list[str]:
     return [e for e in res.errors if "vld8 checks needs a path relative" in e]
 
 
+def test_map_rules_match_vld8_readers() -> None:
+    """`vld8 map validate` refuses what vld8's review commands won't read.
+
+    The readers (vld8.checks) ignore a component whose label they won't use,
+    and refuse JSON that strict readers refuse, from schema 1.2; the
+    validator's copies of those rules, and its caps, are held equal here.
+    """
+    from vld8 import checks, findings
+
+    check(
+        "map validate's size, depth and label caps are vld8's readers'",
+        SM.MAX_MAP_BYTES == checks.MAX_SERVICEMAP_BYTES
+        and SM.MAX_MAP_DEPTH == checks.MAX_SERVICEMAP_DEPTH
+        and SM.MAX_COMPONENT_LABEL_CHARS == findings.MAX_IDENTIFIER_LENGTH,
+    )
+    nested = {"a": [{"b": [[]]}], "c": [[], [[[[]]]]]}
+    check(
+        "vld8's readers walk nesting depth as map validate does",
+        [checks._nests_deeper_than(v, n) for v in (nested, "x", []) for n in (0, 5, 6)]
+        == [SM._nests_deeper_than(v, n) for v in (nested, "x", []) for n in (0, 5, 6)],
+    )
+    cap = SM.MAX_COMPONENT_LABEL_CHARS
+    labels = ["api", " api ", "a" * cap, " " + "a" * cap + " ", "a" * (cap + 1)]
+    labels += [f"a{c}b" for c in ("\t", "\n", "\x7f", "\x9b", "\u2028", "\u2029")]
+    labels += ["a\ud800b", "a\udfffb", "a\u202eb", "a\u200bb"]
+    check(
+        "map validate's label rule is vld8's readers'",
+        [SM._component_label_error(label) for label in labels]
+        == [checks.component_label_problem(label) for label in labels]
+        and [SM._component_label_error(label) is None for label in labels]
+        == [True] * 4 + [False] * 9 + [True] * 2,
+    )
+
+    def label_messages(version: str, **fields: str) -> tuple[list[str], list[str]]:
+        m = _base_v12_map()
+        m["schema_version"] = version
+        m["components"][0].update(fields)
+        res = SM.validate_map(m)
+        pick = [e for e in res.errors if "review commands ignore" in e]
+        return pick, [w for w in res.warnings if "review commands ignore" in w]
+
+    check(
+        "map validate refuses a label vld8's readers ignore, by name, else by id",
+        label_messages("1.2.0", name="tab\there")
+        == (
+            [
+                "ERROR: component 'svc-api': its name has a control character, so "
+                "vld8's review commands ignore the component"
+            ],
+            [],
+        )
+        and label_messages("1.2.0", name=" ", id="svc-\x9b")[0]
+        == [
+            "ERROR: component 'svc-\\x9b': its id has a control character, so "
+            "vld8's review commands ignore the component"
+        ]
+        and label_messages("1.2.0", name="api", id="svc-\x9b")[0] == [],
+    )
+    check(
+        "below schema 1.2, a label vld8's readers ignore is a warning",
+        label_messages("1.1.0", name="a" * (cap + 1))
+        == (
+            [],
+            [
+                "WARN: component 'svc-api': its name is longer than "
+                f"{cap} characters, so vld8's review commands ignore the "
+                "component (an error from schema 1.2)"
+            ],
+        ),
+    )
+    stub = _base_v12_map()
+    stub["components"][0].update(
+        name="tab\there", stub=True, stub_reason="todo", confidence=0.2
+    )
+    check(
+        "a stub's label isn't checked, as vld8's readers don't use it",
+        not [e for e in SM.validate_map(stub).errors if "review commands" in e],
+    )
+
+    # The legacy test is the validator's, so the readers and it agree.
+    versions = ["1.0.0", "1.1.0", "1.2.0", "1.10.0", "2.0.0", "", "1.1", None]
+    check(
+        "vld8's readers read a map as legacy exactly when map validate does",
+        [
+            checks._follows_rules_below_1_2({} if v is None else {"schema_version": v})
+            for v in versions
+        ]
+        == [
+            SM.follows_rules_below_1_2({} if v is None else {"schema_version": v})
+            for v in versions
+        ]
+        == [True, True, False, False, False, True, False, False],
+    )
+    with mock.patch("vld8.evidence._map_validator", side_effect=ValueError("missing")):
+        no_validator = checks._follows_rules_below_1_2({"schema_version": "1.0.0"})
+    check("without the validator, a map is held to 1.2's rules", not no_validator)
+
+    data, problems = SM.parse_map_text(
+        '{"a": 1, "a": 2, "b": NaN, "a": 3, "c": -Infinity}'
+    )
+    check(
+        "map validate reads a duplicate key and NaN as 2.0.1 did, and lists them",
+        data["a"] == 3
+        and data["b"] != data["b"]
+        and problems == ["non-standard constant NaN", "duplicate key 'a'"],
+    )
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-json-") as tmp:
+        results = {}
+        for version in ("1.2.0", "1.1.0"):
+            m = _base_v12_map()
+            m["schema_version"] = version
+            text = json.dumps(m)
+            map_path = Path(tmp) / f"map-{version}.json"
+            map_path.write_text(text[:-1] + ', "connections": []}', encoding="utf-8")
+            results[version] = run_validate_cli(str(map_path))
+    check(
+        "map validate refuses a duplicate key from schema 1.2, and warns below",
+        results["1.2.0"].returncode == 1
+        and "ERROR: the JSON has a duplicate key 'connections'; vld8's review "
+        "commands refuse one from schema 1.2\n"
+        in results["1.2.0"].stdout
+        and results["1.1.0"].returncode == 0
+        and "WARN: the JSON has a duplicate key 'connections'; vld8's review "
+        "commands refuse one from schema 1.2 (an error from schema 1.2)\n"
+        in results["1.1.0"].stdout,
+    )
+
+
 def test_component_paths_match_vld8_checks() -> None:
     from vld8 import checks, findings
 
@@ -6343,6 +6471,7 @@ def main() -> int:
     test_key_benchmark()
     test_hidden_characters_and_header_bounds()
     test_component_paths_match_vld8_checks()
+    test_map_rules_match_vld8_readers()
     test_offline_drift_and_security()
     test_docs_and_skill_alignment()
     test_phase_1_service_signals()

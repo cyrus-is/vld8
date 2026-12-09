@@ -49,6 +49,8 @@ MAX_TEXT_BYTES = 2_000_000
 MAX_TEXT_CACHE_BYTES = 64 * 1024 * 1024
 MAX_TEXT_CACHE_ENTRIES = 10_000
 MAX_SERVICEMAP_BYTES = 50 * 1024 * 1024
+# How deep a service map may nest: the MAX_MAP_DEPTH of `vld8 map validate`.
+MAX_SERVICEMAP_DEPTH = 256
 MAX_GUIDANCE_BYTES = 10 * 1024 * 1024
 # Files the index may hold, in git and non-git repos alike: three times the
 # Linux kernel's tracked tree. An indexed file costs about 0.9 KB, so the
@@ -1061,6 +1063,27 @@ def format_paths(paths: list[str], limit: int = 6) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _nests_deeper_than(value: object, max_depth: int) -> bool:
+    """True if ``value`` nests objects and arrays more than ``max_depth`` deep.
+
+    The top-level container is level 1. A copy of `vld8 map validate`'s, which
+    tests/test_generators.py holds equal.
+    """
+    if not isinstance(value, (dict, list)):
+        return False
+    stack = [iter(value.values() if isinstance(value, dict) else value)]
+    while stack:
+        if len(stack) > max_depth:
+            return True
+        for child in stack[-1]:
+            if isinstance(child, (dict, list)):
+                stack.append(iter(child.values() if isinstance(child, dict) else child))
+                break
+        else:
+            stack.pop()
+    return False
+
+
 def _check_service_map(data) -> None:
     """Raise ValueError where this generator would crash on the map, and only there.
 
@@ -1090,13 +1113,47 @@ class ServiceMapLoader:
     """Reads servicemap.json for richer context."""
 
     def __init__(self, path: str, *, named: bool = False):
-        # A map the user named may be a pipe; one found in the repo may not.
-        raw = _read_capped(Path(path), MAX_SERVICEMAP_BYTES, allow_fifo=named)
+        # A map the user named may be a pipe, or a link; one found in the repo
+        # may be neither.
+        raw = _read_capped(
+            Path(path),
+            MAX_SERVICEMAP_BYTES,
+            follow_symlinks=named,
+            allow_fifo=named,
+        )
+        # What strict JSON refuses, read as 2.0.1 read it, with a warning:
+        # vld8's review commands refuse it in a schema 1.2 map.
+        loose = []
+
+        def pairs(items: list) -> dict:
+            obj = {}
+            for key, value in items:
+                if key in obj:
+                    loose.append(key)
+                obj[key] = value
+            return obj
+
+        def constant(token: str) -> float:
+            loose.append(token)
+            return float(token)
+
+        too_deep = "the JSON is nested too deeply"
         try:
-            self.data = json.loads(raw.decode("utf-8"))
+            self.data = json.loads(
+                raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant
+            )
         except RecursionError:
-            raise ValueError("the JSON is nested too deeply") from None
+            raise ValueError(too_deep) from None
+        if _nests_deeper_than(self.data, MAX_SERVICEMAP_DEPTH):
+            raise ValueError(too_deep)
         _check_service_map(self.data)
+        if loose:
+            print(
+                "Warning: the service map repeats a key in an object, or holds NaN "
+                "or Infinity, which it reads as 2.0.1 did, the last value of a key "
+                "winning; run `vld8 map validate` on it",
+                file=sys.stderr,
+            )
 
     def get_reviewable_components(self) -> list[dict]:
         """Components that can be targeted for full review (services + apps)."""
@@ -2292,27 +2349,20 @@ def main():
         sm_path = sm_shown = repo_path / args.service_map
     elif not args.no_service_map:
         candidate = repo_path / "servicemap.json"
-        # lexists, as `vld8 install` checks: exists() follows the link, and
-        # takes one that loops, or a chain longer than the system follows, for
-        # no map. A loop can't be resolved, so it is refused below; a long
-        # chain is judged by where it leads, like any other link.
+        # lexists: exists() follows a link, and takes one that names nothing,
+        # loops, or is longer than the system follows, for no map.
         if os.path.lexists(candidate):
             print(f"Auto-detected service map at: {candidate}")
-            # The repo's own map is the repo's to plant, so it must resolve
-            # inside the repo, outside .git/, as `vld8 install` requires; a link
-            # to another file in the repo is fine. The link's target is the
-            # repo's choice too, so it is never printed.
-            try:
-                sm_path, sm_shown = _resolve(candidate), candidate
-            except OSError:
-                _exit_error(f"{candidate} is a symlink that can't be resolved")
-            if not _in_repo_tree(sm_path, repo_path):
-                where = (
-                    "into .git/"
-                    if _repo_relative(sm_path, repo_path) is not None
-                    else f"outside the repository {repo_path}"
+            # The repo's own map is the repo's to plant, and no vld8 command
+            # reads one through a symlink, as `vld8 install` refuses it. The
+            # link's target is the repo's choice too, so it is never printed.
+            if candidate.is_symlink():
+                _exit_error(
+                    f"{candidate} is a symlink, and vld8 reads no service map "
+                    "through one; replace the link with the map itself, pass "
+                    "--service-map with the map's path, or pass --no-service-map"
                 )
-                _exit_error(f"{candidate} leads {where}")
+            sm_path = sm_shown = candidate
 
     service_map = None
     if sm_path is not None:

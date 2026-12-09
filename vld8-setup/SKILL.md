@@ -90,11 +90,10 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 Unless `--no-servicemap` was passed:
 
 - If `servicemap.json` at the target root is a symlink (`test -L '<target>/servicemap.json'`, true even
-  when the link names nothing), never crawl: the crawl would write to the file the link names, wherever that is.
-  - With `--force`, stop and tell the user. They can replace the link with a regular file, or re-run with
-    `--no-servicemap`.
-  - Without it, reuse the link through the installer as step 3 describes. The installer follows it only to
-    a file inside the repo and refuses it otherwise; report its error word for word if it does.
+  when the link names nothing), stop and tell the user, with or without `--force`. Never crawl: the crawl
+  would write to the file the link names, wherever that is. Never reuse it either: no vld8 command reads
+  a repo's own map through a link, and step 3 would hand the installer the file it names, wherever that
+  is. They can replace the link with a regular file, or re-run with `--no-servicemap`.
 - If `servicemap.json` already exists at the target root and the user did not pass `--force`, reuse it.
 - Otherwise **perform the service-map crawl yourself**: the four-phase deep crawl
   (discovery → deep dive → trace connections → assemble) writing `servicemap.json` to the target root.

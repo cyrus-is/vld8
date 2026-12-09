@@ -97,7 +97,7 @@ Every component shares these base fields regardless of type.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `id` | string | yes | Unique identifier. Convention: `{type_prefix}-{name}`. Prefixes: `svc-`, `app-`, `lib-`, `infra-`, `pipeline-`, `datastore-`, `ext-`. |
-| `name` | string | yes | Human-readable name. |
+| `name` | string | yes | Human-readable name. vld8's review commands label a component by its `name`, else its `id`; that label may hold no control character (a tab, U+2028 and U+2029 included) and no unpaired surrogate, and is at most 128 characters once stripped. See [Schema 1.2 rules](#schema-12-rules). |
 | `type` | enum | yes | One of: `service`, `app`, `library`, `infrastructure`, `pipeline`, `datastore`, `external`. |
 | `source_repo` | string | yes | Name of the repository this component was discovered in. Must match a `name` in `repositories[]`. Null for stubs not yet resolved to a repo. |
 | `path` | string | yes (except stubs) | Path relative to repo root, with forward slashes: no leading `/`, no backslash or drive prefix (`C:`), no `.`, `..` or empty segment, no control, bidi or tag character, at most 1024 characters. Whitespace at either end and every trailing `/` are stripped first (`services/api//` is `services/api`); then a leading `./` names the same path and is dropped. `.` alone is the repository root, and a path that strips to nothing is skipped. Null for external/stub components. See [Schema 1.2 rules](#schema-12-rules). |
@@ -703,9 +703,35 @@ still validates. What 2.0.1 refused, or failed on, stays an error at every versi
   confidence and a timestamp 2.0.1 read are warnings; a confidence outside 0.0 to 1.0, or that
   isn't a number, stays an error, as does a timestamp that ends in a lowercase `z` or has a `Z`
   between the date and the time (`2026-03-14Z12:00:00`).
+- **Labels:** a component's label, its `name`, else its `id`, holds no control character (a tab,
+  U+2028 and U+2029 included) and no unpaired surrogate, and is at most 128 characters once
+  stripped. Stub and external components aren't checked. Below 1.2, a warning.
+- **JSON:** the file has no duplicate key in an object, and no `NaN`, `Infinity` or `-Infinity`:
+  JSON readers disagree on which value of a duplicated key wins. Below 1.2, a warning: 2.0.1 read
+  the key's last value, and `NaN` as a number.
 - **Metadata:** `repo_staleness` is an array. Below 1.2, a warning.
 - **1.2 fields:** `evidence[]` entries, `http.via` and an infrastructure connection's `mounts` are
   checked as the sections above describe. Below 1.2, warnings: 2.0.1 ignored these fields.
+
+### How vld8 reads a map
+
+Every vld8 command that reads a map (`vld8 review size`, `vld8 review prepare`, `vld8 install`,
+`vld8 map check-path` and the review-skill generators) holds it to one policy, so a map `vld8 map
+validate` accepts is read the same way by each:
+
+- **Size:** at most 50 MiB, nested at most 256 levels deep, as `vld8 map validate` requires.
+- **Symlinks:** the repository's own `servicemap.json` is never read through a symlink, wherever it
+  leads; a map you name with `--service-map` is (except by `review size` and `review prepare`,
+  which read none of their input files through one).
+- **Which copy:** `review size` and `review prepare` read the repository's own map at the review's
+  base (a range's left side, a PR's base, `HEAD` for a component or whole-repository review), not
+  the working tree.
+- **What is ignored, with a warning:** a component whose label breaks the label rule above, a
+  component path that breaks the path rule, and, in a map of several `repositories`, a component
+  whose `source_repo` names another repository than the checkout's (named by its `origin` remote,
+  then its directory). The repository's own map, if it can't be used at all, is ignored with a
+  warning; a map you name that can't be used is an error. Duplicate keys and `NaN` are refused
+  from schema 1.2, and read as 2.0.1 read them, with a warning, below it.
 
 Consuming skills should check `schema_version` and handle:
 ```
