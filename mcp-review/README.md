@@ -70,14 +70,17 @@ in a clone:
 ```
 
 Each input's shape is checked before it is used. A tools-list is an array of tools, an object with a
-`tools` array, or a JSON-RPC response whose `result` holds one; a JSON-RPC error response is refused.
-Each tool needs a non-empty string `name`, a string `description` and an object `inputSchema` (or
-`input_schema`). A config server entry needs strings for `command`, `url` and `type`, a list of
-strings for `args` and an object for `env`. An allowlist's `permissions` must be an object whose
-`allow` and `deny`, like `enabledMcpjsonServers`, are lists of strings. Apart from a tool's `name`, a
-missing or null field reads as absent, and so does an empty one in a tool or server entry. Anything
-else stops the analyzer with a one-line `Error:` that names the server, the tool's position or the
-field, never the value.
+`tools` array, or a JSON-RPC response whose `result` holds one. A JSON-RPC error response is refused,
+and so is an object holding both a `tools` array and a JSON-RPC `result`. So is one page of a
+paginated list, with a `nextCursor` other than null or `""`: it isn't the whole surface, so put every
+page's tools in one list. Each tool needs a non-empty string `name`, a string `description` and
+an object `inputSchema` (or `input_schema`). A config server entry needs strings for `command`, `url`
+and `type`, a list of strings for `args` and an object for `env`. An allowlist's `permissions` must
+be an object whose `allow` and `deny`, like `enabledMcpjsonServers`, are lists of strings. Apart from
+the `tools` array and a tool's `name`, a missing or null field reads as absent, and so does an empty
+one in a tool or server entry. Anything else stops the analyzer with a one-line `Error:` that names
+the server, the tool's position or the field. It never repeats a value from the input, except a
+JSON-RPC error's code when that is an integer.
 
 Safely fetch a server's source for Pass 3 (never runs npm/pip/git, never executes fetched code):
 
@@ -158,10 +161,14 @@ and never part of the default review.
    blind spot: a server whose metadata never mentions file access gets `read_and_exfil` at HIGH once the read
    is *recorded* rather than inferred. Every record carries a `coverage` block — a probe only sees the paths
    its inputs trigger, so **absence of findings is never reported as clean**. A server whose `initialize`
-   or `tools/list` answer is a JSON-RPC error or is malformed, including a tool that the analyzer's
-   `--tools-list` check would refuse, gets a `captured: false` record, as one that won't start does.
-   The exception is a server that declares no `tools` capability and answers `tools/list` with an
-   error: MCP has it serve no tools, so the record says it has no tool surface.
+   or `tools/list` answer is a JSON-RPC error or is malformed gets a `captured: false` record, as one
+   that won't start does. Malformed answers include an `initialize` result with no `capabilities`
+   object and a tool that the analyzer's `--tools-list` check would refuse. The exception is a server
+   that declares no `tools` capability and answers `tools/list` with an error: MCP has it serve no
+   tools, so the record says it has no tool surface. Every page of a paginated `tools/list` is read, by
+   sending back each page's `nextCursor` until one has none (null or `""`). A list that runs past 100
+   pages or 10,000 tools, sends the same cursor twice or sends a cursor that isn't a string also gets
+   `captured: false`.
 
    With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
    starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink is

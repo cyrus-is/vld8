@@ -228,6 +228,11 @@ class SessionError(RuntimeError):
     pass
 
 
+# How far list_tools follows a paginated tools/list before refusing it.
+MAX_TOOL_PAGES = 100
+MAX_TOOLS = 10_000
+
+
 def _rpc_result(resp: dict, method: str) -> dict:
     """The result object of a JSON-RPC response to ``method``. An error
     response, or a result that isn't an object, is a SessionError; an error's
@@ -388,15 +393,25 @@ class MCPSession:
         )
         result = _rpc_result(resp, "initialize")
         caps = result.get("capabilities")
-        self.declares_tools = isinstance(caps, dict) and caps.get("tools") is not None
+        # MCP's InitializeResult requires capabilities, and whether tools is
+        # among them decides how a tools/list error reads (list_tools).
+        if not isinstance(caps, dict):
+            raise SessionError("server's initialize result has no capabilities object")
+        self.declares_tools = caps.get("tools") is not None
         self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
         return result
 
     def list_tools(self) -> list[dict]:
-        """The tools the server serves. A malformed answer, such as a tool
-        whose name isn't a string (the analyzer's shape check for a
-        --tools-list), is a SessionError, so the capture ends with an
-        uncaptured record.
+        """The tools the server serves, from every page of tools/list. A
+        malformed answer, such as a tool whose name isn't a string (the
+        analyzer's shape check for a --tools-list), is a SessionError, so the
+        capture ends with an uncaptured record.
+
+        A page's nextCursor, a string other than "", is sent back for the
+        next page until one has none, so no tool is missed past page 1. A
+        nextCursor of another type, a cursor the server already sent, and a
+        list longer than MAX_TOOL_PAGES pages or MAX_TOOLS tools are each a
+        SessionError: the surface couldn't be read whole.
 
         MCP has a server that supports tools declare the tools capability, and
         both sides use only what was negotiated. So an error answering
@@ -405,19 +420,40 @@ class MCPSession:
         is made anyway, so tools a server serves without declaring them are
         still seen.
         """
-        resp = self._request("tools/list", {})
-        if "error" in resp and "result" not in resp and not self.declares_tools:
-            self.no_tool_surface = True
-            return []
-        result = _rpc_result(resp, "tools/list")
-        tools = result.get("tools")
-        if not isinstance(tools, list):
-            raise SessionError("server's tools/list result has no tools array")
-        for i, tool in enumerate(tools):
-            reason = A.tool_shape_error(tool)
-            if reason:
-                raise SessionError(f"server's tools/list tool {i}: {reason}")
-        return tools
+        tools: list[dict] = []
+        cursors: set[str] = set()
+        params: dict = {}
+        for page in range(MAX_TOOL_PAGES):
+            resp = self._request("tools/list", params)
+            if page == 0 and "error" in resp and "result" not in resp:
+                if not self.declares_tools:
+                    self.no_tool_surface = True
+                    return []
+            result = _rpc_result(resp, "tools/list")
+            batch = result.get("tools")
+            if not isinstance(batch, list):
+                raise SessionError("server's tools/list result has no tools array")
+            for tool in batch:
+                reason = A.tool_shape_error(tool)
+                if reason:
+                    raise SessionError(
+                        f"server's tools/list tool {len(tools)}: {reason}"
+                    )
+                tools.append(tool)
+            if len(tools) > MAX_TOOLS:
+                raise SessionError(f"server's tools/list ran past {MAX_TOOLS} tools")
+            cursor = result.get("nextCursor")
+            if cursor is None or cursor == "":
+                return tools
+            if not isinstance(cursor, str):
+                raise SessionError("server's tools/list nextCursor isn't a string")
+            if cursor in cursors:
+                raise SessionError(
+                    "server's tools/list sent a cursor it had sent before"
+                )
+            cursors.add(cursor)
+            params = {"cursor": cursor}
+        raise SessionError(f"server's tools/list ran past {MAX_TOOL_PAGES} pages")
 
     def call_tool(
         self, name: str, arguments: dict, timeout: float | None = None

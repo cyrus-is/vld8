@@ -932,10 +932,13 @@ REPLIES = {
     "tools/call": {"result": {"content": []}},
 }
 REPLIES.update(json.loads(sys.argv[1]))
+PAGES = REPLIES.pop("pages", {})  # tools/list replies by the cursor sent
 for line in sys.stdin:
     msg = json.loads(line)
     if "id" in msg:
-        reply = {"jsonrpc": "2.0", "id": msg["id"], **REPLIES[msg["method"]]}
+        cursor = (msg.get("params") or {}).get("cursor")
+        body = REPLIES[msg["method"]] if cursor is None else PAGES[cursor]
+        reply = {"jsonrpc": "2.0", "id": msg["id"], **body}
         sys.stdout.write(json.dumps(reply) + "\\n")
         sys.stdout.flush()
 """
@@ -974,12 +977,62 @@ with tempfile.TemporaryDirectory() as td:
     def listing(*tools):
         return shaped({"tools/list": {"result": {"tools": list(tools)}}})
 
+    def paged(first, pages):
+        """A server whose tools/list answers ``first``, then pages[cursor]."""
+        return shaped(
+            {
+                "tools/list": {"result": first},
+                "pages": {cursor: {"result": page} for cursor, page in pages.items()},
+            }
+        )
+
     _tool0 = "server's tools/list tool 0: "
     for label, entry, expected in (
         (
             "an initialize result that isn't an object",
             shaped({"initialize": {"result": "x"}}),
             "server answered initialize without a result object",
+        ),
+        (
+            "an initialize result without capabilities",
+            shaped({"initialize": {"result": {"protocolVersion": "2025-06-18"}}}),
+            "server's initialize result has no capabilities object",
+        ),
+        (
+            "an initialize result whose capabilities aren't an object",
+            shaped({"initialize": {"result": {"capabilities": ["SEKRET"]}}}),
+            "server's initialize result has no capabilities object",
+        ),
+        (
+            "a cursor sent twice",
+            paged(
+                {"tools": [{"name": "a"}], "nextCursor": "p2"},
+                {"p2": {"tools": [{"name": "b"}], "nextCursor": "p2"}},
+            ),
+            "server's tools/list sent a cursor it had sent before",
+        ),
+        (
+            "a cursor that isn't a string",
+            paged({"tools": [], "nextCursor": 5}, {}),
+            "server's tools/list nextCursor isn't a string",
+        ),
+        (
+            "a bad tool on the second page",
+            paged(
+                {"tools": [{"name": "a"}], "nextCursor": "p2"},
+                {"p2": {"tools": [{"name": 5}]}},
+            ),
+            "server's tools/list tool 1: " + _NO_NAME,
+        ),
+        (
+            "an error answering the second page",
+            shaped(
+                {
+                    "tools/list": {"result": {"tools": [], "nextCursor": "p2"}},
+                    "pages": {"p2": {"error": {"code": -32603}}},
+                }
+            ),
+            "server answered tools/list with an error (code -32603)",
         ),
         (
             "an error answering initialize",
@@ -1067,6 +1120,59 @@ with tempfile.TemporaryDirectory() as td:
         isinstance(undeclared, dict)
         and undeclared["tools_observed"] == ["a"]
         and undeclared["coverage"]["warnings"] == [],
+    )
+
+    # Every page of a paginated tools/list is read: a server can't put a tool
+    # past page 1 where a client that stops there wouldn't see it. A last
+    # page's nextCursor is absent, null or "".
+    for label, last in (
+        ("absent", {}),
+        ("null", {"nextCursor": None}),
+        ("empty", {"nextCursor": ""}),
+    ):
+        pages = _capture(
+            paged(
+                {"tools": [{"name": "a"}], "nextCursor": "p2"},
+                {
+                    "p2": {"tools": [{"name": "b"}], "nextCursor": "p3"},
+                    "p3": {"tools": [{"name": "c"}], **last},
+                },
+            )
+        )
+        check(
+            f"pages: every page is read, to a nextCursor that is {label}",
+            isinstance(pages, dict) and pages["tools_observed"] == ["a", "b", "c"],
+        )
+    # A list past the bounds isn't read whole, so the capture fails.
+    saved_bounds = C.MAX_TOOL_PAGES, C.MAX_TOOLS
+    C.MAX_TOOL_PAGES, C.MAX_TOOLS = 2, 2
+    try:
+        past_pages = _capture(
+            paged(
+                {"tools": [], "nextCursor": "p2"},
+                {"p2": {"tools": [], "nextCursor": "p3"}, "p3": {"tools": []}},
+            )
+        )
+        past_tools = _capture(listing({"name": "a"}, {"name": "b"}, {"name": "c"}))
+        at_bounds = _capture(
+            paged(
+                {"tools": [{"name": "a"}], "nextCursor": "p2"},
+                {"p2": {"tools": [{"name": "b"}]}},
+            )
+        )
+    finally:
+        C.MAX_TOOL_PAGES, C.MAX_TOOLS = saved_bounds
+    check(
+        "pages: a list past MAX_TOOL_PAGES pages ends the capture",
+        past_pages == "server's tools/list ran past 2 pages",
+    )
+    check(
+        "pages: a list past MAX_TOOLS tools ends the capture",
+        past_tools == "server's tools/list ran past 2 tools",
+    )
+    check(
+        "pages: a list at both bounds is read",
+        isinstance(at_bounds, dict) and at_bounds["tools_observed"] == ["a", "b"],
     )
 
     odd = _capture(

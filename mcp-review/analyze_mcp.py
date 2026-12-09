@@ -1437,25 +1437,43 @@ def rpc_error_code(error) -> str:
 def extract_tools(payload) -> list:
     """The tool entries of a --tools-list payload: an MCP tools/list result
     {"tools":[...]}, a JSON-RPC response {"result":{"tools":[...]}}, or a bare
-    list of tool objects. Raises InputError for any other shape, and for a
-    JSON-RPC error response, which holds no tools list."""
+    list of tool objects. Raises InputError for any other shape, as
+    capture_runtime.py refuses a server's tools/list answer: a JSON-RPC error
+    response, which holds no tools list; a payload holding both a tools list
+    and a JSON-RPC result, which capture_runtime.py would read by its result;
+    and one page of a paginated list (a nextCursor other than null or ""),
+    which isn't the whole surface. An error beside a tools list, as in a
+    corpus capture's {"server", "error", "tools"}, doesn't stop the tools
+    being read."""
     if isinstance(payload, list):
         return payload
     if not isinstance(payload, dict):
         raise InputError("--tools-list file must hold a JSON object or array")
-    body, where = payload, "tools"
-    if "tools" not in payload and "result" in payload:
-        body, where = payload["result"], "result.tools"
+    body, where = payload, ""
+    if "result" in payload:
+        if "tools" in payload:
+            raise InputError(
+                "--tools-list file holds both a tools list and a JSON-RPC result"
+            )
+        body, where = payload["result"], "result."
         if not isinstance(body, dict):
             raise InputError("--tools-list file's result must be an object")
-    elif "tools" not in payload and "error" in payload:
+    elif "error" in payload and "tools" not in payload:
         raise InputError(
             "--tools-list file is a JSON-RPC error response"
             f"{rpc_error_code(payload['error'])}, not a tools list"
         )
     tools = body.get("tools")
     if not isinstance(tools, list):
-        raise InputError(f"--tools-list file's {where} must be a list")
+        raise InputError(f"--tools-list file's {where}tools must be a list")
+    cursor = body.get("nextCursor")
+    if cursor is not None and cursor != "":
+        if not isinstance(cursor, str):
+            raise InputError(f"--tools-list file's {where}nextCursor must be a string")
+        raise InputError(
+            "--tools-list file is one page of a paginated tools/list (it has a "
+            "nextCursor): put every page's tools in one list"
+        )
     return tools
 
 

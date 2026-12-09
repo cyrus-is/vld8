@@ -1756,6 +1756,10 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
     # The payload around the tools is checked too: capture_runtime.py refuses
     # the same shapes from a running server.
     _rpc_error = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32601}}
+    _one_page = (
+        "file is one page of a paginated tools/list (it has a nextCursor): "
+        "put every page's tools in one list"
+    )
     _rpc_error["error"]["message"] = "SEKRET"
     for _label, _body, _expected in (
         ("tools that aren't a list", {"tools": 5}, "file's tools must be a list"),
@@ -1782,12 +1786,50 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
             "file is a JSON-RPC error response, not a tools list",
         ),
         ("a string", "SEKRET", "file must hold a JSON object or array"),
+        (
+            "both tools and a result",
+            {"tools": [], "result": {"tools": []}},
+            "file holds both a tools list and a JSON-RPC result",
+        ),
+        ("a nextCursor", {"tools": [], "nextCursor": "SEKRET"}, _one_page),
+        (
+            "a result's nextCursor",
+            {"result": {"tools": [{"name": "a"}], "nextCursor": "SEKRET"}},
+            _one_page,
+        ),
+        (
+            "a numeric nextCursor",
+            {"tools": [], "nextCursor": 5},
+            "file's nextCursor must be a string",
+        ),
+        (
+            "a result's list nextCursor",
+            {"result": {"tools": [], "nextCursor": ["SEKRET"]}},
+            "file's result.nextCursor must be a string",
+        ),
     ):
         check(
             f"analyzer CLI: a tools-list with {_label} exits 1 with one line",
             _refused(
                 _shape_run("--tools-list", _body), f"Error: --tools-list {_expected}\n"
             ),
+        )
+    # A last page (nextCursor null or "") is a whole list, and a response with
+    # both a result and an error reads its result, as capture_runtime.py does.
+    for _label, _body in (
+        ("a null nextCursor", {"tools": [{"name": "a"}], "nextCursor": None}),
+        (
+            "an empty nextCursor",
+            {"result": {"tools": [{"name": "a"}], "nextCursor": ""}},
+        ),
+        ("a result and an error", {"result": {"tools": [{"name": "a"}]}, "error": {}}),
+        # The corpus's record of a capture: an error string beside its tools.
+        ("an error beside its tools", {"tools": [{"name": "a"}], "error": "SEKRET"}),
+    ):
+        _acode, _aout, _aerr = _shape_run("--tools-list", _body)
+        check(
+            f"analyzer CLI: a tools-list with {_label} is read",
+            _acode == 0 and json.loads(_aout)["summary"]["tool_count"] == 1,
         )
 
     # Schema keywords of the wrong type are skipped, as other unknown shapes are.
