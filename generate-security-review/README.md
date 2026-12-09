@@ -104,8 +104,9 @@ For a platform detected by file content, naming the directories that hold it rea
 5,000 files, so in a larger repo some of those directories can go unnamed.
 
 The index is git's list of tracked and untracked, unignored files. The generator runs the
-first `git` in PATH's absolute entries outside the repo, so a `git` the repo ships never
-runs; with none there, or outside a git repo, it walks the directory instead. git never
+first `git` in PATH's absolute entries outside the checkout that holds the repo, so a `git`
+the repo ships never runs, even when the generator runs on a directory inside a checkout;
+with none there, or outside a git repo, it walks the directory instead. git never
 fetches for it: in a partial clone, an ignore or modules file whose contents the clone lacks
 counts as absent or, on some git versions, fails the listing, and the directory is walked.
 On git 2.38 or later, a directory the repo tracks that is laid out as a bare repository is

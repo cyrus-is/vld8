@@ -354,6 +354,93 @@ def _search_path(target: Path | None = None) -> str:
     return os.pathsep.join(entries)
 
 
+def _is_dot_git(holder: Path, name: str) -> bool:
+    """Whether name in holder is its .git, in any case it folds.
+
+    This is vld8's checks._is_dot_git.
+    """
+    if name == ".git":
+        return True
+    if name.casefold() != ".git":
+        return False
+    try:
+        named, dot_git = os.lstat(holder / name), os.lstat(holder / ".git")
+    except OSError:
+        return False
+    return (named.st_dev, named.st_ino) == (dot_git.st_dev, dot_git.st_ino)
+
+
+def _dot_git_holder(path: Path) -> Path | None:
+    """The directory that holds the first .git on path, or None.
+
+    This is vld8's checks._dot_git_holder.
+    """
+    parts = path.parts
+    for i in range(1, len(parts)):
+        holder = Path(*parts[:i])
+        if _is_dot_git(holder, parts[i]):
+            return holder
+    return None
+
+
+def _as_written(path: Path) -> Path:
+    """path made absolute, with its links resolved only up to its last `..`.
+
+    The system follows a link before the `..` after it, so what precedes a
+    `..` is resolved, and what follows the last one is kept as written. This
+    is vld8's checks._as_written.
+    """
+    absolute = path.absolute()
+    parts = absolute.parts
+    if ".." not in parts:
+        return absolute
+    last = len(parts) - parts[::-1].index("..")
+    return _resolve(Path(*parts[:last])).joinpath(*parts[last:])
+
+
+def _checkout_root(path: Path) -> Path | None:
+    """The nearest of path and its parents that holds a .git, or None.
+
+    A path inside a .git directory is in the checkout that holds the first
+    .git on it, as written and then with its links resolved. This is vld8's
+    checks.checkout_root.
+    """
+    try:
+        start = _resolve(path)
+        holder = _dot_git_holder(_as_written(path)) or _dot_git_holder(start)
+        if holder is not None:
+            return _resolve(holder)
+    except OSError:
+        return None
+    for candidate in (start, *start.parents):
+        if os.path.lexists(candidate / ".git"):
+            return candidate
+    return None
+
+
+def _program_search_path(where: Path) -> str:
+    """The search path git is looked up in for the repo at where.
+
+    _search_path for the checkout that holds where, or for where itself when
+    none does, and the same for where where's links lead, when that's
+    elsewhere. A generator run on a monorepo's service directory names that
+    directory, but a virtualenv or direnv `bin` at the checkout's top is the
+    repo's too. This is vld8's checks.program_search_path.
+    """
+    root = _checkout_root(where) or where
+    search = _search_path(root)
+    try:
+        target = _resolve(where)
+        led_to = _checkout_root(target) or target
+    except OSError:
+        led_to = None
+    if led_to is not None and led_to != root:
+        search = os.pathsep.join(
+            d for d in search.split(os.pathsep) if not _inside(d, led_to)
+        )
+    return search
+
+
 def _output_path(raw: str, repo: Path) -> Path:
     """Where --output writes: a relative path may not lead out of the repo.
 
@@ -604,13 +691,14 @@ class RepoAnalyzer:
         ValueError past MAX_INDEXED_FILES kept files or MAX_INDEXED_PATH_BYTES
         of their paths, or for a listed path longer than MAX_GIT_PATH_BYTES.
 
-        git is looked up only in PATH's absolute entries outside the repo; with
-        none there, the repo is walked, as without git. git never fetches for
+        git is looked up only in PATH's absolute entries outside the checkout
+        that holds the repo; with none there, the repo is walked, as without
+        git. git never fetches for
         it: in a partial clone, an ignore or modules file whose contents the
         clone lacks counts as absent or, on some git versions, fails the
         listing, and the repo is walked, as for any other git failure.
         """
-        git = shutil.which("git", path=_search_path(self.repo_path))
+        git = shutil.which("git", path=_program_search_path(self.repo_path))
         if git is None:
             return None
 
