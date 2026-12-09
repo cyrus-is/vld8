@@ -1845,33 +1845,19 @@ def _setting_re(name: str, sep: str, bare: str) -> re.Pattern[str]:
     )
 
 
-# A Django secret key, as get_random_secret_key() makes it: 50 characters from
-# this alphabet. It may hold `&`, `=` or `&&`, so it is judged whole, and it
-# is a key when DJANGO_KEY_SYMBOLS or more of its characters are symbols other
-# than `-` and `_`, as all but about one in eight thousand are.
-DJANGO_KEY = r"(?-i:[a-z0-9!@#$%^&*(\-_=+)]{50})"
-DJANGO_KEY_SYMBOLS = 3
-# Where a query string's next parameter (`&name=`) or a shell's next command
-# (`&&`) starts.
-PARAM_START = r"&(?:&|[\w.\-]+=)"
 # Each is searched on its own, so a secret setting passed over, as a value
 # that names no secret is, can't hide a password setting inside its value
 # (`token: "a password=…"`). A comparison (`==`) isn't a password setting, and
-# Go's and make's `:=` sets one, as `=` does. An unquoted value ends at
-# whitespace, a `;`, `,`, `}` or quote, and a password's at a `&` too. A
-# secret's ends at a PARAM_START, after which the search goes on, so each
-# parameter of a query string is judged on its own (`?token=…&api_key=…`),
-# unless the value is a whole DJANGO_KEY. A secret's value may start with `=`,
-# as a Django key may: only a value that looks like a key counts there, so a
-# comparison passes anyway.
+# Go's and make's `:=`, and make's `?=` and `+=`, set one, as `=` does. An
+# unquoted value ends at whitespace, a `,`, `}` or quote, and a password's at a
+# `;` or `&` too. A secret's value runs on through a query string's later
+# parameters, which the key test judges one by one (_looks_like_key). It may
+# start with `=`, as a Django key may: only a value that looks like a key
+# counts there, so a comparison passes anyway.
 PASSWORD_SETTING_RE = _setting_re(
-    PASSWORD_NAME, r"=>|:=|=(?!=)|:(?!:)", r"[^\s;&,'\"}]+"
+    PASSWORD_NAME, r"=>|:=|\?=|\+=|=(?!=)|:(?!:)", r"[^\s;&,'\"}]+"
 )
-SECRET_SETTING_RE = _setting_re(
-    SECRET_NAME,
-    r"=>|:=|=|:(?!:)",
-    DJANGO_KEY + r"(?![^\s;,'\"}])|(?:[^\s;,'\"}&]|(?!" + PARAM_START + r")&)+",
-)
+SECRET_SETTING_RE = _setting_re(SECRET_NAME, r"=>|:=|\?=|\+=|=|:(?!:)", r"[^\s,'\"}]+")
 # A setting or map field whose own name ends in one of these holds a password.
 PASSWORD_KEY_RE = re.compile(PASSWORD_NAME + r"\Z", re.IGNORECASE)
 # A map field whose own name ends in one of these holds a secret.
@@ -1880,26 +1866,46 @@ SECRET_KEY_RE = re.compile(SECRET_NAME + r"\Z", re.IGNORECASE)
 # rule was chosen by measurement: tests/test_servicemap.py's key benchmark
 # holds it to its recall bar and its list of values that must pass.
 #
-# The value splits into words at whitespace, and a word ends at a
-# PARAM_START, unless it is a whole DJANGO_KEY. A word that names where a
-# secret is kept is passed over: one that starts with a secret store's scheme
-# (KEY_STORE_RE: `arn:`, `vault:`, …) or holds a URL or a digest (KEY_LINK_RE:
-# `https://…`, `s3://…`, `…@sha256:…`; `base64://…` is Laravel's `base64:`
-# key, not a URL). Any other word is a key when it holds a UUID, starts with a
-# known key prefix (Django's `django-insecure-`, Google's `ya29.` and
-# `GOCSPX-`, SendGrid's `SG.`, Mailgun's `key-`, Okta's 42-character `00…`),
-# is a DJANGO_KEY with DJANGO_KEY_SYMBOLS symbols, or doesn't read as words
-# (_key_run).
+# The value splits into words at whitespace, and a word into parameters at
+# each `&`, `;` and `#` (so at `&amp;` too). A parameter after a word's first
+# is `name=value`, and only its value counts. A parameter is passed over when
+# its value names where a secret is kept: when it starts with a secret store's
+# scheme (KEY_STORE_RE: `arn:`, `vault:`, Azure's `@Microsoft.KeyVault(`, …)
+# or a URL's, percent-encoded or not (KEY_URL_RE: `https://…`, `s3://…`,
+# `https%3A%2F%2F…`; `base64://…` is Laravel's `base64:` key, not a URL), is a
+# variable (KEY_VARIABLE_RE: `$TOKEN`, `${TOKEN}`), or holds a digest
+# (KEY_DIGEST_RE: `…@sha256:…`). Any other parameter is a key when it holds a
+# UUID, starts with a known key prefix (Django's `django-insecure-`, Google's
+# `ya29.` and `GOCSPX-`, SendGrid's `SG.`, Mailgun's `key-`, Okta's
+# 42-character `00…`), or doesn't read as words (_key_run), a percent-escape
+# (`%2F`) counting there as one character between segments.
+#
+# A Django secret key, as get_random_secret_key() makes it, is 50 characters
+# from DJANGO_KEY_RE's alphabet, which has `&`, `#` and `=` but no `;`. So a
+# part of a word between `;`s that is 50 such characters is judged whole
+# first: it is a key when DJANGO_KEY_SYMBOLS or more of its characters are
+# DJANGO_KEY_MARKS, as all but about one in two thousand Django keys are, and
+# it doesn't read as a query string (KEY_QUERY_RE: two or more `&name=` and no
+# `#`), as about one Django key in three thousand does. The rest are judged by
+# their parameters, which leave about one Django key in seven thousand missed.
 KEY_STORE_RE = re.compile(
     r"(?:arn|vault|ssm|sm|secretsmanager|gcp|gcpsm|azure|azurekv|keyvault|env|file"
-    r"|k8s|kubernetes):",
+    r"|k8s|kubernetes):|@microsoft\.keyvault\(",
     re.IGNORECASE,
 )
-KEY_LINK_RE = re.compile(
-    r"(?<![A-Za-z0-9+.\-])(?!base64:)[A-Za-z][A-Za-z0-9+.\-]*://"
-    r"|(?<![A-Za-z0-9])(?:sha1|sha256|sha384|sha512|md5):",
-    re.IGNORECASE,
+KEY_URL_RE = re.compile(
+    r"(?!base64:)[A-Za-z][A-Za-z0-9+.\-]*(?:://|%3A%2F%2F)", re.IGNORECASE
 )
+KEY_ESCAPE_RE = re.compile(r"%[0-9A-Fa-f]{2}")
+KEY_DIGEST_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:sha1|sha256|sha384|sha512|md5):", re.IGNORECASE
+)
+KEY_VARIABLE_RE = re.compile(r"\$(?:\{\w+\}|\w+)")
+KEY_PARAM_RE = re.compile(r"&amp;|[&;#]")
+DJANGO_KEY_RE = re.compile(r"[a-z0-9!@#$%^&*(\-_=+)]{50}")
+DJANGO_KEY_MARKS = frozenset("!@#$%^*()")
+DJANGO_KEY_SYMBOLS = 2
+KEY_QUERY_RE = re.compile(r"[^&#]*(?:&[\w.$\-]+=[^&#]*){2,}")
 KEY_UUID_RE = re.compile(
     r"(?<![0-9A-Za-z])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}"
     r"-[0-9A-Fa-f]{12}(?![0-9A-Za-z])"
@@ -1908,8 +1914,6 @@ KEY_PREFIX_RE = re.compile(
     r"django-insecure-.|ya29\.[\w-]{20}|GOCSPX-[\w-]{20}|SG\.[\w-]{16,}\.[\w-]{16}"
     r"|key-[0-9a-z]{32}|00[\w-]{40}(?![\w-])"
 )
-DJANGO_KEY_RE = re.compile(DJANGO_KEY)
-PARAM_START_RE = re.compile(PARAM_START)
 # Parentheses count as one kind, so a call (`f(a=b)`) has two at most.
 KEY_SYMBOLS = frozenset("!#$%^&*=+")
 # A word splits into segments of letters and digits, and a segment into pieces
@@ -1922,17 +1926,20 @@ KEY_HEX_RE = re.compile(r"[0-9a-f]+|[0-9A-F]+")
 KEY_UPPER_RE = re.compile(r"[A-Z]")
 KEY_LOWER_RE = re.compile(r"[a-z]")
 # A mixed-case key of KEY_RUN or more characters has a digit or one of these
-# (base64's `+`, `/` and `=`, url-safe base64's `-`, and `.` and `~`).
-KEY_MARK_RE = re.compile(r"[0-9+/=.~\-]")
-# A key holds a stretch of KEY_RUN or more characters of segments that don't
-# read as words, with one other character between each two of them, and one
-# at the word's start or end; or, in a word of KEY_RUN or more characters with
-# both cases, a KEY_MARK_RE and at most one other character for every
-# KEY_SHORT_SPACING letters and digits, half of its letters and digits, as a
-# short key with a segment that happens to read as words still does; or, in a
-# word with KEY_LONG or more letters and digits and at most one other character
-# for every KEY_LONG_SPACING of them, two fifths of them. `=` padding at the
-# end doesn't count as a character for either share.
+# (base64's `+`, `/` and `=`, url-safe base64's `-`, and `~`). Not a `.`,
+# which a dotted accessor (`cfg.Stripe.ApiKey`) has.
+KEY_MARK_RE = re.compile(r"[0-9+/=~\-]")
+# A key holds a stretch of segments that don't read as words, with one other
+# character between each two of them: KEY_RUN or more letters and digits, or,
+# when it has capitals and lower case, KEY_RUN or more characters counting
+# those between them and one at the word's start or end (a pod name's
+# lower-case `66b6c48dd5-4jw2p` is neither); or, in a word of KEY_RUN or more
+# characters with both cases, a KEY_MARK_RE and at most one other character
+# for every KEY_SHORT_SPACING letters and digits, half of its letters and
+# digits, as a short key with a segment that happens to read as words still
+# does; or, in a word with KEY_LONG or more letters and digits and at most one
+# other character for every KEY_LONG_SPACING of them, two fifths of them. `=`
+# padding at the end doesn't count as a character for either share.
 KEY_RUN = 16
 KEY_SHORT_SPACING = 4
 KEY_LONG = 32
@@ -1959,6 +1966,11 @@ RARE_PAIRS = frozenset(
 PROSE_WORD_RE = re.compile(r"[A-Za-z]+")
 PROSE_NEXT_RE = re.compile(r"[ \t]+[A-Za-z]")
 BEARER_RE = re.compile(r"(?<![\w-])bearer[ \t]+([A-Za-z0-9._~+/\-]+=*)", re.IGNORECASE)
+# Azure Service Bus's and Event Hubs' `SharedAccessSignature sr=…&sig=…`, in an
+# Authorization header or a connection string.
+SHARED_ACCESS_SIGNATURE_RE = re.compile(
+    r"(?<![\w-])SharedAccessSignature[ \t]+([^\s'\",;}]+)", re.IGNORECASE
+)
 # A value that names where a secret comes from rather than holding it: an
 # environment variable or constant (`DB_PASSWORD`), an accessor
 # (`settings.DB_PASSWORD`, `process.env.DB_PASSWORD`), or a boolean.
@@ -2126,8 +2138,8 @@ def _key_run(word: str) -> bool:
     """True if ``word`` mixes three or more kinds of KEY_SYMBOLS with KEY_RUN
     or more letters and digits, as Django's generated keys do; or if its
     segments of letters and digits that don't read as words
-    (_segment_reads_as_words) make a stretch of KEY_RUN or more characters, or
-    the share of a short or long key that the comment above KEY_RUN gives."""
+    (_segment_reads_as_words) make the stretch, or the share of a short or long
+    key, that the comment above KEY_RUN gives."""
     if len(word) < KEY_RUN:
         return False
     segments = list(KEY_SEGMENT_RE.finditer(word))
@@ -2140,6 +2152,8 @@ def _key_run(word: str) -> bool:
     keyish = 0
     start = None
     last_end = 0
+    run = 0
+    upper = lower = False
     for m in segments:
         if _segment_reads_as_words(m[0]):
             start = None
@@ -2147,8 +2161,13 @@ def _key_run(word: str) -> bool:
             keyish += len(m[0])
             if start is None or m.start() - last_end > 1:
                 start = 0 if m.start() == 1 else m.start()
+                run = 0
+                upper = lower = False
+            run += len(m[0])
+            upper = upper or KEY_UPPER_RE.search(m[0]) is not None
+            lower = lower or KEY_LOWER_RE.search(m[0]) is not None
             stop = len(word) if m.end() == len(word) - 1 else m.end()
-            if stop - start >= KEY_RUN:
+            if run >= KEY_RUN or (upper and lower and stop - start >= KEY_RUN):
                 return True
         last_end = m.end()
     others = len(word.rstrip("=")) - chars
@@ -2169,18 +2188,32 @@ def _key_run(word: str) -> bool:
 
 
 def _looks_like_key(value: str) -> bool:
-    """True if a word of ``value`` looks like a generated API key, token or
-    client secret, as the comment above KEY_STORE_RE describes."""
+    """True if a parameter of ``value`` looks like a generated API key, token
+    or client secret, as the comment above KEY_STORE_RE describes."""
     for word in value.split():
-        if DJANGO_KEY_RE.fullmatch(word):
-            if sum(ch in "!@#$%^&*(=+)" for ch in word) >= DJANGO_KEY_SYMBOLS:
-                return True
-        elif param := PARAM_START_RE.search(word):
-            word = word[: param.start()]
-        if KEY_STORE_RE.match(word) or KEY_LINK_RE.search(word):
-            continue
-        if KEY_PREFIX_RE.match(word) or KEY_UUID_RE.search(word) or _key_run(word):
+        if any(
+            DJANGO_KEY_RE.fullmatch(part)
+            and sum(ch in DJANGO_KEY_MARKS for ch in part) >= DJANGO_KEY_SYMBOLS
+            and not KEY_QUERY_RE.fullmatch(part)
+            for part in word.split(";")
+        ):
             return True
+        for idx, param in enumerate(KEY_PARAM_RE.split(word)):
+            if idx:
+                param = param.partition("=")[2] or param
+            if (
+                KEY_STORE_RE.match(param)
+                or KEY_URL_RE.match(param)
+                or KEY_VARIABLE_RE.fullmatch(param)
+                or KEY_DIGEST_RE.search(param)
+            ):
+                continue
+            if (
+                KEY_PREFIX_RE.match(param)
+                or KEY_UUID_RE.search(param)
+                or _key_run(KEY_ESCAPE_RE.sub("%", param))
+            ):
+                return True
     return False
 
 
@@ -2235,6 +2268,9 @@ def credential_kind(text: str) -> str | None:
     for m in BEARER_RE.finditer(text):
         if _looks_like_key(m[1]):
             return "bearer token"
+    for m in SHARED_ACCESS_SIGNATURE_RE.finditer(text):
+        if _looks_like_key(m[1]):
+            return "shared access signature"
     return None
 
 
