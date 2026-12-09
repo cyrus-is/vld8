@@ -81,6 +81,35 @@ check(
 )
 check("mask inline flag", A.mask_args(["--token=ghp_aaaaaaaa"]) == ["--token=***"])
 check("mask bare secret shape", A.mask_args(["ghp_aaaaaaaaaaaa"]) == ["***"])
+# Fake keys, put together at run time so this file holds none.
+SK_PROJ = "sk" + "-proj-" + "Ab1-" + "Cd2_Ef3Gh4Ij5Kl6Mn7Op8" * 2
+SK_ANT = "sk" + "-ant-api03-" + "x" * 20
+JWT = "ey" + "JhbGciOiJub25lIn0.eyJzdWIiOiJ4In0.sig"
+check(
+    "mask an sk- key with dashed parts after the prefix",
+    A.mask_args([SK_PROJ, SK_ANT]) == ["***", "***"],
+)
+check(
+    "mask a key or JWT attached to a short option",
+    A.mask_args(["-k" + SK_PROJ, "-t" + JWT]) == ["***", "***"],
+)
+check(
+    "mask a key or JWT after a percent-escape",
+    A.mask_args(
+        ["Bearer%20" + SK_PROJ, "%22" + SK_PROJ, "key%3D" + SK_PROJ, "Bearer%20" + JWT]
+    )
+    == ["***"] * 4,
+)
+check(
+    "mask keeps a word or flag that only holds sk- or eyJ inside it",
+    A.mask_args(["task-scheduler", "--disk-cache-dir", "x-eyJa.b.c"])
+    == ["task-scheduler", "--disk-cache-dir", "x-eyJa.b.c"],
+)
+check(
+    "mask keeps a kebab-case name that starts with sk-",
+    A.mask_args(["sk-prod-database", "sk-payments-gateway"])
+    == ["sk-prod-database", "sk-payments-gateway"],
+)
 check("mask keeps path", A.mask_args(["/Users/me/data"]) == ["/Users/me/data"])
 check(
     "mask keeps benign flag value",

@@ -319,8 +319,9 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             "its module graph exactly. They run code from the repo, so pass it "
             "only for a repo you trust. Without it the crawl reads the build "
             "manifests as text and those tools are denied. make, Gradle, Maven, "
-            "Bazel, MSBuild, the go subcommands that run code, and the go flags "
-            "that name a program to run are denied either way."
+            "Bazel, MSBuild, the go subcommands that run code, the go flags that "
+            "name a program to run, and the infrastructure and hosting CLIs (cdk, "
+            "pulumi, sst, firebase, netlify, vercel) are denied either way."
         ),
     )
     p.add_argument(
