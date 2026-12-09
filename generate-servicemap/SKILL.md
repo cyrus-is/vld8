@@ -22,7 +22,7 @@ on every discovery.
 ## Invocation
 
 ```
-/vld8-map --path <output-path> [--repo <repository-root>] [--run-build-tools]
+/vld8-map --path <output-path> [--repo <repository-root>] [--repo-name <name>] [--run-build-tools]
 ```
 
 - `--path` (optional): Where to write the output file. Defaults to `./servicemap.json` in the current
@@ -30,6 +30,9 @@ on every discovery.
   `/vld8-map --path tools/servicemap.json`).
 - `--repo` (optional): the root of the repository to map. Defaults to the current working
   directory. `vld8 install --crawl` and `/vld8-setup` pass it.
+- `--repo-name` (optional): the name of the repository being mapped, the current repo (see
+  Multi-Repo and Incremental Update Strategy). `vld8 install --crawl` passes it, since its
+  headless crawl runs no git.
 - `--run-build-tools` (optional): lets Phase 1a run the repository's build tools, such as
   `swift package dump-package`, to read its module graph exactly. Those tools run code from the
   repository, so the user passes this only for a repository they trust, such as their own. Without
@@ -624,7 +627,10 @@ removed from the map automatically. They can only be:
    1.1 made required: `last_crawled` on the migrated repository entry (the old map's
    `generated_at`) and `source_repo` on the carried-over components (that repository's name;
    `null` for stubs).
-3. Identify the current repo (from git remote or working directory name).
+3. Identify the current repo: its name is the `--repo-name` argument when one is given, and
+   otherwise comes from git remote or is the repository root's directory name. A headless crawl
+   denies every git command, so there a denied git command is expected and no reason to stop:
+   use the repository root's directory name and go on.
 4. Crawl the current repo as normal (all four phases).
 5. Merge strategy:
    - **Components from the current repo**: crawl wins for discovered data. New components are

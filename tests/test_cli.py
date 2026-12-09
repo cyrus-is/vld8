@@ -43,6 +43,7 @@ _results: list[tuple[str, bool]] = []
 
 # Where tests that stub the crawl's subprocess say `claude` is.
 FAKE_CLAUDE = "/opt/fake bin/claude"
+_REAL_POPEN = subprocess.Popen
 
 
 class FakeClaude:
@@ -53,7 +54,8 @@ class FakeClaude:
     is what communicate raises instead of returning. ``linger`` makes the wait
     after SIGTERM time out. ``on_terminate`` runs when it gets SIGTERM, and
     ``on_wait`` when that wait begins. ``events`` lists terminate, wait and
-    kill in order.
+    kill in order. The git vld8 runs before the crawl, to name the
+    repository, runs for real.
     """
 
     def __init__(
@@ -72,6 +74,8 @@ class FakeClaude:
         self.events: list[str] = []
 
     def __call__(self, argv, **kwargs):
+        if os.path.basename(argv[0]) == "git":
+            return _REAL_POPEN(argv, **kwargs)
         self.calls.append((argv, kwargs))
         return self
 
@@ -1674,15 +1678,22 @@ def main() -> int:
         command = servicemap._vld8_command()
         head, _start, rest = body[1].partition("<!-- vld8-command: start -->\n")
         tail = rest.partition("<!-- vld8-command: end -->\n")[2]
+        # The crawl runs no git, and says so.
         run_line = (
             f"**Running vld8.** This crawl's vld8 commands are written as `{command} …`, "
             "which names the vld8 running it. Run each exactly as written, never a "
-            "`vld8` or `python3` found on PATH in its place.\n"
+            "`vld8` or `python3` found on PATH in its place.\n\n**No git.** This "
+            "crawl denies every git command, so expect one to be denied, and go on: "
+            "it is no reason to stop. You need none: the repository's name is the "
+            "`--repo-name` argument, or, with none, the repository root's directory "
+            "name.\n"
         )
         expected = f"{head}{run_line}{tail}".replace("`vld8 map ", f"`{command} map ")
-        # The crawl names the target as the map skill's repository root.
+        # The crawl names the target as the map skill's repository root, and
+        # names the repository: it has no origin remote, so by its directory.
         expected = (
-            f"{expected.rstrip()}\n\nARGUMENTS: --path servicemap.json --repo {repo}\n"
+            f"{expected.rstrip()}\n\nARGUMENTS: --path servicemap.json --repo {repo} "
+            "--repo-name repo\n"
         )
         calls: list[tuple[list[str], dict]] = []
 
@@ -1791,49 +1802,18 @@ def main() -> int:
             "Bash(find *-ok*)",
             "Bash(watch:*)",
             "Bash(parallel:*)",
-            "Bash(git -c:*)",
             *(f"Bash({cmd}:*)" for cmd in ("awk", "gawk", "mawk", "nawk")),
             *(f"Bash({cmd}:*)" for cmd in ("node", "perl", "ruby")),
-            # git's flags that name the repository, or where its subcommands
-            # are, outright, or set its config.
-            "Bash(*--git-dir*)",
-            "Bash(*--bare*)",
-            "Bash(*--exec-path*)",
-            "Bash(*--config-env*)",
             # Spellings a prefix misses: options first, any python version.
-            "Bash(git * -c *)",
-            "Bash(git *submodule*foreach*)",
-            "Bash(git *bisect*run*)",
-            "Bash(git *--output*)",
             "Bash(go env *-w*)",
             "Bash(go env *-u*)",
             "Bash(python* -c*)",
             "Bash(python* -*c '*)",
             'Bash(python* -*c "*)',
             *(f"Bash(python* -m {m}*)" for m in ("pytest", "pip", "tox", "nox", "uv")),
-            # git's commands that run a program, set one, reach a remote or hand
-            # over credentials, by name anywhere in a git command.
-            *(
-                f"Bash(git *{name}*)"
-                for name in (
-                    "archive",
-                    "clone",
-                    "config",
-                    "credential",
-                    "daemon",
-                    "difftool",
-                    "fetch",
-                    "filter-branch",
-                    "grep",
-                    "instaweb",
-                    "ls-remote",
-                    "mergetool",
-                    "pull",
-                    "push",
-                    "rebase",
-                    "send-",
-                )
-            ),
+            # git, whole, and its commands run as programs of their own.
+            "Bash(git:*)",
+            "Bash(git-*)",
         ]
         schema_reads = [
             f"Read(/{schema})"
@@ -1949,9 +1929,11 @@ def main() -> int:
             == [f"Edit(/{Path(tmp).resolve()}/r \\[3\\]\\*?/servicemap.json)"],
         )
         check(
-            "the crawl's log line shows the skill's arguments, the root included",
+            "the crawl's log line shows the skill's arguments, the root and name "
+            "included",
             len(crawl_log) == 1
-            and f"with vld8's map skill (--path servicemap.json --repo {repo})"
+            and f"with vld8's map skill (--path servicemap.json --repo {repo} "
+            "--repo-name repo)"
             in crawl_log[0],
         )
         check(
@@ -1966,7 +1948,7 @@ def main() -> int:
             tools_argv == [*isolated, "--disallowedTools", *never_rules]
             and tools_kwargs.get("input")
             == expected.replace(
-                f"--repo {repo}\n", f"--repo {repo} --run-build-tools\n"
+                "--repo-name repo\n", "--repo-name repo --run-build-tools\n"
             ).encode("utf-8"),
         )
         check(
@@ -2628,7 +2610,7 @@ def main() -> int:
             mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
             mock.patch.object(servicemap.subprocess, "Popen", flag_fake),
         ):
-            for name in ("acme-vettool", "foo--bare", "r--config-envy", "a -cool"):
+            for name in ("acme-vettool", "a -cool"):
                 (Path(tmp) / name).mkdir()
                 refusals[name] = refused_start(Path(tmp) / name)
             with mock.patch.object(
@@ -2651,8 +2633,6 @@ def main() -> int:
                 f"`Bash({rule})` deny{tail}"
                 for name, rule in (
                     ("acme-vettool", "*-vettool*"),
-                    ("foo--bare", "*--bare*"),
-                    ("r--config-envy", "*--config-env*"),
                     ("a -cool", "python* -c*"),
                 )
             }
@@ -2673,17 +2653,17 @@ def main() -> int:
             return any(servicemap._bash_rule_matches(r, command) for r in crawl_rules)
 
         caught = [
+            "git",
+            "git status",
+            "git log --oneline -20",
+            "/usr/bin/git status",
+            "GIT_DIR=x git log",
+            "git -C .. log",
+            "'git' status",
+            "git-upload-pack .",
+            "/usr/libexec/git-core/git-receive-pack .",
             "git -C . -c core.fsmonitor=x status",
-            "git --no-pager -c core.pager=x log",
-            "/usr/bin/git -C . -c core.pager=x log",
-            "git --config-env core.fsmonitor=VAR status",
-            "git --config-env=core.pager=VAR log",
-            "git -C . submodule foreach true",
-            "git submodule --quiet foreach true",
-            "git -C . bisect run true",
             "git --git-dir=lib diff",
-            "git --no-pager --bare log",
-            "git --exec-path=bin foo",
             "go env -json -w GOFLAGS=-x",
             "go env -u GOFLAGS",
             "python3.14 -c 'print(1)'",
@@ -2700,30 +2680,8 @@ def main() -> int:
             "nox -s lint",
             "uvx ruff",
             "poetry run app",
-            "git difftool -y --extcmd='touch m'",
-            "git ls-remote --upload-pack='touch m;' .",
             "git ls-remote --upl='touch m;' .",
-            "git clone -u 'touch m' . ../c",
-            "git fetch --upload-pack='touch m' .",
-            "git -C . pull --upload-pack='touch m' .",
-            "git push --receive-pack='touch m' . HEAD",
-            "git send-pack --receive-pack='touch m' . main",
-            "git rebase -x 'touch m' HEAD~1",
-            "git --no-pager rebase --exec 'touch m' HEAD~1",
-            "git grep -O'touch m' x",
-            "git grep --open-files-in-pager='touch m' x",
-            "git archive --remote=. --exec='touch m' HEAD",
-            "git filter-branch --tree-filter 'touch m' HEAD",
-            "git send-email --sendmail-cmd='touch m' x.patch",
-            "git mergetool -y",
-            "git difftool--helper",
-            "git config alias.mk '!touch m'",
-            "git -C . config core.fsmonitor 'touch m'",
-            "git credential fill",
-            "git daemon --access-hook='touch m'",
-            "git instaweb --httpd='touch m'",
-            "git log -1 --output=../x",
-            "git diff --output=../x",
+            "git diff --no-index ../x /dev/null",
         ]
         own = servicemap._vld8_command()
         allowed = [
@@ -2732,11 +2690,8 @@ def main() -> int:
             *servicemap._skill_commands(Path("/x/My Mac"), True),
             *servicemap._skill_commands(Path("/x/a.b -u --output"), True),
             *servicemap._skill_commands(Path("/x/it's"), True),
-            f"{own} map hash --repo '/x' --map '/x/servicemap.json' "
-            "--repo-name 'discord.py'",
-            "git log --oneline -20",
-            "git ls-files",
-            "git status --short",
+            *servicemap._skill_commands(Path("/x/discord.py"), True, "discord.py"),
+            *servicemap._skill_commands(Path("/x/foo--bare"), True, "foo--bare"),
             "ls -la",
             "find . -name '*.py'",
             "grep -rn 'import' --include=*.py .",
@@ -2781,6 +2736,46 @@ def main() -> int:
             and not servicemap._bash_rule_matches("Tools*", f"{spaced} map schema")
             and "Bash(python* *.py)" not in argv
             and "Bash(python* *.py *)" not in argv,
+        )
+        # The crawl runs no git, so vld8 names the repository for the skill, as
+        # `vld8 map hash` would: by its origin remote, or else its directory,
+        # and only by a name the skill may pass on.
+        named = Path(tmp) / "checkout"
+        named.mkdir()
+        subprocess.run(["git", "init", "-q", str(named)], check=True)
+
+        def set_origin(url: str) -> None:
+            subprocess.run(
+                ["git", "-C", str(named), "remote", "remove", "origin"],
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(named), "remote", "add", "origin", url], check=True
+            )
+
+        set_origin("https://example.invalid/acme/widget-svc.git")
+        by_origin = servicemap._crawl_repo_name(named)
+        set_origin("https://example.invalid/acme/we ird")
+        odd_origin = servicemap._crawl_repo_name(named)
+        set_origin("https://example.invalid/acme/..")
+        dots_origin = servicemap._crawl_repo_name(named)
+        with mock.patch(
+            "vld8.evidence._map_validator", side_effect=ValueError("missing")
+        ):
+            no_validator = servicemap._crawl_repo_name(named)
+        (Path(tmp) / "My Repo").mkdir()
+        check(
+            "the crawl names the repository by its origin remote, else by its "
+            "directory, and gives no name the skill can't pass on",
+            by_origin == "widget-svc"
+            and odd_origin == "checkout"
+            and dots_origin == "checkout"
+            and no_validator == "checkout"
+            and servicemap._crawl_repo_name(Path(tmp) / "discord.py") == "discord.py"
+            and servicemap._crawl_repo_name(Path(tmp) / "My Repo") is None
+            and "--repo-name" not in servicemap._crawl_args(False, Path(tmp) / "x")
+            and servicemap._crawl_args(False, Path("/r"), "widget-svc")
+            == "--path servicemap.json --repo /r --repo-name widget-svc",
         )
         failed = crawl_stopped(
             FakeClaude(lambda: made_map.write_text("{}"), returncode=3)

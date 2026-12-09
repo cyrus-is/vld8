@@ -354,11 +354,11 @@ NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
 # Programs that run a command or code handed to them as text, or a file's text
 # as commands, which would carry any command above past its rule: the shells'
 # `-c`, `eval`, `exec`, `source` and `.`; `find`'s `-exec`, `-execdir`, `-ok`
-# and `-okdir`; `watch` and `parallel`; git's `-c` (see also DENIED_PATTERNS
-# and GIT_FLAGS); awk, whose programs can run commands; and node, perl and
-# ruby. Python itself stays allowed, since the skill's vld8 commands run on it
-# (see DENIED_PATTERNS). Claude Code already looks past `env`, `command`,
-# `nice`, `nohup`, `timeout`, `time` and `xargs` to the command they run;
+# and `-okdir`; `watch` and `parallel`; awk, whose programs can run commands;
+# and node, perl and ruby (git is denied whole: see GIT_RULES). Python itself
+# stays allowed, since the skill's vld8 commands run on it (see
+# DENIED_PATTERNS). Claude Code already looks past `env`, `command`, `nice`,
+# `nohup`, `timeout`, `time` and `xargs` to the command they run;
 # `env` is denied too, in case a version doesn't. The skill runs none of these.
 COMMAND_RUNNERS = (
     "env",
@@ -378,7 +378,6 @@ COMMAND_RUNNERS = (
     "find *-ok",
     "watch",
     "parallel",
-    "git -c",
     "awk",
     "gawk",
     "mawk",
@@ -391,25 +390,18 @@ COMMAND_RUNNERS = (
 # text, spaces included, or none, and nothing else is special; a rule that
 # starts with a program's name also matches it run by its path, any variables
 # set before a command are looked past, and a command is matched both as
-# written and with its quotes removed. These catch the commands above, and the
-# skill's other never-runs, spelled with options first or joined: git's `-c`
-# after other options, `submodule foreach` and `bisect run` however git is
-# pointed at the repository, and git's `--output`, which writes wherever it
-# names (see also GIT_DENIED_COMMANDS); `go env -w` and `-u` (which change the
-# user's Go settings, so the change outlasts the crawl) after `-json`; and
-# python, named with any version, running code from `-c` (also in a cluster
-# with a quote after it, `-Ec '…'`) or a test runner or installer as a module.
-# A python script isn't denied: a rule naming `.py` would also deny the
-# skill's own commands for a repository whose path or name ends in `.py`,
-# such as `discord.py`, since the path in them is matched without its quotes.
-# Nor is python's code given through a pipe, or joined to an option cluster
-# with no space, as in `-Ic"…"`. The dontAsk mode (see CRAWL_OPTIONS) runs no
-# python command a rule doesn't allow.
+# written and with its quotes removed. These catch the skill's other
+# never-runs spelled with options first or joined: `go env -w` and `-u`
+# (which change the user's Go settings, so the change outlasts the crawl)
+# after `-json`; and python, named with any version, running code from `-c`
+# (also in a cluster with a quote after it, `-Ec '…'`) or a test runner or
+# installer as a module. A python script isn't denied: a rule naming `.py`
+# would also deny the skill's own commands for a repository whose path or name
+# ends in `.py`, such as `discord.py`, since the path in them is matched
+# without its quotes. Nor is python's code given through a pipe, or joined to
+# an option cluster with no space, as in `-Ic"…"`. The dontAsk mode (see
+# CRAWL_OPTIONS) runs no python command a rule doesn't allow.
 DENIED_PATTERNS = (
-    "git * -c *",
-    "git *submodule*foreach*",
-    "git *bisect*run*",
-    "git *--output*",
     "go env *-w*",
     "go env *-u*",
     "python* -c*",
@@ -421,45 +413,16 @@ DENIED_PATTERNS = (
     "python* -m nox*",
     "python* -m uv*",
 )
-# git's commands that run a program an option or setting names, or that set
-# one: difftool's `--extcmd` and mergetool's tools, rebase's `--exec`, grep's
-# `-O`, filter-branch's filters, send-email's `--sendmail-cmd` and send-pack's
-# `--receive-pack`, daemon's `--access-hook`, instaweb's `--httpd`, and config,
-# whose settings (an alias, `core.fsmonitor`) git runs later. Also those that
-# reach a remote, where `--upload-pack`, `--receive-pack` or `--exec`, or
-# clone's and ls-remote's `-u`, names a program to run (archive, clone, fetch,
-# ls-remote, pull, push), and credential, which hands over the user's stored
-# credentials. git takes a long option by any unambiguous prefix, such as
-# `--upl` for `--upload-pack`, so each command is denied by its name anywhere
-# in a git command, which also denies a git command that only mentions one,
-# such as `git log --grep=x`.
-GIT_DENIED_COMMANDS = (
-    "archive",
-    "clone",
-    "config",
-    "credential",
-    "daemon",
-    "difftool",
-    "fetch",
-    "filter-branch",
-    "grep",
-    "instaweb",
-    "ls-remote",
-    "mergetool",
-    "pull",
-    "push",
-    "rebase",
-    "send-",
-)
-# git's flags that name the repository outright, `--git-dir` and `--bare`,
-# which safe.bareRepository (see CRAWL_GIT_CONFIG) lets open a bare one the
-# repository holds; `--exec-path`, which would find git's subcommands in it;
-# and `--config-env`, which sets git config, such as a program for git to
-# run, from a variable, with `=` or a space. Each is denied anywhere in a
-# command. A rule such as `Bash(git:*)` allows them; it allows no command with
-# GIT_DIR or another variable set before it, which the dontAsk mode then
-# denies.
-GIT_FLAGS = ("--git-dir", "--bare", "--exec-path", "--config-env")
+# git, denied whole, so a crawl runs none, whatever the user's rules allow: a
+# deny rule beats an allow rule. git has too many ways to run a program, or to
+# read or write outside the repository, for rules to deny them one by one:
+# options and settings that name a program, long options taken by any prefix
+# that names only one, `-C`, `--work-tree`, `--no-index` and the user's
+# aliases. The skill needs none: the crawl names the repository for it (see
+# _crawl_repo_name). `git-*` covers git's commands run as programs of their
+# own, such as `git-upload-pack`. The git that claude runs itself, which no
+# rule covers, runs with CRAWL_GIT_CONFIG.
+GIT_RULES = ("git:*", "git-*")
 # The skill's Go command, exactly as it runs it from each directory that holds
 # a go.mod. The crawl allows it when it lets go run: nothing else allows it in
 # the dontAsk mode, and the crawl's environment sets the same variables, for a
@@ -546,12 +509,12 @@ def _crawl_argv(
     :func:`_claude_write_denies`). ``deny_go`` denies ``go`` itself, for a
     ``go`` on PATH that can't be trusted (see :func:`_crawl_go`).
     """
-    denied = NEVER_RUN_COMMANDS + NEVER_RUN_FLAGS + COMMAND_RUNNERS + GIT_FLAGS
+    denied = NEVER_RUN_COMMANDS + NEVER_RUN_FLAGS + COMMAND_RUNNERS
     if not run_build_tools:
         denied = BUILD_TOOL_COMMANDS + denied
     rules = [_deny_rule(cmd) for cmd in denied]
     rules += [f"Bash({pattern})" for pattern in DENIED_PATTERNS]
-    rules += [f"Bash(git *{name}*)" for name in GIT_DENIED_COMMANDS]
+    rules += [f"Bash({rule})" for rule in GIT_RULES]
     allow = [f"Bash({_vld8_command()} map:*)"]
     # As `vld8 map schema` prints it, and as it resolves.
     for schema in dict.fromkeys(
@@ -631,12 +594,12 @@ def _bash_rule_matches(rule: str, command: str) -> bool:
     return any(pattern.fullmatch(f) for f in forms)
 
 
-def _skill_commands(target: Path, go: bool) -> list[str]:
+def _skill_commands(target: Path, go: bool, repo_name: str | None = None) -> list[str]:
     """The commands the skill runs as written, for ``target``.
 
     Its ``vld8 map`` commands, with the paths quoted as the skill quotes them,
-    also with ``--repo-name`` naming the repository by its directory when the
-    skill could pass that name, and its ``go list`` command when ``go`` runs.
+    also with ``--repo-name`` when the crawl names the repository
+    ``repo_name``, and its ``go list`` command when ``go`` runs.
     """
     vld8 = _vld8_command()
 
@@ -655,22 +618,26 @@ def _skill_commands(target: Path, go: bool) -> list[str]:
         hash_map,
         validate,
     ]
-    # The skill passes a name only when it is nothing but these characters.
-    if re.fullmatch(r"[A-Za-z0-9._-]+", target.name):
-        commands += [f"{c} --repo-name '{target.name}'" for c in (hash_map, validate)]
+    if repo_name is not None:
+        commands += [f"{c} --repo-name '{repo_name}'" for c in (hash_map, validate)]
     return [*commands, GO_LIST_COMMAND] if go else commands
 
 
-def _denied_skill_command(argv: list[str], target: Path, go: bool) -> str | None:
+def _denied_skill_command(
+    argv: list[str], target: Path, go: bool, repo_name: str | None = None
+) -> str | None:
     """What makes one of ``argv``'s deny rules deny a command the skill runs.
 
     Said as what brings it about, vld8's command or the repository's path,
-    and the rule; None when no rule denies one.
+    and the rule; None when no rule denies one. ``repo_name`` is the name the
+    crawl gives the repository (see :func:`_crawl_repo_name`), which no rule
+    can match.
     """
     start = argv.index("--disallowedTools") + 1
     rules = [arg[len("Bash(") : -1] for arg in argv[start:]]
+    commands = _skill_commands(target, go, repo_name)
     for rule in rules:
-        if not any(_bash_rule_matches(rule, c) for c in _skill_commands(target, go)):
+        if not any(_bash_rule_matches(rule, c) for c in commands):
             continue
         if any(_bash_rule_matches(rule, c) for c in _skill_commands(Path("/r"), go)):
             what, text = "vld8's command", _vld8_command()
@@ -683,16 +650,50 @@ def _denied_skill_command(argv: list[str], target: Path, go: bool) -> str | None
     return None
 
 
-def _crawl_args(run_build_tools: bool, target: Path | None = None) -> str:
+def _crawl_args(
+    run_build_tools: bool, target: Path | None = None, repo_name: str | None = None
+) -> str:
     """The arguments the crawl hands vld8's map skill.
 
     ``target`` goes in as ``--repo``: the root the skill keeps its reads, and
-    the map, inside, so it never takes one from git.
+    the map, inside, so it never takes one from git. ``repo_name`` goes in as
+    ``--repo-name``, the repository's name, which the skill would otherwise
+    take from git (see :func:`_crawl_repo_name`).
     """
     args = f"--path {SERVICEMAP_FILE}"
     if target is not None:
         args += f" --repo {shlex.quote(str(target))}"
+    if repo_name is not None:
+        args += f" --repo-name {shlex.quote(repo_name)}"
     return f"{args} {RUN_BUILD_TOOLS_ARG}" if run_build_tools else args
+
+
+# A name the skill may pass to `vld8 map hash --repo-name`, as it says.
+REPO_NAME = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def _crawl_repo_name(target: Path) -> str | None:
+    """The name the crawl gives the repository at ``target``, or None.
+
+    The crawl runs no git (see :data:`GIT_RULES`), so vld8 names the
+    repository for the skill, as `vld8 map hash` would: by the repository its
+    origin remote names, with git run as vld8 runs it in a repository it
+    doesn't trust, or else by the root's directory. Only a name the skill
+    may pass on as ``--repo-name`` is given, one of :data:`REPO_NAME`'s
+    characters and not all dots; with none, the skill takes the directory's.
+    """
+    # evidence imports this module, so it is imported here.
+    from . import evidence
+
+    root = target.resolve()
+    try:
+        origin = evidence._origin_repo_name(evidence._map_validator(), root)
+    except ValueError:
+        origin = None
+    for name in (origin, root.name):
+        if name and REPO_NAME.fullmatch(name) and name.strip("."):
+            return name
+    return None
 
 
 # `vld8 map links` output beyond this many characters wouldn't all reach the
@@ -1095,20 +1096,31 @@ def _vld8_command() -> str:
 
 
 # The skill's paragraph on how to run vld8 when it isn't on PATH. The crawl
-# replaces it, so the crawl isn't offered a `python3` or `vld8` to look up.
+# replaces it, so the crawl isn't offered a `python3` or `vld8` to look up,
+# and says it runs no git (see GIT_RULES).
 RUN_VLD8_START = "<!-- vld8-command: start -->\n"
 RUN_VLD8_END = "<!-- vld8-command: end -->\n"
+NO_GIT_NOTE = (
+    "**No git.** This crawl denies every git command, so expect one to be denied, "
+    "and go on: it is no reason to stop. You need none: the repository's name is "
+    "the `--repo-name` argument, or, with none, the repository root's directory "
+    "name."
+)
 
 
-def _crawl_prompt(run_build_tools: bool = False, target: Path | None = None) -> str:
+def _crawl_prompt(
+    run_build_tools: bool = False,
+    target: Path | None = None,
+    repo_name: str | None = None,
+) -> str:
     """vld8's own ``/vld8-map`` skill as one prompt, with the crawl's arguments.
 
     The frontmatter goes, and the arguments are filled in as Claude Code fills
     them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
     no such placeholder. Each `vld8 map …` command names the vld8 running the
     crawl (see :func:`_vld8_command`), and the skill's other ways to run vld8
-    give way to a line saying so. RuntimeError if the skill has lost the
-    markers around them.
+    give way to a line saying so, and to :data:`NO_GIT_NOTE`. RuntimeError if
+    the skill has lost the markers around them.
     """
     text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
     if text.startswith("---\n"):
@@ -1126,11 +1138,12 @@ def _crawl_prompt(run_build_tools: bool = False, target: Path | None = None) -> 
     text = (
         f"{before}**Running vld8.** This crawl's vld8 commands are written as "
         f"`{command} …`, which names the vld8 running it. Run each exactly as "
-        "written, never a `vld8` or `python3` found on PATH in its place.\n"
+        "written, never a `vld8` or `python3` found on PATH in its place.\n\n"
+        f"{NO_GIT_NOTE}\n"
         f"{after}"
     )
     text = text.replace("`vld8 map ", f"`{command} map ")
-    args = _crawl_args(run_build_tools, target)
+    args = _crawl_args(run_build_tools, target, repo_name)
     if "$ARGUMENTS" in text:
         return text.replace("$ARGUMENTS", args)
     return f"{text.rstrip()}\n\nARGUMENTS: {args}\n"
@@ -1142,11 +1155,12 @@ def _crawl_prompt(run_build_tools: bool = False, target: Path | None = None) -> 
 CRAWL_STOP_GRACE_SECONDS = 30
 
 
-# Git config the crawl's git, and claude's own, runs with: git opens no bare
-# repository it finds by itself, only one named with --git-dir, --bare or
-# GIT_DIR, which the crawl denies (see GIT_FLAGS). A repository can hold
-# a bare one as ordinary tracked files, and git run inside it would read that
-# one's config, which can name programs for git to run.
+# Git config for the git claude runs itself, which no rule covers, and any
+# other git run in the crawl, whose own commands run none (see GIT_RULES):
+# git opens no bare repository it finds by itself, only one named with
+# --git-dir, --bare or GIT_DIR. A repository can hold a bare one as
+# ordinary tracked files, and git run inside it would read that one's config,
+# which can name programs for git to run.
 CRAWL_GIT_CONFIG = (("safe.bareRepository", "explicit"),)
 _GIT_CONFIG_ENTRY = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_[0-9]+")
 
@@ -1380,9 +1394,11 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
 
     No slash command is used, and the target's project settings, skills and
     commands aren't loaded (see :data:`CRAWL_OPTIONS`). :data:`NEVER_RUN_COMMANDS`,
-    :data:`NEVER_RUN_FLAGS` and :data:`COMMAND_RUNNERS` are denied, and so are
-    :data:`BUILD_TOOL_COMMANDS` unless ``run_build_tools`` is set, and writes
-    under ``.claude`` (see :func:`_claude_write_denies`). ``claude``
+    :data:`NEVER_RUN_FLAGS`, :data:`COMMAND_RUNNERS` and git (see
+    :data:`GIT_RULES`) are denied, and so are :data:`BUILD_TOOL_COMMANDS`
+    unless ``run_build_tools`` is set, and writes under ``.claude`` (see
+    :func:`_claude_write_denies`). The skill is given the repository's name
+    (see :func:`_crawl_repo_name`), which it would otherwise take from git. ``claude``
     and the tools the crawl runs are looked up in :func:`_search_path`, with
     the real ``go`` first (see :func:`_crawl_go`), and PYTHONPATH is dropped.
     A crawl still running after :data:`CRAWL_TIMEOUT_HOURS`, one the user
@@ -1399,10 +1415,11 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
         )
     go_dir, deny_go = _crawl_go(target)
     argv = _crawl_argv(claude, run_build_tools, deny_go=deny_go, target=target)
+    repo_name = _crawl_repo_name(target)
     # Some deny rules match text anywhere in a command, and each of the
     # skill's vld8 commands names vld8 and the target, so a path holding such
     # text would have them denied.
-    denied = _denied_skill_command(argv, target, not deny_go)
+    denied = _denied_skill_command(argv, target, not deny_go, repo_name)
     if denied is not None:
         raise RuntimeError(
             f"{denied} a command the map skill runs, so the headless crawl couldn't "
@@ -1420,7 +1437,8 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     log(
         checks.safe_error_text(
             f"  running headless crawl: {shlex.join(argv)} with vld8's map skill "
-            f"({_crawl_args(run_build_tools, target)}), whose vld8 commands run as "
+            f"({_crawl_args(run_build_tools, target, repo_name)}), whose vld8 "
+            "commands run as "
             f"{_vld8_command()}{go_note} (this can take a while, and stops after "
             f"{CRAWL_TIMEOUT_HOURS} hours)…",
             max_len=1 << 16,
@@ -1430,7 +1448,7 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     try:
         status = _run_crawl(
             argv,
-            input=_crawl_prompt(run_build_tools, target).encode("utf-8"),
+            input=_crawl_prompt(run_build_tools, target, repo_name).encode("utf-8"),
             cwd=str(target),
             env=_crawl_env(target, go_dir),
             timeout=CRAWL_TIMEOUT_HOURS * 3600,
