@@ -7,6 +7,11 @@ name: Publish to PyPI
 # Each PyPI project's trusted publisher names this repo, this workflow file and
 # the `pypi` environment. The environment waits for Cyrus's approval and lets
 # only `v*` and `scrutineer-v*` tags deploy.
+# Two jobs, so code that runs during the build never holds the upload token:
+# `build` checks and builds with no id-token and no environment, and hands the
+# dists on as an artifact; `publish`, the only job in the `pypi` environment
+# and the only one that can mint a token, runs no project code. Approval comes
+# after the build, so the approver can read the build job's output first.
 # `workflow_dispatch` re-publishes an existing tag by hand. Run it from the tag,
 # `gh workflow run publish.yml --ref vX.Y.Z -f tag=vX.Y.Z`, because the
 # environment refuses branch refs.
@@ -22,21 +27,24 @@ on:
         description: "Release tag to publish (vX.Y.Z or scrutineer-vX.Y.Z)"
         required: true
 
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
 jobs:
-  publish:
+  build:
     runs-on: ubuntu-latest
-    environment: pypi   # required reviewer; PyPI accepts tokens from this environment only
     permissions:
       contents: read    # checkout
-      id-token: write   # required for OIDC trusted publishing
     env:
       PIP_CONSTRAINT: ${{ github.workspace }}/requirements/ci-constraints.txt
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.TAG }}
           fetch-depth: 0   # full history, for the main-ancestry check below
+          # Keep the token out of .git/config while the build runs. The repo is
+          # public, so the main-ancestry fetch below needs no credentials.
+          persist-credentials: false
       - name: Only publish what's on main
         # Feature work lands on staging; main receives releases only. A release
         # tag on a commit that never reached main (a staging or feature commit)
@@ -123,6 +131,52 @@ jobs:
               echo "::error::vld8 ${floor} is not on PyPI yet; publish v${floor} first"
               exit 1
             fi
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi   # required reviewer; PyPI accepts tokens from this environment only
+    permissions:
+      id-token: write   # required for OIDC trusted publishing
+    # No checkout and no build: nothing from the repo runs while the token can
+    # be minted. The steps are the artifact download, a shell check and the
+    # PyPI action.
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Publish only what the tag names
+        # The build job's output is checked again here, where no build code
+        # runs, so the token can upload only the tagged project's version.
+        # File names from the artifact never reach the log.
+        run: |
+          # Escaped for ::error:: messages, as in the build job.
+          tag_msg=${TAG//\%/%25}; tag_msg=${tag_msg//$'\r'/%0D}; tag_msg=${tag_msg//$'\n'/%0A}
+          case "$TAG" in
+            scrutineer-v*) want="scrutineer-${TAG#scrutineer-v}" ;;
+            v*)            want="vld8-${TAG#v}" ;;
+            *) echo "::error::tag '$tag_msg' is neither vX.Y.Z nor scrutineer-vX.Y.Z"; exit 1 ;;
+          esac
+          # dist/ must hold two entries, and both must be the tag's files.
+          shopt -s nullglob dotglob
+          found=(dist/*)
+          matched=0
+          for f in "${found[@]}"; do
+            case "$f" in
+              "dist/${want}-py3-none-any.whl" | "dist/${want}.tar.gz")
+                if [ -f "$f" ]; then matched=$((matched + 1)); fi ;;
+            esac
+          done
+          if [ "${#found[@]}" -ne 2 ] || [ "$matched" -ne 2 ]; then
+            echo "::error::the build artifact for $tag_msg must hold exactly its wheel and sdist"
+            exit 1
           fi
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
