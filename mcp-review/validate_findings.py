@@ -380,7 +380,7 @@ def main(argv: list[str] | None = None):
     text = json.dumps(result, indent=2)
     if args.out:
         try:
-            write_atomic(args.out, text)
+            write_atomic(args.out, text + "\n")
         except (OSError, ValueError) as exc:
             _fail(f"cannot write --out file: {getattr(exc, 'strerror', None) or exc}")
         v = result["validation"]["counts"]

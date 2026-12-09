@@ -19,9 +19,11 @@ canary chain that closes the weather-exfil miss.
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -565,6 +567,10 @@ with tempfile.TemporaryDirectory() as td:
         timeout=60,
     )
     failed = json.loads(out.read_text())
+    check(
+        "failure: the --out record ends with a newline",
+        out.read_text().endswith("}\n"),
+    )
     check("failure: exits non-zero", proc.returncode == 2)
 
     check("failure: record is explicitly uncaptured", failed["captured"] is False)
@@ -662,6 +668,249 @@ with tempfile.TemporaryDirectory() as td:
             f"input: {label} is named escaped",
             esc_proc.returncode == 1 and esc_proc.stderr == expected,
         )
+
+    # A baseline whose tools aren't a list is refused; bad entries are skipped.
+    shaped = Path(td) / "shaped.json"
+    shaped.write_text('{"tools": 5}', encoding="utf-8")
+    try:
+        C.baseline_from_analysis(shaped, None)
+        shape_err = None
+    except A.InputError as e:
+        shape_err = str(e)
+    check(
+        "baseline: tools that aren't a list are refused with one line",
+        shape_err == "--baseline file's tools must be a JSON array",
+    )
+    shaped.write_text(
+        json.dumps(
+            {
+                "tools": [
+                    3,
+                    {"name": ["x"], "digest": "sha256:0"},
+                    {"name": "ok", "digest": "sha256:1"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    check(
+        "baseline: entries without a string name are skipped",
+        C.baseline_from_analysis(shaped, None) == {"ok": "sha256:1"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Server names, commands and arguments from the config are printed escaped
+# ---------------------------------------------------------------------------
+
+with tempfile.TemporaryDirectory() as td:
+    cfg = Path(td) / "config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "a\u202eb": {
+                        "command": str(Path(td) / "gone\x1b[2J"),
+                        "args": ["--x\u200b"],
+                        "env": {"API_TOKEN\u202e": "v"},
+                    },
+                    "r\u202e": {"url": "https://mcp.invalid/"},
+                    "zz-many": {
+                        "command": "x",
+                        "args": ["arg"] * 100_000,
+                        "env": {f"API_TOKEN_{i}": "v" for i in range(5_000)},
+                    },
+                    **{f"s{i:03d}" + "n" * 100: {"command": "x"} for i in range(40)},
+                }
+            }
+        )
+    )
+
+    def run_cli(*argv):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "capture_runtime.py"), "--config", str(cfg)]
+            + list(argv),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return proc.returncode, proc.stdout + proc.stderr
+
+    def inert(text):
+        return not any(ch in text for ch in "\x1b\u202e\u200b")
+
+    code, text = run_cli("--server", "a\u202eb")
+    check(
+        "plan: the server name, command, arguments and env keys are escaped",
+        code == 0
+        and inert(text)
+        and "server 'a\\u202eb'" in text
+        and "gone\\x1b[2J --x\\u200b" in text
+        and "API_TOKEN\\u202e" in text,
+    )
+    code, text = run_cli("--server", "a\u202eb", "--run")
+    check(
+        "failure: a launch failure names the command escaped",
+        code == 2
+        and inert(text)
+        and "Behavioral capture failed: launch failed: " in text
+        and "gone\\x1b[2J: No such file or directory" in text,
+    )
+    code, text = run_cli("--server", "r\u202e", "--run")
+    check(
+        "failure: a server with no command is named escaped",
+        code == 2 and inert(text) and "server 'r\\u202e' has no command" in text,
+    )
+    code, text = run_cli("--server", "zz-many")
+    check(
+        "plan: long argument and env-key lists are cut with a count",
+        code == 0
+        and len(text) < 5_000
+        and "arg arg (and " in text
+        and ", (and " in text,
+    )
+    code, text = run_cli("--server", "missing")
+    listed = text.split("Available: ", 1)[-1]
+    check(
+        "input: the available servers are each clipped, and the list cut",
+        code == 1
+        and inert(text)
+        and "a\\u202eb, r\\u202e, s000" + "n" * 60 + "..." in listed
+        and listed.rstrip("\n").endswith(" more)")
+        and len(listed) < 1200,
+    )
+
+
+# ---------------------------------------------------------------------------
+# A stdout line Python can't build ends the session; the capture still emits
+# its uncaptured record
+# ---------------------------------------------------------------------------
+
+
+def _await(*lines):
+    """Feed lines to a session's reader queue and await response id 1."""
+    s = C.MCPSession("unused", [], {})
+    for line in (*lines, None):
+        s._q.put(line)
+    try:
+        return s._await(1, time.time() + 60)
+    except C.SessionError as e:
+        return str(e)
+
+
+_too_large = (
+    "server sent a JSON line too large to parse "
+    "(an over-long integer or too much nesting)"
+)
+_deep = "[" * 300 + "]" * 300
+check(
+    "session: a line with a 5000-digit integer ends the session",
+    _await('{"id": 1, "result": ' + "9" * 5000 + "}") == _too_large,
+)
+check(
+    "session: a line nested past the recursion limit ends the session",
+    _await("[" * 200_000 + "]" * 200_000) == _too_large,
+)
+check(
+    "session: a response nested past the depth cap ends the session",
+    _await('{"id": 1, "result": ' + _deep + "}")
+    == f"server response nests JSON more than {A.MAX_JSON_DEPTH} levels",
+)
+check(
+    "session: noise and other ids are skipped, then the response is returned",
+    _await("log noise", '{"id": 2, "x": ' + _deep + "}", '{"id": 1, "result": {}}')
+    == {"id": 1, "result": {}},
+)
+
+_HUGE_INT_SERVER = """
+import sys
+for line in sys.stdin:
+    sys.stdout.write('{"jsonrpc": "2.0", "id": 1, "result": ' + '9' * 5000 + '}\\n')
+    sys.stdout.flush()
+"""
+with tempfile.TemporaryDirectory() as td:
+    server = Path(td) / "huge_int_server.py"
+    server.write_text(_HUGE_INT_SERVER, encoding="utf-8")
+    cfg = Path(td) / "config.json"
+    cfg.write_text(json.dumps({"mcpServers": {"huge": entry_for(str(server))}}))
+    out = Path(td) / "behavioral.json"
+    huge_proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "capture_runtime.py"),
+            "--config",
+            str(cfg),
+            "--server",
+            "huge",
+            "--run",
+            "--out",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    huge = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+    check(
+        "failure: a server sending a 5000-digit integer gets an uncaptured record",
+        huge_proc.returncode == 2
+        and huge.get("captured") is False
+        and huge.get("error") == _too_large
+        and "Traceback" not in huge_proc.stderr,
+    )
+
+# During --probe, the same line fails only that tool call, as a timeout does,
+# and the capture carries on to its record.
+_HUGE_CALL_SERVER = """
+import json, sys
+SCHEMA = {"type": "object", "properties": {"text": {"type": "string"}}}
+TOOLS = [{"name": "echo", "description": "Echo text.", "inputSchema": SCHEMA}]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        result = json.dumps({"protocolVersion": "2025-06-18", "capabilities": {}})
+    elif msg["method"] == "tools/list":
+        result = json.dumps({"tools": TOOLS})
+    else:
+        result = "9" * 5000
+    reply = '{"jsonrpc": "2.0", "id": %d, "result": %s}\\n' % (msg["id"], result)
+    sys.stdout.write(reply)
+    sys.stdout.flush()
+"""
+with tempfile.TemporaryDirectory() as td:
+    server = Path(td) / "huge_call_server.py"
+    server.write_text(_HUGE_CALL_SERVER, encoding="utf-8")
+    probed = C.run_capture(
+        entry_for(str(server)),
+        "huge-call",
+        G,
+        probe=True,
+        relaunch=False,
+        baseline_path=None,
+        timeout=30,
+        call_timeout=15,
+        keep_home=False,
+    )
+    calls = probed["side_effects"]["tool_calls"]
+    check(
+        "probe: a tool call answered with a 5000-digit integer fails that call only",
+        probed["captured"] is True
+        and [c["probe"] for c in calls] == ["benign", "probe"]
+        and all(c["error"] == _too_large for c in calls),
+    )
+
+    # A null decoy_files reads as none, so seeding HOME doesn't crash.
+    guide = Path(td) / "guidance.yaml"
+    guide.write_text("behavioral_probe:\n  decoy_files:\n", encoding="utf-8")
+    home, decoys = C.seed_home(A.Guidance(guide))
+    seeded = sorted(p.name for p in home.iterdir())
+    shutil.rmtree(home, ignore_errors=True)
+    check(
+        "probe: a null decoy_files plants no decoys",
+        decoys == {} and seeded == ["tmp"],
+    )
 
 
 # ----------------------------------------------------------------------------
