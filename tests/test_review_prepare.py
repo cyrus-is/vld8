@@ -3377,6 +3377,17 @@ def test_fast_tier_status_agrees_with_report() -> None:
                     )
                 streams[tier] = (rc, out.getvalue(), err.getvalue())
         cap_report = _report_on(fast.prepare_path, root, repo)
+        cap_doc = json.loads(fast.prepare_path.read_text(encoding="utf-8"))
+        assert deep.prompt_path is not None
+        deep_prompt = deep.prompt_path.read_text(encoding="utf-8")
+        check(
+            "prepare.json and the prompt carry the decided sentence, the count apart",
+            [e for e in cap_doc["unruled"] if e["kind"] == "file-cap"] == [cap_entry]
+            and f"- {report.FILE_CAP_REASON}\n" in deep_prompt
+            and "- 1 file(s) not assessed (file-cap)\n" in deep_prompt
+            and "capped at" not in deep_prompt,
+            json.dumps(cap_doc["unruled"]),
+        )
         check(
             "past the file cap, --tier fast exits 2 as report does",
             fast.exit_code == 2
@@ -3456,6 +3467,25 @@ def test_fast_tier_status_agrees_with_report() -> None:
             outcomes == {name: (want, want) for name, (_, want) in cases.items()},
             json.dumps(outcomes),
         )
+        with mock.patch.object(prepare, "MAX_SCOPED_FILES", 2):
+            both = prepare.prepare_review(
+                repo=repo,
+                deep=True,
+                tier="fast",
+                state_dir=state_dir,
+                run_id="cap-blocking",
+                evidence_paths=[evidence("cap-blocking", cases["no-basis"][0])],
+            )
+        both_report = _report_on(both.prepare_path, root, repo)
+        check(
+            "a blocking finding past the file cap still exits 2 in both",
+            both.exit_code == 2
+            and both.summary["blockingFindings"] == 1
+            and both_report["exitCode"] == 2
+            and both_report["verdict"] == "REQUEST CHANGES"
+            and both_report["verdictReason"] == report.FILE_CAP_REASON,
+            json.dumps(both.summary),
+        )
 
         base = _git(repo, "rev-parse", "HEAD")
         _commit_files(repo, {"tab\there.py": "t = 1\n"})
@@ -3475,6 +3505,92 @@ def test_fast_tier_status_agrees_with_report() -> None:
             and unsafe_report["exitCode"] == 2
             and unsafe_report["verdict"] == "INCOMPLETE",
             json.dumps(unsafe.summary),
+        )
+
+
+def test_prepare_output_failures_exit_2() -> None:
+    """S6: the summary goes out as UTF-8; output that can't be written exits 2."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-out-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"app.py": "x = 1\n"})
+        state_dir = root / ("st" + chr(0xE4) + "te")
+        env = trust._scrubbed_git_env()
+        env["PYTHONIOENCODING"] = "ascii"
+        argv = [
+            sys.executable,
+            "-m",
+            "vld8",
+            "review",
+            "prepare",
+            "--deep",
+            "--tier",
+            "fast",
+            "--repo",
+            str(repo),
+            "--state-dir",
+            str(state_dir),
+        ]
+        proc = subprocess.run(
+            [*argv, "--run-id", "ascii"], cwd=ROOT, env=env, capture_output=True
+        )
+        summary = (
+            json.loads(proc.stdout.decode("utf-8")) if proc.returncode == 0 else {}
+        )
+        check(
+            "an ascii stdout still gets the whole summary, as UTF-8",
+            proc.returncode == 0
+            and chr(0xE4) in summary.get("preparePath", "")
+            and b"Traceback" not in proc.stderr,
+            proc.stderr.decode("utf-8", "replace"),
+        )
+        piped = subprocess.Popen(
+            [*argv, "--run-id", "closed"],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        assert piped.stdout is not None and piped.stderr is not None
+        piped.stdout.close()
+        piped_err = piped.stderr.read()
+        piped.stderr.close()
+        rc = piped.wait()
+        check(
+            "a closed stdout exits 2 with no traceback",
+            rc == 2 and b"Traceback" not in piped_err,
+            f"{rc} {piped_err!r}",
+        )
+
+        class ClosedPipe(io.StringIO):
+            def write(self, text: str) -> int:
+                raise BrokenPipeError(32, "Broken pipe")
+
+        class Failing(io.StringIO):
+            def write(self, text: str) -> int:
+                raise OSError(5, "Input/output error")
+
+        results: dict[str, tuple[int, str]] = {}
+        for name, out, err in (
+            ("pipe", ClosedPipe(), io.StringIO()),
+            ("eio", Failing(), io.StringIO()),
+            ("both", Failing(), Failing()),
+        ):
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = prepare.run_prepare(
+                    repo=repo, deep=True, state_dir=state_dir, run_id=f"in-{name}"
+                )
+            results[name] = (rc, "" if name == "both" else err.getvalue())
+        check(
+            "a summary that can't be written exits 2, saying why when it can",
+            results
+            == {
+                "pipe": (2, ""),
+                "eio": (2, "ERROR: cannot write the summary: Input/output error\n"),
+                "both": (2, ""),
+            },
+            json.dumps(results),
         )
 
 
@@ -3509,6 +3625,7 @@ def main() -> int:
     test_working_tree_id_matches_add_update()
     test_user_filters_still_apply()
     test_fast_tier_status_agrees_with_report()
+    test_prepare_output_failures_exit_2()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

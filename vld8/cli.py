@@ -748,8 +748,9 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         metavar="PATH",
         default=None,
         help=(
-            "Optional prior findings JSON file for re-review dispositions; "
-            "not a symlink."
+            "Optional previous round's findings JSON file, or its `vld8 review "
+            "report --format json` output, for re-review dispositions; not a "
+            "symlink."
         ),
     )
     rep.add_argument(
@@ -775,7 +776,8 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         help=(
             "Write rendered report atomically to FILE instead of stdout. FILE "
             "must not be a symlink or a directory, or contain control "
-            "characters; an existing FILE keeps its mode."
+            "characters; an existing FILE keeps its permission bits, never a "
+            "setuid, setgid or sticky bit."
         ),
     )
     rep.set_defaults(func=_cmd_review_report)

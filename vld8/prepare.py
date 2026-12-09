@@ -803,10 +803,7 @@ def _build_unruled_entries(
         unruled.append(
             {
                 "kind": "file-cap",
-                "reason": (
-                    f"scoped files capped at {scoped_files} of {total_files} "
-                    "changed/tracked files"
-                ),
+                "reason": report.FILE_CAP_REASON,
                 "omittedCount": total_files - scoped_files,
             }
         )
@@ -1541,9 +1538,11 @@ def _compute_run_outputs(
     files_truncated = total_files > MAX_SCOPED_FILES
     scoped_paths = all_scoped_paths[:MAX_SCOPED_FILES]
     if files_truncated:
+        # The decided sentence, then the count on a line of its own.
+        packet._append_warning(warnings, report.FILE_CAP_REASON)
         packet._append_warning(
             warnings,
-            f"scoped files capped at {MAX_SCOPED_FILES} of {total_files}",
+            f"{total_files - MAX_SCOPED_FILES} file(s) not assessed (file-cap)",
         )
     if unsafe_paths:
         packet._append_warning(warnings, _unsafe_paths_reason(unsafe_paths))
@@ -1774,15 +1773,18 @@ def _compute_run_outputs(
         raise PrepareError(str(exc)) from exc
 
     # The fast tier's status follows report's rules on the same prepare.json:
-    # a blocking finding exits 1, else changed files left out exit 2.
-    blocking_findings = sum(1 for item in filtered_findings if report.blocks(item))
+    # changed files left out exit 2 whatever else applies, then a blocking
+    # finding exits 1. Evidence findings are code findings: a check found them.
+    blocking_findings = sum(
+        1 for item in filtered_findings if report.blocks(item, code_backed=True)
+    )
     not_assessed = report.not_assessed(unruled)
     if tier != "fast":
         exit_code = 0
-    elif blocking_findings > 0:
-        exit_code = 1
     elif not_assessed:
         exit_code = 2
+    elif blocking_findings > 0:
+        exit_code = 1
     else:
         exit_code = 0
 
@@ -2206,21 +2208,32 @@ def run_prepare(
         )
         return 2
 
-    print(
-        json.dumps(
-            result.summary,
-            indent=2,
-            sort_keys=True,
-            ensure_ascii=False,
-            allow_nan=False,
-        )
+    # Exit 1 means blocking findings, so output that can't be written exits 2.
+    summary = json.dumps(
+        result.summary, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False
     )
-    # Say which changed files weren't assessed: the reason, then the count.
-    prefix = "INCOMPLETE" if result.exit_code == 2 else "WARNING"
-    for entry in result.summary.get("notAssessed", []):
-        print(f"{prefix}: {entry['reason']}", file=sys.stderr)
-        print(
-            f"{prefix}: {entry['omittedCount']} file(s) not assessed ({entry['kind']})",
-            file=sys.stderr,
-        )
+    try:
+        report._write_output(sys.stdout, summary + "\n")
+        # Say which changed files weren't assessed: the reason, then the count.
+        prefix = "INCOMPLETE" if result.exit_code == 2 else "WARNING"
+        for entry in result.summary.get("notAssessed", []):
+            report._print_line(sys.stderr, f"{prefix}: {entry['reason']}")
+            report._print_line(
+                sys.stderr,
+                f"{prefix}: {entry['omittedCount']} file(s) not assessed "
+                f"({entry['kind']})",
+            )
+    except BrokenPipeError:
+        report._silence(sys.stdout)
+        return 2
+    except OSError as exc:
+        try:
+            report._print_line(
+                sys.stderr,
+                "ERROR: cannot write the summary: "
+                f"{checks.safe_error_text(exc.strerror or str(exc))}",
+            )
+        except OSError:
+            pass
+        return 2
     return result.exit_code

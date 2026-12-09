@@ -708,6 +708,33 @@ def _tree_entries(raw: bytes, oid_bytes: int) -> dict[bytes, tuple[bytes, str]]:
     return entries
 
 
+def _dirs_above(directory: str) -> list[str]:
+    """``directory`` and each directory above it, the top level (``""``) first."""
+    parts = directory.split("/") if directory else []
+    return ["/".join(parts[:depth]) for depth in range(len(parts) + 1)]
+
+
+def _dir_object_absent(
+    directory: str, listings: dict[str, dict[bytes, tuple[bytes, str]]]
+) -> bool:
+    """True if the tree names ``directory`` but this clone lacks its tree object.
+
+    ``listings`` holds each directory whose tree object was read. Below the
+    deepest one read, the path is either not a directory in the tree (False)
+    or one whose tree object is absent, as in a treeless partial clone (True).
+    """
+    child = directory
+    while child not in listings:
+        if not child:
+            return True  # The reviewed tree's own object can't be read.
+        parent, _, name = child.rpartition("/")
+        if parent in listings:
+            mode, _ = listings[parent].get(name.encode("utf-8"), (b"", ""))
+            return mode == b"40000"
+        child = parent
+    return False
+
+
 def _size_chunks(
     items: list[tuple[str, str, int]], limit: int = MAX_CACHE_BYTES
 ) -> list[list[tuple[str, str, int]]]:
@@ -962,9 +989,12 @@ class _RepoFileCache:
     def _read_tree_files(self, rel_files: list[str], tree_id: str) -> None:
         """Cache each of ``rel_files`` as a regular blob at ``tree_id``, or an error.
 
-        The directories are looked up and read as tree objects, then the blobs'
-        sizes and contents are read, each step in one ``git cat-file`` call
-        (contents in runs of at most MAX_CACHE_BYTES).
+        The directories, with every directory above them, are looked up and
+        read as tree objects, then the blobs' sizes and contents are read, each
+        step in one ``git cat-file`` call (contents in runs of at most
+        MAX_CACHE_BYTES). A file is "missing" only when the tree shows it isn't
+        there; one under a directory whose tree object this clone lacks is an
+        error.
         """
         done: set[str] = set()
 
@@ -973,7 +1003,9 @@ class _RepoFileCache:
             done.add(rel)
 
         try:
-            dirs = sorted({rel.rpartition("/")[0] for rel in rel_files})
+            dirs = sorted(
+                {d for rel in rel_files for d in _dirs_above(rel.rpartition("/")[0])}
+            )
             infos = _batch_check(
                 self.repo_root, [f"{tree_id}:{d}" if d else tree_id for d in dirs]
             )
@@ -993,6 +1025,9 @@ class _RepoFileCache:
             blobs: dict[str, str] = {}
             for rel in rel_files:
                 d, _, name = rel.rpartition("/")
+                if _dir_object_absent(d, listings):
+                    fail(rel, f"{_NOT_FETCHED}: {rel}")
+                    continue
                 mode, oid = listings.get(d, {}).get(name.encode("utf-8"), (b"", ""))
                 if mode in (b"100644", b"100755"):
                     blobs[rel] = oid
@@ -1292,35 +1327,32 @@ def _is_blocking(finding: dict[str, Any]) -> bool:
     return True
 
 
-def _is_code_backed(finding: dict[str, Any]) -> bool:
-    """True for a finding a deterministic check reached (source code or both)."""
-    return finding.get("source") in ("code", "both")
-
-
-def _rubric_demotes(finding: dict[str, Any]) -> bool:
+def _rubric_demotes(finding: dict[str, Any], *, code_backed: bool) -> bool:
     """True if the rubric's form takes a finding's blocking away.
 
     A model's ISSUE needs a ``basis``, else it is downgraded to a CONCERN; under
     the security and mcp lenses a model's blocking finding needs one, else it
-    stops blocking. A code finding's basis is the check that found it, so code
-    and both findings are left as they are.
+    stops blocking. A code finding's basis is the check that found it, so a
+    ``code_backed`` finding (one a prepare code finding backs, not one that
+    only says ``source: "code"``) is left as it is.
     """
-    if _is_code_backed(finding) or finding.get("basis") is not None:
+    if code_backed or finding.get("basis") is not None:
         return False
     if finding["lens"] == "code":
         return finding["severity"] == "ISSUE"
     return bool(finding.get("blocking", False))
 
 
-def blocks(finding: dict[str, Any]) -> bool:
+def blocks(finding: dict[str, Any], *, code_backed: bool) -> bool:
     """Whether a finding makes the verdict REQUEST CHANGES once report's rules apply.
 
     The one rule ``vld8 review report`` and ``prepare --tier fast`` both use:
     an inactive finding never blocks; the rubric's form (_rubric_demotes)
-    applies; then every code-lens ISSUE blocks, and a security or mcp finding
-    blocks when it says so.
+    applies unless a check backs the finding (``code_backed``); then every
+    code-lens ISSUE blocks, and a security or mcp finding blocks when it says
+    so.
     """
-    if not _is_active(finding) or _rubric_demotes(finding):
+    if not _is_active(finding) or _rubric_demotes(finding, code_backed=code_backed):
         return False
     if finding["lens"] == "code":
         return finding["severity"] == "ISSUE"
@@ -1514,7 +1546,7 @@ def _merge_findings(
     *,
     has_prepare: bool = False,
     warnings: list[str] | None = None,
-) -> tuple[list[dict[str, Any]], int, int, int, list[str], set[int]]:
+) -> tuple[list[dict[str, Any]], int, int, int, list[str], set[int], set[int]]:
     """Merge code findings and verified model findings deterministically.
 
     With ``has_prepare``, a ``source: "code"`` finding in --findings that
@@ -1522,7 +1554,8 @@ def _merge_findings(
     merged as a ``model`` finding, and ``warnings`` says so.
 
     Returns ``(merged_findings, code_count, model_count, both_count,
-    merge_errors, rejected_input_ids)``.
+    merge_errors, rejected_input_ids, code_backed_ids)``; ``code_backed_ids``
+    holds the id() of each merged finding a prepare code finding backs.
     """
     merge_errors: list[str] = []
     rejected_input_ids: set[int] = set()
@@ -1722,17 +1755,21 @@ def _merge_findings(
                 pairs.append((ci, mi))
 
     merged_out: list[dict[str, Any]] = []
+    code_backed_ids: set[int] = set()
     for ci, mi in pairs:
-        merged_out.append(
-            _merge_pair(
-                code_list[ci],
-                model_list[mi],
-                merge_errors=merge_errors if from_prepare[ci] else None,
-            )
+        merged = _merge_pair(
+            code_list[ci],
+            model_list[mi],
+            merge_errors=merge_errors if from_prepare[ci] else None,
         )
+        merged_out.append(merged)
+        if from_prepare[ci]:
+            code_backed_ids.add(id(merged))
     for ci, cf in enumerate(code_list):
         if ci not in used_code:
             merged_out.append(cf)
+            if from_prepare[ci]:
+                code_backed_ids.add(id(cf))
     for mi, mf in enumerate(model_list):
         if mi not in used_model:
             if has_prepare and mf.get("source") == "both":
@@ -1761,6 +1798,7 @@ def _merge_findings(
         both_count,
         merge_errors,
         rejected_input_ids,
+        code_backed_ids,
     )
 
 
@@ -1869,11 +1907,13 @@ def _compute_prior_dispositions(
     2. ``"open"`` if an active current finding shares its exact ``fingerprint``.
     3. ``"partly-closed"`` if its exact ``fingerprint`` is gone/inactive, yet an
        active current finding shares its ``classFingerprint``.
-    4. ``"closed"`` if a current finding rules on it otherwise (closed or
-       suppressed), if it was already inactive, or if its quoted code is gone
-       from the reviewed file.
-    5. ``"still-present"`` if no current finding rules on it and its quoted
-       code is still in the file, or ``"unverified"`` if that can't be told.
+    4. ``"closed"`` if a current finding with its exact ``fingerprint`` rules
+       on it otherwise (closed or suppressed), if it was already inactive, or
+       if its quoted code is gone from the reviewed file.
+    5. ``"still-present"`` if no current finding with its own fingerprint
+       rules on it and its quoted code is still in the file, or
+       ``"unverified"`` if that can't be told. A ruling on its class alone
+       (rule 3, or a closed or suppressed class match) doesn't rule on it.
 
     Returns ``(dispositions, unruled)``: ``unruled`` lists each prior finding
     in rule 5 that would still block, which the findings must rule on.
@@ -1912,6 +1952,9 @@ def _compute_prior_dispositions(
         elif active_cfp:
             status = "partly-closed"
             matched = sorted({f["fingerprint"] for f in active_cfp})
+            if not fp_matches:
+                # Others in its class are open; this one may not be fixed.
+                to_check.append(len(statuses))
         elif disputed_cfp:
             status = "disputed"
             reason = disputed_cfp[0].get("reason")
@@ -1920,11 +1963,12 @@ def _compute_prior_dispositions(
             status = "disputed"
             reason = pf.get("reason")
             matched = []
-        elif fp_matches or cfp_matches or not _is_active(pf):
+        elif fp_matches or not _is_active(pf):
             status = "closed"
             matched = []
         else:
-            # Nothing in this run rules on it: closed only if its code is gone.
+            # Nothing in this run rules on it, its class at most: closed only
+            # if its code is gone.
             status = "closed"
             matched = []
             to_check.append(len(statuses))
@@ -1937,7 +1981,7 @@ def _compute_prior_dispositions(
         if present is False:
             continue
         status = "still-present" if present else "unverified"
-        statuses[idx] = (status, None, [])
+        statuses[idx] = (status, None, statuses[idx][2])
 
     dispositions: list[dict[str, Any]] = []
     for pf, (status, reason, matched) in zip(sorted_prior, statuses, strict=True):
@@ -1955,7 +1999,10 @@ def _compute_prior_dispositions(
         if reason is not None:
             entry["reason"] = reason
         dispositions.append(entry)
-        if status in ("still-present", "unverified") and blocks(pf):
+        # A prior file's code label can't be checked; trusting it here asks
+        # for more rulings, not fewer.
+        backed = pf.get("source") in ("code", "both")
+        if status in ("still-present", "unverified") and blocks(pf, code_backed=backed):
             unruled.append(
                 {
                     "fingerprint": pf["fingerprint"],
@@ -1985,16 +2032,18 @@ _BLOCKING_DOWNGRADE_REASON = (
 
 def _apply_rubric_downgrades(
     findings_list: list[dict[str, Any]],
+    code_backed_ids: set[int],
 ) -> tuple[list[dict[str, Any]], dict[int, str]]:
-    """Apply the rubric's form (_rubric_demotes) to model findings.
+    """Apply the rubric's form (_rubric_demotes) to findings no check backs.
 
     A code-lens ISSUE becomes a non-blocking CONCERN; a security or mcp
-    finding keeps its severity and stops blocking. Returns the findings and,
-    for each one changed, its from-severity, keyed by id().
+    finding keeps its severity and stops blocking. ``code_backed_ids`` holds
+    the id() of each finding a prepare code finding backs. Returns the
+    findings and, for each one changed, its from-severity, keyed by id().
     """
     downgraded: dict[int, str] = {}
     for item in findings_list:
-        if _rubric_demotes(item):
+        if _rubric_demotes(item, code_backed=id(item) in code_backed_ids):
             downgraded[id(item)] = item["severity"]
             if item["lens"] == "code":
                 item["severity"] = "CONCERN"
@@ -2106,7 +2155,7 @@ def not_assessed(unruled: list[Any]) -> list[dict[str, Any]]:
 
     prepare.json records them as ``file-cap`` entries (past the scoped-file
     cap) and ``unsafe-path`` entries (names vld8 won't print). A file nobody
-    reviewed can't be approved, so each kind found here withholds APPROVE.
+    reviewed can't be approved, so each kind found here makes the report exit 2.
     Returns ``[{kind, reason, omittedCount}]`` sorted by kind.
     """
     totals: dict[str, int] = {}
@@ -2159,22 +2208,20 @@ def _compute_verdict_and_exit(
     *,
     left_out: list[dict[str, Any]] | None = None,
 ) -> tuple[str, int, str | None]:
-    """The verdict, the exit code, and why APPROVE was withheld, if it was.
+    """The verdict, the exit code, and the reason files went unassessed, if any.
 
-    Changed files left out of the review (``left_out``, see not_assessed) make
-    the verdict INCOMPLETE, exit 2, unless a blocking finding already asks for
-    changes; the reason is the first kind's.
+    Changed files left out of the review (``left_out``, see not_assessed) exit
+    2 whatever else applies, as errors do: 2 wins over 1. A blocking finding
+    still makes the verdict REQUEST CHANGES; otherwise it is INCOMPLETE. The
+    reason is the first kind's.
     """
     has_blocking = any(_is_blocking(item) for item in sorted_findings)
     has_err = _has_errors(errors)
-    reason: str | None = None
+    # A file nobody reviewed can't be approved.
+    reason = left_out[0]["reason"] if left_out else None
     if has_blocking:
         verdict = "REQUEST CHANGES"
-    elif left_out:
-        # A file nobody reviewed can't be approved.
-        verdict = "INCOMPLETE"
-        reason = left_out[0]["reason"]
-    elif has_err:
+    elif has_err or reason is not None:
         verdict = "INCOMPLETE"
     else:
         verdict = "APPROVE"
@@ -2484,6 +2531,7 @@ def build_report(
         both_count,
         merge_errors,
         rejected_finding_ids,
+        code_backed_ids,
     ) = _merge_findings(
         prepare_code_findings,
         verified_model_findings,
@@ -2512,7 +2560,9 @@ def build_report(
     if prior_doc is not None:
         _mark_recurring(merged_findings, prior_findings)
 
-    merged_findings, downgraded = _apply_rubric_downgrades(merged_findings)
+    merged_findings, downgraded = _apply_rubric_downgrades(
+        merged_findings, code_backed_ids
+    )
     _normalize_blocking(merged_findings)
     sorted_findings = sorted(merged_findings, key=_finding_sort_key)
     downgrades, downgraded_numbers = _build_downgrade_records(
@@ -2922,19 +2972,26 @@ def _sarif_level(finding: dict[str, Any]) -> str:
     return "note"
 
 
-_SARIF_ESCAPES = str.maketrans(
-    {"\\": "\\\\", "[": "\\[", "]": "\\]", "{": "{{", "}": "}}"}
-)
+def _sarif_plain(value: Any) -> str:
+    """Sanitized plain text for SARIF, with every ``](`` broken as ``] (``.
+
+    A plain text message reads ``[text](target)`` as an embedded link (SARIF
+    2.1.0, 3.11.6), and a link needs ``](`` with nothing between, so none can
+    form. Square brackets and backslashes elsewhere are literal there, so they
+    are left as they are.
+    """
+    return _sanitize_text(value).replace("](", "] (")
 
 
 def _sarif_text(value: Any) -> str:
-    """Sanitized text for a SARIF message string, with SARIF's syntax escaped.
+    """_sarif_plain for a message object's text, with its braces doubled.
 
-    A message string reads ``{0}`` as a placeholder and ``[text](target)`` as
-    a link (SARIF 2.1.0, 3.11.5 and 3.11.6): braces are doubled, and
-    backslashes and square brackets get a backslash, so text shows as written.
+    A message string reads ``{0}`` as a placeholder, so a literal brace is
+    written twice (SARIF 2.1.0, 3.11.5). A multiformatMessageString such as a
+    rule's shortDescription has no placeholders (3.12), so it takes
+    _sarif_plain alone.
     """
-    return _sanitize_text(value).translate(_SARIF_ESCAPES)
+    return _sarif_plain(value).replace("{", "{{").replace("}", "}}")
 
 
 def render_sarif(report: dict[str, Any]) -> str:
@@ -2956,7 +3013,7 @@ def render_sarif(report: dict[str, Any]) -> str:
         rules.append(
             {
                 "id": cid,
-                "shortDescription": {"text": _sarif_text(item["claim"])},
+                "shortDescription": {"text": _sarif_plain(item["claim"])},
                 "properties": {"lens": item["lens"]},
             }
         )

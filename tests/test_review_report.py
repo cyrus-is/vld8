@@ -1076,6 +1076,78 @@ def test_tree_reads_fetch_nothing_in_a_partial_clone() -> None:
         )
 
 
+def test_tree_reads_in_a_treeless_clone() -> None:
+    """A directory whose tree object the clone lacks is unreadable, not gone."""
+    with tempfile.TemporaryDirectory(prefix="vld8-treeless-test-") as tmp:
+        root = Path(tmp)
+        src = root / "src"
+        tree = _committed_repo(
+            src,
+            {"top.py": "t = 1\n", "sub/b.py": "b = 1\n", "sub/deep/c.py": "c = 1\n"},
+        )
+        _git(src, "config", "uploadpack.allowFilter", "true")
+        _git(
+            root,
+            "clone",
+            "-q",
+            "--filter=tree:1",
+            "--no-checkout",
+            f"file://{src}",
+            "part",
+        )
+        part = root / "part"
+
+        def local_objects() -> int:
+            out = _git(part, "cat-file", "--batch-all-objects", "--batch-check")
+            return len(out.splitlines())
+
+        before = local_objects()
+        cache = report._RepoFileCache(part, tree_id=tree)
+        rels = ["sub/b.py", "sub/deep/c.py", "nope/x.py", "top.py/x", "sub"]
+        cache.prefetch(rels)
+        status = {rel: cache.get_lines(rel)[0] for rel in rels}
+        check(
+            "in a treeless clone, a file under an absent tree is an error",
+            status
+            == {
+                "sub/b.py": "error",
+                "sub/deep/c.py": "error",
+                "nope/x.py": "missing",
+                "top.py/x": "missing",
+                "sub": "missing",
+            }
+            and "aren't in this partial clone" in str(cache.get_lines("sub/b.py")[2])
+            and local_objects() == before
+            and report._dir_object_absent("a/b", {})
+            and not report._dir_object_absent("", {"": {}}),
+            json.dumps(status),
+        )
+        prior = _write_json(
+            root / "prior.json",
+            _make_doc(
+                [
+                    _make_finding(file="sub/b.py", quote="b = 1"),
+                    _make_finding(file="gone/b.py", quote="b = 1", check_id="chk-gone"),
+                ]
+            ),
+        )
+        built = report.build_report(
+            findings_path=_write_json(root / "m.json", _make_doc([])),
+            prepare_path=_write_json(
+                root / "p.json", {"schemaVersion": "1.0", "treeId": tree}
+            ),
+            prior_path=prior,
+            repo_path=part,
+        )
+        check(
+            "a prior finding under an absent tree is unverified, not closed",
+            {p["file"]: p["disposition"] for p in built["priorDispositions"]}
+            == {"sub/b.py": "unverified", "gone/b.py": "closed"}
+            and built["exitCode"] == 2,
+            json.dumps(built["priorDispositions"]),
+        )
+
+
 def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-merge-test-") as tmp:
         root = Path(tmp)
@@ -1551,10 +1623,10 @@ def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
             findings_path=empty_model, prepare_path=prep_unsafe_blk, repo_path=repo
         )
         check(
-            "a blocking finding still gives REQUEST CHANGES, exit 1, with no reason",
+            "a blocking finding asks for changes, and the files left out exit 2",
             r_unsafe_blk["verdict"] == "REQUEST CHANGES"
-            and r_unsafe_blk["exitCode"] == 1
-            and r_unsafe_blk["verdictReason"] is None,
+            and r_unsafe_blk["exitCode"] == 2
+            and r_unsafe_blk["verdictReason"] == report.UNSAFE_PATH_REASON,
         )
         prep_capped = _write_json(
             root / "prep_capped.json",
@@ -1590,7 +1662,17 @@ def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
                 check_id="chk-class",
                 classFingerprint=cfp_a,
             ),
-            # p2: exact fp gone, class still active elsewhere -> partly-closed
+            # p2: exact fp gone and its code too, class still active elsewhere
+            # -> partly-closed
+            _make_finding(
+                file="a.py",
+                line_start=2,
+                line_end=2,
+                quote="fixed = 2",
+                check_id="chk-class",
+                classFingerprint=cfp_a,
+            ),
+            # p6: the same, but its code is still there -> still-present
             _make_finding(
                 file="a.py",
                 line_start=2,
@@ -1598,6 +1680,9 @@ def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
                 quote="line2 = 2",
                 check_id="chk-class",
                 classFingerprint=cfp_a,
+                severity="CONCERN",
+                basis=None,
+                blocking=False,
             ),
             # p3: gone completely, its code too -> closed
             _make_finding(
@@ -1673,7 +1758,9 @@ def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
         )
         curr_by_line = {(f["file"], f["lineStart"]): f for f in r_prior["findings"]}
         prior_by_chk = {
-            (p["checkId"], p["lineStart"]): p for p in r_prior["priorDispositions"]
+            (p["checkId"], p["lineStart"]): p
+            for p in r_prior["priorDispositions"]
+            if p["fingerprint"] != prior_items[1]["fingerprint"]
         }
         check(
             "prior classFingerprint tagged recurring; closed disposition preserved",
@@ -1685,7 +1772,20 @@ def test_accounting_merge_rubric_prior_verdict_and_lens() -> None:
         check(
             "priorDispositions reports open, partly-closed, closed, disputed",
             prior_by_chk[("chk-class", 1)]["disposition"] == "open"
-            and prior_by_chk[("chk-class", 2)]["disposition"] == "partly-closed"
+            and {
+                p["fingerprint"]: p["disposition"] for p in r_prior["priorDispositions"]
+            }[prior_items[1]["fingerprint"]]
+            == "partly-closed"
+            and prior_by_chk[("chk-class", 2)]["disposition"] == "still-present"
+            and prior_by_chk[("chk-class", 2)]["matchedFingerprints"]
+            == sorted(
+                {
+                    f["fingerprint"]
+                    for f in r_prior["findings"]
+                    if f["checkId"] == "chk-class" and f["disposition"] != "closed"
+                }
+            )
+            and r_prior["errors"]["unruledPriorFindings"] == []
             and prior_by_chk[("chk-gone", 3)]["disposition"] == "closed"
             and prior_by_chk[("chk-disp", 4)]["disposition"] == "disputed"
             and prior_by_chk[("chk-nocfp", 5)]["disposition"] == "closed",
@@ -3518,17 +3618,18 @@ def test_files_left_out_withhold_approve_in_every_output() -> None:
             )
         )
         check(
-            "a blocking finding asks for changes, and the files left out still show",
-            b_code == 1
-            and "**Verdict:** REQUEST CHANGES (exit code 1)\n" in b_out
-            and f"- **Not assessed:** {report.FILE_CAP_REASON}" in b_out
-            and b_err.splitlines()
-            == [
-                f"WARNING: {report.FILE_CAP_REASON}",
-                "WARNING: 3 file(s) not assessed (file-cap)",
-            ]
+            "a blocking finding asks for changes; the files left out still exit 2",
+            b_code == 2
+            and "**Verdict:** REQUEST CHANGES (exit code 2): "
+            f"{report.FILE_CAP_REASON}\n"
+            in b_out
+            and f"- **Not assessed:** {report.FILE_CAP_REASON}" not in b_out
+            and "- **Files not assessed (`file-cap`):** 3" in b_out
+            and b_err.splitlines() == cap_lines
             and b_sarif["invocations"][0]["toolExecutionNotifications"][0]["level"]
-            == "warning",
+            == "error"
+            and b_sarif["properties"]["verdictReason"] == report.FILE_CAP_REASON
+            and b_sarif["properties"]["exitCode"] == 2,
             b_out + b_err,
         )
 
@@ -3583,6 +3684,169 @@ def test_files_left_out_withhold_approve_in_every_output() -> None:
             ]
             and "- **Coverage status:** partial\n" in report.render_markdown(bare),
         )
+
+
+def test_left_out_files_exit_2_in_every_combination() -> None:
+    """S5: files left out exit 2 whatever else applies; 2 wins over 1."""
+    with tempfile.TemporaryDirectory(prefix="vld8-combo-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        tree = _committed_repo(repo, {"a.py": "x = 1\ny = 2\n"})
+        cap = {"kind": "file-cap", "reason": "capped", "omittedCount": 3}
+        unsafe = {"kind": "unsafe-path", "reason": "names", "omittedCount": 2}
+        budget = {
+            "kind": "packet-rules",
+            "reason": "budget-exceeded",
+            "path": "AGENTS.md",
+        }
+        blk = _make_finding(file="a.py", check_id="chk-blk")
+        bad = _make_finding(file="a.py", check_id="chk-bad", quote="nope")
+        prior_blk = _make_finding(
+            file="a.py", check_id="chk-prior", line_start=2, line_end=2, quote="y = 2"
+        )
+        file_cap, names = report.FILE_CAP_REASON, report.UNSAFE_PATH_REASON
+        # label: (unruled, findings, prior, verdict, exit, reason, error buckets)
+        table: dict[str, tuple[Any, ...]] = {
+            "cap": ([cap], [], None, "INCOMPLETE", 2, file_cap, []),
+            "cap+blocking": ([cap], [blk], None, "REQUEST CHANGES", 2, file_cap, []),
+            "cap+bad citation": (
+                [cap],
+                [bad],
+                None,
+                "INCOMPLETE",
+                2,
+                file_cap,
+                ["badCitations"],
+            ),
+            "cap+blocking+bad citation": (
+                [cap],
+                [blk, bad],
+                None,
+                "REQUEST CHANGES",
+                2,
+                file_cap,
+                ["badCitations"],
+            ),
+            "unsafe+blocking": (
+                [unsafe],
+                [blk],
+                None,
+                "REQUEST CHANGES",
+                2,
+                names,
+                [],
+            ),
+            "unsafe+cap": ([unsafe, cap], [], None, "INCOMPLETE", 2, file_cap, []),
+            "budget cut": ([budget], [], None, "APPROVE", 0, None, []),
+            "budget cut+blocking": (
+                [budget],
+                [blk],
+                None,
+                "REQUEST CHANGES",
+                1,
+                None,
+                [],
+            ),
+            "unruled prior": (
+                [],
+                [],
+                [prior_blk],
+                "INCOMPLETE",
+                2,
+                None,
+                ["unruledPriorFindings"],
+            ),
+            "unruled prior+cap": (
+                [cap],
+                [],
+                [prior_blk],
+                "INCOMPLETE",
+                2,
+                file_cap,
+                ["unruledPriorFindings"],
+            ),
+            "unruled prior+blocking": (
+                [],
+                [blk],
+                [prior_blk],
+                "REQUEST CHANGES",
+                2,
+                None,
+                ["unruledPriorFindings"],
+            ),
+            "all together": (
+                [cap, unsafe, budget],
+                [blk, bad],
+                [prior_blk],
+                "REQUEST CHANGES",
+                2,
+                file_cap,
+                ["badCitations", "unruledPriorFindings"],
+            ),
+        }
+        for label, (
+            unruled,
+            items,
+            prior,
+            verdict,
+            code,
+            reason,
+            buckets,
+        ) in table.items():
+            prep = _write_json(
+                root / "p.json",
+                {
+                    "schemaVersion": "1.0",
+                    "treeId": tree,
+                    "partial": bool(unruled),
+                    "unruled": unruled,
+                },
+            )
+            model = _write_json(root / "f.json", _make_doc(items, tree_id=None))
+            prior_path = (
+                _write_json(root / "prior.json", _make_doc(prior))
+                if prior is not None
+                else None
+            )
+            got: dict[str, tuple[int, str, str]] = {
+                fmt: _run_report_io(
+                    findings_path=model,
+                    prepare_path=prep,
+                    prior_path=prior_path,
+                    repo_path=repo,
+                    fmt=fmt,
+                )
+                for fmt in ("json", "sarif")
+            }
+            doc = json.loads(got["json"][1])
+            run = _sarif_run(got["sarif"][1])
+            left_out_levels = {
+                n["level"]
+                for n in run["invocations"][0]["toolExecutionNotifications"]
+                if "properties" in n
+            }
+            err_lines = got["json"][2].splitlines()
+            check(
+                f"left-out combinations: {label}",
+                got["json"][0] == got["sarif"][0] == code
+                and (doc["verdict"], doc["exitCode"], doc["verdictReason"])
+                == (verdict, code, reason)
+                and sorted(k for k, v in doc["errors"].items() if v) == buckets
+                and run["properties"]["exitCode"] == code
+                and run["properties"]["verdictReason"] == reason
+                and left_out_levels == ({"error"} if reason else set())
+                and (reason is None or err_lines[0] == f"INCOMPLETE: {reason}")
+                and not any(
+                    line.startswith("WARNING:") and "not assessed" in line
+                    for line in err_lines
+                )
+                and (
+                    budget not in unruled
+                    or "partial run: prepare cut" in got["json"][2]
+                ),
+                json.dumps([doc["verdict"], doc["exitCode"], doc["verdictReason"]])
+                + got["json"][2],
+            )
 
 
 def test_report_failures_exit_2() -> None:
@@ -3927,6 +4191,81 @@ def test_prior_findings_close_only_when_their_code_is_gone() -> None:
         )
 
 
+def test_a_class_ruling_doesnt_close_a_prior_finding_whose_code_remains() -> None:
+    """S6: only a ruling on its own fingerprint closes a prior finding unchecked."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prior-class-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        repo.mkdir()
+        _write_repo_file(repo, "a.py", "x = 1\ny = 2\nz = 3\n")
+        cfp = _cfp("chk-class", "fix.py", "def fix():")
+        prior = _make_finding(
+            file="a.py",
+            check_id="chk-class",
+            line_start=2,
+            line_end=2,
+            quote="y = 2",
+            classFingerprint=cfp,
+        )
+        fixed = _make_finding(
+            file="a.py",
+            check_id="chk-class",
+            line_start=3,
+            line_end=3,
+            quote="gone = 3",
+            classFingerprint=cfp,
+        )
+        prior_path = _write_json(root / "prior.json", _make_doc([prior, fixed]))
+
+        def sibling(**kw: Any) -> dict[str, Any]:
+            return _make_finding(
+                file="a.py",
+                check_id="chk-class",
+                quote="x = 1",
+                classFingerprint=cfp,
+                **kw,
+            )
+
+        def run(current: list[dict[str, Any]]) -> dict[str, Any]:
+            return report.build_report(
+                findings_path=_write_json(root / "cur.json", _make_doc(current)),
+                prior_path=prior_path,
+                repo_path=repo,
+            )
+
+        def statuses(built: dict[str, Any]) -> list[str]:
+            return [p["disposition"] for p in built["priorDispositions"]]
+
+        closed_class = run([sibling(disposition="closed", blocking=False)])
+        open_class = run([sibling()])
+        own = run(
+            [
+                dict(prior, disposition="closed", blocking=False),
+                sibling(),
+            ]
+        )
+        check(
+            "a class closed elsewhere leaves a prior finding whose code remains",
+            statuses(closed_class) == ["still-present", "closed"]
+            and closed_class["exitCode"] == 2
+            and [u["checkId"] for u in closed_class["errors"]["unruledPriorFindings"]]
+            == ["chk-class"],
+            json.dumps(closed_class["priorDispositions"]),
+        )
+        check(
+            "a class open elsewhere: partly-closed only where the code is gone",
+            statuses(open_class) == ["still-present", "partly-closed"]
+            and len(open_class["errors"]["unruledPriorFindings"]) == 1,
+            json.dumps(open_class["priorDispositions"]),
+        )
+        check(
+            "closing the prior finding itself is a ruling, its code unchecked",
+            statuses(own) == ["partly-closed", "partly-closed"]
+            and own["errors"]["unruledPriorFindings"] == [],
+            json.dumps(own["priorDispositions"]),
+        )
+
+
 def test_prior_code_check_windows_and_budget() -> None:
     """The presence check matches a multi-line quote line by line, within budget."""
 
@@ -4117,9 +4456,11 @@ def test_lens_rubric_and_provenance_rules() -> None:
             and r_code_issue["verdict"] == "REQUEST CHANGES"
             and r_code_issue["findings"][0]["severity"] == "ISSUE"
             and r_code_issue["downgrades"] == []
-            and report.blocks(code_issue)
-            and report.blocks(sec_code)
-            and not report.blocks(sec_model),
+            and report.blocks(code_issue, code_backed=True)
+            and report.blocks(sec_code, code_backed=True)
+            and not report.blocks(sec_code, code_backed=False)
+            and not report.blocks(code_issue, code_backed=False)
+            and not report.blocks(sec_model, code_backed=False),
         )
 
         uncategorized = _write_json(
@@ -4185,6 +4526,35 @@ def test_lens_rubric_and_provenance_rules() -> None:
             and r_trusted["warnings"] == [],
             json.dumps(r_claimed["findings"]),
         )
+        labelled = [
+            _make_finding(file="a.py", source="code", basis=None),
+            _make_finding(
+                file="a.py",
+                line_start=2,
+                line_end=2,
+                quote="y = 2",
+                check_id="sec-label",
+                lens="security",
+                severity="HIGH",
+                source="both",
+                basis=None,
+            ),
+        ]
+        r_label = report.build_report(
+            findings_path=_write_json(root / "label.json", _make_doc(labelled)),
+            repo_path=repo,
+        )
+        check(
+            "with no prepare code finding behind it, a 'code' label doesn't "
+            "excuse a missing basis",
+            r_label["verdict"] == "APPROVE"
+            and sorted(
+                (d["fromSeverity"], d["toSeverity"]) for d in r_label["downgrades"]
+            )
+            == [("HIGH", "HIGH"), ("ISSUE", "CONCERN")]
+            and sorted(f["source"] for f in r_label["findings"]) == ["both", "code"],
+            json.dumps(r_label["downgrades"]),
+        )
 
         cf = _make_finding(file="a.py", source="code")
         cf_prep = _write_json(
@@ -4220,7 +4590,7 @@ def test_sarif_inactive_findings_and_escaping() -> None:
             _make_finding(
                 file="a.py",
                 check_id="chk-active",
-                claim='Use f"{0}" and [l](http://e.x) \\ here',
+                claim='Use f"{0}", dict[str] and [l](http://e.x) in C:\\tmp ]](',
             ),
             _make_finding(
                 file="a.py",
@@ -4268,17 +4638,19 @@ def test_sarif_inactive_findings_and_escaping() -> None:
             and "kind" not in by_rule["chk-active"],
             json.dumps(run["results"]),
         )
-        escaped = 'Use f"{{0}}" and \\[l\\](http://e.x) \\\\ here'
+        plain = 'Use f"{0}", dict[str] and [l] (http://e.x) in C:\\tmp ]] ('
+        escaped = plain.replace("{", "{{").replace("}", "}}")
         rule_text = {
             r["id"]: r["shortDescription"]["text"]
             for r in run["tool"]["driver"]["rules"]
         }
         notes = run["invocations"][0]["toolExecutionNotifications"]
         check(
-            "SARIF message strings escape braces, brackets and backslashes",
+            "SARIF texts form no link; message strings double their braces",
             by_rule["chk-active"]["message"]["text"].startswith(escaped + " Evidence:")
-            and rule_text["chk-active"] == escaped
-            and any("b\\[1\\].py" in n["message"]["text"] for n in notes),
+            and rule_text["chk-active"] == plain
+            and any("b[1].py" in n["message"]["text"] for n in notes)
+            and "](" not in json.dumps(run),
             json.dumps([by_rule["chk-active"]["message"], notes]),
         )
 
@@ -4457,15 +4829,18 @@ def main() -> int:
     test_citations_and_security()
     test_citations_read_at_the_reviewed_tree()
     test_tree_reads_fetch_nothing_in_a_partial_clone()
+    test_tree_reads_in_a_treeless_clone()
     test_accounting_merge_rubric_prior_verdict_and_lens()
     test_determinism_renderers_escaping_and_atomic_out()
     test_security_fixes_and_edge_coverage()
     test_out_and_input_files_refuse_symlinks()
     test_sanitize_escapes_hidden_chars_and_backslashes()
     test_files_left_out_withhold_approve_in_every_output()
+    test_left_out_files_exit_2_in_every_combination()
     test_report_failures_exit_2()
     test_citation_fallback_is_a_warning_in_every_output()
     test_prior_findings_close_only_when_their_code_is_gone()
+    test_a_class_ruling_doesnt_close_a_prior_finding_whose_code_remains()
     test_prior_code_check_windows_and_budget()
     test_prior_code_is_read_at_the_reviewed_tree()
     test_lens_rubric_and_provenance_rules()
