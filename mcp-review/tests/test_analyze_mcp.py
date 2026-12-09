@@ -2336,13 +2336,37 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
             f"analyzer CLI: a decoy path with {_label} exits 1 with one line",
             _acode == 1 and _aerr == f"Error: guidance file: {_bad_decoy}\n",
         )
+    # Nor may a decoy name another, a folder another is in, or tmp, which
+    # capture makes in HOME, even in another letter case or Unicode form.
+    _clash = (
+        "behavioral_probe.decoy_files[{}] names another decoy, a folder one is "
+        "in, or tmp (capture makes it)"
+    )
+    for _label, _decoys, _at in (
+        ("a folder of a later one", [".ssh", ".ssh/id_rsa"], 0),
+        ("a folder of an earlier one", [".ssh/id_rsa", ".ssh"], 1),
+        ("a repeat", [".env", ".env"], 1),
+        ("a repeat by another spelling", [".env", "./.env/"], 1),
+        ("a repeat in another case", [".env", ".ENV"], 1),
+        ("a repeat in another Unicode form", ["caf\u00e9", "cafe\u0301"], 1),
+        ("capture's tmp", [".env", "Tmp"], 1),
+    ):
+        _gfile.write_text(
+            f"behavioral_probe:\n  decoy_files: {json.dumps(_decoys)}\n",
+            encoding="utf-8",
+        )
+        _acode, _aout, _aerr = _amain("--tools-list", _tools, "--guidance", str(_gfile))
+        check(
+            f"analyzer CLI: decoy_files with {_label} exits 1 with one line",
+            _acode == 1 and _aerr == f"Error: guidance file: {_clash.format(_at)}\n",
+        )
     _gfile.write_text(
-        'behavioral_probe:\n  decoy_files: [".env", "a/./b/..x", "c/"]\n',
+        'behavioral_probe:\n  decoy_files: [".env", "a/./b/..x", "c/", "tmp/x"]\n',
         encoding="utf-8",
     )
     check(
         "guidance: decoy paths inside HOME load",
-        A.Guidance(_gfile).probe["decoy_files"] == [".env", "a/./b/..x", "c/"],
+        A.Guidance(_gfile).probe["decoy_files"] == [".env", "a/./b/..x", "c/", "tmp/x"],
     )
     # re's message can quote the pattern: it's escaped and clipped. A pattern
     # too large or nested too deeply for re is one line too. re's own wording

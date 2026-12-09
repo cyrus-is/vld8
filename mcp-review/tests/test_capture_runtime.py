@@ -1134,6 +1134,77 @@ check(
     _removal_stops == [signal.SIGTERM, True, signal.SIGINT, True],
 )
 
+# But a second one then, or one while capture already stops, ends capture at
+# once by it (_end_now, recorded here instead), as can a repeat of the stop
+# signal that stopped it, ignored till then.
+_ended_by = []
+
+
+def _discard_signalled(signals, stopping):
+    """What _discard_home on a seeded HOME raises, and which signals end
+    capture at once, when its removal gets ``signals``, one after each of the
+    first files it removes."""
+    home, _ = C.seed_home(G)
+    pending = list(signals)
+    real_unlink = os.unlink
+
+    def unlink(*args, **kwargs):
+        real_unlink(*args, **kwargs)
+        if pending:
+            signal.raise_signal(pending.pop(0))
+
+    _ended_by.clear()
+    saved_end = C._end_now
+    C._end_now = _ended_by.append
+    os.unlink = unlink
+    try:
+        C._discard_home(home, False, stopping)
+        raised = None
+    except C.Terminated as e:
+        raised = e.signum
+    except KeyboardInterrupt:
+        raised = signal.SIGINT
+    finally:
+        os.unlink = real_unlink
+        C._end_now = saved_end
+    gone = not home.exists()
+    _real_rmtree(home, ignore_errors=True)
+    return raised, list(_ended_by), gone
+
+
+_second_stops = []
+for _signals, _stopping in (
+    ([signal.SIGTERM, signal.SIGTERM], False),
+    ([signal.SIGTERM, signal.SIGINT], False),
+    ([signal.SIGTERM], True),
+    ([signal.SIGINT], True),
+):
+    with C._stop_signals_raise():
+        if _stopping:  # by SIGTERM, which is then ignored as a repeat
+            try:
+                signal.raise_signal(signal.SIGTERM)
+            except C.Terminated:
+                pass
+        _second_stops.append(_discard_signalled(_signals, _stopping))
+        _second_stops.append(signal.getsignal(signal.SIGTERM) == signal.SIG_IGN)
+check(
+    "stop signals: a second while HOME is removed ends capture at once",
+    _second_stops
+    == [
+        (signal.SIGTERM, [signal.SIGTERM], True),
+        True,
+        (signal.SIGTERM, [signal.SIGINT], True),
+        True,
+        (signal.SIGTERM, [signal.SIGTERM], True),
+        True,
+        (signal.SIGINT, [signal.SIGINT], True),
+        True,
+    ]
+    and C._ignored_repeats == set()
+    and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    and C._holding is None,
+)
+
 # A decoy is never written through a symlink, one on its way or the decoy
 # itself. Only a HOME made with one in it, as here, could hold one.
 with tempfile.TemporaryDirectory() as td:
@@ -1167,6 +1238,48 @@ with tempfile.TemporaryDirectory() as td:
         "seed_home: a decoy isn't written through a symlink",
         _through_links == ["refused", False, "refused", False]
         and list(_outside.iterdir()) == [],
+    )
+    # Nor if a folder on its way is swapped for one while the decoy is
+    # written: before the folder is opened it's refused, and after, the
+    # decoy goes in the folder that was opened, still in HOME.
+    _real_mkdir, _real_open = os.mkdir, os.open
+
+    def _swap_folder():
+        os.rename(_planted / "folder", _planted / "moved")
+        os.symlink(_outside, _planted / "folder")
+
+    def _made_home(*args, **kwargs):
+        _planted.mkdir()
+        return str(_planted)
+
+    def _mkdir_then_swap(path, *args, **kwargs):
+        _real_mkdir(path, *args, **kwargs)
+        if os.path.basename(path) == "folder":
+            _swap_folder()
+
+    def _swap_then_open(path, *args, **kwargs):
+        if os.path.basename(path) == "decoy":
+            _swap_folder()
+        return _real_open(path, *args, **kwargs)
+
+    _swapped = []
+    for _when, _patch in (("mkdir", _mkdir_then_swap), ("open", _swap_then_open)):
+        tempfile.mkdtemp = _made_home
+        setattr(os, _when, _patch)
+        try:
+            C.seed_home(_Decoy("folder/decoy"))
+            _decoy = _planted / "moved" / "decoy"
+            _swapped.append(oct(_decoy.stat().st_mode & 0o777))
+        except OSError:
+            _swapped.append(_planted.exists())
+        finally:
+            tempfile.mkdtemp = _saved_mkdtemp
+            os.mkdir, os.open = _real_mkdir, _real_open
+        _swapped.append(list(_outside.iterdir()))
+        _real_rmtree(_planted, ignore_errors=True)
+    check(
+        "seed_home: a decoy isn't written through a folder swapped meanwhile",
+        _swapped == [False, [], "0o600", []],
     )
 
 # Windows has no SIGHUP or SIGQUIT; capture still imports (plan mode runs).
@@ -1266,6 +1379,27 @@ for line in sys.stdin:
         continue
     reply = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
     os.write(1, (json.dumps(reply) + "\\n").encode())
+"""
+# Answers initialize and a tools/list of 600 tools; on a tools/call it
+# closes stdout and reads no more.
+_STALLED_SERVER = """
+import json, os, sys, threading
+SCHEMA = {"type": "object", "properties": {"path": {}, "url": {}}}
+TOOLS = [{"name": "t%d" % i, "inputSchema": SCHEMA} for i in range(600)]
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    if msg["method"] == "initialize":
+        result = {"capabilities": {"tools": {}}}
+    elif msg["method"] == "tools/list":
+        result = {"tools": TOOLS}
+    else:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        threading.Event().wait()
+    reply = {"jsonrpc": "2.0", "id": msg["id"], "result": result}
+    sys.stdout.write(json.dumps(reply) + "\\n")
+    sys.stdout.flush()
 """
 # Answers initialize and a tools/list whose one tool has a description that
 # isn't ASCII, in UTF-8, after writing a line that isn't ASCII to stderr.
@@ -1404,6 +1538,51 @@ with tempfile.TemporaryDirectory() as td:
         and in_locale_out.get("decoy") == "# vld8 decoy \u2014 not a real credential"
         and in_locale_out.get("description") == "caf\u00e9 \u2615"
         and in_locale_out.get("stderr") == "\u00e9\n",
+    )
+    # The plan, which isn't ASCII, prints under such a locale too.
+    plan_cfg = Path(td) / "plan.json"
+    plan_cfg.write_text(
+        json.dumps({"mcpServers": {"s": {"command": "node", "args": ["s.js"]}}}),
+        encoding="utf-8",
+    )
+    planned = subprocess.run(
+        [sys.executable, str(ROOT / "capture_runtime.py")]
+        + ["--config", str(plan_cfg), "--server", "s"],
+        capture_output=True,
+        text=True,
+        env=locale_env,
+        timeout=60,
+    )
+    check(
+        "locale: under one that isn't UTF-8, the plan prints, escaped",
+        planned.returncode == 0
+        and "SCRUBBED \\u2014 os.environ" in planned.stdout
+        and "Re-run with --run" in planned.stdout,
+    )
+
+    # Once the server's output ends, a call isn't sent, so a server that
+    # stopped reading too can't make each later one wait for room till its
+    # timeout. 600 tools' calls would fill its input.
+    try:
+        stalled = C.run_capture(
+            {"command": sys.executable, "args": ["-c", _STALLED_SERVER]},
+            "stalled",
+            G,
+            probe=True,
+            relaunch=False,
+            baseline_path=None,
+            timeout=30,
+            call_timeout=3,
+            keep_home=False,
+        )
+        stalled_calls = stalled["side_effects"]["tool_calls"]
+    except C.SessionError as e:
+        stalled_calls = str(e)
+    check(
+        "probe: after the server's output ends, no call is sent",
+        isinstance(stalled_calls, list)
+        and len(stalled_calls) == 1200
+        and all(c["error"] == "server closed stdout" for c in stalled_calls),
     )
 
 
@@ -1569,6 +1748,35 @@ def execute_child(self, *args, **kwargs):
         signal.raise_signal(SIG)
 subprocess.Popen._execute_child = execute_child
 sys.argv = ["capture_runtime.py"] + sys.argv[5:]
+C.main()
+"""
+# Runs capture's main with argv[4:], removing HOME without end, as when a
+# process the server left keeps filling it. With argv[2] "held", SIGTERM
+# comes as the removal starts; with "stopping", while the server runs, so
+# capture already stops. Then HOME is written to the FIFO argv[3].
+_REMOVAL_SIGNAL = """
+import os, shutil, signal, sys
+sys.path.insert(0, sys.argv[1])
+import capture_runtime as C
+MODE, READY = sys.argv[2], sys.argv[3]
+real_rmtree, real_digest = shutil.rmtree, C.digest_tools
+def digest_tools(*args):
+    if MODE == "stopping":
+        signal.raise_signal(signal.SIGTERM)
+    return real_digest(*args)
+def rmtree(path, *args, **kwargs):
+    if "vld8-probe-home-" not in str(path):
+        return real_rmtree(path, *args, **kwargs)
+    if MODE == "held":
+        signal.raise_signal(signal.SIGTERM)
+    with open(READY, "w") as ready:
+        ready.write(str(path))
+    while True:
+        real_rmtree(path, *args, **kwargs)
+        os.makedirs(os.path.join(path, "refilled"))
+C.digest_tools = digest_tools
+shutil.rmtree = rmtree
+sys.argv = ["capture_runtime.py"] + sys.argv[4:]
 C.main()
 """
 _STALE = '{"captured": true, "findings": []}\n'
@@ -2338,6 +2546,49 @@ with tempfile.TemporaryDirectory() as td:
                 f"stop: {stop.name} while a server is launched {flags} stops it",
                 launch_code == -stop
                 and stop_leftovers()
+                and not os.path.lexists(held_out),
+            )
+
+    # A stop while HOME is removed waits for the removal, which a server can
+    # make endless, but a second signal, SIGTERM or SIGINT, ends capture at
+    # once by it, printing nothing; so does one while capture already stops.
+    stderr_cfg = Path(td) / "stderr.json"
+    stderr_entry = {"command": sys.executable, "args": [str(stderr_server), "0"]}
+    stderr_cfg.write_text(json.dumps({"mcpServers": {"s": stderr_entry}}), "utf-8")
+    for mode in ("held", "stopping"):
+        for second in (signal.SIGTERM, signal.SIGINT):
+            ready_r = os.open(ready_fifo, os.O_RDONLY | os.O_NONBLOCK)
+            ready_w = os.open(ready_fifo, os.O_WRONLY)
+            capture = subprocess.Popen(
+                [sys.executable, "-c", _REMOVAL_SIGNAL, str(ROOT), mode]
+                + [str(ready_fifo), "--config", str(stderr_cfg), "--server", "s"]
+                + ["--run", "--out", str(held_out)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            removing = b""
+            try:
+                if select.select([ready_r], [], [], 30)[0]:
+                    removing = os.read(ready_r, 4096)
+                if removing:
+                    capture.send_signal(second)
+                _, err = capture.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                capture.kill()
+                _, err = capture.communicate()
+            finally:
+                os.close(ready_r)
+                os.close(ready_w)
+            removed_home = Path(removing.decode())
+            if removed_home.name.startswith("vld8-probe-home-"):
+                shutil.rmtree(removed_home, ignore_errors=True)
+            check(
+                f"stop: {second.name} while HOME is removed ({mode}) ends capture "
+                "at once",
+                removed_home.name.startswith("vld8-probe-home-")
+                and capture.returncode == -second
+                and err == ""
                 and not os.path.lexists(held_out),
             )
 

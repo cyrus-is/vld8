@@ -176,16 +176,19 @@ and never part of the default review.
 
    `--timeout` (30 seconds by default) bounds the `initialize` handshake, and separately the whole
    `tools/list`, every page together. `--call-timeout` bounds each probe call. Each includes sending to
-   the server. Output the server writes before capture reads it is held up to 10,000 lines or
-   20,971,520 characters. Past that capture reads no more until it has room, so a server that floods
-   its output stalls, rather than filling memory, and runs into the timeout. Of its stderr, the first
-   262,144 characters are kept and the rest is read and dropped. When a capture ends, the server is
-   stopped along with every process it started that is still in its process group. So it is when
-   capture is interrupted (SIGINT) or gets SIGTERM, SIGHUP or SIGQUIT. After any of these, capture
-   writes no record and ends by that signal; after SIGINT, it prints a traceback first. The server
-   runs in a session of its own, so a signal sent to capture's process group, such as Ctrl-C or
-   Ctrl-\\ in a terminal, reaches capture alone. SIGKILL to capture can't be caught. The server is
-   then left to exit when its stdin closes, and its decoy HOME may be left behind.
+   the server. Once the server's output ends (it closes stdout, or writes a line that is too long or
+   isn't UTF-8), every later probe call fails at once, for the same reason, and isn't sent. Output the
+   server writes before capture reads it is held up to 10,000 lines or 20,971,520 characters. Past that
+   capture reads no more until it has room, so a server that floods its output stalls, rather than
+   filling memory, and runs into the timeout. Of its stderr, the first 262,144 characters are kept and
+   the rest is read and dropped. When a capture ends, the server is stopped along with every process it
+   started that is still in its process group. So it is when capture is interrupted (SIGINT) or gets
+   SIGTERM, SIGHUP or SIGQUIT. After any of these, capture writes no record and ends by that signal;
+   after SIGINT, it prints a traceback first. A stop during HOME removal waits for the removal; a
+   second signal stops at once and may leave HOME. The server runs in a session of its own, so a signal
+   sent to capture's process group, such as Ctrl-C or Ctrl-\\ in a terminal, reaches capture alone.
+   SIGKILL to capture can't be caught. The server is then left to exit when its stdin closes, and its
+   decoy HOME may be left behind.
 
    With `--run`, once the arguments parse, a regular file already at `--out` is removed before the run
    starts, so a run that fails after that leaves no old record for `--behavioral` to read. A symlink to
@@ -252,6 +255,11 @@ Edit `mcp_risk_guidance.yaml`:
 - **`dangerous_capabilities`** — tool capability taxonomy (patterns + default allow/ask/deny).
 - **`data_sensitivity`** — data-category taxonomy (patterns + sensitivity tier).
 - **`tool_injection`** — hidden-instruction / tool-poisoning patterns scanned over tool descriptions.
+- **`behavioral_probe`** — what `capture_runtime.py` plants in the throwaway HOME it gives a server,
+  and probes with. Each of `decoy_files` is a path relative to that HOME, with `/` between its parts,
+  naming a file inside it: no leading `/` or drive, no `..` part, no backslash or NUL, and not HOME.
+  No decoy may name another, a folder another is in, or `tmp`, which capture makes there, even in
+  another letter case or Unicode form. A path or set that breaks these is refused with one line.
 
 Detection logic lives in `analyze_mcp.py`; this YAML is the data it keys off. Add a pattern, open a PR.
 

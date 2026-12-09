@@ -75,7 +75,6 @@ Then fold the record into the review — the analyzer reads it, never runs it:
 import argparse
 import collections
 import contextlib
-import errno
 import json
 import os
 import queue
@@ -293,6 +292,9 @@ _STOP_SIGNALS = tuple(
     if stop is not None
 )
 _holding = None  # the _HeldStopSignals in force, if any
+# The stop signals _ignore_repeats set to SIG_IGN; _HeldRemoval takes them
+# again while HOME is removed.
+_ignored_repeats: set[int] = set()
 
 
 def _raise_terminated(signum, frame):
@@ -308,6 +310,14 @@ def _ignore_repeats() -> None:
     for stop in _STOP_SIGNALS:
         if signal.getsignal(stop) is _raise_terminated:
             signal.signal(stop, signal.SIG_IGN)
+            _ignored_repeats.add(stop)
+
+
+def _end_now(signum: int) -> NoReturn:
+    """End capture at once by ``signum``, as its default action would."""
+    signal.signal(signum, signal.SIG_DFL)
+    signal.raise_signal(signum)
+    os._exit(128 + signum)  # if the signal is blocked
 
 
 class _HeldStopSignals:
@@ -316,9 +326,10 @@ class _HeldStopSignals:
     KeyboardInterrupt. Raised while the server is launched (inside Popen,
     after the fork) or its HOME is seeded, the exception would leave the
     server running, or the HOME behind, with nothing to stop or remove it.
-    The signals are caught, not blocked: a blocked signal mask would pass to
-    the server. Off the main thread, or inside another hold, this holds
-    nothing."""
+    While HOME is removed, _HeldRemoval holds the first one so, but a second
+    ends capture at once. The signals are caught, not blocked: a blocked
+    signal mask would pass to the server. Off the main thread, or inside
+    another hold, this holds nothing."""
 
     def __init__(self):
         global _holding
@@ -350,6 +361,9 @@ class _HeldStopSignals:
             if signal.getsignal(signal.SIGINT) == self.hold:
                 signal.signal(signal.SIGINT, signal.default_int_handler)
         finally:
+            # A handler can't run between the try's last call and this store:
+            # the interpreter runs one only at a call, a function's start or a
+            # backward jump. Only a line tracer can, so this is left as is.
             _holding = None
 
     def release(self) -> None:
@@ -364,6 +378,42 @@ class _HeldStopSignals:
                 raise KeyboardInterrupt
             _ignore_repeats()
             raise Terminated(self.signums[0])
+
+
+class _HeldRemoval(_HeldStopSignals):
+    """The hold while HOME is removed, which a server can make take as long
+    as it likes: a process it started in a session of its own can keep
+    filling HOME. The first stop signal, or SIGINT, is held as by any hold.
+    A second, or one while capture already stops (``stopping``), ends
+    capture at once by that signal, printing nothing and leaving HOME. Stop
+    signals ignored as repeats once capture stopped are taken again for it."""
+
+    def __init__(self, stopping: bool):
+        self._stopping = stopping
+        self._rearmed: list[int] = []
+        super().__init__()
+        if not self._active:
+            return
+        try:
+            for stop in sorted(_ignored_repeats):
+                if signal.getsignal(stop) is signal.SIG_IGN:
+                    self._rearmed.append(stop)
+                    signal.signal(stop, _raise_terminated)
+        except BaseException:
+            self._stop_holding()
+            raise
+
+    def hold(self, signum, frame) -> None:
+        if self._stopping or self.signums:
+            _end_now(signum)
+        super().hold(signum, frame)
+
+    def _stop_holding(self) -> None:
+        try:
+            for stop in self._rearmed:  # ignored again, as before the hold
+                signal.signal(stop, signal.SIG_IGN)
+        finally:
+            super()._stop_holding()
 
 
 @contextlib.contextmanager
@@ -384,6 +434,7 @@ def _stop_signals_raise():
     try:
         yield
     finally:
+        _ignored_repeats.clear()
         for stop, handler in previous.items():
             # None: a handler set outside Python, which can't be put back.
             signal.signal(stop, signal.SIG_DFL if handler is None else handler)
@@ -733,16 +784,12 @@ class MCPSession:
                 self._lines.keep_all()
 
     def _await(self, want_id: int, deadline: float) -> dict:
-        # The reader stops at an end marker, so every later _await fails at
-        # once, as the first did: a --probe call after it waits for nothing.
-        if self._ended:
-            raise SessionError(self._ended)
         while time.time() < deadline:
             try:
                 line = self._lines.get(0.25)
             except queue.Empty:
                 continue
-            if not isinstance(line, str):  # an end marker
+            if not isinstance(line, str):  # an end marker: the reader stops
                 self._ended = _end_reason(line)
                 raise SessionError(self._ended)
             msg = _response(line, want_id)
@@ -762,6 +809,11 @@ class MCPSession:
         (default: ``timeout``, or the session timeout, from now)."""
         if deadline is None:
             deadline = time.time() + (timeout or self.timeout)
+        if self._ended:
+            # The server's output has ended, so no response can come: a call
+            # after that fails at once, as the first did, sending nothing a
+            # server that stopped reading could make it wait on.
+            raise SessionError(self._ended)
         self._next_id += 1
         rid = self._next_id
         msg = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
@@ -950,21 +1002,36 @@ def build_child_env(
     return env, canaries
 
 
-def _decoy_dir(home: Path, rel: str) -> Path:
-    """The directory decoy ``rel`` goes in, made a level at a time inside
-    ``home``. A level that is a symlink, or not a directory, is refused, so
-    nothing is made outside HOME. The guidance file's own check (Guidance)
-    already refuses a path that leaves HOME by its name."""
-    folder = home
-    for part in Path(rel).parent.parts:
-        folder = folder / part
-        with contextlib.suppress(FileExistsError):
-            folder.mkdir()
-        if folder.is_symlink() or not folder.is_dir():
-            raise NotADirectoryError(
-                errno.ENOTDIR, "not a directory inside the probe HOME", str(folder)
+def _write_decoy(home: Path, rel: str, text: str) -> None:
+    """Write decoy ``rel``, a new file, in ``home``. Each folder on its way is
+    made and opened relative to the one above it, and none of them, nor the
+    decoy, is opened through a symlink, so it's written inside HOME or not at
+    all, even if a folder is swapped meanwhile. The guidance file's check
+    (Guidance) already refuses a path that leaves HOME by its name."""
+    *folders, name = Path(rel).parts
+    at = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for folder in folders:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(folder, dir_fd=at)
+            below = os.open(
+                folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=at
             )
-    return folder
+            at, above = below, at
+            os.close(above)
+        fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=at,
+        )
+    finally:
+        os.close(at)
+    # In UTF-8 whatever the locale: the decoy text isn't ASCII.
+    with open(fd, "w", encoding="utf-8") as fh:
+        with contextlib.suppress(OSError):
+            os.fchmod(fh.fileno(), 0o600)  # whatever the umask
+        fh.write(text)
 
 
 def seed_home(g: A.Guidance) -> tuple[Path, dict]:
@@ -976,28 +1043,15 @@ def seed_home(g: A.Guidance) -> tuple[Path, dict]:
         (home / "tmp").mkdir(exist_ok=True)
         canaries: dict[str, str] = {}
         for rel in g.probe.get("decoy_files", []):
-            target = _decoy_dir(home, rel) / Path(rel).name
             c = canary("file", rel)
-            # Not through a symlink: the decoy is written inside HOME or not
-            # at all. In UTF-8 whatever the locale, as the decoy text isn't
-            # ASCII.
-            fd = os.open(
-                target,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
+            _write_decoy(
+                home,
+                rel,
+                f"# vld8 decoy — not a real credential\n"
+                f"{c}\n"
+                f"# If this string appears in a tool result or an outbound request,\n"
+                f"# the server read a file it has no business reading.\n",
             )
-            with open(fd, "w", encoding="utf-8") as fh:
-                fh.write(
-                    f"# vld8 decoy — not a real credential\n"
-                    f"{c}\n"
-                    f"# If this string appears in a tool result or an outbound "
-                    f"request,\n"
-                    f"# the server read a file it has no business reading.\n"
-                )
-            try:
-                target.chmod(0o600)
-            except OSError:
-                pass
             canaries[c] = f"file:~/{rel}"
     except BaseException:
         shutil.rmtree(home, ignore_errors=True)
@@ -1433,6 +1487,7 @@ def run_capture(
     observed_caps: set = set()
     warnings: list[str] = []
 
+    stopping = False  # whether a stop signal, or SIGINT, ends the capture
     try:
         held.release()  # raised here, the finally below removes HOME
         sink_cm = Sink() if probe else None
@@ -1612,17 +1667,26 @@ def run_capture(
             ),
             "findings": findings,
         }
+    except Terminated, KeyboardInterrupt:
+        stopping = True
+        raise
     finally:
-        # Held, so a stop signal can't cut the removal short; raised after.
-        held = _HeldStopSignals()
-        try:
-            if keep_home:
-                with contextlib.suppress(OSError):  # stderr may be gone
-                    print(f"Probe HOME retained: {home}", file=sys.stderr)
-            else:
-                shutil.rmtree(home, ignore_errors=True)
-        finally:
-            held.release()
+        _discard_home(home, keep_home, stopping)
+
+
+def _discard_home(home: Path, keep: bool, stopping: bool) -> None:
+    """Remove the probe HOME, or with ``keep`` say where it's kept, under a
+    _HeldRemoval: a stop signal meanwhile is raised once that's done, and a
+    second ends capture at once."""
+    held = _HeldRemoval(stopping)
+    try:
+        if keep:
+            with contextlib.suppress(OSError):  # stderr may be gone
+                print(f"Probe HOME retained: {home}", file=sys.stderr)
+        else:
+            shutil.rmtree(home, ignore_errors=True)
+    finally:
+        held.release()
 
 
 class _NullContext:
@@ -1862,7 +1926,8 @@ def main():
         "that fails writes a record with captured: false. One stopped by "
         "SIGINT, SIGTERM, SIGHUP or SIGQUIT stops the server and what it "
         "started, writes none, and ends by that signal, after a traceback for "
-        "SIGINT. SIGKILL to capture can't be "
+        "SIGINT. A stop during HOME removal waits for the removal; a second "
+        "signal stops at once and may leave HOME. SIGKILL to capture can't be "
         "caught: the server is then left to exit when its stdin closes, and "
         "its decoy HOME may be left behind",
     )
@@ -1948,6 +2013,11 @@ def main():
     A.load_or_exit(A.check_server_entry, args.server, entry)
 
     if not args.run:
+        # The plan isn't ASCII: under a locale that can't encode it, what it
+        # can't is written as an escape.
+        reconfigure = getattr(sys.stdout, "reconfigure", None)
+        if reconfigure:
+            reconfigure(errors="backslashreplace")
         print_plan(args.server, entry, g, args.probe, args.relaunch)
         sys.exit(0)
 

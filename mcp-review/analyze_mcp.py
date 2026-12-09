@@ -743,11 +743,19 @@ def _g_strings(value, where: str) -> list[str]:
     return value
 
 
+# What capture_runtime.py makes in the probe's HOME itself: tmp, the
+# server's TMPDIR.
+_PROBE_HOME_OWN = {("tmp",)}
+
+
 def _g_decoy_paths(value, where: str) -> list[str]:
     """Where capture_runtime.py writes its decoy credential files: each a
     path relative to the probe's HOME, with "/" between its parts, naming a
-    file inside it."""
+    new file inside it. So no decoy may name another, a folder another is
+    in, or what capture makes there itself, even in another letter case or
+    Unicode form, which a file system may not tell apart."""
     paths = _g_strings(value, where)
+    keys = []
     for i, rel in enumerate(paths):
         parts = rel.split("/")
         if (
@@ -762,6 +770,22 @@ def _g_decoy_paths(value, where: str) -> list[str]:
                 f"guidance file: {where}[{i}] must be a relative path to a file "
                 "inside HOME, with no '..' part or backslash"
             )
+        keys.append(
+            tuple(
+                unicodedata.normalize("NFC", part).casefold()
+                for part in parts
+                if part not in ("", ".")
+            )
+        )
+    folders = {key[:n] for key in keys for n in range(1, len(key))}
+    seen = set()
+    for i, key in enumerate(keys):
+        if key in seen or key in folders or key in _PROBE_HOME_OWN:
+            raise InputError(
+                f"guidance file: {where}[{i}] names another decoy, a folder one "
+                "is in, or tmp (capture makes it)"
+            )
+        seen.add(key)
     return paths
 
 
