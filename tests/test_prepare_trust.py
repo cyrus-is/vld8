@@ -91,6 +91,133 @@ def _make_code_finding(
     }
 
 
+def test_tmp_refs_are_swept_and_unsafe_evidence_names_skipped() -> None:
+    """Stale temporary refs are deleted; a refused name skips one finding."""
+    with tempfile.TemporaryDirectory(prefix="vld8-trust-tmpref-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        _init_git_repo(repo)
+        head = _commit_files(repo, {"app.py": "x = 1\n"}, "init")
+        now = 2_000_000_000
+        names = {
+            "old": f"{trust.TMP_REF_PREFIX}pr-7-{now - 4000}-{'a' * 16}",
+            "fresh": f"{trust.TMP_REF_PREFIX}pr-7-{now - 60}-{'b' * 16}",
+            "base": f"{trust.TMP_REF_PREFIX}base-{now - 10}-{'c' * 16}",
+            "unstamped": f"{trust.TMP_REF_PREFIX}leftover",
+            "future": f"{trust.TMP_REF_PREFIX}base-{now + 4000}-{'d' * 16}",
+            "nested": f"{trust.TMP_REF_PREFIX}x/base-{now}-{'e' * 16}",
+        }
+        for name in names.values():
+            _git(repo, "update-ref", name, head)
+        _git(repo, "update-ref", "refs/vld8/keep", head)
+        trust.sweep_stale_tmp_refs(repo, now=now)
+        left = set(
+            _git(repo, "for-each-ref", "--format=%(refname)", "refs/vld8/").split()
+        )
+        check(
+            "the sweep deletes stale, unstamped and future refs, keeping fresh ones",
+            left == {names["fresh"], names["base"], "refs/vld8/keep"},
+        )
+        made = trust._tmp_ref("pr-12")
+        trust.sweep_stale_tmp_refs(repo, now=now)
+        check(
+            "a new temporary ref's name carries the time it is made",
+            made.startswith(f"{trust.TMP_REF_PREFIX}pr-12-")
+            and trust._TMP_REF_RE.match(made.removeprefix(trust.TMP_REF_PREFIX))
+            is not None,
+        )
+        with mock.patch.object(trust, "_run_git", side_effect=trust.TrustError("x")):
+            trust.sweep_stale_tmp_refs(repo, now=now + 10_000)
+        with mock.patch.object(
+            checks, "_run_command", side_effect=checks.ChecksError("locked")
+        ):
+            trust.sweep_stale_tmp_refs(repo, now=now + 10_000)
+        check(
+            "a sweep that can't list or delete refs leaves them for the next run",
+            set(_git(repo, "for-each-ref", "--format=%(refname)", "refs/vld8/").split())
+            == left,
+        )
+        trust.sweep_stale_tmp_refs(repo)
+        check(
+            "with no time given, the sweep reads the clock",
+            _git(repo, "for-each-ref", "--format=%(refname)", "refs/vld8/")
+            == "refs/vld8/keep",
+        )
+        trust.sweep_stale_tmp_refs(repo)
+
+        tree_id = trust.compute_tree_id(repo, head)
+
+        def load(items: list[Any]) -> dict[str, Any]:
+            path = root / "ev.json"
+            path.write_text(
+                json.dumps(
+                    {"schemaVersion": "1.0", "treeId": tree_id, "findings": items}
+                ),
+                encoding="utf-8",
+            )
+            return trust.load_evidence(path, expected_tree_id=tree_id)
+
+        security = {
+            **_make_code_finding(file="b\tc.py"),
+            "lens": "security",
+            "severity": "HIGH",
+        }
+        cls_site = _make_code_finding(file="app.py")
+        cls_site["class"] = {
+            "rule": "One rule.",
+            "sites": [
+                {"file": "app.py", "lineStart": 1, "lineEnd": 1},
+                {"file": "C:/x.py", "lineStart": 1, "lineEnd": 1},
+            ],
+            "fixSite": {"file": "app.py", "lineStart": 1, "lineEnd": 1},
+            "closes": {"closed": 2, "total": 2},
+        }
+        cls_site["classFingerprint"] = findings.compute_class_fingerprint(
+            "ruff-s101", "app.py", "x = 1"
+        )
+        res = load(
+            [
+                _make_code_finding(),
+                _make_code_finding(file="/abs/app.py"),
+                _make_code_finding(file="a\u202eb.py"),
+                security,
+                cls_site,
+            ]
+        )
+        check(
+            "findings citing refused names are left out and counted by lens",
+            res["accepted"] is True
+            and [f["file"] for f in res["findings"]] == ["app.py"]
+            and res["unsafePathFindings"] == {"code": 3, "security": 1}
+            and res["unsafePathNames"]
+            == {
+                "code": frozenset({"/abs/app.py", "a\u202eb.py", "C:/x.py"}),
+                "security": frozenset({"b\tc.py"}),
+            }
+            and "relative" in (res["unsafePathReason"] or ""),
+        )
+        clean = load([_make_code_finding()])
+        check(
+            "evidence with no refused name skips nothing",
+            clean["unsafePathFindings"] == {}
+            and clean["unsafePathNames"] == {}
+            and clean["unsafePathReason"] is None,
+        )
+        bad_other = _make_code_finding(file="/abs/app.py")
+        del bad_other["claim"]
+        _expect_error(
+            "a finding wrong in more than its file name still fails the file",
+            load,
+            [bad_other],
+            needle="claim",
+        )
+        _expect_error(
+            "a model finding with a refused name still fails the file",
+            load,
+            [_make_code_finding(file="/abs/app.py", source="model")],
+        )
+
+
 def test_state_dir_run_dir_and_atomic_writes() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-trust-state-") as tmp:
         root = Path(tmp)
@@ -1695,6 +1822,7 @@ def main() -> int:
     test_outside_repo_checks_follow_the_path_as_walked()
     test_state_in_a_worktree_nested_in_the_git_dir()
     test_unreadable_repo_config_fails_closed()
+    test_tmp_refs_are_swept_and_unsafe_evidence_names_skipped()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

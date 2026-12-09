@@ -911,6 +911,135 @@ def test_run_command_bounds_output() -> None:
     )
 
 
+def test_streamed_output_and_snapshot_diffs() -> None:
+    """A stdout sink sees all of a command's output; a snapshot diff is fixed."""
+
+    def py(code: str) -> list[str]:
+        return [sys.executable, "-c", code]
+
+    got = bytearray()
+    out = checks._run_command(
+        py("import sys\nfor _ in range(64): sys.stdout.buffer.write(b'y' * 65536)"),
+        cwd=ROOT,
+        max_stdout_bytes=1000,
+        timeout=30,
+        stdout_sink=got.extend,
+    )
+    check(
+        "a stdout sink is handed all the output, past the cap, and none is returned",
+        out == b"" and bytes(got) == b"y" * (64 * 65536),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sink-") as tmp:
+        pid_file = Path(tmp) / "pid"
+        seen = [0]
+
+        def full(chunk: bytes) -> None:
+            seen[0] += len(chunk)
+            if seen[0] > 100_000:
+                raise ValueError("the sink is full")
+
+        try:
+            checks._run_command(
+                py(
+                    "import os, sys\n"
+                    f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                    "while True: sys.stdout.buffer.write(b'z' * 65536)"
+                ),
+                cwd=ROOT,
+                timeout=30,
+                stdout_sink=full,
+            )
+            raised = ""
+        except ValueError as exc:
+            raised = str(exc)
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        try:
+            os.kill(pid, 0)
+            alive = True
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            alive = False
+        check(
+            "what a sink raises is raised, and the endless command is reaped",
+            raised == "the sink is full" and not alive,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-snapshot-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n", "b.py": "B = 1\n"}, "base")
+        (repo / "a.py").write_text("A = 2\nA2 = 3\n", encoding="utf-8")
+        with checks.index_copy(repo) as (copy, _):
+            env = {**os.environ, "GIT_INDEX_FILE": str(copy)}
+            subprocess.run(
+                ["git", "update-index", "-q", "--refresh"], cwd=repo, env=env
+            )
+            subprocess.run(
+                ["git", "update-index", "a.py"], cwd=repo, env=env, check=True
+            )
+            snap = subprocess.run(
+                ["git", "write-tree"],
+                cwd=repo,
+                env=env,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        # Edits after the snapshot: b.py changes, a.py is deleted.
+        (repo / "b.py").write_text("B = 2\n", encoding="utf-8")
+        (repo / "a.py").unlink()
+        index = repo / ".git" / "index"
+        before = (index.read_bytes(), index.stat().st_mtime_ns)
+        paths_now, _ = checks._git_changed_paths(repo, "HEAD")
+        paths_snap, unsafe = checks._git_changed_paths(repo, "HEAD", snapshot=snap)
+        stats, commits, _ = checks._git_diff_stats(repo, "HEAD", snapshot=snap)
+        check(
+            "a snapshot diff names what the saved tree changed, not later edits",
+            paths_now == ["a.py", "b.py"]
+            and paths_snap == ["a.py"]
+            and unsafe == 0
+            and [(e.path, e.additions, e.deletions) for e in stats] == [("a.py", 2, 1)]
+            and commits == 0
+            and (index.read_bytes(), index.stat().st_mtime_ns) == before,
+        )
+        _expect_error(
+            "a snapshot goes with a single ref only",
+            checks._git_changed_paths,
+            repo,
+            "HEAD..HEAD",
+            snapshot=snap,
+            needle="single ref",
+        )
+        _expect_error(
+            "a snapshot is a tree id",
+            checks._git_diff_stats,
+            repo,
+            "HEAD",
+            snapshot="HEAD",
+            needle="tree id",
+        )
+        with mock.patch.object(
+            checks, "_BoundedTextCache", wraps=checks._BoundedTextCache
+        ) as cache:
+            routed = checks.select_checks(
+                changed=["a.py"], lens="code", repo=repo, tree_ref=snap
+            )
+        check(
+            "content routing reads a tree given as tree_ref",
+            routed["changedPaths"] == ["a.py"]
+            and cache.call_args.kwargs["tree_ref"] == snap,
+        )
+        _expect_error(
+            "a tree_ref that names no tree is refused",
+            checks.select_checks,
+            changed=["a.py"],
+            repo=repo,
+            tree_ref="0" * 40,
+            needle="to a tree",
+        )
+
+
 def test_unsafe_paths_and_root_component() -> None:
     """#168: names vld8 won't print are counted, and '.' is the root component."""
     with tempfile.TemporaryDirectory(prefix="vld8-unsafe-") as tmp:
@@ -3905,6 +4034,7 @@ def main() -> int:
     test_checks_changed()
     test_checks_diff_and_subproc_errors()
     test_run_command_bounds_output()
+    test_streamed_output_and_snapshot_diffs()
     test_format_characters_in_git_paths()
     test_size_diff_tiers_renames_binary_and_servicemap()
     test_size_pr_mocked_gh()

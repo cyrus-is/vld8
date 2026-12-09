@@ -7,6 +7,7 @@ using the Python 3.14 standard library plus
 :mod:`vld8.checks` and :mod:`vld8.findings`.
 """
 
+import copy
 import errno
 import json
 import os
@@ -14,6 +15,7 @@ import re
 import secrets
 import stat
 import subprocess
+import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,6 +41,14 @@ _SSH_SCP_URL_RE = re.compile(
 _EVIDENCE_DOC_KEYS = frozenset(
     {"schemaVersion", "treeId", "tools", "exclusions", "findings"}
 )
+
+# Where fetches land for the moment it takes to check them (see _tmp_ref).
+TMP_REF_PREFIX = "refs/vld8/tmp/"
+# A run holds its temporary ref for one fetch and one check, each bounded by
+# checks.MAX_COMMAND_TIMEOUT_S. One stamped this far from now was left by a
+# run that ended before it could delete it.
+TMP_REF_STALE_AFTER_S = 3600
+_TMP_REF_RE = re.compile(r"(?:pr-[0-9]+|base)-([0-9]{1,12})-[0-9a-f]{16}\Z", re.ASCII)
 
 
 class TrustError(ValueError):
@@ -360,10 +370,10 @@ def atomic_write_text(out_path: Path, text: str) -> None:
     _atomic_write_bytes(out_path, text.encode("utf-8"))
 
 
-def atomic_write_json(out_path: Path, data: Any) -> None:
-    """Atomically write deterministic formatted camelCase JSON to ``out_path``."""
+def render_json(data: Any) -> str:
+    """``data`` as the deterministic, formatted JSON atomic_write_json writes."""
     try:
-        rendered = (
+        return (
             json.dumps(
                 data,
                 indent=2,
@@ -377,7 +387,11 @@ def atomic_write_json(out_path: Path, data: Any) -> None:
         raise TrustError(
             f"cannot serialize JSON output: {checks.safe_error_text(exc)}"
         ) from exc
-    atomic_write_text(out_path, rendered)
+
+
+def atomic_write_json(out_path: Path, data: Any) -> None:
+    """Atomically write deterministic formatted camelCase JSON to ``out_path``."""
+    atomic_write_text(out_path, render_json(data))
 
 
 def _git_common_dir(resolved_repo: Path) -> Path:
@@ -734,7 +748,7 @@ def _try_fetch_pr_ref(
     # A private, per-run ref instead of FETCH_HEAD, which a concurrent fetch in
     # the same repo can overwrite; --refmap= keeps a configured refs/pull/*
     # refspec from also moving the user's remote-tracking refs.
-    tmp_ref = f"refs/vld8/tmp/pr-{pr_number}-{secrets.token_hex(8)}"
+    tmp_ref = _tmp_ref(f"pr-{pr_number}")
     try:
         _run_git(
             repo_root,
@@ -749,7 +763,7 @@ def _try_fetch_pr_ref(
     except TrustError as exc:
         return False, str(exc)
     finally:
-        _run_git_quietly(repo_root, "update-ref", "-d", tmp_ref)
+        delete_tmp_ref(repo_root, tmp_ref)
     fetched_oid = out.decode("utf-8", errors="replace").strip()
     if fetched_oid != expected_oid:
         return (
@@ -758,6 +772,68 @@ def _try_fetch_pr_ref(
             f"did not match headRefOid ({expected_oid})",
         )
     return True, None
+
+
+def _tmp_ref(kind: str) -> str:
+    """A new temporary ref's name, stamped with the time it's made.
+
+    ``kind`` is ``base`` or ``pr-<number>``. The stamp tells
+    sweep_stale_tmp_refs a ref a run left behind from one a run still holds.
+    """
+    return f"{TMP_REF_PREFIX}{kind}-{int(time.time())}-{secrets.token_hex(8)}"
+
+
+def delete_tmp_ref(repo_root: Path, tmp_ref: str) -> None:
+    """Delete ``tmp_ref``, whatever happens; a SIGTERM waits until it's gone.
+
+    The ref keeps what was fetched reachable, a fork's commits included, and
+    a ``git push --mirror`` would push it. A failure is ignored: the next
+    ``--pr`` run sweeps the ref (see sweep_stale_tmp_refs).
+    """
+    try:
+        with checks._sigterm_held():
+            _run_git_quietly(repo_root, "update-ref", "-d", tmp_ref)
+    except checks._Terminated:
+        # Taken as the hold began, or kept for its end. No later SIGTERM
+        # raises, so this deletes it, or finds it gone.
+        _run_git_quietly(repo_root, "update-ref", "-d", tmp_ref)
+        raise
+
+
+def sweep_stale_tmp_refs(repo_root: Path, *, now: float | None = None) -> None:
+    """Delete the temporary refs runs left behind, as SIGKILL or a crash can.
+
+    A ref under TMP_REF_PREFIX is stale when its stamp is more than
+    TMP_REF_STALE_AFTER_S from ``now`` (default: the time now), or when it has
+    none: only vld8 writes there. A ref a concurrent run still holds is newer,
+    and stays. Best effort: a failure leaves the refs for the next run.
+    """
+    now = time.time() if now is None else now
+    try:
+        out = _run_git(repo_root, "for-each-ref", "--format=%(refname)", TMP_REF_PREFIX)
+    except TrustError:
+        return
+    stale: list[bytes] = []
+    for raw in out.splitlines():
+        name = raw.decode("utf-8", "surrogateescape")
+        stamp = _TMP_REF_RE.match(name.removeprefix(TMP_REF_PREFIX))
+        if stamp is None or abs(now - int(stamp.group(1))) > TMP_REF_STALE_AFTER_S:
+            stale.append(raw)
+    if not stale:
+        return
+    # One transaction, with no old value: a ref that is already gone, as a
+    # concurrent sweep can leave it, is deleted without error.
+    with checks._sigterm_held():
+        try:
+            argv, env = checks.git_command(repo_root, "update-ref", "--stdin", "-z")
+            checks._run_command(
+                argv,
+                cwd=repo_root,
+                env=env,
+                stdin=b"".join(b"delete " + name + b"\0\0" for name in stale),
+            )
+        except checks.ChecksError:
+            pass
 
 
 def _resolve_gh_repo_url(repo_root: Path) -> str | None:
@@ -1079,6 +1155,9 @@ def load_evidence(
         raise TrustError(str(exc)) from exc
 
     data = _loads_strict_json_object(raw, source_label="evidence file")
+    skipped_findings: dict[str, int] = {}
+    skipped_names: dict[str, set[str]] = {}
+    skipped_reason: str | None = None
 
     if "runs" in data:
         fmt = "sarif"
@@ -1113,7 +1192,21 @@ def load_evidence(
 
         ev_findings = []
         for idx, item in enumerate(findings_raw):
-            errs = findings.validate_finding(item, prefix=f"evidence.findings[{idx}]")
+            prefix = f"evidence.findings[{idx}]"
+            errs = findings.validate_finding(item, prefix=prefix)
+            unsafe = _unsafe_finding_paths(item) if errs else []
+            if (
+                unsafe
+                and not findings.validate_finding(_with_safe_paths(item), prefix=prefix)
+                and item["source"] == "code"
+            ):
+                # Only its file names are refused: leave this finding out, as
+                # listings leave such a name out, and count its files.
+                lens = item["lens"]
+                skipped_findings[lens] = skipped_findings.get(lens, 0) + 1
+                skipped_names.setdefault(lens, set()).update(unsafe)
+                skipped_reason = skipped_reason or errs[0]
+                continue
             if errs:
                 preview = "; ".join(errs[:3])
                 extra = f" (+{len(errs) - 3} more)" if len(errs) > 3 else ""
@@ -1180,7 +1273,48 @@ def load_evidence(
         "findings": ev_findings,
         "sarifResults": sarif_results,
         "reason": None,
+        # Findings left out for a file name the path rule refuses, by lens,
+        # the names they cite by lens (to be counted, never shown), and the
+        # rule's reason for the first.
+        "unsafePathFindings": skipped_findings,
+        "unsafePathNames": {
+            lens: frozenset(names) for lens, names in skipped_names.items()
+        },
+        "unsafePathReason": skipped_reason,
     }
+
+
+def _finding_path_slots(item: Any) -> list[tuple[dict[str, Any], str]]:
+    """Where a finding names a file: its own ``file``, and its class's sites."""
+    if not isinstance(item, dict):
+        return []
+    slots: list[dict[str, Any]] = [item]
+    cls = item.get("class")
+    if isinstance(cls, dict):
+        sites = cls.get("sites")
+        if isinstance(sites, list):
+            slots.extend(site for site in sites if isinstance(site, dict))
+        if isinstance(cls.get("fixSite"), dict):
+            slots.append(cls["fixSite"])
+    return [(slot, "file") for slot in slots if isinstance(slot.get("file"), str)]
+
+
+def _unsafe_finding_paths(item: Any) -> list[str]:
+    """The file names in ``item`` that checks._is_safe_repo_path refuses."""
+    return [
+        slot[key]
+        for slot, key in _finding_path_slots(item)
+        if not checks._is_safe_repo_path(slot[key])
+    ]
+
+
+def _with_safe_paths(item: dict[str, Any]) -> dict[str, Any]:
+    """A copy of ``item`` with each refused file name replaced by a safe one."""
+    clean = copy.deepcopy(item)
+    for slot, key in _finding_path_slots(clean):
+        if not checks._is_safe_repo_path(slot[key]):
+            slot[key] = "x"
+    return clean
 
 
 def can_run_repo_tools(trusted: Any) -> bool:

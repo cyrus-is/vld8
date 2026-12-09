@@ -26,7 +26,7 @@ import threading
 import time
 import unicodedata
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -405,6 +405,22 @@ def _read_pipe_capped(
                 return
 
 
+def _read_pipe_into(
+    pipe: IO[bytes], sink: Callable[[bytes], None], failed: list[Exception]
+) -> None:
+    """Hand ``pipe``'s output to ``sink`` a chunk at a time, to EOF.
+
+    What ``sink`` raises ends the read and is kept in ``failed`` for the
+    thread that waits for this one. The pipe is closed either way.
+    """
+    with pipe:
+        try:
+            while chunk := pipe.read1(_PIPE_READ_CHUNK):
+                sink(chunk)
+        except Exception as exc:  # noqa: BLE001 - raised again by the waiter
+            failed.append(exc)
+
+
 def _write_stdin(pipe: IO[bytes], data: bytes) -> None:
     try:
         pipe.write(data)
@@ -424,17 +440,21 @@ def _run_bounded(
     timeout: float,
     max_stdout_bytes: int,
     max_stderr_bytes: int,
+    stdout_sink: Callable[[bytes], None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run ``argv``, holding at most ``max + 1`` bytes of each output stream.
 
     Output is read as it arrives. Once stdout passes its cap the command is
     killed and the call returns, so a command that prints without end costs
     neither memory nor the whole timeout; stderr past its cap is read and
-    dropped. Raises what Popen raises, RuntimeError when a reader thread can't
-    start, and TimeoutExpired when the command or its output outlasts
-    ``timeout``. Whatever is raised, the command is killed and reaped first. A
-    pipe a lingering child still holds open is left to its thread, which
-    closes it when that child is done.
+    dropped. With ``stdout_sink``, stdout is handed to it as it arrives, in
+    chunks, and none is held here: the sink bounds what it keeps, and
+    ``timeout`` how long the command runs. Raises what Popen raises, what the
+    sink raises, RuntimeError when a reader thread can't start, and
+    TimeoutExpired when the command or its output outlasts ``timeout``.
+    Whatever is raised, the command is killed and reaped first. A pipe a
+    lingering child still holds open is left to its thread, which closes it
+    when that child is done.
     """
     deadline = time.monotonic() + timeout
     proc = subprocess.Popen(
@@ -453,6 +473,8 @@ def _run_bounded(
     def left() -> float:
         return max(deadline - time.monotonic(), 0.0)
 
+    sink_failed: list[Exception] = []
+
     try:
         jobs.append(
             (
@@ -461,6 +483,12 @@ def _run_bounded(
                     target=_read_pipe_capped,
                     args=(proc.stdout, max_stdout_bytes, out),
                     kwargs={"stop_at_cap": True},
+                    daemon=True,
+                )
+                if stdout_sink is None
+                else threading.Thread(
+                    target=_read_pipe_into,
+                    args=(proc.stdout, stdout_sink, sink_failed),
                     daemon=True,
                 ),
             )
@@ -494,6 +522,8 @@ def _run_bounded(
                 thread.start()
         reader = jobs[0][1]
         reader.join(left())
+        if sink_failed:
+            raise sink_failed[0]
         if len(out) > max_stdout_bytes:
             # Over the cap: the result is an error whatever else is written,
             # so nothing waits for the other streams.
@@ -526,12 +556,15 @@ def _run_command(
     max_stderr_bytes: int = MAX_COMMAND_STDERR_BYTES,
     env: dict[str, str] | None = None,
     stdin: bytes | None = None,
+    stdout_sink: Callable[[bytes], None] | None = None,
 ) -> bytes:
     """Run a subprocess with list argv only, bounded output, and safe errors.
 
     ``stdin`` is written to the command's standard input; without it the
     command reads an empty one, so a config file naming /dev/stdin can't stall
-    it. git asks for credentials on the terminal, not on stdin; git_command()
+    it. With ``stdout_sink``, the output is handed to it as it arrives instead
+    of returned (see :func:`_run_bounded`), and ``max_stdout_bytes`` doesn't
+    apply. git asks for credentials on the terminal, not on stdin; git_command()
     turns git's terminal prompts and askpass programs off, while ssh's own
     prompts still apply.
 
@@ -571,6 +604,7 @@ def _run_command(
             timeout=timeout,
             max_stdout_bytes=max_stdout_bytes,
             max_stderr_bytes=max_stderr_bytes,
+            stdout_sink=stdout_sink,
         )
     except FileNotFoundError as exc:
         raise ChecksError(f"required command not found: {cmd_name}") from exc
@@ -2027,6 +2061,24 @@ def _resolve_commit(
     return oid
 
 
+def _resolve_tree(
+    repo_root: Path, ref: str, *, env: dict[str, str] | None = None
+) -> str:
+    """The tree id ``ref`` (a commit or a tree) names now, as _resolve_commit."""
+    _validate_diff_range(ref)
+    argv, git_env = git_command(
+        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}", env=env
+    )
+    try:
+        out = _run_command(argv, cwd=repo_root, env=git_env)
+    except ChecksError as exc:
+        raise ChecksError(f"cannot resolve {safe_error_text(ref)} to a tree") from exc
+    oid = out.decode("ascii", "replace").strip()
+    if not _GIT_OID_RE.match(oid):
+        raise ChecksError(f"unexpected tree id for {safe_error_text(ref)}")
+    return oid
+
+
 def _pin_diff_range(
     repo_root: Path, diff_range: str, *, env: dict[str, str] | None = None
 ) -> tuple[str, str | None]:
@@ -2343,21 +2395,49 @@ def _evaluate_block(
     return block
 
 
+def _snapshot_revs(diff_range: str, snapshot: str | None) -> list[str]:
+    """The revisions ``git diff`` compares: ``diff_range``, or it and a tree.
+
+    ``snapshot`` is a tree that saved the working tree, for a single ref to be
+    diffed against in place of the working tree itself; such a diff never
+    reads the index or the working tree.
+    """
+    _validate_diff_range(diff_range)
+    if snapshot is None:
+        return [diff_range]
+    if ".." in diff_range or not _GIT_OID_RE.match(snapshot):
+        raise ChecksError("a snapshot is a tree id, diffed against a single ref")
+    return [diff_range, snapshot]
+
+
+def _index_for_diff(
+    repo_root: Path, revs: list[str], env: Mapping[str, str] | None
+) -> contextlib.AbstractContextManager[Path | None]:
+    """index_copy_for_diff for a diff of ``revs``; none for a tree's diff."""
+    if len(revs) > 1:
+        return contextlib.nullcontext(None)
+    return index_copy_for_diff(repo_root, revs[0], env)
+
+
 def _git_changed_paths(
     repo_root: Path,
     diff_range: str,
     *,
     env: dict[str, str] | None = None,
+    snapshot: str | None = None,
 ) -> tuple[list[str], int]:
-    """The paths the diff changes, and how many it left out (_is_safe_repo_path)."""
-    _validate_diff_range(diff_range)
-    with index_copy_for_diff(repo_root, diff_range, env) as index:
+    """The paths the diff changes, and how many it left out (_is_safe_repo_path).
+
+    ``snapshot``: see :func:`_snapshot_revs`.
+    """
+    revs = _snapshot_revs(diff_range, snapshot)
+    with _index_for_diff(repo_root, revs, env) as index:
         argv, git_env = git_command(
             repo_root,
             "diff",
             "--name-only",
             "-z",
-            diff_range,
+            *revs,
             "--",
             env=env,
             index_file=index,
@@ -2385,7 +2465,11 @@ def select_checks(
     tree_ref: str | None = None,
     env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Select applicable peer-review and/or security guidance blocks."""
+    """Select applicable peer-review and/or security guidance blocks.
+
+    ``changed`` files are read from ``tree_ref``, a commit or a tree, when
+    given, else from the working tree.
+    """
     if (changed is None) == (diff_range is None):
         raise ChecksError("exactly one of changed or diff_range must be provided")
     if lens not in VALID_LENSES:
@@ -2403,9 +2487,9 @@ def select_checks(
             raise ChecksError("changed must include at least one path")
         mode = "changed"
         changed_paths = sorted({validate_repo_relative_path(p) for p in changed})
-        # Pinned once, so every file is read from the same commit.
+        # Pinned once, so every file is read from the same tree.
         effective_tree_ref = (
-            None if tree_ref is None else _resolve_commit(repo_root, tree_ref, env=env)
+            None if tree_ref is None else _resolve_tree(repo_root, tree_ref, env=env)
         )
     else:
         assert diff_range is not None
@@ -2537,20 +2621,24 @@ def _git_diff_stats(
     diff_range: str,
     *,
     env: dict[str, str] | None = None,
+    snapshot: str | None = None,
 ) -> tuple[list[_FileStat], int, _UnsafeStats]:
-    """Per-file stats, the commit count, and the files left out as unsafe."""
-    _validate_diff_range(diff_range)
+    """Per-file stats, the commit count, and the files left out as unsafe.
+
+    ``snapshot``: see :func:`_snapshot_revs`.
+    """
+    revs = _snapshot_revs(diff_range, snapshot)
     single_ref = ".." not in diff_range
     # A single ref diffs the working tree; its commits are counted up to the
     # HEAD of this moment, which can't move between the two commands.
     head = _resolve_commit(repo_root, "HEAD", env=env) if single_ref else None
-    with index_copy_for_diff(repo_root, diff_range, env) as index:
+    with _index_for_diff(repo_root, revs, env) as index:
         argv, git_env = git_command(
             repo_root,
             "diff",
             "--numstat",
             "-z",
-            diff_range,
+            *revs,
             "--",
             env=env,
             index_file=index,

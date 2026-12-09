@@ -813,6 +813,10 @@ def collect_evidence(
     findings_capped = False
     sarif_results: list[dict[str, Any]] = []
     warnings: list[str] = []
+    # Findings left out for a file name the path rule refuses, by lens, and
+    # the distinct names they cite.
+    unsafe_path_findings: dict[str, int] = {}
+    unsafe_path_names: dict[str, set[str]] = {}
 
     for ev_item in raw_paths:
         try:
@@ -844,6 +848,17 @@ def collect_evidence(
             continue
 
         accepted_files.append(safe_base)
+        skipped = sum(ev_res.get("unsafePathFindings", {}).values())
+        if skipped:
+            for lens, count in ev_res["unsafePathFindings"].items():
+                unsafe_path_findings[lens] = unsafe_path_findings.get(lens, 0) + count
+            for lens, names in ev_res["unsafePathNames"].items():
+                unsafe_path_names.setdefault(lens, set()).update(names)
+            _append_warning(
+                warnings,
+                f"evidence {safe_base}: left out {skipped} finding(s) citing a "
+                f"file name vld8 refuses ({ev_res.get('unsafePathReason')})",
+            )
         for tool_name in ev_res.get("tools", []):
             tools_set.add(tool_name)
         for excl in ev_res.get("exclusions", []):
@@ -906,6 +921,10 @@ def collect_evidence(
         "exclusionsTruncated": exclusions_truncated,
         "exclusions": exclusions,
         "findingsCount": len(code_findings),
+        "unsafePathFindings": dict(sorted(unsafe_path_findings.items())),
+        "unsafePathFiles": {
+            lens: len(names) for lens, names in sorted(unsafe_path_names.items())
+        },
         "sarifResultsCount": total_sarif,
         "sarifTruncated": sarif_truncated,
         "sarifResults": sarif_results,
