@@ -1192,7 +1192,10 @@ class SkillGenerator:
             single quotes, writing a `'` inside it as `'\\''`; never leave one unquoted or put it
             inside double quotes, where `$(...)` and backticks still run. Give `git grep` its pattern
             after `-e`, with `--` after the commit, and mark a path after it as literal, so git
-            doesn't read it as a pattern: `git grep -e '<pattern>' <commit> -- ':(literal)<path>'`.
+            doesn't read it as a pattern. Give git `-c core.precomposeunicode=false` before a
+            command that takes such a name or pattern, or git on macOS rewrites an accented one to
+            another Unicode form, which can name another file:
+            `git -c core.precomposeunicode=false grep -e '<pattern>' <commit> -- ':(literal)<path>'`.
 
         """)
 
@@ -1241,8 +1244,10 @@ class SkillGenerator:
         # Paths and patterns from the PR go in single quotes (see _header); the
         # API path is percent-encoded too, so a "?" or "#" can't cut it short.
         read_at_head = (
-            "if `git cat-file -e <headRefOid>` succeeds, `git show <headRefOid>:'<path>'` and "
-            "`git grep -e '<pattern>' <headRefOid> --`; otherwise one file at a time with "
+            "if `git cat-file -e <headRefOid>` succeeds, "
+            "`git -c core.precomposeunicode=false show <headRefOid>:'<path>'` and "
+            "`git -c core.precomposeunicode=false grep -e '<pattern>' <headRefOid> --`; "
+            "otherwise one file at a time with "
             "`gh api -H 'Accept: application/vnd.github.raw' "
             "'repos/{owner}/{repo}/contents/<encoded path>?ref=<headRefOid>'`, where "
             "`<encoded path>` is the path with each segment percent-encoded: every byte "

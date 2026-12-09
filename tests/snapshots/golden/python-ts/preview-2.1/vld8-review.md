@@ -19,7 +19,10 @@ patterns made from it can hold shell syntax. In any command you run, put each on
 single quotes, writing a `'` inside it as `'\''`; never leave one unquoted or put it
 inside double quotes, where `$(...)` and backticks still run. Give `git grep` its pattern
 after `-e`, with `--` after the commit, and mark a path after it as literal, so git
-doesn't read it as a pattern: `git grep -e '<pattern>' <commit> -- ':(literal)<path>'`.
+doesn't read it as a pattern. Give git `-c core.precomposeunicode=false` before a
+command that takes such a name or pattern, or git on macOS rewrites an accented one to
+another Unicode form, which can name another file:
+`git -c core.precomposeunicode=false grep -e '<pattern>' <commit> -- ':(literal)<path>'`.
 
 
 ## Help (--help)
@@ -85,7 +88,7 @@ Reviews PR #123. Process:
    - `git worktree remove --force <wt> 2>/dev/null; git worktree add --detach <wt> <headRefOid>`. If that fails (usually because none of the fetches brought the PR's commit), run no Phase 0 stage, review the diff, and say in the report that Phase 0 didn't run and why.
    - Same-repository PR not treated as a fork (Phase 0 says when to): `git -C <wt> submodule update --init --recursive`. A fork's PR, or one treated as a fork, follows Phase 0's fork rule instead.
    - Shell state doesn't carry from one command to the next, so run each as `cd <wt> && …` in a single call.
-   - Run Phase 0 there, and read the PR's surrounding code there in Phases 1–3. Without a worktree, read it at the PR's head, never in your checkout: if `git cat-file -e <headRefOid>` succeeds, `git show <headRefOid>:'<path>'` and `git grep -e '<pattern>' <headRefOid> --`; otherwise one file at a time with `gh api -H 'Accept: application/vnd.github.raw' 'repos/{owner}/{repo}/contents/<encoded path>?ref=<headRefOid>'`, where `<encoded path>` is the path with each segment percent-encoded: every byte but letters, digits, `-`, `.`, `_` and `~` becomes `%XX`, and the `/` between segments stays. Say in the report that the caller search was limited.
+   - Run Phase 0 there, and read the PR's surrounding code there in Phases 1–3. Without a worktree, read it at the PR's head, never in your checkout: if `git cat-file -e <headRefOid>` succeeds, `git -c core.precomposeunicode=false show <headRefOid>:'<path>'` and `git -c core.precomposeunicode=false grep -e '<pattern>' <headRefOid> --`; otherwise one file at a time with `gh api -H 'Accept: application/vnd.github.raw' 'repos/{owner}/{repo}/contents/<encoded path>?ref=<headRefOid>'`, where `<encoded path>` is the path with each segment percent-encoded: every byte but letters, digits, `-`, `.`, `_` and `~` becomes `%XX`, and the `/` between segments stays. Say in the report that the caller search was limited.
    - Remove it with `git worktree remove --force <wt>` when the review ends, including when it stops early.
 5. Review the diff.
 6. Post findings: if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), or there is no `origin` remote, confirm the target repository with the user first; then post as a PR comment via `gh pr comment`, then `git worktree remove --force <wt>`.

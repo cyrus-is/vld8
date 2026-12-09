@@ -76,6 +76,46 @@ def isolated_env() -> dict[str, str]:
     return env
 
 
+def _commit_exact(repo: Path, files: dict[str, str]) -> str:
+    """A commit of ``files``, each named by its exact bytes, from a new index.
+
+    Names go to git as given, so a file system that composes Unicode can't
+    merge two of them into one.
+    """
+
+    def git(*args: str, data: str = "", **env: str) -> str:
+        return (
+            subprocess.run(
+                ["git", "-c", "core.precomposeunicode=false", *args],
+                cwd=repo,
+                env={**isolated_env(), **env},
+                input=data.encode("utf-8"),
+                capture_output=True,
+                check=True,
+            )
+            .stdout.decode("utf-8", "surrogateescape")
+            .strip()
+        )
+
+    index = str(repo / ".git" / "exact-index")
+    info = "".join(
+        f"100644 {git('hash-object', '-w', '--stdin', data=text)}\t{path}\n"
+        for path, text in files.items()
+    )
+    git("update-index", "--add", "--index-info", data=info, GIT_INDEX_FILE=index)
+    tree = git("write-tree", GIT_INDEX_FILE=index)
+    return git(
+        "-c",
+        "user.email=t@example.invalid",
+        "-c",
+        "user.name=t",
+        "commit-tree",
+        tree,
+        "-m",
+        "names as given",
+    )
+
+
 def _git(repo: Path, *args: str) -> None:
     subprocess.run(
         [
@@ -3271,7 +3311,8 @@ def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
         all(
             "put each one in single quotes, writing a `'` inside it as `'\\''`"
             in " ".join(outputs[(gen, "auth-docs")].split())
-            and "`git grep -e '<pattern>' <commit> -- ':(literal)<path>'`"
+            and "`git -c core.precomposeunicode=false grep -e '<pattern>' <commit> -- "
+            "':(literal)<path>'`"
             in " ".join(outputs[(gen, "auth-docs")].split())
             for gen in GENERATORS
         ),
@@ -3280,9 +3321,10 @@ def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
     def template(text: str, start: str) -> str:
         return next(span for span in _code_spans(text) if span.startswith(start))
 
-    show = template(peer, "git show <headRefOid>")
-    grep = template(peer, "git grep -e '<pattern>' <headRefOid>")
-    grep_in = template(peer, "git grep -e '<pattern>' <commit>")
+    exact = "git -c core.precomposeunicode=false"
+    show = template(peer, f"{exact} show <headRefOid>")
+    grep = template(peer, f"{exact} grep -e '<pattern>' <headRefOid>")
+    grep_in = template(peer, f"{exact} grep -e '<pattern>' <commit>")
     api = template(peer, "gh api -H")
     ruff = template(peer, "ruff check -- ")
     settings = template(peer, "ruff check --show-settings")
@@ -3347,6 +3389,26 @@ def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
     if canary.exists():
         ran.append("grep")
         canary.unlink()
+
+    # git on macOS composes names in its arguments to NFC, unless told not
+    # to, so it would read an NFD name's NFC twin. A file system that composes
+    # can't hold both, so the commit is made from the index.
+    nfd, nfc = "src/re\u0301sume\u0301.py", "src/r\u00e9sum\u00e9.py"
+    twins = base / "nfd-names"
+    twins.mkdir()
+    _git(twins, "init", "-q", "-b", "main")
+    _git(twins, "config", "core.precomposeunicode", "true")
+    twin_oid = _commit_exact(twins, {nfc: "decoy\n", nfd: "real\n"})
+    read_nfd = _run_sh(_fill(show, headRefOid=twin_oid, path=nfd), twins).stdout
+    grep_nfd = _run_sh(
+        _fill(grep_in, commit=twin_oid, pattern="e", path=nfd), twins
+    ).stdout
+    check(
+        "peer: git show and git grep read an NFD name, not its NFC twin",
+        read_nfd == "real\n"
+        and len(grep_nfd.splitlines()) == 1
+        and grep_nfd.endswith(":real\n"),
+    )
 
     api_args = []
     for name in SHELL_NAMES:
@@ -3789,7 +3851,8 @@ def main() -> int:
         "peer: without a worktree, Phases 1-3 read the PR's head, not the checkout",
         "contents/<encoded path>?ref=<headRefOid>'" in flat
         and "`git cat-file -e <headRefOid>`" in flat
-        and "`git grep -e '<pattern>' <headRefOid> --`" in flat
+        and "`git -c core.precomposeunicode=false grep -e '<pattern>' <headRefOid> --`"
+        in flat
         and "the caller search was limited" in flat,
     )
     check(
@@ -3836,8 +3899,10 @@ def main() -> int:
         and "gh repo view --json url -q .url" in no_phase0
         and "`--json sshUrl -q .sshUrl`" in no_phase0
         and "`git cat-file -e <headRefOid>`" in no_phase0
-        and "`git show <headRefOid>:'<path>'`" in no_phase0
-        and "`git grep -e '<pattern>' <headRefOid> --`" in no_phase0
+        and "`git -c core.precomposeunicode=false show <headRefOid>:'<path>'`"
+        in no_phase0
+        and "`git -c core.precomposeunicode=false grep -e '<pattern>' <headRefOid> --`"
+        in no_phase0
         and "contents/<encoded path>?ref=<headRefOid>'" in no_phase0
         and "the caller search was limited" in no_phase0
         and "4. Review the diff." in no_phase0
