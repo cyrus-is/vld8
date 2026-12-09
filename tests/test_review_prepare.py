@@ -431,6 +431,11 @@ def test_pr_mode_trust_and_evidence() -> None:
             )
         fk_prompt = (fk_res.prompt_path or Path()).read_text(encoding="utf-8")
         check(
+            "the prompt tells the reviewer not to report what an exclusion covers",
+            "`ruff:F401`" in fk_prompt
+            and "don't report a finding that one of them covers" in fk_prompt,
+        )
+        check(
             "fork PR marks untrusted read-only and accepts only matching-tree evidence",
             fk_res.trusted is False
             and "READ-ONLY" in fk_prompt
@@ -4116,7 +4121,13 @@ def test_interrupted_or_oversized_output_leaves_no_run_dir() -> None:
                 deep=True,
                 state_dir=state_dir,
                 run_id="too-big",
-                needle="more than the 1000 that vld8 review report reads, with 0 code",
+                needle="more than the 1000 that vld8 review report reads; review a",
+            )
+            _expect_error(
+                "fewer --evidence files are suggested when they gave findings",
+                prepare._render_prepare_json,
+                {"codeFindings": [{"file": "a.py"}], "pad": "x" * 1000},
+                needle="it holds 1 code finding(s) from --evidence: give fewer",
             )
             err = io.StringIO()
             with (
@@ -4129,7 +4140,8 @@ def test_interrupted_or_oversized_output_leaves_no_run_dir() -> None:
         check(
             "a refused prepare.json writes no run dir, and the CLI exits 2",
             rc == 2
-            and "--evidence files" in err.getvalue()
+            and "review a smaller part of the change" in err.getvalue()
+            and "--evidence" not in err.getvalue()
             and list(runs.glob("*/too-big*")) == [],
             err.getvalue(),
         )
@@ -4202,7 +4214,8 @@ def test_unsafe_evidence_names_are_left_out() -> None:
             and code.exit_code == 2
             and report.EVIDENCE_UNSAFE_PATH_REASON in warnings
             and "2 file(s) not assessed (evidence-unsafe-path)" in warnings
-            and any("left out 3 finding(s)" in w for w in warnings)
+            and any("left out 2 code finding(s)" in w for w in warnings)
+            and any("left out 1 security finding(s)" in w for w in warnings)
             and not any("/abs/" in w or "\u202e" in w for w in warnings)
             and code_report["exitCode"] == 2
             and code_report["verdict"] == "INCOMPLETE"

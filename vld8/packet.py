@@ -848,16 +848,16 @@ def collect_evidence(
             continue
 
         accepted_files.append(safe_base)
-        skipped = sum(ev_res.get("unsafePathFindings", {}).values())
-        if skipped:
-            for lens, count in ev_res["unsafePathFindings"].items():
-                unsafe_path_findings[lens] = unsafe_path_findings.get(lens, 0) + count
-            for lens, names in ev_res["unsafePathNames"].items():
-                unsafe_path_names.setdefault(lens, set()).update(names)
+        # By lens, as prepare counts the files they cite as not assessed.
+        for lens, count in sorted(ev_res.get("unsafePathFindings", {}).items()):
+            unsafe_path_findings[lens] = unsafe_path_findings.get(lens, 0) + count
+            unsafe_path_names.setdefault(lens, set()).update(
+                ev_res["unsafePathNames"][lens]
+            )
             _append_warning(
                 warnings,
-                f"evidence {safe_base}: left out {skipped} finding(s) citing a "
-                f"file name vld8 refuses ({ev_res.get('unsafePathReason')})",
+                f"evidence {safe_base}: left out {count} {lens} finding(s) citing "
+                f"a file name vld8 refuses ({ev_res.get('unsafePathReason')})",
             )
         for tool_name in ev_res.get("tools", []):
             tools_set.add(tool_name)

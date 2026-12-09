@@ -239,6 +239,11 @@ def test_tmp_refs_are_swept_and_unsafe_evidence_names_skipped() -> None:
             load,
             [_make_code_finding(file="/abs/app.py", source="model")],
         )
+        _expect_error(
+            "a finding with an empty file name fails the file, not skipped",
+            load,
+            [_make_code_finding(), _make_code_finding(file="")],
+        )
 
 
 def test_state_dir_run_dir_and_atomic_writes() -> None:
@@ -349,14 +354,14 @@ def test_state_dir_run_dir_and_atomic_writes() -> None:
             needle="symlink",
         )
 
-        # Atomic JSON/text writes leave no temp files on success or failure.
+        # Atomic text writes leave no temp files on success or failure.
         out_json = run_dir / "prepare.json"
-        trust.atomic_write_json(out_json, {"b": 2, "a": 1})
-        written = json.loads(out_json.read_text(encoding="utf-8"))
+        trust.atomic_write_text(out_json, trust.render_json({"b": 2, "a": 1}))
         leftover_tmps = list(run_dir.glob(".vld8-tmp-*"))
         check(
-            "atomic_write_json writes sorted UTF-8 JSON with no leftover tempfiles",
-            written == {"a": 1, "b": 2} and not leftover_tmps,
+            "render_json sorts keys, and atomic_write_text leaves no tempfiles",
+            out_json.read_text(encoding="utf-8") == '{\n  "a": 1,\n  "b": 2\n}\n'
+            and not leftover_tmps,
         )
         _expect_error(
             "atomic_write_text rejects surrogates cleanly",
@@ -1152,9 +1157,8 @@ def test_extended_trust_and_edge_branches() -> None:
         )
 
         _expect_error(
-            "atomic_write_json rejects NaN",
-            trust.atomic_write_json,
-            root / "nan.json",
+            "render_json rejects NaN",
+            trust.render_json,
             {"val": float("nan")},
         )
 
@@ -1339,16 +1343,14 @@ def test_extended_trust_and_edge_branches() -> None:
         cyclic: dict[str, Any] = {}
         cyclic["self"] = cyclic
         _expect_error(
-            "atomic_write_json wraps cyclic JSON error into TrustError",
-            trust.atomic_write_json,
-            root / "cyclic.json",
+            "render_json wraps cyclic JSON error into TrustError",
+            trust.render_json,
             cyclic,
         )
         with mock.patch("vld8.trust.json.dumps", side_effect=RecursionError("depth")):
             _expect_error(
-                "atomic_write_json wraps JSON RecursionError into TrustError",
-                trust.atomic_write_json,
-                root / "deep_json.json",
+                "render_json wraps JSON RecursionError into TrustError",
+                trust.render_json,
                 {"a": 1},
             )
 

@@ -372,7 +372,7 @@ def atomic_write_text(out_path: Path, text: str) -> None:
 
 
 def render_json(data: Any) -> str:
-    """``data`` as the deterministic, formatted JSON atomic_write_json writes."""
+    """``data`` as deterministic, formatted camelCase JSON, for a file."""
     try:
         return (
             json.dumps(
@@ -388,11 +388,6 @@ def render_json(data: Any) -> str:
         raise TrustError(
             f"cannot serialize JSON output: {checks.safe_error_text(exc)}"
         ) from exc
-
-
-def atomic_write_json(out_path: Path, data: Any) -> None:
-    """Atomically write deterministic formatted camelCase JSON to ``out_path``."""
-    atomic_write_text(out_path, render_json(data))
 
 
 def _git_common_dir(resolved_repo: Path) -> Path:
@@ -1310,12 +1305,17 @@ def _finding_path_slots(item: Any) -> list[tuple[dict[str, Any], str]]:
     return [(slot, "file") for slot in slots if isinstance(slot.get("file"), str)]
 
 
+def _is_refused_name(value: str) -> bool:
+    """A file name checks._is_safe_repo_path refuses; an empty one names none."""
+    return bool(value) and not checks._is_safe_repo_path(value)
+
+
 def _unsafe_finding_paths(item: Any) -> list[str]:
     """The file names in ``item`` that checks._is_safe_repo_path refuses."""
     return [
         slot[key]
         for slot, key in _finding_path_slots(item)
-        if not checks._is_safe_repo_path(slot[key])
+        if _is_refused_name(slot[key])
     ]
 
 
@@ -1323,7 +1323,7 @@ def _with_safe_paths(item: dict[str, Any]) -> dict[str, Any]:
     """A copy of ``item`` with each refused file name replaced by a safe one."""
     clean = copy.deepcopy(item)
     for slot, key in _finding_path_slots(clean):
-        if not checks._is_safe_repo_path(slot[key]):
+        if _is_refused_name(slot[key]):
             slot[key] = "x"
     return clean
 

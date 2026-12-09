@@ -2230,6 +2230,7 @@ def _resolve_tree(
     repo_root: Path, ref: str, *, env: dict[str, str] | None = None
 ) -> str:
     """The tree id ``ref`` (a commit or a tree) names now, as _resolve_commit."""
+    # prepare, the one caller outside tests, passes an object id, never a name.
     _validate_diff_range(ref)
     argv, git_env = git_command(
         repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}", env=env

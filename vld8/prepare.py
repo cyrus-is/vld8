@@ -1358,6 +1358,10 @@ def render_prompt_markdown(
                 else ""
             )
         )
+        lines.append(
+            "  The accepted evidence rules these out on the reviewed tree: "
+            "don't report a finding that one of them covers."
+        )
     sarif_results = ev.get("sarifResults", [])
     if sarif_results:
         lines.extend(
@@ -1964,12 +1968,17 @@ def _render_prepare_json(prepare_doc: dict[str, Any]) -> str:
         raise PrepareError(str(exc)) from exc
     size = len(rendered.encode("utf-8", "surrogatepass"))
     if size > report.MAX_PREPARE_BYTES:
+        code_findings = len(prepare_doc["codeFindings"])
+        remedy = (
+            f"it holds {code_findings} code finding(s) from --evidence: give "
+            "fewer or smaller --evidence files, or review a smaller part of "
+            "the change"
+            if code_findings
+            else "review a smaller part of the change"
+        )
         raise PrepareError(
             f"prepare.json would be {size} bytes, more than the "
-            f"{report.MAX_PREPARE_BYTES} that vld8 review report reads, with "
-            f"{len(prepare_doc['codeFindings'])} code finding(s) from --evidence "
-            "in it; give fewer or smaller --evidence files, or review a smaller "
-            "part of the change"
+            f"{report.MAX_PREPARE_BYTES} that vld8 review report reads; {remedy}"
         )
     return rendered
 
