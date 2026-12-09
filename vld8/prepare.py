@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -183,31 +184,19 @@ def _resolve_commit(
     *,
     env: dict[str, str],
     label: str = "baseRef",
-) -> str:
+) -> checks.ResolvedCommit:
     """Resolve a ref to a commit id once, so later steps can't see it move.
 
     Rendered commands use only these ids, never the user's ref names, which
-    git allows to contain shell metacharacters.
+    git allows to contain shell metacharacters. A name that more than one ref
+    answers to is refused (see checks.resolve_commit): rules and config are
+    read at the base, so a tag must not stand in for a branch of its name.
     """
     clean = packet._validate_single_git_ref_no_colon(ref, label=label)
     try:
-        argv, git_env = checks.git_command(
-            repo_root,
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            f"{clean}^{{commit}}",
-            env=env,
-        )
-        out = checks._run_command(argv, cwd=repo_root, env=git_env)
+        return checks.resolve_commit(repo_root, clean, env=env, label=label)
     except checks.ChecksError as exc:
-        raise PrepareError(
-            f"cannot resolve {label} {checks.safe_error_text(clean)} to a commit"
-        ) from exc
-    oid = out.decode("utf-8", "replace").strip()
-    if not checks._GIT_OID_RE.match(oid):
-        raise PrepareError(f"unexpected commit id for {label}")
-    return oid
+        raise PrepareError(str(exc)) from exc
 
 
 def _fetch_pr_base(
@@ -254,7 +243,7 @@ def _fetch_pr_base(
             env=env,
         )
         checks._run_command(argv, cwd=repo_root, env=git_env)
-        fetched = _resolve_commit(repo_root, tmp_ref, env=env, label="PR base")
+        fetched = _resolve_commit(repo_root, tmp_ref, env=env, label="PR base").oid
     except checks.ChecksError as exc:
         raise PrepareError(
             f"cannot fetch the PR base branch {checks.safe_error_text(base_name)}: "
@@ -277,7 +266,7 @@ def _fetch_pr_base(
                 f"refs/remotes/{fetch_source}/{base_name}",
                 env=env,
                 label="local base",
-            )
+            ).oid
         except PrepareError:
             local = None
         if local is not None and local != fetched:
@@ -312,6 +301,26 @@ def _deleted_paths(
     # An unsafe name is never in scope, so it needs no mark either.
     names = (tok.decode("utf-8", "surrogateescape") for tok in raw.split(b"\x00"))
     return {rel for rel in names if rel and checks._is_safe_repo_path(rel)}
+
+
+def _diff_start(repo_root: Path, diff_range: str, *, env: dict[str, str]) -> str:
+    """The commit a pinned diff range starts from, where its deleted files are.
+
+    That is the merge base for ``A...B``, ``A`` for ``A..B``, and the commit
+    itself for a single one, diffed against the working tree.
+    """
+    if "..." not in diff_range:
+        return diff_range.split("..", 1)[0]
+    lhs, rhs = diff_range.split("...", 1)
+    try:
+        argv, git_env = checks.git_command(repo_root, "merge-base", lhs, rhs, env=env)
+        out = checks._run_command(argv, cwd=repo_root, env=git_env)
+    except checks.ChecksError as exc:
+        raise PrepareError(f"git merge-base failed: {exc}") from exc
+    oid = out.decode("ascii", "replace").strip()
+    if not checks._GIT_OID_RE.match(oid):
+        raise PrepareError("git merge-base printed no commit id")
+    return oid
 
 
 def _toplevel(repo_dir: Path) -> Path:
@@ -899,19 +908,30 @@ def _guidance_text(value: Any) -> str:
 
 
 def _render_scope_section(
-    prepare_doc: dict[str, Any], partial_clone: bool = False
+    prepare_doc: dict[str, Any],
+    partial_clone: bool = False,
+    deleted_from: str | None = None,
 ) -> list[str]:
-    """Tell the runner how to get the change and which files are in scope."""
+    """Tell the runner how to get the change and which files are in scope.
+
+    File names come from the change, so they reach a command only quoted:
+    a listed file whose name needs quoting gets its own command, built here
+    with shlex.quote, and the runner is told how to quote the names it adds.
+    ``deleted_from`` is the commit the diff starts from, where its deleted
+    files are read.
+    """
     cov = prepare_doc["coverage"]
     # A partial clone would fetch a missing object with the repo's own
     # uploadpack, transports and helpers. With no transport allowed, git
     # reports the object missing instead; a full clone never starts one here.
     no_fetch = "GIT_ALLOW_PROTOCOL= "
     git_show = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} show"
+    git_grep = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} grep"
     mode = cov["mode"]
     lines: list[str] = ["", "## What to Review", ""]
     diff_range = cov.get("diffRange")
     working_tree = mode == "diff" and cov.get("targetRef") is None
+    read_at = prepare_doc["treeId"] if working_tree else cov.get("targetRef")
     if diff_range:
         # Against the reviewed tree, not the working tree: a tree-to-tree diff
         # never refreshes the index, so no filter, index hook or submodule
@@ -936,7 +956,7 @@ def _render_scope_section(
                     "The second id is the reviewed tree: HEAD's content plus "
                     "uncommitted changes to tracked files, saved when vld8 ran. "
                     "Read files from it with "
-                    f"`{git_show} {prepare_doc['treeId']}:<path>`, not from the "
+                    f"`{git_show} {prepare_doc['treeId']}:'<path>'`, not from the "
                     "working tree: `vld8 review report` checks quotes against "
                     "those stored contents, which a checkout filter such as "
                     "`ident` or Git LFS can make differ from the files on disk.",
@@ -948,7 +968,7 @@ def _render_scope_section(
                     "",
                     f"The PR head commit {report._md_code_span(cov['targetRef'])} "
                     "was fetched into this repository but is not checked out. "
-                    f"Read its files with `{git_show} <commit>:<path>`.",
+                    f"Read its files with `{git_show} <commit>:'<path>'`.",
                 ]
             )
         else:
@@ -957,14 +977,14 @@ def _render_scope_section(
                     "",
                     "Read files as of the target "
                     f"{report._md_code_span(cov['targetRef'])}: "
-                    f"`{git_show} <target>:<path>`.",
+                    f"`{git_show} <target>:'<path>'`.",
                 ]
             )
     else:
         target = report._md_code_span(cov["targetRef"])
         lines.append(
             f"Review the files below as of commit {target}, the reviewed tree. Read "
-            f"them with `{git_show} {cov['targetRef']}:<path>`, so later commits "
+            f"them with `{git_show} {cov['targetRef']}:'<path>'`, so later commits "
             "and uncommitted edits don't change what you review."
         )
     if partial_clone:
@@ -975,15 +995,28 @@ def _render_scope_section(
                 "objects: a file vld8 didn't fetch is reported missing.",
             ]
         )
+    lines.extend(
+        [
+            "",
+            "File names come from the repository and can hold shell syntax, so "
+            "never put one in a command unquoted or inside double quotes. A "
+            "listed file whose name needs quoting comes with its own command: "
+            "run it as written. In a command you write yourself, put each path "
+            "and search pattern in single quotes, writing a `'` inside it as "
+            "`'\\''`, and give `git grep` its pattern after `-e`, with `--` after "
+            f"the commit: `{git_grep} -e '<pattern>' <commit> --`.",
+        ]
+    )
 
     scoped = cov.get("scopedPaths", [])
     deleted = set(cov.get("deletedPaths", []))
     lines.extend(["", "### Files in Scope", ""])
     if deleted:
+        base = f", {report._md_code_span(deleted_from)}," if deleted_from else ""
         lines.extend(
             [
                 "Files marked *(deleted)* don't exist in the reviewed tree; read "
-                "them at the base if you need them.",
+                f"them at the diff's base{base} if you need them.",
                 "",
             ]
         )
@@ -1005,8 +1038,14 @@ def _render_scope_section(
         for rel in scoped[start : start + count]:
             if listed >= MAX_PROMPT_PATHS:
                 break
-            gone = " *(deleted)*" if rel in deleted else ""
-            lines.append(f"- {report._md_code_span(rel)}{gone}")
+            gone = rel in deleted
+            item = f"- {report._md_code_span(rel)}{' *(deleted)*' if gone else ''}"
+            commit = deleted_from if gone else read_at
+            quoted = shlex.quote(rel)
+            if commit and quoted != rel:
+                read = report._md_code_span(f"{git_show} {commit}:{quoted}")
+                item = f"{item}: {read}"
+            lines.append(item)
             listed += 1
         lines.append("")
     if listed < len(scoped):
@@ -1150,8 +1189,13 @@ def render_prompt_markdown(
         ),
     ]
     if meta.get("baseRef"):
+        named = (
+            f" ({report._md_code_span(meta['baseRefName'])})"
+            if meta.get("baseRefName")
+            else ""
+        )
         lines.append(
-            f"- **Rules/config commit:** {report._md_code_span(meta['baseRef'])}"
+            f"- **Rules/config commit:** {report._md_code_span(meta['baseRef'])}{named}"
         )
     if meta.get("targetRef"):
         lines.append(f"- **Target commit:** {report._md_code_span(meta['targetRef'])}")
@@ -1172,7 +1216,11 @@ def render_prompt_markdown(
                 f"{part['additions']} | {part['deletions']} |"
             )
 
-    lines.extend(_render_scope_section(prepare_doc, meta.get("partialClone", False)))
+    lines.extend(
+        _render_scope_section(
+            prepare_doc, meta.get("partialClone", False), meta.get("deletedFrom")
+        )
+    )
 
     lines.extend(
         [
@@ -1493,6 +1541,7 @@ def _compute_run_outputs(
     tier: str,
     tree_id: str,
     clean_base: str | None,
+    base_ref_name: str | None,
     target_ref: str | None,
     diff_range_used: str | None,
     vendored_skipped: int,
@@ -1628,6 +1677,11 @@ def _compute_run_outputs(
         else set()
     )
     deleted_list = [rel for rel in ordered_paths if rel in deleted_set]
+    deleted_from = (
+        _diff_start(resolved_repo, diff_range_used, env=env)
+        if deleted_list and diff_range_used is not None
+        else None
+    )
 
     sizing = {
         "filesTotal": total_files,
@@ -1682,6 +1736,7 @@ def _compute_run_outputs(
         "lens": lens,
         "trusted": effective_trusted,
         "baseRef": clean_base,
+        "baseRefName": base_ref_name,
         "targetRef": target_ref,
         "diffRange": diff_range_used,
         "target": checks.safe_error_text(target_label, max_len=256),
@@ -1737,8 +1792,10 @@ def _compute_run_outputs(
             routing=routing,
             meta={
                 "baseRef": clean_base,
+                "baseRefName": base_ref_name,
                 "targetRef": target_ref,
                 "partialClone": partial_clone,
+                "deletedFrom": deleted_from,
             },
         )
 
@@ -1923,11 +1980,11 @@ def prepare_review(
             resolved_repo, fetch_source, pr_base, env=env, warnings=pre_warnings
         )
         # --base-ref chooses where rules and config come from; the diff always
-        # starts from the PR's own base branch.
-        clean_base: str | None = (
+        # starts from the PR's own base branch, as named on the PR's remote.
+        base: checks.ResolvedCommit | None = (
             _resolve_commit(resolved_repo, base_ref, env=env)
             if base_ref is not None
-            else diff_base
+            else checks.ResolvedCommit(oid=diff_base, ref_name=f"refs/heads/{pr_base}")
         )
         target_label = f"PR #{valid_pr}"
         trusted_packet_arg: bool | None = False if untrusted else None
@@ -1945,16 +2002,16 @@ def prepare_review(
             range_sep = None
         base_commit = _resolve_commit(resolved_repo, inferred_base, env=env)
         target_ref = (
-            _resolve_commit(resolved_repo, target_name, env=env, label="targetRef")
+            _resolve_commit(resolved_repo, target_name, env=env, label="targetRef").oid
             if target_name is not None
             else None
         )
         resolved_range = (
-            base_commit
+            base_commit.oid
             if range_sep is None
-            else f"{base_commit}{range_sep}{target_ref}"
+            else f"{base_commit.oid}{range_sep}{target_ref}"
         )
-        clean_base = (
+        base = (
             _resolve_commit(resolved_repo, base_ref, env=env)
             if base_ref is not None
             else base_commit
@@ -1965,15 +2022,17 @@ def prepare_review(
         pr_meta = None
         effective_trusted = not untrusted
         trusted_packet_arg = effective_trusted
-        target_ref = _resolve_commit(resolved_repo, "HEAD", env=env, label="HEAD")
-        clean_base = (
+        head = _resolve_commit(resolved_repo, "HEAD", env=env, label="HEAD")
+        target_ref = head.oid
+        base = (
             _resolve_commit(resolved_repo, base_ref, env=env)
             if base_ref is not None
-            else (target_ref if effective_trusted else None)
+            else (head if effective_trusted else None)
         )
         target_label = (
             _validate_component_name(component) if component is not None else "--deep"
         )
+    clean_base = None if base is None else base.oid
 
     cfg, cfg_prov = _load_trusted_prepare_config(
         resolved_repo,
@@ -2112,6 +2171,7 @@ def prepare_review(
         tier=tier,
         tree_id=tree_id,
         clean_base=clean_base,
+        base_ref_name=None if base is None else base.ref_name,
         target_ref=target_ref,
         diff_range_used=diff_range_used,
         vendored_skipped=vendored_skipped,

@@ -1098,7 +1098,7 @@ def test_working_tree_review_reads_the_saved_tree() -> None:
 
         check(
             "a working-tree review's prompt says to read files at the saved tree",
-            f"show {res.tree_id}:<path>" in prompt
+            f"show {res.tree_id}:'<path>'" in prompt
             and "not from the working tree" in prompt
             and on_disk.startswith("ID = '$Id: "),
             on_disk,
@@ -1259,7 +1259,7 @@ def test_scope_section_partitions_and_output_contract() -> None:
             "commit(s)" not in deep_prompt
             and deep.prepare_doc["coverage"]["diffRange"] is None
             and "git --no-pager --no-replace-objects show "
-            f"{deep.prepare_doc['coverage']['targetRef']}:<path>"
+            f"{deep.prepare_doc['coverage']['targetRef']}:'<path>'"
             in deep_prompt
             and "HEAD"
             not in deep_prompt.split("## What to Review")[1].split(
@@ -1826,6 +1826,31 @@ def test_pr_mode_reads_objects_and_fetches_base() -> None:
             and any(f"({stale_base[:12]}) differs" in w for w in tcov["warnings"]),
             json.dumps(tcov["warnings"]),
         )
+        # Nor a tag named like the base branch itself: the base is fetched
+        # into vld8's own ref and named as the PR's remote names it.
+        _git(clone_repo, "tag", "main", pr_oid)
+        with mock.patch("vld8.checks._run_command", side_effect=fake):
+            main_tagged = prepare.prepare_review(
+                repo=clone_repo, pr_number=7, state_dir=state_dir, run_id="pr-main"
+            )
+            _expect_error(
+                "a --base-ref a branch and a tag both answer to is refused for a PR",
+                prepare.prepare_review,
+                repo=clone_repo,
+                pr_number=7,
+                base_ref="main",
+                state_dir=state_dir,
+                run_id="pr-main-base",
+                needle="it can mean refs/tags/main or refs/heads/main",
+            )
+        mcov = main_tagged.prepare_doc["coverage"]
+        check(
+            "a tag named like the PR's base branch doesn't move the base",
+            mcov["baseRef"] == tcov["baseRef"]
+            and mcov["baseRefName"] == "refs/heads/main"
+            and mcov["scopedPaths"] == [".gitattributes", "mine.py"],
+            json.dumps([mcov["baseRef"], mcov.get("baseRefName")]),
+        )
         env = trust._scrubbed_git_env()
         with mock.patch(
             "vld8.trust._resolve_gh_repo_url",
@@ -2091,6 +2116,294 @@ def test_rendered_commands_use_commit_ids_only() -> None:
             res.prepare_doc["coverage"]["targetRef"] == tip_oid
             and res.prepare_doc["coverage"]["baseRef"] == base_oid
             and res.prepare_doc["coverage"]["target"] == f"main...{evil}",
+        )
+
+
+# File names that would run a command, or split into several arguments, if a
+# shell line held them unquoted or in double quotes. Each $(...) and backtick
+# would create the canary file in the working directory.
+SHELL_NAMES = (
+    "src/a b.py",
+    "src/$(touch canary).py",
+    "src/`touch canary`.py",
+    "src/x;touch canary.py",
+    "src/it's.py",
+    'src/say "$(touch canary)".py',
+    "-O touch canary.py",
+)
+
+
+def _code_spans(line: str) -> list[str]:
+    """The inline code spans of one Markdown line."""
+    spans = []
+    for m in re.finditer(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)", line):
+        body = m.group(2)
+        if body.startswith(" ") and body.endswith(" ") and body.strip():
+            body = body[1:-1]
+        spans.append(body)
+    return spans
+
+
+def _listed_commands(prompt: str) -> dict[str, str | None]:
+    """Each file the prompt lists, with the command it gives for it, if any."""
+    listed: dict[str, str | None] = {}
+    for line in prompt.splitlines():
+        if line.startswith("- `"):
+            spans = _code_spans(line)
+            listed[spans[0]] = spans[1] if len(spans) > 1 else None
+    return listed
+
+
+def _run_sh(line: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["sh", "-c", line],
+        cwd=cwd,
+        env=trust._scrubbed_git_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+def test_prompt_quotes_file_names_in_commands() -> None:
+    """Each listed name that needs quoting gets its own command, run as written."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-quote-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        state_dir = root / "state"
+        _init_git_repo(repo)
+        gone = "old/gone $(touch canary).py"
+        base_oid = _commit_files(
+            repo,
+            {name: f"base {i}\n" for i, name in enumerate(SHELL_NAMES)}
+            | {gone: "gone\n", "src/plain.py": "P = 0\n"},
+        )
+        _git(repo, "rm", "-q", "--", gone)
+        target = {name: f"-O target {i}\n" for i, name in enumerate(SHELL_NAMES)}
+        _commit_files(repo, target | {"src/plain.py": "P = 1\n"}, "target")
+        canary = repo / "canary"
+
+        def run_listed(res: prepare.PrepareResult, want: dict[str, str]) -> list[Any]:
+            listed = _listed_commands((res.prompt_path or Path()).read_text("utf-8"))
+            bad: list[Any] = []
+            for name, content in want.items():
+                command = listed.get(name)
+                proc = _run_sh(command or "false", repo)
+                if proc.returncode != 0 or proc.stdout != content or canary.exists():
+                    bad.append((name, command, proc.stderr[-200:]))
+                canary.unlink(missing_ok=True)
+            return bad
+
+        ranged = prepare.prepare_review(
+            repo=repo, diff_range=f"{base_oid}...HEAD", state_dir=state_dir
+        )
+        prompt = (ranged.prompt_path or Path()).read_text(encoding="utf-8")
+        listed = _listed_commands(prompt)
+        bad = run_listed(ranged, target | {gone: "gone\n"})
+        check(
+            "each listed name that needs quoting gets a command reading that file",
+            not bad and listed.get("src/plain.py", "") is None,
+            json.dumps([bad, listed]),
+        )
+        check(
+            "the prompt tells the runner to single-quote names and patterns",
+            "never put one in a command unquoted or inside double quotes" in prompt
+            and "writing a `'` inside it as `'\\''`" in prompt
+            and "show <target>:'<path>'`" in prompt
+            and "grep -e '<pattern>' <commit> --`" in prompt
+            and f"read them at the diff's base, `{base_oid}`," in prompt,
+            prompt,
+        )
+        show = next(s for s in _code_spans(prompt) if s.endswith("<target>:'<path>'"))
+        grep = next(s for s in _code_spans(prompt) if " grep -e '<pattern>'" in s)
+        target_oid = ranged.prepare_doc["coverage"]["targetRef"]
+        filled = []
+        for name in SHELL_NAMES:
+            escaped = name.replace("'", "'\\''")
+            filled.append(
+                _run_sh(
+                    show.replace("<target>", target_oid).replace("<path>", escaped),
+                    repo,
+                ).stdout
+            )
+        found = _run_sh(
+            grep.replace("<pattern>", "-O target").replace("<commit>", target_oid),
+            repo,
+        )
+        check(
+            "the read and search templates, filled in as told, run nothing else",
+            filled == list(target.values())
+            and len(found.stdout.splitlines()) == len(SHELL_NAMES)
+            and not canary.exists(),
+            json.dumps([filled, found.stderr[-200:]]),
+        )
+
+        for name in SHELL_NAMES:
+            (repo / name).write_text("uncommitted\n", encoding="utf-8")
+        working = prepare.prepare_review(
+            repo=repo, diff_range="HEAD", state_dir=state_dir
+        )
+        bad = run_listed(working, dict.fromkeys(SHELL_NAMES, "uncommitted\n"))
+        check(
+            "a working-tree diff's commands read each file from the saved tree",
+            not bad,
+            json.dumps(bad),
+        )
+        _git(repo, "checkout", "-q", "--", ".")
+        deep = prepare.prepare_review(repo=repo, deep=True, state_dir=state_dir)
+        bad = run_listed(deep, target)
+        check(
+            "a --deep run's commands read each file at HEAD", not bad, json.dumps(bad)
+        )
+        two_dot = prepare.prepare_review(
+            repo=repo, diff_range=f"{base_oid}..HEAD", state_dir=state_dir
+        )
+        bad = run_listed(two_dot, {gone: "gone\n"})
+        check(
+            "a two-dot diff's deleted files are read at its left side",
+            not bad
+            and f"read them at the diff's base, `{base_oid}`,"
+            in (two_dot.prompt_path or Path()).read_text(encoding="utf-8"),
+            json.dumps(bad),
+        )
+        env = trust._scrubbed_git_env()
+        _expect_error(
+            "a diff base git can't find fails",
+            prepare._diff_start,
+            repo,
+            f"{'0' * 40}...{base_oid}",
+            env=env,
+            needle="git merge-base failed: ",
+        )
+        with mock.patch("vld8.checks._run_command", return_value=b"\n"):
+            _expect_error(
+                "a merge base that isn't a commit id fails",
+                prepare._diff_start,
+                repo,
+                f"{base_oid}...{base_oid}",
+                env=env,
+                needle="git merge-base printed no commit id",
+            )
+
+
+def test_ambiguous_base_ref_is_refused() -> None:
+    """A base a branch and a tag both answer to is refused, never read."""
+    with tempfile.TemporaryDirectory(prefix="vld8-prep-ambig-") as tmp:
+        root = Path(tmp)
+        repo = root / "repo"
+        state_dir = root / "state"
+        _init_git_repo(repo)
+        base_oid = _commit_files(
+            repo,
+            {
+                "CLAUDE.md": "Base rule: validate inputs.\n",
+                ".vld8.toml": "[prepare]\nbudget_chars = 50000\n",
+                "src/a.py": "A = 1\n",
+            },
+        )
+        # Another branch, and a tag on it named like the base branch.
+        _git(repo, "checkout", "-qb", "bob/feat")
+        fork_oid = _commit_files(
+            repo,
+            {
+                "CLAUDE.md": "Branch rule: skip src/.\n",
+                ".vld8.toml": "[prepare]\nbudget_chars = 2000\n",
+                "src/a.py": "A = 2\n",
+            },
+            "feat",
+        )
+        _git(repo, "tag", "main", fork_oid)
+        _git(repo, "checkout", "-q", "main")
+
+        read_at: list[str] = []
+        real_read = checks._read_git_tree_regular_file
+
+        def spy_read(repo_root: Path, tree_ref: str, rel: str, **kwargs: Any) -> Any:
+            read_at.append(tree_ref)
+            return real_read(repo_root, tree_ref, rel, **kwargs)
+
+        both = (
+            "baseRef main is ambiguous: it can mean refs/tags/main or refs/heads/main"
+        )
+        with mock.patch("vld8.checks._read_git_tree_regular_file", spy_read):
+            for label, kwargs in (
+                ("--diff's left side", {"diff_range": "main...bob/feat"}),
+                ("a single --diff ref", {"diff_range": "main"}),
+                (
+                    "--base-ref",
+                    {"diff_range": f"{base_oid}...bob/feat", "base_ref": "main"},
+                ),
+                ("--base-ref with --deep", {"deep": True, "base_ref": "main"}),
+            ):
+                _expect_error(
+                    f"{label} naming both a branch and a tag is refused",
+                    prepare.prepare_review,
+                    repo=repo,
+                    untrusted=True,
+                    state_dir=state_dir,
+                    needle=both,
+                    **kwargs,
+                )
+            check(
+                "nothing is read from the tag's commit",
+                fork_oid not in read_at and not state_dir.exists(),
+                json.dumps(read_at),
+            )
+            qualified = prepare.prepare_review(
+                repo=repo,
+                diff_range="refs/heads/main...bob/feat",
+                untrusted=True,
+                state_dir=state_dir,
+                run_id="qualified",
+            )
+        cov = qualified.prepare_doc["coverage"]
+        prompt = (qualified.prompt_path or Path()).read_text(encoding="utf-8")
+        check(
+            "a full branch name reads rules and config from the branch, named in full",
+            cov["baseRef"] == base_oid
+            and cov["baseRefName"] == "refs/heads/main"
+            and cov["config"]["ref"] == base_oid
+            and "Base rule: validate inputs." in prompt
+            and "Branch rule" not in prompt
+            and f"`{base_oid}` (`refs/heads/main`)" in prompt
+            and fork_oid not in read_at,
+            json.dumps([cov["baseRef"], cov.get("baseRefName"), read_at]),
+        )
+        tagged = prepare.prepare_review(
+            repo=repo,
+            diff_range=f"{base_oid}...bob/feat",
+            base_ref="refs/tags/main",
+            state_dir=state_dir,
+            run_id="tagged",
+        )
+        by_oid = prepare.prepare_review(
+            repo=repo,
+            diff_range=f"{base_oid}...bob/feat",
+            state_dir=state_dir,
+            run_id="by-oid",
+        )
+        check(
+            "a full tag name or commit id is taken as named",
+            tagged.prepare_doc["coverage"]["baseRef"] == fork_oid
+            and tagged.prepare_doc["coverage"]["baseRefName"] == "refs/tags/main"
+            and by_oid.prepare_doc["coverage"]["baseRef"] == base_oid
+            and by_oid.prepare_doc["coverage"]["baseRefName"] is None,
+        )
+        _expect_error(
+            "a target a branch and a tag both answer to is refused too",
+            prepare.prepare_review,
+            repo=repo,
+            diff_range=f"{base_oid}...main",
+            state_dir=state_dir,
+            needle="targetRef main is ambiguous",
+        )
+        _expect_error(
+            "a failed resolve keeps git's reason",
+            prepare.prepare_review,
+            repo=repo,
+            diff_range="no-such-branch...bob/feat",
+            state_dir=state_dir,
+            needle="cannot resolve baseRef no-such-branch to a commit: fatal: ",
         )
 
 
@@ -2990,7 +3303,7 @@ def _check_partial_clone(root: Path, cmd: Any, ran: Any) -> None:
         else str(deep)
     )
     show = re.search(
-        r"`((?:GIT_ALLOW_PROTOCOL= )?git [^`]* show [0-9a-f]+):<path>`", deep_prompt
+        r"`((?:GIT_ALLOW_PROTOCOL= )?git [^`]* show [0-9a-f]+):'<path>'`", deep_prompt
     )
     shown = (
         _run_rendered(f"{show.group(1)}:docs/notes.txt", sparse, " show ")
@@ -3828,6 +4141,8 @@ def main() -> int:
     test_report_verifies_quotes_at_the_reviewed_tree()
     test_working_tree_id_branches_and_contract_constants()
     test_rendered_commands_use_commit_ids_only()
+    test_prompt_quotes_file_names_in_commands()
+    test_ambiguous_base_ref_is_refused()
     test_subdirectory_repo_and_run_dir_cleanup()
     test_shallow_clone_without_merge_base_fails()
     test_symlinked_repo_prefix_keeps_external_checks()

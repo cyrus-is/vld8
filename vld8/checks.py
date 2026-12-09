@@ -121,6 +121,14 @@ class OversizedFileError(ChecksError):
     """Raised when a file is larger than the caller's byte cap."""
 
 
+class CommandFailedError(ChecksError):
+    """Raised when a command exits non-zero; ``stderr`` is what it printed there."""
+
+    def __init__(self, message: str, *, stderr: bytes = b"") -> None:
+        super().__init__(message)
+        self.stderr = stderr
+
+
 @dataclass(frozen=True)
 class _FileStat:
     path: str
@@ -591,7 +599,7 @@ def _run_command(
         msg = f"{cmd_name} exited with status {proc.returncode}"
         if detail:
             msg = f"{msg}: {detail}"
-        raise ChecksError(msg)
+        raise CommandFailedError(msg, stderr=stderr[:max_stderr_bytes])
     return stdout
 
 
@@ -2009,22 +2017,171 @@ def _load_guidance(path: Path) -> dict[str, Any]:
     return filtered
 
 
+@dataclass(frozen=True)
+class ResolvedCommit:
+    """A commit id, and the ref it was reached from, named in full."""
+
+    oid: str
+    # Such as refs/heads/main, refs/heads/main~1 or HEAD; None for an object
+    # id, or a form that names no single ref (main@{upstream}).
+    ref_name: str | None
+
+
+# Where git looks for a ref name after the name itself, in order (refs.c,
+# ref_rev_parse_rules): a tag named like a branch wins over the branch.
+_REF_LOOKUP_RULES = (
+    "refs/{}",
+    "refs/tags/{}",
+    "refs/heads/{}",
+    "refs/remotes/{}",
+    "refs/remotes/{}/HEAD",
+)
+# Where a revision's ref name ends: ~N, ^N, ^{type} or @{...}.
+_REV_SUFFIX_RE = re.compile(r"[~^]|@\{")
+_FULL_OID_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_SHORT_OID_RE = re.compile(r"[0-9a-fA-F]{4,63}")
+
+
+def resolve_commit(
+    repo_root: Path,
+    ref: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    label: str | None = None,
+) -> ResolvedCommit:
+    """The commit ``ref`` names now, so later reads can't see it move.
+
+    A name more than one ref answers to is refused, such as ``main`` when
+    there is both a branch and a tag of that name, where git would take the
+    tag with no more than a warning. A name that is also the start of an
+    object id counts too. A full
+    ref name (``refs/heads/main``), ``HEAD`` and a full object id are never
+    ambiguous, and a full ref name must exist as written. The ref found is
+    then given to git in full, so a ref made meanwhile can't take its place.
+    ``label`` says what ``ref`` is for in errors, such as ``baseRef``.
+    """
+    _validate_diff_range(ref)
+    shown = safe_error_text(ref)
+    what = f"{label} {shown}" if label else shown
+    if ".." in ref:
+        raise ChecksError(f"{what}: expected a single ref, not a range")
+    if "@{-" in ref:
+        raise ChecksError(
+            f"{what}: @{{-N}} looks an earlier branch up by its short name; "
+            "name the branch instead"
+        )
+    match = _REV_SUFFIX_RE.search(ref)
+    name, suffix = (ref[: match.start()], ref[match.start() :]) if match else (ref, "")
+    shown_name = safe_error_text(name)
+    # @{upstream} and @{push} need the branch's short name, so a form with
+    # @{...} is given to git as written, once its name is known to be unique.
+    as_written = "@{" in suffix
+    qualified, ref_name = ref, None
+    if name in ("", "@", "HEAD"):
+        # git reads HEAD from the git directory before any ref named HEAD.
+        if name and not as_written:
+            ref_name = f"HEAD{suffix}"
+    elif _FULL_OID_RE.fullmatch(name):
+        # git reads a full object id as one, whatever refs share its name.
+        pass
+    elif name.startswith("refs/"):
+        if not _existing_refs(repo_root, [name], env=env, what=what):
+            # git would go on to look it up under refs/refs/, refs/tags/ and so on.
+            raise ChecksError(
+                f"cannot resolve {what} to a commit: no ref has that name"
+            )
+        ref_name = None if as_written else ref
+    else:
+        found = _existing_refs(
+            repo_root,
+            [rule.format(name) for rule in _REF_LOOKUP_RULES],
+            env=env,
+            what=what,
+        )
+        names = [safe_error_text(full) for full, _ in found]
+        if len(found) == 1:
+            full, target = found[0]
+            if (
+                _SHORT_OID_RE.fullmatch(name)
+                and _resolve_git(
+                    repo_root,
+                    ("rev-parse", f"--disambiguate={name.lower()}"),
+                    env,
+                    what,
+                ).strip()
+            ):
+                names.append("an abbreviated object id")
+            elif _resolve_git(
+                repo_root, ("rev-parse", "--symbolic-full-name", name), env, what
+            ).strip() != (target or full):
+                # git's own lookup ends elsewhere, at a file of that name in
+                # the git directory, which it reads before refs/.
+                names.append(f"{shown_name} in the git directory")
+        if len(names) > 1:
+            listed = ", ".join(names[:-1]) + f" or {names[-1]}"
+            raise ChecksError(
+                f"{what} is ambiguous: it can mean {listed}; name the one you "
+                "mean in full, such as refs/heads/<branch>, refs/tags/<tag> or "
+                "a full commit id"
+            )
+        if found and not as_written:
+            qualified = ref_name = found[0][0] + suffix
+    out = _resolve_git(
+        repo_root, ("rev-parse", "--verify", f"{qualified}^{{commit}}"), env, what
+    )
+    oid = out.strip()
+    if not _GIT_OID_RE.match(oid):
+        raise ChecksError(f"unexpected commit id for {what}")
+    return ResolvedCommit(oid=oid, ref_name=ref_name)
+
+
+def _existing_refs(
+    repo_root: Path,
+    candidates: list[str],
+    *,
+    env: Mapping[str, str] | None,
+    what: str,
+) -> list[tuple[str, str]]:
+    """Those of ``candidates``, full ref names, that exist, in their order.
+
+    Each comes with the ref it points to when it is a symbolic ref, else "".
+    """
+    out = _resolve_git(
+        repo_root,
+        ("for-each-ref", "--format=%(refname)%00%(symref)", *candidates),
+        env,
+        what,
+    )
+    listed = dict(line.partition("\0")[::2] for line in out.split("\n"))
+    return [(name, listed[name]) for name in candidates if name in listed]
+
+
+def _resolve_git(
+    repo_root: Path, args: tuple[str, ...], env: Mapping[str, str] | None, what: str
+) -> str:
+    """One git command's output for resolve_commit; a failure names ``what``.
+
+    The error carries the first line git printed, escaped, such as "not a
+    git repository".
+    """
+    try:
+        argv, git_env = git_command(repo_root, *args, env=env)
+        out = _run_command(argv, cwd=repo_root, env=git_env)
+    except CommandFailedError as exc:
+        text = exc.stderr.decode("utf-8", "replace")
+        line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+        detail = f": {safe_error_text(line)}" if line else ""
+        raise ChecksError(f"cannot resolve {what} to a commit{detail}") from exc
+    except ChecksError as exc:
+        raise ChecksError(f"cannot resolve {what} to a commit: {exc}") from exc
+    return out.decode("utf-8", "surrogateescape")
+
+
 def _resolve_commit(
     repo_root: Path, ref: str, *, env: dict[str, str] | None = None
 ) -> str:
-    """The commit id ``ref`` names now, so later reads can't see it move."""
-    _validate_diff_range(ref)
-    argv, git_env = git_command(
-        repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", env=env
-    )
-    try:
-        out = _run_command(argv, cwd=repo_root, env=git_env)
-    except ChecksError as exc:
-        raise ChecksError(f"cannot resolve {safe_error_text(ref)} to a commit") from exc
-    oid = out.decode("ascii", "replace").strip()
-    if not _GIT_OID_RE.match(oid):
-        raise ChecksError(f"unexpected commit id for {safe_error_text(ref)}")
-    return oid
+    """The commit id :func:`resolve_commit` finds for ``ref``."""
+    return resolve_commit(repo_root, ref, env=env).oid
 
 
 def _pin_diff_range(

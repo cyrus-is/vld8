@@ -1023,6 +1023,203 @@ def test_unsafe_paths_and_root_component() -> None:
         )
 
 
+def _rev(repo: Path, ref: str) -> str:
+    return subprocess.run(
+        ["git", "rev-parse", ref], cwd=repo, check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def test_resolve_commit_refuses_ambiguous_names() -> None:
+    """A name a branch and a tag both answer to is refused; full names work."""
+    with tempfile.TemporaryDirectory(prefix="vld8-ambig-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n"}, "base")
+        base = _rev(repo, "HEAD")
+        _commit_files(repo, {"a.py": "A = 2\n"}, "other")
+        other = _rev(repo, "HEAD")
+        _git(repo, "checkout", "-q", "--detach", base)
+        _git(repo, "branch", "-f", "main", base)
+        # A tag named like a branch, on another commit.
+        _git(repo, "tag", "main", other)
+        both = "it can mean refs/tags/main or refs/heads/main"
+        for ref in ("main", "main~0", "main^{commit}", "main@{0}"):
+            _expect_error(
+                f"{ref} is refused when a branch and a tag share its name",
+                checks.resolve_commit,
+                repo,
+                ref,
+                label="baseRef",
+                needle=f"baseRef {ref} is ambiguous: {both}",
+            )
+        _expect_error(
+            "a diff range whose base is ambiguous is refused",
+            checks.select_checks,
+            repo=repo,
+            diff_range="main...HEAD",
+            needle=both,
+        )
+        _expect_error(
+            "review size refuses an ambiguous base too",
+            checks.size_review,
+            repo=repo,
+            diff_range="main..HEAD",
+            needle=both,
+        )
+        resolved = {
+            ref: checks.resolve_commit(repo, ref)
+            for ref in ("refs/heads/main", "refs/tags/main", "heads/main", "HEAD")
+        }
+        check(
+            "full and qualified names resolve, each named in full",
+            resolved["refs/heads/main"]
+            == checks.ResolvedCommit(base, "refs/heads/main")
+            and resolved["refs/tags/main"]
+            == checks.ResolvedCommit(other, "refs/tags/main")
+            and resolved["heads/main"] == checks.ResolvedCommit(base, "refs/heads/main")
+            and resolved["HEAD"] == checks.ResolvedCommit(base, "HEAD"),
+        )
+        check(
+            "a full object id and a suffixed full name resolve",
+            checks.resolve_commit(repo, other) == checks.ResolvedCommit(other, None)
+            and checks.resolve_commit(repo, "refs/tags/main~1")
+            == checks.ResolvedCommit(base, "refs/tags/main~1"),
+        )
+        _expect_error(
+            "a full ref name that doesn't exist isn't looked up anywhere else",
+            checks.resolve_commit,
+            repo,
+            "refs/heads/feature",
+            needle="refs/heads/feature to a commit: no ref has that name",
+        )
+        _git(repo, "tag", "refs/heads/feature", other)
+        _expect_error(
+            "nor under refs/tags/, where git would find it",
+            checks.resolve_commit,
+            repo,
+            "refs/heads/feature",
+            needle="no ref has that name",
+        )
+
+        # Unique short names are given to git in full, so a ref made later
+        # can't take their place.
+        _git(repo, "branch", "solo", other)
+        solo = checks.resolve_commit(repo, "solo~1")
+        check(
+            "a unique short name resolves through its full name",
+            solo == checks.ResolvedCommit(base, "refs/heads/solo~1"),
+        )
+        seen: list[list[str]] = []
+        real_run = checks._run_command
+
+        def spy(argv: list[str], **kwargs: Any) -> bytes:
+            seen.append(argv)
+            return real_run(argv, **kwargs)
+
+        with mock.patch("vld8.checks._run_command", spy):
+            checks.resolve_commit(repo, "solo")
+        check(
+            "git is asked for the commit of the full name, not the short one",
+            any(argv[-1] == "refs/heads/solo^{commit}" for argv in seen),
+        )
+
+        short = base[:7]
+        _git(repo, "tag", short, other)
+        _expect_error(
+            "an abbreviated commit id a tag also names is refused",
+            checks.resolve_commit,
+            repo,
+            short,
+            needle=f"it can mean refs/tags/{short} or an abbreviated object id",
+        )
+        _git(repo, "tag", "-d", short)
+        check(
+            "an abbreviated commit id no ref names resolves",
+            checks.resolve_commit(repo, short) == checks.ResolvedCommit(base, None),
+        )
+
+        # A file in the git directory is read before refs/, as FETCH_HEAD is.
+        _git(repo, "branch", "DEV", base)
+        dev_ok = checks.resolve_commit(repo, "DEV")
+        (repo / ".git" / "DEV").write_text(other + "\n", encoding="ascii")
+        _expect_error(
+            "a branch shadowed by a file in the git directory is refused",
+            checks.resolve_commit,
+            repo,
+            "DEV",
+            needle="it can mean refs/heads/DEV or DEV in the git directory",
+        )
+        (repo / ".git" / "DEV").unlink()
+        check(
+            "an all-caps branch alone resolves",
+            dev_ok == checks.ResolvedCommit(base, "refs/heads/DEV"),
+        )
+        _git(repo, "config", "core.warnAmbiguousRefs", "false")
+        _expect_error(
+            "the repository's config can't turn the check off",
+            checks.resolve_commit,
+            repo,
+            "main",
+            needle=both,
+        )
+        _git(repo, "symbolic-ref", "refs/remotes/up/HEAD", "refs/heads/solo")
+        check(
+            "a remote's name resolves through its HEAD",
+            checks.resolve_commit(repo, "up")
+            == checks.ResolvedCommit(other, "refs/remotes/up/HEAD"),
+        )
+        for ref, needle in (
+            ("@{-1}", "@{-N} looks an earlier branch up by its short name"),
+            ("main..HEAD", "expected a single ref, not a range"),
+            ("no-such-ref", "cannot resolve no-such-ref to a commit: fatal: "),
+        ):
+            _expect_error(
+                f"{ref} is refused", checks.resolve_commit, repo, ref, needle=needle
+            )
+        _expect_error(
+            "git's own message says why a ref can't be resolved",
+            checks.resolve_commit,
+            Path(tmp),
+            "HEAD",
+            needle="cannot resolve HEAD to a commit: fatal: not a git repository",
+        )
+        with mock.patch(
+            "vld8.checks._run_command",
+            side_effect=checks.ChecksError("git timed out after 60s"),
+        ):
+            _expect_error(
+                "a git that can't run is named in the error",
+                checks.resolve_commit,
+                repo,
+                "HEAD",
+                needle="cannot resolve HEAD to a commit: git timed out after 60s",
+            )
+        with mock.patch("vld8.checks._run_command", return_value=b"main\n"):
+            _expect_error(
+                "output that isn't a commit id is refused",
+                checks.resolve_commit,
+                repo,
+                "HEAD",
+                needle="unexpected commit id for HEAD",
+            )
+        with mock.patch(
+            "vld8.checks._run_command",
+            side_effect=checks.CommandFailedError(
+                "git exited with status 128",
+                stderr=b"\n  fatal: bad \xe2\x80\xaeref\n  hint: more\n",
+            ),
+        ):
+            try:
+                checks.resolve_commit(repo, "HEAD")
+                msg = ""
+            except checks.ChecksError as exc:
+                msg = str(exc)
+        check(
+            "only the first line git printed is kept, escaped",
+            msg == "cannot resolve HEAD to a commit: fatal: bad \\u202eref",
+        )
+
+
 def test_toplevel_and_pinned_refs() -> None:
     """#162 and #168: --repo at the top level, refs pinned, strict reads."""
     oid_re = re.compile(r"^[0-9a-f]{40,64}\Z")
@@ -3910,6 +4107,7 @@ def main() -> int:
     test_size_pr_mocked_gh()
     test_unsafe_paths_and_root_component()
     test_toplevel_and_pinned_refs()
+    test_resolve_commit_refuses_ambiguous_names()
     test_cli_integration()
     test_round1_review_regressions()
     test_git_command_isolation()
