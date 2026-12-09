@@ -872,12 +872,24 @@ def test_single_ref_diff_names_the_working_tree() -> None:
         _git(repo, "add", "src/new.py")
         status_before = _git(repo, "status", "--porcelain")
         stale = _write_evidence(root / "stale.json", head_tree, ["ruff:S602"])
+        # Stat data that changed while the contents didn't: a porcelain diff
+        # of the working tree would refresh the index and write it back.
+        st = (repo / "src/new.py").stat()
+        later = st.st_mtime_ns + 120 * 10**9
+        os.utime(repo / "src/new.py", ns=(later, later))
+        index_before = (repo / ".git" / "index").stat()
         dirty = prepare.prepare_review(
             repo=repo,
             diff_range=base_oid,
             state_dir=state_dir,
             run_id="dirty",
             evidence_paths=[stale],
+        )
+        index_after = (repo / ".git" / "index").stat()
+        check(
+            "a single-ref diff leaves the user's index file as it was",
+            (index_after.st_mtime_ns, index_after.st_ino, index_after.st_size)
+            == (index_before.st_mtime_ns, index_before.st_ino, index_before.st_size),
         )
         ev = dirty.prepare_doc["packet"]["evidence"]
         check(

@@ -16,8 +16,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
+import tempfile
 import threading
 import time
 from collections import OrderedDict
@@ -441,8 +443,12 @@ def _run_command(
     ``stdin`` is written to the command's standard input; without it the
     command reads an empty one, so a config file naming /dev/stdin can't stall
     it. git asks for credentials on the terminal, not on stdin; git_command()
-    turns git's terminal prompts off, while ssh's and an askpass program's
-    still apply.
+    turns git's terminal prompts and askpass programs off, while ssh's own
+    prompts still apply.
+
+    A program named without a directory, such as ``gh``, is looked up by
+    :func:`find_program` for the checkout that holds ``cwd``, and runs with
+    that search path as its PATH.
     """
     if (
         not isinstance(argv, list)
@@ -452,7 +458,12 @@ def _run_command(
         raise ChecksError("command arguments must be a non-empty list of strings")
     if any("\x00" in part for part in argv):
         raise ChecksError("command arguments must not contain NUL bytes")
-    cmd_name = safe_error_text(argv[0])
+    # By name: git_command() gives git's full path, which errors needn't repeat.
+    cmd_name = safe_error_text(os.path.basename(argv[0]) or argv[0])
+    if not os.path.dirname(argv[0]):
+        program, search = find_program(argv[0], cwd, env)
+        argv = [program, *argv[1:]]
+        env = {**(os.environ if env is None else env), "PATH": search}
     try:
         proc = _run_bounded(
             argv,
@@ -486,16 +497,86 @@ def _run_command(
     return stdout
 
 
+def _inside(entry: str, root: Path) -> bool:
+    """True if the directory ``entry`` lies inside ``root``, or can't be resolved."""
+    try:
+        resolved = resolve_links(Path(entry))
+    except OSError:
+        return True
+    return repo_relative(resolved, root) is not None
+
+
+def _search_path(
+    target: Path | None = None, *, env: Mapping[str, str] | None = None
+) -> str:
+    """PATH without its empty or relative entries, nor any inside ``target``.
+
+    A relative entry names a directory relative to wherever a lookup runs,
+    and git, gh and the crawl run in the target. An absolute one inside the
+    target, as a project's virtualenv or direnv can add, is the target's too.
+    Through either, a ``git``, ``claude``, ``go`` or other tool the repo ships
+    would run in place of the real one. ``env`` is the environment whose PATH
+    is read (default: vld8's own).
+    """
+    entries = [d for d in os.get_exec_path(env) if os.path.isabs(d)]
+    if target is not None:
+        root = target.resolve()
+        entries = [d for d in entries if not _inside(d, root)]
+    return os.pathsep.join(entries)
+
+
+def checkout_root(path: Path) -> Path | None:
+    """The nearest of ``path`` and its parents that holds a ``.git``, or None.
+
+    That is the working tree git finds from ``path`` when nothing in the
+    environment points it elsewhere. The repository's own config can't move
+    it, as ``core.worktree`` moves what ``rev-parse --show-toplevel`` prints.
+    """
+    try:
+        start = resolve_links(path)
+    except OSError:
+        return None
+    for candidate in (start, *start.parents):
+        if os.path.lexists(candidate / ".git"):
+            return candidate
+    return None
+
+
+def find_program(
+    name: str, where: Path, env: Mapping[str, str] | None = None
+) -> tuple[str, str]:
+    """``name``'s absolute path, and the search path it was found in.
+
+    vld8 runs git and gh in a repository it doesn't trust, so they are looked
+    up in :func:`_search_path` for the checkout that holds ``where`` (see
+    :func:`checkout_root`), or for ``where`` itself when none does. Callers
+    give the program that search path as its PATH too, for the programs it
+    runs in turn, such as ssh. ``env`` is the environment whose PATH is read
+    (default: vld8's own). Raises ChecksError when the program isn't there.
+    """
+    search = _search_path(checkout_root(where) or where, env=env)
+    found = shutil.which(name, path=search)
+    if found is None:
+        raise ChecksError(
+            f"required command not found: {safe_error_text(name)} (vld8 looks for "
+            "it only in PATH's absolute directories outside the repository)"
+        )
+    return found, search
+
+
 # A reviewed repository's .git directory can come from anyone: a downloaded
 # archive or a vendored nested repository ships its own config and hooks, and
 # git runs the commands they name. Every git command vld8 runs against a
 # reviewed repository or worktree is built by git_command(); a test fails if
-# other code in vld8/ starts an argv with "git".
+# other code in vld8/ starts an argv with "git". It runs the git find_program()
+# finds, never one from the repository.
 #
 # This needs git 2.31 or later (GIT_CONFIG_COUNT). Objects a partial clone
 # fetches on demand are only safe with the May 2024 security releases (see
 # _GIT_LAZY_FETCH_FIXES); with an older git, git_command() reads from https and
-# ssh remotes only, and refuses a partial clone whose config names an uploadpack.
+# ssh remotes only, refuses a partial clone whose config names an uploadpack,
+# and allows no transport at all where it must not fetch, since such a git
+# ignores GIT_NO_LAZY_FETCH.
 
 # What `git rev-parse --local-env-vars` lists: variables from the calling
 # process that point git at a repository, index, object store or config other
@@ -585,6 +666,75 @@ _GIT_LAZY_FETCH_FIXES = {39: 4, 40: 2, 41: 1, 42: 2, 43: 4, 44: 1, 45: 1}
 _GIT_REPO_SCOPES = frozenset({"local", "worktree"})
 _GIT_FILTER_COMMANDS = ("clean", "smudge", "process")
 
+# A fetch, including the one a partial clone starts for a missing object, asks
+# the user's credential helper for the remote's credentials, so where the
+# connection goes and how it is checked must be the user's choice, not the
+# repository's. Settings with one value that can be written out: a value from
+# the repository's config is replaced by the user's, or by git's default.
+_GIT_TRANSPORT_DEFAULTS = {
+    "http.sslverify": "true",
+    "http.cookiefile": "",
+    "http.savecookies": "false",
+    "http.followredirects": "initial",
+    "http.delegation": "none",
+}
+# git applies every credential.<url>.<var> that matches a URL, in order, so one
+# command-line value, after all of them, overrides them all.
+_GIT_CREDENTIAL_DEFAULTS = {"protectprotocol": "true", "sanitizeprompt": "true"}
+# http.<var> and http.<url>.<var> settings the repository's config may keep:
+# how hard git tries, what it says about itself, and extra request headers
+# (actions/checkout keeps its token in http.<url>.extraheader, in the
+# repository's own config). From the repository, any other http setting, a
+# url.<base>.insteadOf, a remote's proxy or a bundle URI stops a fetch:
+# there's no value that means "unset", or (for http.<url>.<var>) the URL's own
+# value outranks any vld8 could set. pushInsteadOf rewrites only pushes, which
+# vld8 never makes.
+_GIT_HTTP_KEPT = frozenset(
+    {
+        "extraheader",
+        "emptyauth",
+        "keepalivecount",
+        "keepaliveidle",
+        "keepaliveinterval",
+        "lowspeedlimit",
+        "lowspeedtime",
+        "maxrequests",
+        "maxretries",
+        "maxretrytime",
+        "minsessions",
+        "noepsv",
+        "postbuffer",
+        "proactiveauth",
+        "useragent",
+        "version",
+    }
+)
+# Commands that fetch by design, which such a setting stops outright.
+_GIT_FETCH_COMMANDS = (("fetch",), ("submodule", "update"))
+
+
+def _steers_transport(section: str, sub: str, var: str) -> bool:
+    """Whether a setting, from the repository, would steer a fetch it can't undo.
+
+    See _GIT_HTTP_KEPT. The single-valued settings _GIT_TRANSPORT_DEFAULTS
+    names are overridden instead, and never get here.
+    """
+    if section == "http":
+        return var not in _GIT_HTTP_KEPT
+    return (
+        (section == "url" and bool(sub) and var == "insteadof")
+        or (section == "remote" and var in ("proxy", "proxyauthmethod"))
+        or (section == "fetch" and var == "bundleuri")
+    )
+
+
+def _setting_name(section: str, sub: str, var: str) -> str:
+    """A setting's name for a message, without its subsection.
+
+    A subsection is often a URL, which may hold a password.
+    """
+    return f"{section}.<...>.{var}" if sub else f"{section}.{var}"
+
 
 @dataclass(frozen=True)
 class _GitConfigScan:
@@ -594,6 +744,8 @@ class _GitConfigScan:
     names_uploadpack: bool
     partial_clone: bool
     conditional_include: bool
+    # Settings from the repository's config that would steer a fetch.
+    steers_transport: tuple[str, ...] = ()
 
 
 # One config scan per repository path while git_config_cache() is active.
@@ -637,11 +789,11 @@ def _git_has_lazy_fetch_fixes(version: tuple[int, int, int] | None) -> bool:
 
 
 @functools.cache
-def _git_lazy_fetch_is_safe() -> bool:
-    """Whether the git on PATH has the May 2024 lazy-fetch fixes; asked once."""
+def _git_lazy_fetch_is_safe(git: str) -> bool:
+    """Whether the git at ``git`` has the May 2024 lazy-fetch fixes; asked once."""
     try:
         out = subprocess.run(
-            ["git", "version"],
+            [git, "version"],
             env=_scrubbed_git_env(),
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -671,13 +823,13 @@ def _sq(text: str) -> str:
     return "'" + text.replace("'", "'\\''") + "'"
 
 
-def _git_argv(repo: Path, *args: str) -> list[str]:
+def _git_argv(git: str, repo: Path, *args: str) -> list[str]:
     """``git`` with vld8's -c settings and subcommand flags, run in ``repo``."""
     for prefix, flags in _GIT_SUBCOMMAND_FLAGS.items():
         if args[: len(prefix)] == prefix:
             args = (*prefix, *flags, *args[len(prefix) :])
             break
-    return ["git", *_GIT_CONFIG_ARGS, "-C", str(repo), *args]
+    return [git, *_GIT_CONFIG_ARGS, "-C", str(repo), *args]
 
 
 def _is_lfs_command_key(section: str, sub: str, var: str) -> bool:
@@ -688,7 +840,9 @@ def _is_lfs_command_key(section: str, sub: str, var: str) -> bool:
     )
 
 
-def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
+def _scan_git_config(
+    repo: Path, env: dict[str, str], git: str | None = None
+) -> _GitConfigScan:
     """Read the effective config once and work out what cancels the repo's commands.
 
     Values from the user's config stay in force. A value from the repository's
@@ -696,10 +850,14 @@ def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
     value for that key, or by one that runs nothing. Hooks defined in config
     are all turned off, as hook files are. git-lfs, if the user installed it,
     is turned off for a repository whose config names an lfs extension or
-    custom transfer program, since git-lfs would run those.
+    custom transfer program, since git-lfs would run those. Transport settings
+    are replaced the same way, or listed when they can't be (see
+    _GIT_HTTP_KEPT). ``git`` is the git to run (default: find_program's).
     """
     if _git_scan_cache is not None and str(repo) in _git_scan_cache:
         return _git_scan_cache[str(repo)]
+    if git is None:
+        git = find_program("git", repo, env)[0]
     # Single-valued keys that name a command, and the value that acts like
     # leaving them unset: askPass falls back to SSH_ASKPASS, sshCommand to
     # GIT_SSH, and without alternate refs a fetch just negotiates less.
@@ -707,9 +865,11 @@ def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
         "core.askpass": env.get("SSH_ASKPASS", ""),
         "core.sshcommand": shlex.quote(env["GIT_SSH"]) if env.get("GIT_SSH") else "ssh",
         "core.alternaterefscommand": "true",
+        **_GIT_TRANSPORT_DEFAULTS,
+        **{f"credential.{var}": v for var, v in _GIT_CREDENTIAL_DEFAULTS.items()},
     }
     raw = _run_command(
-        _git_argv(repo, "config", "--null", "--show-scope", "--list"),
+        _git_argv(git, repo, "config", "--null", "--show-scope", "--list"),
         cwd=repo,
         env=env,
     )
@@ -717,6 +877,7 @@ def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
     filters: dict[str, dict[str, list[tuple[bool, str]]]] = {}
     helpers: list[tuple[bool, str, str]] = []
     singles: dict[str, list[tuple[bool, str]]] = {}
+    steers: dict[str, None] = {}
     names_uploadpack = partial_clone = conditional_include = lfs_commands = False
     # Each entry is "<scope>\0<key>\n<value>\0", or "<scope>\0<key>\0" without
     # a value; the output's final "\0" leaves one token over. Decoded as
@@ -733,6 +894,11 @@ def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
             filters.setdefault(sub, {}).setdefault(var, []).append((repo_set, value))
         elif section == "credential" and var == "helper":
             helpers.append((repo_set, key, value))
+        elif section == "credential" and var in _GIT_CREDENTIAL_DEFAULTS:
+            # The user's value for one URL is left to git; the repository's,
+            # for any URL, is overridden by the user's general value.
+            if repo_set or not sub:
+                singles.setdefault(f"credential.{var}", []).append((repo_set, value))
         elif key in unset:
             singles.setdefault(key, []).append((repo_set, value))
         elif section == "remote" and var == "uploadpack":
@@ -752,6 +918,8 @@ def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
             conditional_include = conditional_include or repo_set
         elif _is_lfs_command_key(section, sub, var):
             lfs_commands = lfs_commands or repo_set
+        elif repo_set and _steers_transport(section, sub, var):
+            steers[_setting_name(section, sub, var)] = None
 
     overrides = [(f"hook.{name}.enabled", "false") for name in hooks]
     if lfs_commands:
@@ -781,7 +949,11 @@ def _scan_git_config(repo: Path, env: dict[str, str]) -> _GitConfigScan:
             kept = [value for repo_set, value in entries if not repo_set]
             overrides.append((key, kept[-1] if kept else unset[key]))
     scan = _GitConfigScan(
-        tuple(overrides), names_uploadpack, partial_clone, conditional_include
+        tuple(overrides),
+        names_uploadpack,
+        partial_clone,
+        conditional_include,
+        tuple(steers),
     )
     if _git_scan_cache is not None:
         _git_scan_cache[str(repo)] = scan
@@ -797,9 +969,11 @@ def git_command(
     """Argv and environment for one git command against a reviewed repository.
 
     ``env`` is the environment to start from (default: vld8's own), and
-    ``index_file`` points git at another index. Raises ChecksError when the
-    repository's config can't be read, or names something these overrides
-    can't cancel for this command.
+    ``index_file`` points git at another index. Raises ChecksError when git
+    isn't found (see :func:`find_program`), the repository's config can't be
+    read, or it names something these overrides can't cancel for this command.
+    A caller whose ``env`` sets GIT_NO_LAZY_FETCH gets a command that can't
+    fetch, whatever git's version.
 
     Only the config of ``repo`` itself is read. A submodule's own config isn't,
     which is safe because vld8 never runs git inside an initialized submodule:
@@ -808,9 +982,14 @@ def git_command(
     submodules are cloned fresh.
     """
     git_env = _scrubbed_git_env(env)
+    git, git_env["PATH"] = find_program("git", repo, git_env)
     # refs/replace/* in the repo would otherwise swap the objects vld8 reads.
     git_env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    lazy_fetch_safe = _git_lazy_fetch_is_safe()
+    # Commands such as status would otherwise refresh the user's index and
+    # write it back, under a lock a concurrent git command can trip over. A
+    # porcelain diff writes it regardless: see index_copy_for_diff().
+    git_env["GIT_OPTIONAL_LOCKS"] = "0"
+    lazy_fetch_safe = _git_lazy_fetch_is_safe(git)
     allowed = (
         _GIT_PROTOCOLS
         if lazy_fetch_safe and args[0] != "submodule"
@@ -823,21 +1002,47 @@ def git_command(
     # A checkout by any caller leaves LFS files as pointers and downloads nothing.
     git_env["GIT_LFS_SKIP_SMUDGE"] = "1"
     # A credential prompt would wait out the command's timeout: fail at once.
-    # GCM_INTERACTIVE does the same for Git Credential Manager's dialogs.
+    # An empty GIT_ASKPASS outranks core.askPass and SSH_ASKPASS, so git runs
+    # no askpass program either and goes straight to the disabled terminal
+    # prompt. GCM_INTERACTIVE does the same for Git Credential Manager's
+    # dialogs. ssh's own prompts are ssh's.
     git_env["GIT_TERMINAL_PROMPT"] = "0"
+    git_env["GIT_ASKPASS"] = ""
     git_env["GCM_INTERACTIVE"] = "never"
     # Every command, since any that reads an object may start a fetch for it.
-    scan = _scan_git_config(repo, git_env)
-    if scan.names_uploadpack:
-        # The fetch a partial clone starts for a missing object takes no
-        # --upload-pack, so it would run the repo's uploadpack: don't start it.
-        if scan.partial_clone and not lazy_fetch_safe:
-            raise ChecksError(
-                "this partial clone's config names an uploadpack, which a git "
-                "older than the May 2024 security releases would run; "
-                "upgrade git to review it"
-            )
+    scan = _scan_git_config(repo, git_env, git)
+    if scan.steers_transport and any(
+        args[: len(prefix)] == prefix for prefix in _GIT_FETCH_COMMANDS
+    ):
+        shown = ", ".join(scan.steers_transport[:3])
+        more = len(scan.steers_transport) - 3
+        if more > 0:
+            shown += f" and {more} more"
+        raise ChecksError(
+            f"the repository's own config sets {safe_error_text(shown)}, which "
+            "would steer this fetch; vld8 fetches only with your own transport "
+            "settings, so move that setting to your global config or remove it"
+        )
+    # The fetch a partial clone starts for a missing object takes no
+    # --upload-pack, so it would run the repo's uploadpack, and it would go
+    # where the repo's transport settings steer it: don't start it.
+    no_lazy_fetch = (
+        scan.names_uploadpack
+        or bool(scan.steers_transport)
+        or _git_env_true(git_env.get("GIT_NO_LAZY_FETCH"))
+    )
+    if scan.names_uploadpack and scan.partial_clone and not lazy_fetch_safe:
+        raise ChecksError(
+            "this partial clone's config names an uploadpack, which a git "
+            "older than the May 2024 security releases would run; "
+            "upgrade git to review it"
+        )
+    if no_lazy_fetch:
         git_env["GIT_NO_LAZY_FETCH"] = "1"
+        if scan.partial_clone and not lazy_fetch_safe:
+            # Such a git ignores GIT_NO_LAZY_FETCH. With no transport allowed,
+            # a fetch for a missing object fails before it connects.
+            git_env["GIT_ALLOW_PROTOCOL"] = ""
     if scan.conditional_include and args[:2] == ("worktree", "add"):
         # The checkout runs in the new worktree, where a gitdir: or onbranch:
         # condition can include config this scan of the main worktree missed.
@@ -853,7 +1058,68 @@ def git_command(
         git_env["GIT_CONFIG_PARAMETERS"] = f"{caller} {ours}" if caller else ours
     if index_file is not None:
         git_env["GIT_INDEX_FILE"] = str(index_file)
-    return _git_argv(repo, *args), git_env
+    return _git_argv(git, repo, *args), git_env
+
+
+def _git_env_true(value: str | None) -> bool:
+    """Whether git reads an environment variable's value as true.
+
+    A value git can't read as a boolean counts as true: git refuses it anyway.
+    """
+    return value is not None and value.strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+@contextmanager
+def index_copy_for_diff(
+    repo: Path, diff_range: str, env: Mapping[str, str] | None = None
+) -> Iterator[Path | None]:
+    """A copy of the index, for a ``git diff`` of ``diff_range``, or None.
+
+    A single ref diffs the working tree. A porcelain ``git diff`` of the
+    working tree refreshes the index and writes it back when a file's stat
+    data changed but its contents didn't, whatever GIT_OPTIONAL_LOCKS says,
+    so it would rewrite the user's index under a lock that a concurrent git
+    command can trip over. Pointed at this copy, it writes the copy. The copy
+    keeps the index's mtime: git trusts an entry's stat data only if the file
+    is older than the index. A range reads no working tree, and gets None.
+    """
+    if ".." in diff_range:
+        yield None
+        return
+    argv, git_env = git_command(repo, "rev-parse", "--git-path", "index", env=env)
+    raw = _run_command(argv, cwd=repo, env=git_env).removesuffix(b"\n")
+    index = repo / os.fsdecode(raw)
+    with tempfile.TemporaryDirectory(prefix="vld8-index-") as tmp:
+        copy = Path(tmp) / "index"
+        try:
+            _copy_index(index, copy)
+        except OSError as exc:
+            raise ChecksError(
+                f"cannot copy the git index: {safe_error_text(exc)}"
+            ) from exc
+        yield copy
+
+
+def _copy_index(index: Path, copy: Path) -> None:
+    """Copy a regular-file ``index`` to ``copy`` with its mtime; none, if none."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(index, flags)
+    except FileNotFoundError:
+        return  # A repository with no index yet: git reads none either.
+    with os.fdopen(fd, "rb") as src:
+        st = os.fstat(src.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"{index.name} is not a regular file")
+        with open(copy, "xb") as dst:
+            shutil.copyfileobj(src, dst)
+    os.utime(copy, ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
 def is_partial_clone(repo: Path, env: Mapping[str, str] | None = None) -> bool:
@@ -1589,10 +1855,18 @@ def _git_changed_paths(
 ) -> tuple[list[str], int]:
     """The paths the diff changes, and how many it left out (_is_safe_repo_path)."""
     _validate_diff_range(diff_range)
-    argv, git_env = git_command(
-        repo_root, "diff", "--name-only", "-z", diff_range, "--", env=env
-    )
-    raw = _run_command(argv, cwd=repo_root, env=git_env)
+    with index_copy_for_diff(repo_root, diff_range, env) as index:
+        argv, git_env = git_command(
+            repo_root,
+            "diff",
+            "--name-only",
+            "-z",
+            diff_range,
+            "--",
+            env=env,
+            index_file=index,
+        )
+        raw = _run_command(argv, cwd=repo_root, env=git_env)
     safe: set[str] = set()
     unsafe = 0
     for tok in raw.split(b"\x00"):
@@ -1774,10 +2048,18 @@ def _git_diff_stats(
     # A single ref diffs the working tree; its commits are counted up to the
     # HEAD of this moment, which can't move between the two commands.
     head = _resolve_commit(repo_root, "HEAD", env=env) if single_ref else None
-    argv, git_env = git_command(
-        repo_root, "diff", "--numstat", "-z", diff_range, "--", env=env
-    )
-    numstat_raw = _run_command(argv, cwd=repo_root, env=git_env)
+    with index_copy_for_diff(repo_root, diff_range, env) as index:
+        argv, git_env = git_command(
+            repo_root,
+            "diff",
+            "--numstat",
+            "-z",
+            diff_range,
+            "--",
+            env=env,
+            index_file=index,
+        )
+        numstat_raw = _run_command(argv, cwd=repo_root, env=git_env)
     entries, unsafe = _parse_git_numstat_z(numstat_raw)
 
     if "..." in diff_range:

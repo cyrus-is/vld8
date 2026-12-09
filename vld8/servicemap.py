@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from . import checks, paths
+from .checks import _inside, _search_path
 from .paths import SERVICEMAP_FILE
 
 
@@ -50,31 +51,6 @@ class ServiceMapResult:
     path: Path | None  # resolved servicemap.json, or None if there is no map
     method: str  # "reuse" | "crawl" | "disabled" | "skip"
     note: str  # human-readable explanation for the install summary
-
-
-def _inside(entry: str, root: Path) -> bool:
-    """True if the directory ``entry`` lies inside ``root``, or can't be resolved."""
-    try:
-        resolved = checks.resolve_links(Path(entry))
-    except OSError:
-        return True
-    return checks.repo_relative(resolved, root) is not None
-
-
-def _search_path(target: Path | None = None) -> str:
-    """PATH without its empty or relative entries, nor any inside ``target``.
-
-    A relative entry names a directory relative to wherever a lookup runs,
-    and the crawl runs in the target. An absolute one inside the target, as a
-    project's virtualenv or direnv can add, is the target's too. Through
-    either, a ``claude``, ``go`` or other tool the repo ships would run in
-    place of the real one.
-    """
-    entries = [d for d in os.get_exec_path() if os.path.isabs(d)]
-    if target is not None:
-        root = target.resolve()
-        entries = [d for d in entries if not _inside(d, root)]
-    return os.pathsep.join(entries)
 
 
 def _claude_path(target: Path | None = None) -> str | None:

@@ -18,6 +18,7 @@ import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -1058,6 +1059,48 @@ def test_tree_reads_fetch_nothing_in_a_partial_clone() -> None:
             return sum(1 for line in out.splitlines() if " blob " in line)
 
         before = local_blobs()
+        # A git older than the May 2024 releases ignores GIT_NO_LAZY_FETCH, as
+        # this stand-in does; vld8 allows it no transport, so nothing is fetched.
+        real_run = checks._run_command
+
+        def ignores_no_lazy_fetch(argv: list[str], **kwargs: Any) -> bytes:
+            env = dict(kwargs.pop("env") or os.environ)
+            env.pop("GIT_NO_LAZY_FETCH", None)
+            return real_run(argv, env=env, **kwargs)
+
+        with (
+            mock.patch("vld8.checks._run_command", side_effect=ignores_no_lazy_fetch),
+            mock.patch("vld8.checks._git_lazy_fetch_is_safe", return_value=False),
+        ):
+            old_cache = report._RepoFileCache(part, tree_id=tree)
+            old_cache.prefetch(["a.py"])
+            old_status = old_cache.get_lines("a.py")
+        old_blobs = local_blobs()
+        check(
+            "on a git that ignores GIT_NO_LAZY_FETCH, a citation fetches nothing",
+            old_blobs == 0
+            and old_status[0] == "error"
+            and "cannot read a.py from the reviewed tree" in str(old_status[2]),
+            json.dumps([old_blobs, old_status]),
+        )
+        # The stand-in does fetch when vld8 relies on GIT_NO_LAZY_FETCH alone.
+        with mock.patch("vld8.checks._run_command", side_effect=ignores_no_lazy_fetch):
+            report._RepoFileCache(part, tree_id=tree).prefetch(["a.py"])
+        check(
+            "the stand-in for an old git fetches when transports are allowed",
+            local_blobs() == 1,
+        )
+        _git(
+            root,
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--no-checkout",
+            f"file://{src}",
+            "part2",
+        )
+        part = root / "part2"
+        before = local_blobs()
         cache = report._RepoFileCache(part, tree_id=tree)
         cache.prefetch(["a.py", "d"])
         a_status = cache.get_lines("a.py")
@@ -1071,6 +1114,56 @@ def test_tree_reads_fetch_nothing_in_a_partial_clone() -> None:
             and d_status[0] == "error"
             and "not a regular file" in str(d_status[2]),
             json.dumps([before, local_blobs(), a_status, d_status]),
+        )
+
+
+def test_disk_fallback_root_ignores_core_worktree() -> None:
+    """The on-disk fallback reads the checkout, wherever core.worktree points."""
+    with tempfile.TemporaryDirectory(prefix="vld8-worktree-test-") as tmp:
+        root = Path(tmp).resolve()
+        repo = root / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "config", "user.email", "test@example.invalid")
+        _git(repo, "config", "user.name", "Test User")
+        _write_repo_file(repo, "app.py", "def run():\n    return 1\n")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-qm", "base")
+        (repo / "sub").mkdir()
+        # A directory outside the repository, which the repository's own
+        # config names as its working tree, holding a file the finding quotes.
+        elsewhere = root / "elsewhere"
+        _write_repo_file(elsewhere, "app.py", "def run():\n    return 2\n")
+        _git(repo, "config", "core.worktree", str(elsewhere))
+        finding = _make_finding(
+            file="app.py", line_start=2, line_end=2, quote="return 2"
+        )
+        findings = _write_json(
+            root / "m.json", _make_doc([finding], lens="code", tree_id=None)
+        )
+        prep = _write_json(
+            root / "p.json",
+            {"schemaVersion": "1.0", "lens": "code", "treeId": "0" * 40},
+        )
+        top = report._work_tree_top(repo / "sub")
+        built = report.build_report(
+            findings_path=findings, prepare_path=prep, repo_path=repo
+        )
+        check(
+            "the on-disk fallback reads the checkout, not core.worktree's directory",
+            top == repo
+            and [e["reason"] for e in built["errors"]["badCitations"]] != []
+            and built["findings"] == [],
+            json.dumps(built["errors"]),
+        )
+        _write_repo_file(repo, "app.py", "def run():\n    return 2\n")
+        rebuilt = report.build_report(
+            findings_path=findings, prepare_path=prep, repo_path=repo
+        )
+        check(
+            "...where the same citation verifies",
+            rebuilt["errors"]["badCitations"] == [] and len(rebuilt["findings"]) == 1,
+            json.dumps(rebuilt["errors"]),
         )
 
 
@@ -3339,6 +3432,7 @@ def main() -> int:
     test_citations_and_security()
     test_citations_read_at_the_reviewed_tree()
     test_tree_reads_fetch_nothing_in_a_partial_clone()
+    test_disk_fallback_root_ignores_core_worktree()
     test_accounting_merge_rubric_prior_verdict_and_lens()
     test_determinism_renderers_escaping_and_atomic_out()
     test_security_fixes_and_edge_coverage()

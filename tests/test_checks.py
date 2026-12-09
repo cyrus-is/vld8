@@ -14,10 +14,12 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
@@ -25,7 +27,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from vld8 import checks, findings, paths  # noqa: E402
+from vld8 import checks, findings, paths, trust  # noqa: E402
 
 _results: list[tuple[str, bool]] = []
 
@@ -66,6 +68,22 @@ def _init_git_repo(repo: Path, branch: str = "main") -> None:
     _git(repo, "init", "-q", "-b", branch)
     _git(repo, "config", "user.email", "test@example.invalid")
     _git(repo, "config", "user.name", "Test")
+
+
+@contextlib.contextmanager
+def _fake_gh_on_path(tmp: Path) -> Iterator[Path]:
+    """A ``gh`` in a directory put first on PATH, so tests don't need gh installed.
+
+    It is only ever found, never run: the tests that use it mock the runner.
+    """
+    bin_dir = tmp / "fake-gh-bin"
+    bin_dir.mkdir()
+    gh = bin_dir / "gh"
+    gh.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
+    gh.chmod(0o755)
+    path = os.pathsep.join([str(bin_dir), os.environ.get("PATH", "")])
+    with mock.patch.dict(os.environ, {"PATH": path}):
+        yield gh
 
 
 def _commit_files(repo: Path, files: dict[str, str | bytes], msg: str) -> None:
@@ -1614,11 +1632,15 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
 
 
 def test_size_pr_mocked_gh() -> None:
-    with tempfile.TemporaryDirectory(prefix="vld8-size-pr-") as tmp:
+    with (
+        tempfile.TemporaryDirectory(prefix="vld8-size-pr-") as tmp,
+        _fake_gh_on_path(Path(tmp)) as fake_gh,
+    ):
         repo = Path(tmp) / "pr-repo"
         _init_git_repo(repo)
         real_run = checks._run_bounded
         gh_envs: list[dict[str, str] | None] = []
+        gh_programs: set[str] = set()
 
         def make_gh_mock(
             view_obj: object,
@@ -1628,9 +1650,11 @@ def test_size_pr_mocked_gh() -> None:
             view_bytes: bytes | None = None,
         ):
             def fake_run(argv, **kwargs):
-                if argv[0] == "git":
+                if os.path.basename(argv[0]) == "git":
                     return real_run(argv, **kwargs)
                 gh_envs.append(kwargs.get("env"))
+                gh_programs.add(argv[0])
+                argv = ["gh", *argv[1:]]
                 if argv[:3] == ["gh", "pr", "view"]:
                     return subprocess.CompletedProcess(
                         argv,
@@ -1681,7 +1705,8 @@ def test_size_pr_mocked_gh() -> None:
         check(
             "gh runs without the caller's GIT_DIR, which would aim its git elsewhere",
             len(gh_envs) == 2
-            and all(env is not None and "GIT_DIR" not in env for env in gh_envs),
+            and all(env is not None and "GIT_DIR" not in env for env in gh_envs)
+            and gh_programs == {str(fake_gh)},
         )
 
         check(
@@ -2279,7 +2304,7 @@ def test_git_command_isolation() -> None:
             "git_command pins fsmonitor, hooksPath and auto maintenance everywhere",
             argv
             == [
-                "git",
+                checks.find_program("git", repo)[0],
                 "-c",
                 "core.fsmonitor=false",
                 "-c",
@@ -2299,8 +2324,15 @@ def test_git_command_isolation() -> None:
             and env["GIT_LFS_SKIP_SMUDGE"] == "1",
         )
         check(
-            "git_command turns off credential prompts, so none waits out the timeout",
-            env["GIT_TERMINAL_PROMPT"] == "0" and env["GCM_INTERACTIVE"] == "never",
+            "git_command turns off credential prompts and askpass programs, so none "
+            "waits out the timeout",
+            env["GIT_TERMINAL_PROMPT"] == "0"
+            and env["GIT_ASKPASS"] == ""
+            and env["GCM_INTERACTIVE"] == "never",
+        )
+        check(
+            "git_command takes no optional locks, so a diff never rewrites the index",
+            env["GIT_OPTIONAL_LOCKS"] == "0",
         )
         clean_env = checks.git_command(repo, "diff", "HEAD")[1]
         check(
@@ -2581,13 +2613,15 @@ def test_git_command_isolation() -> None:
         # byte by byte, and the override must name those same bytes.
         _git(many, "config", "hook.\u00e9.command", "repo-hook")
         latin1 = "hook.\u00e9.enabled".encode().decode("latin-1")
+        # Found first: shutil.which decodes PATH with os.fsdecode too.
+        git = checks.find_program("git", many)[0]
         with mock.patch(
             "vld8.checks.os.fsdecode", side_effect=lambda raw: raw.decode("latin-1")
         ):
             keys = [
                 key
                 for key, _ in checks._scan_git_config(
-                    many, checks._scrubbed_git_env()
+                    many, checks._scrubbed_git_env(), git
                 ).overrides
             ]
         check(
@@ -2645,9 +2679,12 @@ def test_git_command_isolation() -> None:
     ]:
         got = checks._git_has_lazy_fetch_fixes(checks._parse_git_version(text))
         check(f"lazy-fetch fixes {'in' if want else 'not in'} {text!r}", got is want)
+    found_git = checks.find_program("git", ROOT)[0]
+    checks._git_lazy_fetch_is_safe.cache_clear()
     check(
-        "the git on PATH is asked for its version once",
-        isinstance(checks._git_lazy_fetch_is_safe(), bool)
+        "a git is asked for its version once",
+        isinstance(checks._git_lazy_fetch_is_safe(found_git), bool)
+        and isinstance(checks._git_lazy_fetch_is_safe(found_git), bool)
         and checks._git_lazy_fetch_is_safe.cache_info().misses == 1,
     )
 
@@ -2678,6 +2715,354 @@ def test_git_command_isolation() -> None:
     )
 
 
+def _planted(where: Path, name: str, ran: Path) -> None:
+    """A ``name`` program in ``where`` that records that it ran, then fails."""
+    program = where / name
+    program.write_text(
+        f"#!/bin/sh\necho {name} >> {shlex.quote(str(ran))}\nexit 1\n",
+        encoding="utf-8",
+    )
+    program.chmod(0o755)
+
+
+def test_programs_found_outside_the_repo() -> None:
+    """git and gh run only from PATH's absolute entries outside the repository."""
+    saved = dict(os.environ)
+    with tempfile.TemporaryDirectory(prefix="vld8-programs-") as tmp:
+        tmp_path = Path(tmp).resolve()
+        repo = tmp_path / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n", "sub/b.py": "B = 1\n"}, "one")
+        _commit_files(repo, {"a.py": "A = 2\n"}, "two")
+        tools = repo / "tools"
+        tools.mkdir()
+        ran = tmp_path / "planted-ran"
+        for where in (repo, repo / "sub", tools):
+            for name in ("git", "gh"):
+                _planted(where, name, ran)
+        real_git = shutil.which("git")
+        assert real_git is not None
+        # A gh outside the repository, which prints the PATH it was given.
+        outside = tmp_path / "outside-bin"
+        outside.mkdir()
+        (outside / "gh").write_text('#!/bin/sh\necho "$PATH"\n', encoding="utf-8")
+        (outside / "gh").chmod(0o755)
+        risky = ["", ".", "relative/bin", str(tools)]
+        try:
+            os.chdir(repo)
+            os.environ["PATH"] = os.pathsep.join(
+                [*risky, str(outside), os.path.dirname(real_git)]
+            )
+            checks._git_lazy_fetch_is_safe.cache_clear()
+            argv, env = checks.git_command(repo, "rev-parse", "HEAD")
+            selected = checks.select_checks(diff_range="HEAD~1..HEAD", repo=repo)
+            sized = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo / "sub")
+            gh_path = checks._run_command(["gh"], cwd=repo).decode().strip()
+            os.environ["PATH"] = os.pathsep.join(risky)
+            missing_cli = _run_cli(
+                "checks", "--diff", "HEAD~1..HEAD", "--repo", str(repo)
+            )
+            # git alone, wherever the real one keeps gh.
+            git_only = tmp_path / "git-only"
+            git_only.mkdir()
+            (git_only / "git").symlink_to(real_git)
+            os.environ["PATH"] = os.pathsep.join([*risky, str(git_only)])
+            gh_missing = None
+            try:
+                checks._run_command(["gh", "pr", "view"], cwd=repo)
+            except checks.ChecksError as exc:
+                gh_missing = str(exc)
+            os.environ["PATH"] = os.pathsep.join(risky)
+            git_missing = None
+            try:
+                checks.git_command(repo, "rev-parse", "HEAD")
+            except checks.ChecksError as exc:
+                git_missing = str(exc)
+        finally:
+            os.chdir(ROOT)
+            os.environ.clear()
+            os.environ.update(saved)
+            checks._git_lazy_fetch_is_safe.cache_clear()
+        check(
+            "git_command runs the git outside the repository, with a PATH "
+            "without its entries or relative ones",
+            argv[0] == real_git
+            and env["PATH"]
+            == os.pathsep.join([str(outside), os.path.dirname(real_git)]),
+        )
+        check(
+            "vld8 checks and review size (from a subdirectory) run none of the "
+            "repository's git",
+            selected["changedPaths"] == ["a.py"]
+            and sized["files"] == 1
+            and not ran.exists(),
+        )
+        check(
+            "gh is found outside the repository and runs with that PATH",
+            gh_path == os.pathsep.join([str(outside), os.path.dirname(real_git)])
+            and not ran.exists(),
+        )
+        message = "only in PATH's absolute directories outside the repository"
+        check(
+            "a gh or git only the repository has is reported missing, by name",
+            (gh_missing or "").startswith("required command not found: gh")
+            and message in (gh_missing or "")
+            and (git_missing or "").startswith("required command not found: git")
+            and not ran.exists(),
+        )
+        check(
+            "vld8 checks exits 1 when only the repository has a git",
+            missing_cli.returncode == 1
+            and "required command not found: git" in missing_cli.stderr
+            and not ran.exists(),
+        )
+
+
+def test_git_transport_settings() -> None:
+    """The repository's config can't steer a fetch, an askpass, or the index."""
+    user_config = (
+        "[user]\n\tname = Test\n\temail = test@example.invalid\n"
+        "[http]\n\tproxy = http://user-proxy.invalid:3128\n\tsaveCookies = true\n"
+        '[credential "https://example.invalid"]\n\tsanitizePrompt = false\n'
+    )
+    with (
+        _user_git_config(user_config),
+        tempfile.TemporaryDirectory(prefix="vld8-transport-") as tmp,
+    ):
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n"}, "init")
+        clean_fetch = checks.git_command(repo, "fetch", "origin")[1]
+        check(
+            "a repo with no transport settings of its own fetches, and lazily "
+            "fetches, under the user's",
+            "GIT_NO_LAZY_FETCH" not in clean_fetch
+            and not _config_overrides(clean_fetch),
+        )
+
+        # Settings with one value: replaced by the user's, or git's default.
+        for key, value in [
+            ("http.sslVerify", "false"),
+            ("http.cookieFile", str(Path(tmp) / "jar")),
+            ("http.saveCookies", "true"),
+            ("http.followRedirects", "true"),
+            ("http.delegation", "always"),
+            ("credential.protectProtocol", "false"),
+            ("credential.https://example.invalid.sanitizePrompt", "false"),
+            # Kept: actions/checkout's token header, push-only rewrites, and
+            # settings that only change how hard git tries.
+            ("http.https://github.com/.extraheader", "AUTHORIZATION: basic eA=="),
+            (
+                "url.ssh://git@example.invalid/.pushInsteadOf",
+                "https://example.invalid/",
+            ),
+            ("http.postBuffer", "1048576"),
+            ("http.https://example.invalid/.lowSpeedTime", "10"),
+        ]:
+            _git(repo, "config", key, value)
+        argv, env = checks.git_command(repo, "fetch", "origin")
+        check(
+            "the repo's single-valued transport settings are replaced by the "
+            "user's value or git's default, and the rest kept",
+            dict(_config_overrides(env))
+            == {
+                "http.sslverify": "true",
+                "http.cookiefile": "",
+                "http.savecookies": "true",
+                "http.followredirects": "initial",
+                "http.delegation": "none",
+                "credential.protectprotocol": "true",
+                "credential.sanitizeprompt": "true",
+            }
+            and "GIT_NO_LAZY_FETCH" not in env,
+        )
+        readback = {}
+        for key in ("http.sslverify", "http.cookiefile", "credential.protectprotocol"):
+            got_argv, got_env = checks.git_command(repo, "config", "--get", key)
+            readback[key] = subprocess.run(
+                got_argv, env=got_env, capture_output=True, text=True, check=True
+            ).stdout
+        check(
+            "git reads the replaced values",
+            readback
+            == {
+                "http.sslverify": "true\n",
+                "http.cookiefile": "\n",
+                "credential.protectprotocol": "true\n",
+            },
+        )
+
+        # Settings with no value that means "unset", or that a URL scopes:
+        # a fetch is refused, and no fetch starts for a missing object.
+        steering = [
+            ("http.proxy", "http://repo-proxy.invalid:1", "http.proxy"),
+            (
+                "http.curloptResolve",
+                "example.invalid:443:127.0.0.1",
+                "http.curloptresolve",
+            ),
+            ("http.sslCAInfo", str(Path(tmp) / "ca.pem"), "http.sslcainfo"),
+            (
+                "http.https://user:hunter2@example.invalid/.sslVerify",
+                "false",
+                "http.<...>.sslverify",
+            ),
+            (
+                "url.https://repo.invalid/.insteadOf",
+                "https://example.invalid/",
+                "url.<...>.insteadof",
+            ),
+            (
+                "remote.origin.proxy",
+                "http://repo-proxy.invalid:1",
+                "remote.<...>.proxy",
+            ),
+            ("fetch.bundleURI", "https://repo.invalid/b", "fetch.bundleuri"),
+        ]
+        refused = {}
+        for key, value, shown in steering:
+            other = Path(tmp) / f"steer-{len(refused)}"
+            _init_git_repo(other)
+            _git(other, "config", key, value)
+            try:
+                checks.git_command(other, "fetch", "origin")
+                refused[shown] = "not refused"
+            except checks.ChecksError as exc:
+                refused[shown] = str(exc)
+            read_env = checks.git_command(other, "rev-parse", "HEAD")[1]
+            _git(other, "config", "remote.origin.promisor", "true")
+            with mock.patch("vld8.checks._git_lazy_fetch_is_safe", return_value=False):
+                old_env = checks.git_command(other, "rev-parse", "HEAD")[1]
+            refused[shown] = (
+                refused[shown],
+                read_env.get("GIT_NO_LAZY_FETCH"),
+                old_env["GIT_ALLOW_PROTOCOL"],
+            )
+        check(
+            "a transport setting from the repo that can't be replaced stops a fetch, "
+            "named without its URL",
+            all(
+                message.startswith(f"the repository's own config sets {shown}, ")
+                and "hunter2" not in message
+                for shown, (message, _, _) in refused.items()
+            ),
+        )
+        check(
+            "...and no fetch starts for a missing object, on an old git too",
+            all(lazy == "1" and old == "" for _, lazy, old in refused.values()),
+        )
+        try:
+            checks.git_command(Path(tmp) / "steer-0", "submodule", "update")
+            submodule_refused = False
+        except checks.ChecksError:
+            submodule_refused = True
+        check("submodule update is refused as a fetch", submodule_refused)
+        ok, why = trust._try_fetch_pr_ref(Path(tmp) / "steer-0", "origin", 1, "0" * 40)
+        check(
+            "a PR fetch reports the refusal",
+            not ok and "would steer this fetch" in (why or ""),
+        )
+        many = Path(tmp) / "steer-many"
+        _init_git_repo(many)
+        for key, value, _ in steering:
+            _git(many, "config", key, value)
+        try:
+            checks.git_command(many, "fetch", "origin")
+            many_message = ""
+        except checks.ChecksError as exc:
+            many_message = str(exc)
+        check(
+            "a long list of such settings is cut short",
+            "http.proxy, http.curloptresolve, http.sslcainfo and 4 more,"
+            in many_message,
+        )
+
+        # A caller that asks for no lazy fetch gets none on an old git either.
+        _git(repo, "config", "remote.origin.promisor", "true")
+        asked = dict(os.environ, GIT_NO_LAZY_FETCH="1")
+        new_git = checks.git_command(repo, "cat-file", "--batch", env=asked)[1]
+        with mock.patch("vld8.checks._git_lazy_fetch_is_safe", return_value=False):
+            old_git = checks.git_command(repo, "cat-file", "--batch", env=asked)[1]
+            old_free = checks.git_command(repo, "cat-file", "--batch")[1]
+            old_off = checks.git_command(
+                repo, "cat-file", "--batch", env=dict(os.environ, GIT_NO_LAZY_FETCH="0")
+            )[1]
+        check(
+            "GIT_NO_LAZY_FETCH from the caller allows no transport on an old git",
+            new_git["GIT_ALLOW_PROTOCOL"] == "file:https:ssh"
+            and old_git["GIT_ALLOW_PROTOCOL"] == ""
+            and old_git["GIT_NO_LAZY_FETCH"] == "1"
+            and old_free["GIT_ALLOW_PROTOCOL"] == "https:ssh"
+            and old_off["GIT_ALLOW_PROTOCOL"] == "https:ssh",
+        )
+        _git(repo, "config", "--unset", "remote.origin.promisor")
+
+        # No askpass program runs, whether the user's environment or config,
+        # or the repository's config, names one.
+        asked_log = Path(tmp) / "askpass-ran"
+        askpass = Path(tmp) / "askpass"
+        askpass.write_text(
+            f"#!/bin/sh\necho ran >> {shlex.quote(str(asked_log))}\necho secret\n",
+            encoding="utf-8",
+        )
+        askpass.chmod(0o755)
+        _git(repo, "config", "core.askPass", str(askpass))
+        prompting = dict(os.environ, GIT_ASKPASS=str(askpass), SSH_ASKPASS=str(askpass))
+        fill_argv, fill_env = checks.git_command(
+            repo, "credential", "fill", env=prompting
+        )
+        filled = subprocess.run(
+            fill_argv,
+            env=fill_env,
+            input=b"protocol=https\nhost=example.invalid\n\n",
+            capture_output=True,
+            timeout=30,
+        )
+        check(
+            "git asks no askpass program for credentials and fails at once",
+            filled.returncode != 0
+            and b"terminal prompts disabled" in filled.stderr
+            and not asked_log.exists(),
+        )
+
+        # A working-tree diff leaves the user's index as it was.
+        index = repo / ".git" / "index"
+        future = time.time() + 120
+        os.utime(repo / "a.py", (future, future))
+        before = index.stat()
+        checks.size_review(diff_range="HEAD", repo=repo)
+        checks.select_checks(diff_range="HEAD", repo=repo)
+        after = index.stat()
+        check(
+            "a working-tree diff doesn't rewrite the index",
+            (after.st_mtime_ns, after.st_ino, after.st_size)
+            == (before.st_mtime_ns, before.st_ino, before.st_size),
+        )
+        kept = Path(tmp) / "kept-index"
+        index.rename(kept)
+        index.symlink_to(kept)
+        through_link = checks.size_review(diff_range="HEAD", repo=repo)
+        index.unlink()
+        os.mkfifo(index)
+        try:
+            checks.size_review(diff_range="HEAD", repo=repo)
+            fifo_message = ""
+        except checks.ChecksError as exc:
+            fifo_message = str(exc)
+        index.unlink()
+        without_index = checks.size_review(diff_range="HEAD", repo=repo)
+        kept.rename(index)
+        check(
+            "an index read through a link is copied, one that isn't a regular "
+            "file is refused, and a missing one is read as git reads it",
+            through_link["files"] == 0
+            and fifo_message.startswith("cannot copy the git index:")
+            and "not a regular file" in fifo_message
+            and without_index["files"] == 1
+            and not os.path.lexists(index.with_name("index.lock")),
+        )
+
+
 def main() -> int:
     # Ensure no leftover environment overrides break deterministic cwd checks.
     os.environ.pop("GIT_DIR", None)
@@ -2695,6 +3080,8 @@ def main() -> int:
     test_cli_integration()
     test_round1_review_regressions()
     test_git_command_isolation()
+    test_programs_found_outside_the_repo()
+    test_git_transport_settings()
 
     passed = sum(1 for _, ok in _results if ok)
     total = len(_results)

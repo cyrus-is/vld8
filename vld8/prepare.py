@@ -294,17 +294,19 @@ def _deleted_paths(
 ) -> set[str]:
     """Paths the diff deletes, so the prompt doesn't send runners to read them."""
     try:
-        argv, git_env = checks.git_command(
-            repo_root,
-            "diff",
-            "--name-only",
-            "-z",
-            "--diff-filter=D",
-            diff_range,
-            "--",
-            env=env,
-        )
-        raw = checks._run_command(argv, cwd=repo_root, env=git_env)
+        with checks.index_copy_for_diff(repo_root, diff_range, env) as index:
+            argv, git_env = checks.git_command(
+                repo_root,
+                "diff",
+                "--name-only",
+                "-z",
+                "--diff-filter=D",
+                diff_range,
+                "--",
+                env=env,
+                index_file=index,
+            )
+            raw = checks._run_command(argv, cwd=repo_root, env=git_env)
     except checks.ChecksError as exc:
         raise PrepareError(str(exc)) from exc
     # An unsafe name is never in scope, so it needs no mark either.

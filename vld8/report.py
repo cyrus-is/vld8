@@ -710,13 +710,22 @@ def _tree_in_repo(repo_root: Path, tree_id: str) -> bool:
 
 
 def _work_tree_top(repo_root: Path) -> Path:
-    """The top level of the working tree ``repo_root`` is in."""
+    """The top level of the working tree ``repo_root`` is in.
+
+    git says whether there is one, but the directory it names follows the
+    repository's own ``core.worktree``, which can name any directory; the
+    files are read under the checkout that holds ``repo_root`` instead (see
+    :func:`checks.checkout_root`).
+    """
     argv, env = checks.git_command(repo_root, "rev-parse", "--show-toplevel")
     out = checks._run_command(argv, cwd=repo_root, env=env)
     top = os.fsdecode(out).strip()
     if not top:
         raise checks.ChecksError("git rev-parse --show-toplevel printed nothing")
-    return Path(top)
+    checkout = checks.checkout_root(repo_root)
+    if checkout is None:
+        raise checks.ChecksError("--repo is in no directory that holds a .git")
+    return checkout
 
 
 class _RepoFileCache:
