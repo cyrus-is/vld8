@@ -1995,6 +1995,14 @@ def _load_service_map(
     return _parse_service_map_json(raw, paths.SERVICEMAP_FILE)
 
 
+# A leading "./" (or "././") names the same path, as the crawls of 2.0.1 wrote
+# it: it is dropped from a component path, though not from "./" alone, nor
+# from ".//x", whose empty segment is still refused. `vld8 map validate` keeps
+# a copy (LEADING_DOT_SLASH_RE), and tests/test_servicemap.py checks that the
+# two agree.
+_LEADING_DOT_SLASH_RE = re.compile(r"\A(?:\./)+(?=[^/])")
+
+
 def _extract_component_prefixes(
     service_map_data: dict[str, Any] | None,
 ) -> list[tuple[str, str]]:
@@ -2039,7 +2047,7 @@ def _extract_component_prefixes(
             candidates.extend(x for x in multi if isinstance(x, str))
 
         for raw_prefix in candidates:
-            cleaned = raw_prefix.strip().rstrip("/")
+            cleaned = _LEADING_DOT_SLASH_RE.sub("", raw_prefix.strip().rstrip("/"))
             if not cleaned:
                 continue
             if cleaned == ".":
