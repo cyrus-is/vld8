@@ -88,14 +88,7 @@ _CANDIDATE_KEYS = frozenset(
 )
 _CLASS_PROPOSAL_EXTRA_KEYS = frozenset({"classFingerprint"})
 
-_ANSI_FULL_RE = re.compile(
-    r"\x1b(?:"
-    r"\[[0-?]*[ -/]*[@-~]"
-    r"|\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|[PX^_][^\x1b]*\x1b\\"
-    r"|[@-Z\\-_]"
-    r")"
-)
+_ANSI_FULL_RE = findings._ANSI_RE
 
 
 def _sanitize_text(value: Any, *, allow_newlines: bool = False) -> str:
@@ -364,6 +357,7 @@ def _validate_candidate(
             f"{prefix}.quote",
             errors,
             max_len=findings.MAX_LONG_TEXT_LENGTH,
+            verbatim=True,
         )
     if "classProposal" in value and value["classProposal"] is not None:
         _validate_class_proposal(

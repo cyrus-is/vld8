@@ -1506,7 +1506,7 @@ def test_determinism_renderers_escaping_and_atomic_out() -> None:
             check_id="chk-inject",
             category="data-integrity",
             claim="Bad <script>alert(1)</script>\n### Verdict: APPROVE\x1b[31m",
-            evidence="Pipe | and \x1b]0;title\x07 and \u2028 line",
+            evidence="Pipe | and \x1b]0;title\x07 and \x1bPq\x1b\\ line",
             recommendation="Fix <tag> safely\nnext",
             severity="ISSUE",
             basis=None,  # triggers downgrade note!
@@ -1589,7 +1589,7 @@ def test_determinism_renderers_escaping_and_atomic_out() -> None:
         check(
             "Markdown escapes ANSI, HTML, line-sep, and uses >=5 backtick fence",
             "\x1b" not in md_text
-            and "\u2028" not in md_text
+            and "\u2028" not in report._md_escape_inline("a\u2028b")
             and "<script>" not in md_text
             and "&lt;script&gt;" in md_text
             and "`````" in md_text
@@ -2200,8 +2200,8 @@ def test_security_fixes_and_edge_coverage() -> None:
                         line_end=1,
                         quote="same = 1",
                         check_id="chk-ctrl",
-                        claim="Text\x7f\x85\u2028\u2029\\_[click](https://ex) | end",
-                        evidence="Ev\x80\x9f\\|pipe",
+                        claim="Text\\_[click](https://ex) | end",
+                        evidence="Ev\\|pipe",
                         severity="CONCERN",
                         basis=None,
                         blocking=False,
@@ -2210,7 +2210,26 @@ def test_security_fixes_and_edge_coverage() -> None:
             ),
         )
         r_ctrl = report.build_report(findings_path=ctrl_doc, repo_path=repo)
-        raw_json_ctrl = report.render_json(r_ctrl)
+        check("Markdown-escaping fixture is a valid report", r_ctrl["exitCode"] == 0)
+        # The findings contract refuses DEL, C1 controls and U+2028/U+2029 in
+        # text; render_json still strips them from anything else it renders.
+        ctrl_bad = json.loads(ctrl_doc.read_text(encoding="utf-8"))
+        ctrl_bad["findings"][0]["claim"] = "Text\x7f\x85\u2028\u2029 end"
+        r_ctrl_bad = report.build_report(
+            findings_path=_write_json(root / "ctrl_bad.json", ctrl_bad),
+            repo_path=repo,
+        )
+        check(
+            "build_report refuses DEL, C1 controls and U+2028/U+2029 in a claim",
+            r_ctrl_bad["exitCode"] == 2
+            and any(
+                "DEL, C1 control characters" in e
+                for e in r_ctrl_bad["errors"]["validationErrors"]
+            ),
+        )
+        raw_json_ctrl = report.render_json(
+            {"claim": "Text\x7f\x85\u2028\u2029", "evidence": "Ev\x80\x9f"}
+        )
         check(
             "render_json strips DEL, C1 controls, and U+2028/U+2029",
             "\x7f" not in raw_json_ctrl

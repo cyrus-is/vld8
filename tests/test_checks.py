@@ -1198,6 +1198,36 @@ def test_toplevel_and_pinned_refs() -> None:
         )
 
 
+def test_format_characters_in_git_paths() -> None:
+    """Real names with a ZWNJ or VS16 pass; a bidi control is counted."""
+    zwnj = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645.py"
+    vs16 = "notes \u2764\ufe0f.md"
+    with tempfile.TemporaryDirectory(prefix="vld8-format-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(repo, {"a.py": "A = 1\n"}, "base")
+        _commit_files(repo, {zwnj: "Z = 1\n", vs16: "notes\n"}, "names")
+        res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=repo)
+        size = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "names with a ZWNJ or VS16 pass checks --diff and review size",
+            res["changedPaths"] == sorted([zwnj, vs16])
+            and size["files"] == 2
+            and sorted(p["name"] for p in size["partitions"]) == sorted([zwnj, vs16]),
+        )
+        _commit_files(repo, {"a\u202eyp.exe": "x\n"}, "bidi")
+        res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=repo)
+        size = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "a name with a bidi control is counted as unsafe, not listed",
+            res["changedPaths"] == []
+            and res["unsafePathCount"] == 1
+            and size["unsafePathCount"] == 1
+            and size["files"] == 1
+            and not size["partitions"],
+        )
+
+
 def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-size-diff-") as tmp:
         repo = Path(tmp) / "sized-repo"
@@ -2671,6 +2701,7 @@ def main() -> int:
     test_checks_changed()
     test_checks_diff_and_subproc_errors()
     test_run_command_bounds_output()
+    test_format_characters_in_git_paths()
     test_size_diff_tiers_renames_binary_and_servicemap()
     test_size_pr_mocked_gh()
     test_unsafe_paths_and_root_component()

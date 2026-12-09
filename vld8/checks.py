@@ -20,7 +20,6 @@ import stat
 import subprocess
 import threading
 import time
-import unicodedata
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -136,41 +135,11 @@ class _UnsafeStats:
     binary: int = 0
 
 
-# Characters that hide text or change how it reads: controls, format
-# characters (bidi marks, zero-width spaces, tag characters), surrogates and
-# line or paragraph separators, and the rest of Unicode 16's
-# Default_Ignorable_Code_Point ranges, inclusive, such as variation selectors
-# and Hangul fillers, which render as nothing, so two names that differ by one
-# look the same. The standalone generators keep a copy, as _ESCAPED_CATEGORIES
-# and _IGNORABLE_RANGES, which tests/test_generators.py holds equal to these.
-HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
-IGNORABLE_RANGES = (
-    (0x00AD, 0x00AD),
-    (0x034F, 0x034F),
-    (0x061C, 0x061C),
-    (0x115F, 0x1160),
-    (0x17B4, 0x17B5),
-    (0x180B, 0x180F),
-    (0x200B, 0x200F),
-    (0x202A, 0x202E),
-    (0x2060, 0x206F),
-    (0x3164, 0x3164),
-    (0xFE00, 0xFE0F),
-    (0xFEFF, 0xFEFF),
-    (0xFFA0, 0xFFA0),
-    (0xFFF0, 0xFFF8),
-    (0x1BCA0, 0x1BCA3),
-    (0x1D173, 0x1D17A),
-    (0xE0000, 0xE0FFF),
-)
-
-
-def is_hidden_char(ch: str) -> bool:
-    """True if ``ch`` hides text or changes how it reads (see HIDDEN_CATEGORIES)."""
-    code = ord(ch)
-    return unicodedata.category(ch) in HIDDEN_CATEGORIES or any(
-        lo <= code <= hi for lo, hi in IGNORABLE_RANGES
-    )
+# Characters that hide text or change how it reads. findings.py defines them,
+# for findings._safe_label; these names stay for the callers that use checks.
+HIDDEN_CATEGORIES = findings.HIDDEN_CATEGORIES
+IGNORABLE_RANGES = findings.IGNORABLE_RANGES
+is_hidden_char = findings.is_hidden_char
 
 
 def safe_error_text(
