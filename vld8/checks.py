@@ -126,6 +126,16 @@ class _FileStat:
     binary: bool = False
 
 
+@dataclass(frozen=True)
+class _UnsafeStats:
+    """Changed files left out of a listing: their names aren't safe to print."""
+
+    files: int = 0
+    additions: int = 0
+    deletions: int = 0
+    binary: int = 0
+
+
 # Characters that hide text or change how it reads: controls, format
 # characters (bidi marks, zero-width spaces, tag characters), surrogates and
 # line or paragraph separators, and the rest of Unicode 16's
@@ -182,6 +192,18 @@ def validate_repo_relative_path(path_str: Any) -> str:
     if not findings._validate_repo_relative_path(path_str, "path", errors):
         raise ChecksError(errors[0])
     return str(path_str)
+
+
+def _is_safe_repo_path(path_str: str) -> bool:
+    """Whether validate_repo_relative_path accepts a path git listed.
+
+    git allows names it refuses: names vld8 won't print, or that aren't plain
+    repo-relative paths, such as one with a control character, a backslash, a
+    drive prefix, bytes that aren't UTF-8, or more than
+    findings.MAX_PATH_LENGTH characters. Listings skip and count such a path,
+    so one name in a pull request can't stop its review.
+    """
+    return findings._validate_repo_relative_path(path_str, "path", [])
 
 
 def validate_git_ref_or_range(value: Any) -> str:
@@ -1468,22 +1490,24 @@ def _git_changed_paths(
     diff_range: str,
     *,
     env: dict[str, str] | None = None,
-) -> list[str]:
+) -> tuple[list[str], int]:
+    """The paths the diff changes, and how many it left out (_is_safe_repo_path)."""
     validate_git_ref_or_range(diff_range)
     argv, git_env = git_command(
         repo_root, "diff", "--name-only", "-z", diff_range, "--", env=env
     )
     raw = _run_command(argv, cwd=repo_root, env=git_env)
-    if not raw:
-        return []
-    tokens = raw.split(b"\x00")
-    if tokens and tokens[-1] == b"":
-        tokens = tokens[:-1]
-    paths_out = [
-        validate_repo_relative_path(tok.decode("utf-8", "surrogateescape"))
-        for tok in tokens
-    ]
-    return sorted(set(paths_out))
+    safe: set[str] = set()
+    unsafe = 0
+    for tok in raw.split(b"\x00"):
+        if not tok:
+            continue
+        rel = tok.decode("utf-8", "surrogateescape")
+        if _is_safe_repo_path(rel):
+            safe.add(rel)
+        else:
+            unsafe += 1
+    return sorted(safe), unsafe
 
 
 def select_checks(
@@ -1505,6 +1529,7 @@ def select_checks(
         )
 
     repo_root, repo_label = resolve_repo_root(repo)
+    unsafe_paths = 0
     if changed is not None:
         if not changed:
             raise ChecksError("changed must include at least one path")
@@ -1520,7 +1545,7 @@ def select_checks(
             raise ChecksError("tree_ref cannot be combined with diff_range")
         mode = "diff"
         effective_tree_ref = _diff_target_tree_ref(diff_range)
-        changed_paths = _git_changed_paths(repo_root, diff_range, env=env)
+        changed_paths, unsafe_paths = _git_changed_paths(repo_root, diff_range, env=env)
 
     guidance_sources: list[tuple[str, Path]] = []
     if lens in ("code", "both"):
@@ -1562,6 +1587,8 @@ def select_checks(
         "repo": repo_label,
         "changedPaths": changed_paths,
         "unmatchedPaths": unmatched_paths,
+        # Changed paths left out because their names aren't safe to print.
+        "unsafePathCount": unsafe_paths,
         "blocks": blocks,
     }
 
@@ -1580,10 +1607,15 @@ def _parse_numstat_int(token: bytes, *, path_hint: str) -> int:
     return value
 
 
-def _parse_git_numstat_z(raw: bytes) -> list[_FileStat]:
-    """Parse ``git diff --numstat -z`` output including rename/copy records."""
+def _parse_git_numstat_z(raw: bytes) -> tuple[list[_FileStat], _UnsafeStats]:
+    """Parse ``git diff --numstat -z`` output including rename/copy records.
+
+    A file whose (new) name _is_safe_repo_path refuses isn't listed; it is
+    counted, with its lines, in the second value.
+    """
+    unsafe = _UnsafeStats()
     if not raw:
-        return []
+        return [], unsafe
     tokens = raw.split(b"\x00")
     if tokens and tokens[-1] == b"":
         tokens = tokens[:-1]
@@ -1600,33 +1632,34 @@ def _parse_git_numstat_z(raw: bytes) -> list[_FileStat]:
         if path_tok == b"":
             if idx + 2 >= total:
                 raise ChecksError("truncated rename record in git diff --numstat -z")
-            old_path = tokens[idx + 1].decode("utf-8", "surrogateescape")
-            new_path = tokens[idx + 2].decode("utf-8", "surrogateescape")
-            validate_repo_relative_path(old_path)
-            rel_path = validate_repo_relative_path(new_path)
+            # The old name of a rename or copy is never shown.
+            rel_path = tokens[idx + 2].decode("utf-8", "surrogateescape")
             idx += 3
         else:
-            rel_path = validate_repo_relative_path(
-                path_tok.decode("utf-8", "surrogateescape")
-            )
+            rel_path = path_tok.decode("utf-8", "surrogateescape")
             idx += 1
+        safe = _is_safe_repo_path(rel_path)
+        hint = rel_path if safe else "a path with an unsafe name"
 
         if add_tok == b"-" and del_tok == b"-":
-            entries.append(
-                _FileStat(path=rel_path, additions=0, deletions=0, binary=True)
-            )
+            stat_entry = _FileStat(path=rel_path, additions=0, deletions=0, binary=True)
         else:
-            additions = _parse_numstat_int(add_tok, path_hint=rel_path)
-            deletions = _parse_numstat_int(del_tok, path_hint=rel_path)
-            entries.append(
-                _FileStat(
-                    path=rel_path,
-                    additions=additions,
-                    deletions=deletions,
-                    binary=False,
-                )
+            stat_entry = _FileStat(
+                path=rel_path,
+                additions=_parse_numstat_int(add_tok, path_hint=hint),
+                deletions=_parse_numstat_int(del_tok, path_hint=hint),
+                binary=False,
             )
-    return entries
+        if safe:
+            entries.append(stat_entry)
+        else:
+            unsafe = _UnsafeStats(
+                files=unsafe.files + 1,
+                additions=unsafe.additions + stat_entry.additions,
+                deletions=unsafe.deletions + stat_entry.deletions,
+                binary=unsafe.binary + stat_entry.binary,
+            )
+    return entries, unsafe
 
 
 def _git_diff_stats(
@@ -1634,13 +1667,14 @@ def _git_diff_stats(
     diff_range: str,
     *,
     env: dict[str, str] | None = None,
-) -> tuple[list[_FileStat], int]:
+) -> tuple[list[_FileStat], int, _UnsafeStats]:
+    """Per-file stats, the commit count, and the files left out as unsafe."""
     validate_git_ref_or_range(diff_range)
     argv, git_env = git_command(
         repo_root, "diff", "--numstat", "-z", diff_range, "--", env=env
     )
     numstat_raw = _run_command(argv, cwd=repo_root, env=git_env)
-    entries = _parse_git_numstat_z(numstat_raw)
+    entries, unsafe = _parse_git_numstat_z(numstat_raw)
 
     if "..." in diff_range:
         rev_args = ["--right-only", diff_range, "--"]
@@ -1659,7 +1693,7 @@ def _git_diff_stats(
         ) from exc
     if commits < 0:
         raise ChecksError("git rev-list returned negative commit count")
-    return entries, commits
+    return entries, commits, unsafe
 
 
 def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
@@ -1702,7 +1736,11 @@ def _parse_concatenated_json_arrays(raw: bytes) -> list[dict[str, Any]]:
 def _gh_pr_stats(
     repo_root: Path,
     pr_number: int,
-) -> tuple[int, int, int, int, list[_FileStat]]:
+) -> tuple[int, int, int, int, list[_FileStat], int]:
+    """The PR's totals, its listed files, and how many files were left out.
+
+    A file whose name _is_safe_repo_path refuses isn't listed but is counted.
+    """
     validate_pr_number(pr_number)
     pr_str = str(pr_number)
 
@@ -1761,8 +1799,14 @@ def _gh_pr_stats(
     )
     page_items = _parse_concatenated_json_arrays(files_raw)
     entries: list[_FileStat] = []
+    unsafe = 0
     for item in page_items:
-        filename = validate_repo_relative_path(item.get("filename"))
+        filename = item.get("filename")
+        if not isinstance(filename, str):
+            raise ChecksError("gh api PR file entry has no filename string")
+        if not _is_safe_repo_path(filename):
+            unsafe += 1
+            continue
         add = item.get("additions", 0)
         delete = item.get("deletions", 0)
         if not findings._is_strict_int(add) or add < 0:
@@ -1781,6 +1825,7 @@ def _gh_pr_stats(
         int(total_deletions),
         commits,
         entries,
+        unsafe,
     )
 
 
@@ -1862,28 +1907,43 @@ def _extract_component_prefixes(
 
         for raw_prefix in candidates:
             cleaned = raw_prefix.strip().rstrip("/")
-            if not cleaned or cleaned == ".":
+            if not cleaned:
+                continue
+            if cleaned == ".":
+                # A component at the repository root: "" holds every path.
+                prefixes.append(("", label))
                 continue
             validate_repo_relative_path(cleaned)
             prefixes.append((cleaned, label))
     return prefixes
 
 
+def in_component(rel_path: str, prefix: str) -> bool:
+    """Whether ``rel_path`` lies under a component prefix; "" is the root."""
+    return not prefix or rel_path == prefix or rel_path.startswith(prefix + "/")
+
+
 def _match_component(
     rel_path: str,
     prefixes: list[tuple[str, str]],
 ) -> str | None:
+    """The label of the longest prefix holding ``rel_path``; None outside all.
+
+    A path only a root component ("") holds is partitioned by directory, as
+    if no component held it, so a map of one root component still splits a
+    large diff: its label isn't returned for that path.
+    """
     best_len = -1
     best_label: str | None = None
     for prefix, label in prefixes:
-        if rel_path == prefix or rel_path.startswith(prefix + "/"):
+        if in_component(rel_path, prefix):
             plen = len(prefix)
             if plen > best_len or (
                 plen == best_len and (best_label is None or label < best_label)
             ):
                 best_len = plen
                 best_label = label
-    return best_label
+    return best_label if best_len > 0 else None
 
 
 def _default_partition_key(rel_path: str) -> str:
@@ -1904,6 +1964,7 @@ def _build_partitions(
         [_match_component(e.path, prefixes) for e in entries] if prefixes else []
     )
     use_service_map = any(m is not None for m in matched_components)
+    has_root = any(not prefix for prefix, _ in prefixes)
     matched_names = {m for m in matched_components if m is not None}
     fallback_name = "other"
     if fallback_name in matched_names:
@@ -1915,9 +1976,13 @@ def _build_partitions(
 
     buckets: dict[str, dict[str, Any]] = {}
     for idx, entry in enumerate(entries):
-        if use_service_map:
-            name = matched_components[idx] or fallback_name
+        if use_service_map and matched_components[idx] is not None:
+            name = matched_components[idx]
+        elif use_service_map and not has_root:
+            name = fallback_name
         else:
+            # Outside every component's prefix but under the root component,
+            # or no component matched at all: split by directory.
             name = _default_partition_key(entry.path)
         bucket = buckets.get(name)
         if bucket is None:
@@ -1972,23 +2037,24 @@ def size_review(
     if diff_range is not None:
         mode = "diff"
         target = diff_range
-        entries, commits = _git_diff_stats(repo_root, diff_range)
-        files = len(entries)
-        listed_files = files
+        entries, commits, unsafe = _git_diff_stats(repo_root, diff_range)
+        unsafe_paths = unsafe.files
+        listed_files = len(entries)
+        files = listed_files + unsafe_paths
         files_truncated = False
-        binary_files = sum(1 for e in entries if e.binary)
-        additions = sum(e.additions for e in entries)
-        deletions = sum(e.deletions for e in entries)
+        binary_files = sum(1 for e in entries if e.binary) + unsafe.binary
+        additions = sum(e.additions for e in entries) + unsafe.additions
+        deletions = sum(e.deletions for e in entries) + unsafe.deletions
     else:
         assert pr_number is not None
         mode = "pr"
         validate_pr_number(pr_number)
         target = str(pr_number)
-        files, additions, deletions, commits, entries = _gh_pr_stats(
+        files, additions, deletions, commits, entries, unsafe_paths = _gh_pr_stats(
             repo_root, pr_number
         )
         listed_files = len(entries)
-        files_truncated = files > listed_files
+        files_truncated = files > listed_files + unsafe_paths
         binary_files = 0
 
     tier, strategy, partition_recommended, reasons = _classify_size(files, commits)
@@ -2001,6 +2067,8 @@ def size_review(
         "files": files,
         "listedFiles": listed_files,
         "filesTruncated": files_truncated,
+        # Files counted but not listed: their names aren't safe to print.
+        "unsafePathCount": unsafe_paths,
         "binaryFiles": binary_files,
         "additions": additions,
         "deletions": deletions,

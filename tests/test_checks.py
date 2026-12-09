@@ -857,6 +857,118 @@ def test_run_command_bounds_output() -> None:
     )
 
 
+def test_unsafe_paths_and_root_component() -> None:
+    """#168: names vld8 won't print are counted, and '.' is the root component."""
+    with tempfile.TemporaryDirectory(prefix="vld8-unsafe-") as tmp:
+        repo = Path(tmp) / "repo"
+        _init_git_repo(repo)
+        _commit_files(
+            repo,
+            {
+                "app/auth.py": "x = 1\n",
+                "old\tname.py": "z = 1\n" * 5,
+                paths.SERVICEMAP_FILE: json.dumps(
+                    {
+                        "components": [
+                            {"name": "root", "path": "."},
+                            {"name": "app", "path": "app"},
+                        ]
+                    }
+                ),
+            },
+            "base",
+        )
+        _git(repo, "mv", "old\tname.py", "renamed.py")
+        _commit_files(
+            repo,
+            {
+                "app/auth.py": "def v(t, k):\n    return jwt.verify(t, k)\n",
+                "tab\there.py": "t = 1\nt = 2\n",
+                "back\\slash.py": "b = 1\n",
+            },
+            "unsafe names",
+        )
+
+        diff_res = checks.select_checks(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "names git allows but vld8 won't print are counted, not fatal",
+            diff_res["changedPaths"] == ["app/auth.py", "renamed.py"]
+            and diff_res["unsafePathCount"] == 2,
+        )
+        size_res = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "size counts unsafe files and their lines but doesn't list them",
+            size_res["files"] == 4
+            and size_res["listedFiles"] == 2
+            and size_res["unsafePathCount"] == 2
+            and size_res["additions"] == 2 + 2 + 1
+            and {p["name"] for p in size_res["partitions"]} == {"app", "renamed.py"},
+        )
+        renamed = next(p for p in size_res["partitions"] if p["name"] == "renamed.py")
+        check(
+            "a rename from an unsafe name to a safe one is listed",
+            renamed["files"] == 1 and renamed["additions"] == 0,
+        )
+        stats, unsafe = checks._parse_git_numstat_z(
+            b"1\t2\tok.py\x003\t4\tbad\x1bname.py\x00-\t-\tbin\\ary\x00"
+        )
+        check(
+            "numstat keeps lines of an unsafe file in the unsafe totals",
+            [e.path for e in stats] == ["ok.py"]
+            and unsafe
+            == checks._UnsafeStats(files=2, additions=3, deletions=4, binary=1),
+        )
+        check(
+            "a '.' component path is the root, which holds every path",
+            checks._extract_component_prefixes(
+                {"components": [{"name": "r", "path": "./"}]}
+            )
+            == [("", "r")]
+            and checks.in_component("any/file.py", "")
+            and checks.in_component("app/x.py", "app")
+            and not checks.in_component("apps/x.py", "app"),
+        )
+
+        # A map of one root component, which the map skill writes for a
+        # one-app repository, still splits a large diff by directory.
+        (repo / paths.SERVICEMAP_FILE).write_text(
+            json.dumps({"components": [{"name": "app", "path": "."}]}),
+            encoding="utf-8",
+        )
+        _commit_files(
+            repo,
+            {
+                f"{top}/{sub}/f{i}.py": f"V = {i}\n"
+                for top, sub in (("src", "a"), ("src", "b"), ("lib", "c"))
+                for i in range(40)
+            }
+            | {f"tests/d/t{i}.py": "T = 1\n" for i in range(40)},
+            "many files",
+        )
+        wide = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "one root component still partitions a large diff by directory",
+            wide["tier"] == "large"
+            and wide["partitionRecommended"] is True
+            and [(p["name"], p["files"]) for p in wide["partitions"]]
+            == [
+                ("lib/c", 40),
+                ("src/a", 40),
+                ("src/b", 40),
+                ("tests/d", 40),
+                (paths.SERVICEMAP_FILE, 1),
+            ],
+        )
+        _commit_files(repo, {"bin\\ary.dat": b"\x00\x01\x02"}, "unsafe binary")
+        unsafe_bin = checks.size_review(diff_range="HEAD~1..HEAD", repo=repo)
+        check(
+            "an unsafe binary file counts in binaryFiles",
+            unsafe_bin["binaryFiles"] == 1
+            and unsafe_bin["listedFiles"] == 0
+            and unsafe_bin["unsafePathCount"] == 1,
+        )
+
+
 def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-size-diff-") as tmp:
         repo = Path(tmp) / "sized-repo"
@@ -1119,9 +1231,18 @@ def test_size_diff_tiers_renames_binary_and_servicemap() -> None:
         id_only_res = checks.size_review(
             diff_range="main...feat", repo=repo, service_map=id_only_sm
         )
+        id_only_names = {p["name"] for p in id_only_res["partitions"]}
         check(
-            "component without name falls back to id and '.' prefix is skipped",
-            {"svc-only-id", "other"} == {p["name"] for p in id_only_res["partitions"]},
+            "component without name falls back to id; files only the root "
+            "component holds are partitioned by directory",
+            "svc-only-id" in id_only_names
+            and not id_only_names & {"root", "other"}
+            and id_only_names - {"svc-only-id"}
+            == {
+                checks._default_partition_key(e.path)
+                for e in checks._git_diff_stats(repo, "main...feat")[0]
+                if not e.path.startswith("apps/worker/")
+            },
         )
         single_ref_res = checks.size_review(diff_range="HEAD~1", repo=repo)
         check(
@@ -1403,20 +1524,41 @@ def test_size_pr_mocked_gh() -> None:
                     repo=repo,
                 )
         bad_pr_files = json.dumps(
-            [{"filename": "../escape.py", "additions": 1, "deletions": 0}]
+            [
+                {"filename": "../escape.py", "additions": 1, "deletions": 0},
+                {"filename": "tab\there.py", "additions": 2, "deletions": 0},
+                {"filename": "ok.py", "additions": 3, "deletions": 1},
+            ]
         ).encode()
         with mock.patch(
             "vld8.checks._run_bounded",
             side_effect=make_gh_mock(
-                {"changedFiles": 1, "additions": 1, "deletions": 0, "commits": []},
+                {"changedFiles": 3, "additions": 6, "deletions": 1, "commits": []},
                 bad_pr_files,
             ),
         ):
+            unsafe_pr = checks.size_review(pr_number=9, repo=repo)
+        check(
+            "gh api unsafe filenames are counted, not listed, and don't stop sizing",
+            unsafe_pr["files"] == 3
+            and unsafe_pr["listedFiles"] == 1
+            and unsafe_pr["unsafePathCount"] == 2
+            and unsafe_pr["filesTruncated"] is False
+            and [p["name"] for p in unsafe_pr["partitions"]] == ["ok.py"],
+        )
+        with mock.patch(
+            "vld8.checks._run_bounded",
+            side_effect=make_gh_mock(
+                {"changedFiles": 1, "additions": 1, "deletions": 0, "commits": []},
+                b'[{"filename": 5, "additions": 1, "deletions": 0}]',
+            ),
+        ):
             _expect_error(
-                "gh api unsafe filename rejected",
+                "gh api entry without a filename string rejected",
                 checks.size_review,
                 pr_number=9,
                 repo=repo,
+                needle="no filename string",
             )
         too_many = json.dumps(
             [{"filename": "a.py", "additions": 0, "deletions": 0}] * 3501
@@ -2245,6 +2387,7 @@ def main() -> int:
     test_run_command_bounds_output()
     test_size_diff_tiers_renames_binary_and_servicemap()
     test_size_pr_mocked_gh()
+    test_unsafe_paths_and_root_component()
     test_cli_integration()
     test_round1_review_regressions()
     test_git_command_isolation()

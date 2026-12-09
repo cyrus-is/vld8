@@ -1525,26 +1525,56 @@ def _has_errors(errors: dict[str, list[Any]]) -> bool:
     return any(bool(items) for items in errors.values())
 
 
+def _unsafe_paths_left_out(unruled: list[Any]) -> int | None:
+    """Files prepare left out for their names, or None when it left out none.
+
+    prepare.json records them as ``unsafe-path`` unruled entries.
+    """
+    entries = [
+        item
+        for item in unruled
+        if isinstance(item, dict) and item.get("kind") == "unsafe-path"
+    ]
+    if not entries:
+        return None
+    return sum(
+        item["omittedCount"]
+        for item in entries
+        if findings._is_strict_int(item.get("omittedCount"))
+    )
+
+
 def _compute_verdict_and_exit(
     sorted_findings: list[dict[str, Any]],
     errors: dict[str, list[Any]],
-) -> tuple[str, int]:
+    *,
+    unsafe_left_out: int | None = None,
+) -> tuple[str, int, str | None]:
+    """The verdict, the exit code, and why APPROVE was withheld, if it was."""
     has_blocking = any(_is_blocking(item) for item in sorted_findings)
     has_err = _has_errors(errors)
+    reason: str | None = None
     if has_blocking:
         verdict = "REQUEST CHANGES"
     elif has_err:
         verdict = "INCOMPLETE"
+    elif unsafe_left_out is not None:
+        # A file nobody reviewed can't be approved.
+        verdict = "INCOMPLETE"
+        reason = (
+            f"{unsafe_left_out} file(s) with a name vld8 won't print were left "
+            "out of the review, so it can't approve"
+        )
     else:
         verdict = "APPROVE"
 
-    if has_err:
+    if has_err or reason is not None:
         exit_code = 2
     elif has_blocking:
         exit_code = 1
     else:
         exit_code = 0
-    return verdict, exit_code
+    return verdict, exit_code, reason
 
 
 def build_report(
@@ -1742,7 +1772,9 @@ def build_report(
         prior_dispositions = []
 
     lens_assessment = _compute_lens_assessment(sorted_findings)
-    verdict, exit_code = _compute_verdict_and_exit(sorted_findings, errors)
+    verdict, exit_code, verdict_reason = _compute_verdict_and_exit(
+        sorted_findings, errors, unsafe_left_out=_unsafe_paths_left_out(unruled)
+    )
 
     doc_lens = (
         model_doc.get("lens")
@@ -1760,6 +1792,7 @@ def build_report(
         "lens": doc_lens,
         "treeId": doc_tree_id,
         "verdict": verdict,
+        "verdictReason": verdict_reason,
         "exitCode": exit_code,
         "findings": sorted_findings,
         "codeFindingsCount": code_count,
@@ -1859,7 +1892,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         "### Verdict",
         "",
         f"**Verdict:** {_md_escape_inline(report['verdict'])} "
-        f"(exit code {report['exitCode']})",
+        f"(exit code {report['exitCode']})"
+        + (
+            f": {_md_escape_inline(report['verdictReason'])}"
+            if report.get("verdictReason")
+            else ""
+        ),
         "",
     ]
 

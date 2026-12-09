@@ -305,13 +305,11 @@ def _deleted_paths(
             env=env,
         )
         raw = checks._run_command(argv, cwd=repo_root, env=git_env)
-        return {
-            checks.validate_repo_relative_path(tok.decode("utf-8", "surrogateescape"))
-            for tok in raw.split(b"\x00")
-            if tok
-        }
     except checks.ChecksError as exc:
         raise PrepareError(str(exc)) from exc
+    # An unsafe name is never in scope, so it needs no mark either.
+    names = (tok.decode("utf-8", "surrogateescape") for tok in raw.split(b"\x00"))
+    return {rel for rel in names if rel and checks._is_safe_repo_path(rel)}
 
 
 def _toplevel(repo_dir: Path) -> Path:
@@ -452,28 +450,28 @@ def _is_vendored(rel: str, *, prefix: str = "") -> bool:
     )
 
 
-def _list_tracked_paths(repo_root: Path, commit: str) -> list[str]:
+def _list_tracked_paths(repo_root: Path, commit: str) -> tuple[list[str], list[str]]:
+    """The tracked paths at ``commit``, and the names checks._is_safe_repo_path refuses.
+
+    The refused names are only counted, never shown.
+    """
     try:
         raw = trust._run_git(
             repo_root, "ls-tree", "--full-tree", "-r", "--name-only", "-z", commit
         )
     except trust.TrustError as exc:
         raise PrepareError(str(exc)) from exc
-    if not raw:
-        return []
-    tokens = [tok for tok in raw.split(b"\x00") if tok]
-    paths_out: list[str] = []
-    seen: set[str] = set()
-    for tok in tokens:
-        rel_raw = tok.decode("utf-8", "surrogateescape")
-        try:
-            rel = checks.validate_repo_relative_path(rel_raw)
-        except checks.ChecksError as exc:
-            raise PrepareError(str(exc)) from exc
-        if rel not in seen:
-            seen.add(rel)
-            paths_out.append(rel)
-    return sorted(paths_out)
+    safe: set[str] = set()
+    unsafe: list[str] = []
+    for tok in raw.split(b"\x00"):
+        if not tok:
+            continue
+        rel = tok.decode("utf-8", "surrogateescape")
+        if checks._is_safe_repo_path(rel):
+            safe.add(rel)
+        else:
+            unsafe.append(rel)
+    return sorted(safe), unsafe
 
 
 def _load_trusted_prepare_config(
@@ -714,9 +712,9 @@ def _build_risk_list(
         )
     if sizing.get("partitionRecommended"):
         counts = (
-            f"{sizing['filesTotal']} files, {sizing['commits']} commits"
+            f"{_files_counted(sizing)}, {sizing['commits']} commits"
             if mode in ("diff", "pr")
-            else f"{sizing['filesTotal']} files"
+            else _files_counted(sizing)
         )
         subject = "Diff" if mode in ("diff", "pr") else "Scope"
         risks.append(
@@ -778,6 +776,22 @@ def _build_risk_list(
     return risks[:MAX_RISK_ITEMS]
 
 
+def _unsafe_paths_reason(count: int) -> str:
+    return (
+        f"left out {count} path(s) with a name vld8 won't print, or that isn't a "
+        "plain repo-relative path: a control character, a backslash, a drive "
+        "prefix, bytes that aren't UTF-8, or more than "
+        f"{findings.MAX_PATH_LENGTH} characters"
+    )
+
+
+def _files_counted(sizing: dict[str, Any]) -> str:
+    """The file count a size tier was set from, naming any left out of scope."""
+    unsafe = sizing.get("unsafePathCount", 0)
+    total = sizing["filesTotal"] + unsafe
+    return f"{total} files" + (f" ({unsafe} with unsafe names)" if unsafe else "")
+
+
 def _build_unruled_entries(
     *,
     total_files: int,
@@ -785,8 +799,17 @@ def _build_unruled_entries(
     files_truncated: bool,
     packet_doc: dict[str, Any],
     dropped_other_lens: int,
+    unsafe_paths: int = 0,
 ) -> list[dict[str, Any]]:
     unruled: list[dict[str, Any]] = []
+    if unsafe_paths:
+        unruled.append(
+            {
+                "kind": "unsafe-path",
+                "reason": _unsafe_paths_reason(unsafe_paths),
+                "omittedCount": unsafe_paths,
+            }
+        )
     if files_truncated:
         unruled.append(
             {
@@ -1191,7 +1214,7 @@ def render_prompt_markdown(
         f"- **Trust posture:** {trust_note}",
         (
             f"- **Size & strategy:** `{sizing['tier']}` (`{sizing['strategy']}`), "
-            f"{sizing['filesTotal']} file(s) total ({sizing['scopedFiles']} scoped)"
+            f"{_files_counted(sizing)} total ({sizing['scopedFiles']} scoped)"
             + (
                 f", +{sizing['additions']}/-{sizing['deletions']} lines, "
                 f"{sizing['commits']} commit(s)"
@@ -1542,6 +1565,7 @@ def _compute_run_outputs(
     target_ref: str | None,
     diff_range_used: str | None,
     vendored_skipped: int,
+    unsafe_paths: int,
     effective_trusted: bool,
     trusted_packet_arg: bool | None,
     scoped_tree_ref: str | None,
@@ -1572,6 +1596,8 @@ def _compute_run_outputs(
             warnings,
             f"scoped files capped at {MAX_SCOPED_FILES} of {total_files}",
         )
+    if unsafe_paths:
+        packet._append_warning(warnings, _unsafe_paths_reason(unsafe_paths))
 
     if scoped_paths:
         try:
@@ -1641,7 +1667,7 @@ def _compute_run_outputs(
     ]
     try:
         size_tier, strategy, partition_rec, size_reasons = checks._classify_size(
-            total_files, commits
+            total_files + unsafe_paths, commits
         )
         all_partitions = checks._build_partitions(
             partition_entries, service_map_data, include_paths=True
@@ -1670,6 +1696,7 @@ def _compute_run_outputs(
         "filesTotal": total_files,
         "scopedFiles": len(scoped_paths),
         "filesTruncated": files_truncated,
+        "unsafePathCount": unsafe_paths,
         "listedFiles": len(file_stats),
         "additions": additions,
         "deletions": deletions,
@@ -1697,11 +1724,13 @@ def _compute_run_outputs(
         files_truncated=files_truncated,
         packet_doc=packet_doc,
         dropped_other_lens=dropped_other_lens,
+        unsafe_paths=unsafe_paths,
     )
 
     ev = packet_doc.get("evidence", {})
     partial = bool(
         files_truncated
+        or unsafe_paths
         or packet_doc.get("skipped")
         or packet_doc.get("budget", {}).get("partial")
         or ev.get("toolsTruncated")
@@ -2050,16 +2079,16 @@ def prepare_review(
             )
         try:
             tree_id = trust.compute_tree_id(resolved_repo, head_oid)
-            file_stats, commits = checks._git_diff_stats(
+            file_stats, commits, unsafe_stats = checks._git_diff_stats(
                 resolved_repo, pr_range, env=env
             )
-            all_scoped_paths = checks._git_changed_paths(
+            all_scoped_paths, unsafe_paths = checks._git_changed_paths(
                 resolved_repo, pr_range, env=env
             )
         except (checks.ChecksError, trust.TrustError) as exc:
             raise PrepareError(str(exc)) from exc
-        additions = sum(e.additions for e in file_stats)
-        deletions = sum(e.deletions for e in file_stats)
+        additions = sum(e.additions for e in file_stats) + unsafe_stats.additions
+        deletions = sum(e.deletions for e in file_stats) + unsafe_stats.deletions
         scoped_tree_ref: str | None = head_oid
         diff_range_used: str | None = pr_range
         vendored_skipped = 0
@@ -2071,16 +2100,16 @@ def prepare_review(
                 if target_ref is not None
                 else _working_tree_id(resolved_repo, env)
             )
-            file_stats, commits = checks._git_diff_stats(
+            file_stats, commits, unsafe_stats = checks._git_diff_stats(
                 resolved_repo, resolved_range, env=env
             )
-            all_scoped_paths = checks._git_changed_paths(
+            all_scoped_paths, unsafe_paths = checks._git_changed_paths(
                 resolved_repo, resolved_range, env=env
             )
         except (checks.ChecksError, trust.TrustError) as exc:
             raise PrepareError(str(exc)) from exc
-        additions = sum(e.additions for e in file_stats)
-        deletions = sum(e.deletions for e in file_stats)
+        additions = sum(e.additions for e in file_stats) + unsafe_stats.additions
+        deletions = sum(e.deletions for e in file_stats) + unsafe_stats.deletions
         scoped_tree_ref = target_ref
         diff_range_used = resolved_range
         vendored_skipped = 0
@@ -2089,37 +2118,42 @@ def prepare_review(
             tree_id = trust.compute_tree_id(resolved_repo, target_ref)
         except trust.TrustError as exc:
             raise PrepareError(str(exc)) from exc
-        all_tracked = _list_tracked_paths(resolved_repo, target_ref)
+        all_tracked, unsafe_tracked = _list_tracked_paths(resolved_repo, target_ref)
+        # --deep is one component holding the whole repository.
+        prefixes = (
+            _resolve_component_prefixes(target_label, service_map_data)[0]
+            if mode == "component"
+            else [""]
+        )
+
+        def scoped(rel: str) -> bool | None:
+            """Whether ``rel`` is in scope; None for a vendored file."""
+            owner = next((p for p in prefixes if checks.in_component(rel, p)), None)
+            if owner is None:
+                return False
+            return None if _is_vendored(rel, prefix=owner) else True
+
         all_scoped_paths = []
         vendored_skipped = 0
-        if mode == "component":
-            prefixes, _ = _resolve_component_prefixes(target_label, service_map_data)
-            for rel in all_tracked:
-                owner = next(
-                    (
-                        prefix
-                        for prefix in prefixes
-                        if rel == prefix or rel.startswith(prefix + "/")
-                    ),
-                    None,
+        for rel in all_tracked:
+            in_scope = scoped(rel)
+            if in_scope is None:
+                vendored_skipped += 1
+            elif in_scope:
+                all_scoped_paths.append(rel)
+        unsafe_scope = [scoped(rel) for rel in unsafe_tracked]
+        unsafe_paths = sum(1 for in_scope in unsafe_scope if in_scope)
+        vendored_skipped += sum(1 for in_scope in unsafe_scope if in_scope is None)
+        if mode == "component" and not all_scoped_paths:
+            raise PrepareError(
+                "component matched no tracked files"
+                + (
+                    f" with a name vld8 will print ({unsafe_paths} have unsafe names)"
+                    if unsafe_paths
+                    else ""
                 )
-                if owner is None:
-                    continue
-                if _is_vendored(rel, prefix=owner):
-                    vendored_skipped += 1
-                else:
-                    all_scoped_paths.append(rel)
-            if not all_scoped_paths:
-                raise PrepareError(
-                    f"component matched no tracked files: "
-                    f"{checks.safe_error_text(target_label)}"
-                )
-        else:
-            for rel in all_tracked:
-                if _is_vendored(rel):
-                    vendored_skipped += 1
-                else:
-                    all_scoped_paths.append(rel)
+                + f": {checks.safe_error_text(target_label)}"
+            )
         file_stats = [
             checks._FileStat(path=rel, additions=0, deletions=0, binary=False)
             for rel in all_scoped_paths
@@ -2141,6 +2175,7 @@ def prepare_review(
         target_ref=target_ref,
         diff_range_used=diff_range_used,
         vendored_skipped=vendored_skipped,
+        unsafe_paths=unsafe_paths,
         effective_trusted=effective_trusted,
         trusted_packet_arg=trusted_packet_arg,
         scoped_tree_ref=scoped_tree_ref,
