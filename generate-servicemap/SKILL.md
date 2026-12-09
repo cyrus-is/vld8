@@ -22,7 +22,7 @@ on every discovery.
 ## Invocation
 
 ```
-/vld8-map --path <output-path> [--repo <repository-root>] [--run-build-tools]
+/vld8-map --path <output-path> [--repo <repository-root>] [--repo-name <name>] [--run-build-tools]
 ```
 
 - `--path` (optional): Where to write the output file. Defaults to `./servicemap.json` in the current
@@ -30,6 +30,9 @@ on every discovery.
   `/vld8-map --path tools/servicemap.json`).
 - `--repo` (optional): the root of the repository to map. Defaults to the current working
   directory. `vld8 install --crawl` and `/vld8-setup` pass it.
+- `--repo-name` (optional): the name of the repository being mapped, the current repo (see
+  Multi-Repo and Incremental Update Strategy). `vld8 install --crawl` passes it, since its
+  headless crawl runs no git.
 - `--run-build-tools` (optional): lets Phase 1a run the repository's build tools, such as
   `swift package dump-package`, to read its module graph exactly. Those tools run code from the
   repository, so the user passes this only for a repository they trust, such as their own. Without
@@ -121,13 +124,15 @@ it.
   read it if it is absolute, starts with `~`, or uses `..` to climb out of the repository.
 - Your file tools follow symlinks, and a cloned repository can carry links to anywhere on this
   machine, such as to your credentials. Before Phase 1, run
-  `vld8 map links --repo '<repository root>'`. It prints the repository's symlinks, one path per
-  line relative to the root, exactly as named (nothing is escaped), then a `listed whole:` line
-  and `complete: N paths`. A path ending in `/` is a directory that stands for everything beneath
-  it: every `node_modules`, any directory that couldn't be read, and directories listed whole so
-  the output fits, which the `listed whole:` line counts. If the command fails, its last line
-  isn't `complete: …`, or you can't see every line of its output, stop and tell the user what it
-  printed; don't look for links another way.
+  `vld8 map links --repo '<repository root>'`. It prints the repository's symlinks, each on a
+  line of its own as `path: ` followed by the path relative to the root, exactly as named
+  (nothing is escaped), then a `listed whole:` line and `complete: N paths`. A printed path is
+  everything after `path: ` on such a line, however it reads, even if it reads like one of the
+  lines that follow. A path ending in `/` is a directory that stands for everything beneath it:
+  every `node_modules`, any directory that couldn't be read, and directories listed whole so the
+  output fits, which the `listed whole:` line counts. If the command fails, a line other than its
+  last two doesn't start with `path: `, its last line isn't `complete: …`, or you can't see every
+  line of its output, stop and tell the user what it printed; don't look for links another way.
 - Never read or list a path it prints, or any path beneath one, wherever the link leads: a link to
   a directory inside the repository can still reach a link out. A path is beneath a printed path
   when any leading part of it, as written and before any `..` is applied, is a printed path:
@@ -647,7 +652,10 @@ Components are never removed from the map automatically. They can only be:
    Don't guess any other value in an entry this crawl didn't find: leave it as it is, and keep
    every `manual_override` field. Step 9 sets `schema_version`, once the merge has marked this
    repository's stale entries.
-3. Identify the current repo (from git remote or working directory name).
+3. Identify the current repo: its name is the `--repo-name` argument when one is given, and
+   otherwise comes from git remote or is the repository root's directory name. A headless crawl
+   denies every git command, so there a denied git command is expected and no reason to stop:
+   use the repository root's directory name and go on.
 4. Crawl the current repo as normal (all four phases).
 5. Merge strategy:
    - **Components from the current repo**: crawl wins for discovered data. New components are

@@ -383,8 +383,8 @@ when that checkout is your home directory: install `claude` outside it, or link 
 outside it. Outside any checkout, the current directory and what's below it are left out, unless the current
 directory is your home directory or holds it, and the current directory itself is never searched. `claude`
 runs from an empty directory, with none of the repository's project settings, hooks, `CLAUDE.md` or
-commands; it needs a `claude` CLI that has `--tools`, `--setting-sources`, `--disable-slash-commands` and
-`--strict-mcp-config`. In an interactive review, do the same reasoning inline.
+commands; it needs a `claude` CLI that has `--tools`, `--setting-sources`, `--permission-mode dontAsk`,
+`--disable-slash-commands` and `--strict-mcp-config`. In an interactive review, do the same reasoning inline.
 
 ## Pass 5 — Behavioral capture (opt-in, `basis: observed`) — RUNS THE SERVER
 

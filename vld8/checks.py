@@ -686,23 +686,14 @@ def _is_dot_git(holder: Path, name: str) -> bool:
     return (named.st_dev, named.st_ino) == (dot_git.st_dev, dot_git.st_ino)
 
 
-def find_program(
-    name: str, where: Path, env: Mapping[str, str] | None = None
-) -> tuple[str, str]:
-    """``name``'s absolute path, and the search path it was found in.
+def program_search_path(where: Path, env: Mapping[str, str] | None = None) -> str:
+    """The search path :func:`find_program` looks in for a program run in ``where``.
 
-    vld8 runs git and gh in a repository it doesn't trust, so they are looked
-    up in :func:`_search_path` for the checkout that holds ``where`` (see
+    :func:`_search_path` for the checkout that holds ``where`` (see
     :func:`checkout_root`), or for ``where`` itself when none does, and the
-    same for where ``where``'s links lead, when that's elsewhere. Callers
-    give the program that search path as its PATH too, for the programs it
-    runs in turn, such as ssh. ``env`` is the environment whose PATH is read
-    (default: vld8's own). Raises ChecksError when the program isn't there.
-    Found once per directory and PATH while git_config_cache() is active.
+    same for where ``where``'s links lead, when that's elsewhere. ``env`` is
+    the environment whose PATH is read (default: vld8's own).
     """
-    key = ("program", name, str(where), os.pathsep.join(os.get_exec_path(env)))
-    if _run_cache is not None and key in _run_cache:
-        return _run_cache[key]
     root = checkout_root(where) or where
     search = _search_path(root, env=env)
     try:
@@ -714,6 +705,25 @@ def find_program(
         search = os.pathsep.join(
             d for d in search.split(os.pathsep) if not _inside(d, led_to)
         )
+    return search
+
+
+def find_program(
+    name: str, where: Path, env: Mapping[str, str] | None = None
+) -> tuple[str, str]:
+    """``name``'s absolute path, and the search path it was found in.
+
+    vld8 runs git and gh in a repository it doesn't trust, so they are looked
+    up in :func:`program_search_path` for ``where``. Callers
+    give the program that search path as its PATH too, for the programs it
+    runs in turn, such as ssh. ``env`` is the environment whose PATH is read
+    (default: vld8's own). Raises ChecksError when the program isn't there.
+    Found once per directory and PATH while git_config_cache() is active.
+    """
+    key = ("program", name, str(where), os.pathsep.join(os.get_exec_path(env)))
+    if _run_cache is not None and key in _run_cache:
+        return _run_cache[key]
+    search = program_search_path(where, env)
     found = shutil.which(name, path=search)
     if found is None:
         raise ChecksError(
