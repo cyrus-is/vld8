@@ -46,10 +46,16 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 - First, before this skill runs anything else, check `PATH`: run `printf '%s\n' "$PATH"`. Every
   command this skill runs by name is looked up through it, from `realpath` and `command -v` here
   to `ls`, `grep` and `go` in step 2's crawl. An empty entry, `.`, or any other relative entry is
-  looked up from the current directory, which is often the target and is the target in step 2:
-  through one, a command could run a program the target ships. If any `:`-separated entry is
-  empty or doesn't start with `/`, stop, and tell the user which entry, and that they can take it
-  out of `PATH` and restart Claude Code.
+  looked up from the current directory, which is often the target and is the target in step 2,
+  and an absolute entry inside the target, such as a project virtualenv's `bin` or one direnv
+  adds, is the target's own: through either, a command could run a program the target ships. The
+  target repo is the directory the next item names. If any `:`-separated entry is empty, doesn't
+  start with `/`, or lies inside the target repo, stop, and tell the user which entry, and that
+  they can take it out of `PATH` and restart Claude Code. Compare each entry, and the directory it
+  resolves to, with the target repo and the directory that resolves to. Resolve a directory with
+  the shell's own `cd` and `pwd -P`, as `(cd -- '<directory>' && pwd -P)`, not with `realpath`,
+  which is looked up through the `PATH` this check hasn't cleared yet; compare an entry that
+  doesn't exist as written.
 - The **target repo** is the current working directory unless the user names another path.
   `<target>` in the steps below is that directory resolved with `realpath`. Never take it from git:
   `git rev-parse --show-toplevel` can name a repository that encloses the target, or any directory

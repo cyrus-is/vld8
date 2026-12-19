@@ -3803,18 +3803,30 @@ def main() -> int:
         and not re.search(r"PYTHONPATH=<|(?<!')<(?:python|vld8)>'? -", setup_md),
     )
     # The skill runs commands by name from step 1 on, `realpath` among them,
-    # often in the target, so an empty or relative PATH entry would find
-    # programs the target ships. The check comes first, whatever the flags.
+    # often in the target, so an empty or relative PATH entry, or one inside the
+    # target, would find programs the target ships. The check comes first,
+    # whatever the flags, and resolves with shell builtins, not `realpath`.
     check(
-        "/vld8-setup checks PATH for an empty or relative entry before it runs "
-        "anything",
+        "/vld8-setup checks PATH for an empty or relative entry, or one inside the "
+        "target, before it runs anything",
         step1.startswith(
             "Locate the toolkit and confirm the target - First, before this skill "
             "runs anything else, check `PATH`: run `printf '%s\\n' \"$PATH\"`."
         )
-        and "If any `:`-separated entry is empty or doesn't start with `/`, stop, and "
-        "tell the user which entry"
+        and "and an absolute entry inside the target, such as a project virtualenv's "
+        "`bin` or one direnv adds, is the target's own: through either, a command "
+        "could run a program the target ships."
         in step1
+        and "If any `:`-separated entry is empty, doesn't start with `/`, or lies "
+        "inside the target repo, stop, and tell the user which entry"
+        in step1
+        and "Compare each entry, and the directory it resolves to, with the target "
+        "repo and the directory that resolves to. Resolve a directory with the "
+        "shell's own `cd` and `pwd -P`, as `(cd -- '<directory>' && pwd -P)`, not "
+        "with `realpath`"
+        in step1
+        and step1.index("check `PATH`")
+        < step1.index("The **target repo** is the current working directory")
         and "--no-servicemap` was passed, check `PATH`" not in step1,
     )
     check(

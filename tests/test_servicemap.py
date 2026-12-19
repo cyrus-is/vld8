@@ -1053,8 +1053,8 @@ def test_docs_and_skill_alignment() -> None:
         skill_md.count("<!-- vld8-command: start -->\n") == 1
         and skill_md.count("<!-- vld8-command: end -->\n") == 1
         and "the `vld8` CLI, when `command -v vld8` prints an absolute path that lies "
-        "outside the repository root, as its `realpath` does: run it as `PYTHONPATH= "
-        "'<vld8>' …`, with that path;"
+        "outside the repository root, resolved with `realpath`, as its own `realpath` "
+        "does: run it as `PYTHONPATH= '<vld8>' …`, with that path;"
         in flat_run
         and "otherwise `'<python>' -E -P -m vld8 …` when vld8 is installed for that "
         "Python, or `PYTHONPATH='<clone>' '<python>' -P -m vld8 …` with a clone of "
@@ -1064,7 +1064,8 @@ def test_docs_and_skill_alignment() -> None:
         and "`<python>` is Python 3.14 or later, which vld8 needs. Take the path "
         "`command -v python3.14`, or else `command -v python3`, prints, and check it "
         "before you run it: it must be absolute, and it and its `realpath` must both "
-        "lie outside the repository root. A version manager's shim there picks its "
+        "lie outside the repository root, resolved with `realpath`. A version "
+        "manager's shim there picks its "
         "interpreter from files in the current directory, so then ask it from "
         "outside the repository: `(cd / && '<that path>' -c 'import sys; "
         "print(sys.executable)')`. Use the path that prints only when it passes the "
@@ -1080,25 +1081,39 @@ def test_docs_and_skill_alignment() -> None:
     setup_md = " ".join(
         (ROOT / "vld8-setup" / "SKILL.md").read_text(encoding="utf-8").split()
     )
-    stop_on_path = (
-        "If any `:`-separated entry is empty or doesn't start with `/`, stop, and tell "
-        "the user which entry, and that they can take it out of `PATH` and restart "
-        "Claude Code."
+    # Both skills stop on an entry inside the repository too, as written or
+    # resolved, and resolve with the shell's builtins: `realpath` would itself
+    # be looked up through the PATH the check hasn't cleared.
+    path_check = (
+        "If any `:`-separated entry is empty, doesn't start with `/`, or lies inside "
+        "the repository root, stop, and tell the user which entry, and that they can "
+        "take it out of `PATH` and restart Claude Code. Compare each entry, and the "
+        "directory it resolves to, with the repository root and the directory that "
+        "resolves to. Resolve a directory with the shell's own `cd` and `pwd -P`, as "
+        "`(cd -- '<directory>' && pwd -P)`, not with `realpath`, which is looked up "
+        "through the `PATH` this check hasn't cleared yet; compare an entry that "
+        "doesn't exist as written."
     )
     check(
-        "SKILL.md checks PATH for an empty or relative entry before it runs anything, "
-        "as /vld8-setup does",
+        "SKILL.md checks PATH for an empty or relative entry, or one inside the "
+        "repository, before it runs anything, as /vld8-setup does",
         flat_run.startswith(
             "**Check `PATH` first.** Before this skill runs anything else, run "
             "`printf '%s\\n' \"$PATH\"`."
         )
-        and stop_on_path in flat_run
-        and stop_on_path in setup_md,
+        and "and an absolute entry inside the repository, such as a project "
+        "virtualenv's `bin` or one direnv adds, is the repository's own: through "
+        "either, a command could run a program the repository ships."
+        in flat_run
+        and path_check in flat_run
+        and path_check.replace("the repository root", "the target repo") in setup_md
+        and "The target repo is the directory the next item names." in setup_md
+        and "doesn't start with `/`, stop" not in flat_run + setup_md,
     )
     find_go = (
         "Take the path `command -v go` prints, if any, and check it before you run "
         "it: it must be absolute, and it and its `realpath` must both lie outside the "
-        "repository root."
+        "repository root, resolved with `realpath`."
     )
     goroot = (
         "`(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`. `<go>` is "
@@ -1109,7 +1124,10 @@ def test_docs_and_skill_alignment() -> None:
         "SKILL.md runs go by an absolute path outside the repository, asking a "
         "version manager's shim from outside it, as /vld8-setup does",
         find_go in flat_run
-        and find_go.replace("the repository root", "`<target>`") in setup_md
+        and find_go.replace(
+            "the repository root, resolved with `realpath`", "`<target>`"
+        )
+        in setup_md
         and goroot in flat_run
         and goroot in setup_md
         and "Wherever Phase 1a runs `go`, run `'<go>'` in its place, with the rest of "
@@ -1303,9 +1321,10 @@ def test_phase_1_service_signals() -> None:
             "crontabs",
             "supervisord",
             "Celery, Sidekiq or RQ workers",
-            "a docker-compose service whose `command:` or `entrypoint:` runs a program "
-            "from this repository, its image built from a `build:` in this repository "
-            "(`command: node worker.js`), with or without `ports:`.",
+            "a docker-compose service whose `command:` or `entrypoint:`, or the build "
+            "`target:` it names, runs a program from this repository, its image built "
+            "from a `build:` in this repository (`command: node worker.js`, or "
+            "`target: worker`), with or without `ports:`.",
         ),
         "Infrastructure defined in code": (
             "CDK, Pulumi or SST",
@@ -1478,8 +1497,9 @@ def test_phase_1_service_signals() -> None:
         and all(low <= high for low, high in ranges)
         and all(ranges[i][0] > ranges[i + 1][1] for i in range(len(ranges) - 1))
         and "close to a declaration" in tiers
-        and "(a process-manager entry, a compose service's `command:` or "
-        "`entrypoint:`, a function defined in infrastructure code or by convention,"
+        and "(a process-manager entry, a compose service's `command:`, `entrypoint:` "
+        "or build `target:`, a function defined in infrastructure code or by "
+        "convention,"
         in tiers
         and "a `listen` call or a route in library code, outside every recorded "
         "component, that no recorded service or app is seen to call or serve."
@@ -1513,7 +1533,8 @@ def test_phase_1_service_signals() -> None:
         in record
         and "- then, the signals that run or deploy a program: process-manager files, "
         "infrastructure in code, launchd plists, `SMAppService`, a Dockerfile's "
-        "`EXPOSE`, and a compose service's `ports:`, `command:` or `entrypoint:`;"
+        "`EXPOSE`, and a compose service's `ports:`, `command:`, `entrypoint:` or "
+        "build `target:`;"
         in record
         and "- last, every other listen call and route, which becomes a new component "
         "only if no rule places it then. A top-level listen call in a module that "
@@ -1543,15 +1564,30 @@ def test_phase_1_service_signals() -> None:
         in rule_text.get("1", "")
         and "Add an `evidence[]` entry for the signal to that component."
         in rule_text.get("1", "")
-        and "A compose service built from that image runs that program when it sets "
-        "no `command:` or `entrypoint:`, or sets one that starts that component's own "
-        "entry point (`command: node server.js` for a recorded service whose entry "
-        "point is `server.js`)."
-        in rule_text.get("1", "")
         and "Another program from the same code, such as a second binary, another "
-        "`Procfile` process type, or a compose service whose `command:` or "
-        "`entrypoint:` runs another program, falls under rule 2."
+        "`Procfile` process type, or a compose service that runs another command or "
+        "builds another `target:`, falls under rule 2."
         in rule_text.get("1", ""),
+    )
+    # Rule 1 takes a compose service for the program its image is only by the
+    # whole command, as a Procfile line is: the same entry point started in
+    # another role, or another build target, is another process type.
+    check(
+        "Phase 1 folds a compose service into the program its image is only when it "
+        "runs that program's whole command",
+        "A compose service built from that image runs that program only when it "
+        "sets no `command:` or `entrypoint:` and builds the same image, from the same "
+        "Dockerfile and the same `target:`, or when it sets the same command that "
+        "component runs as (`command: node server.js` for a recorded service whose "
+        "image runs `node server.js`)."
+        in rule_text.get("1", "")
+        and "Judge by the whole command, as for a `Procfile` line: the same entry "
+        "point started in another role, such as `command: bin/rails "
+        "solid_queue:start` where the recorded service runs `bin/rails server`, or "
+        '`command: ["/app", "worker"]` where it runs `/app serve`, is another process '
+        "type, under rule 2."
+        in rule_text.get("1", "")
+        and "own entry point" not in rule_text.get("1", "").partition("compose")[2],
     )
     # A compose service that runs a program of this repository's is a run
     # signal with or without ports:, and rule 2 reads its path from the
@@ -1559,16 +1595,38 @@ def test_phase_1_service_signals() -> None:
     check(
         "Phase 1 makes a compose service that starts another program of this "
         "repository a component, its path read from its command",
-        "a compose service whose `command:` or `entrypoint:` starts such a program "
-        "from this repository (`command: node worker.js` where the image's recorded "
-        "service starts `server.js`), with or without `ports:`,"
+        "a compose service built from this repository that sets a command no "
+        "recorded component runs as (`command: node worker.js` where the image's "
+        "recorded service runs `node server.js`), or sets none and builds another "
+        "`target:` than that service's image, with or without `ports:`,"
         in rule_text.get("2", "")
-        and "For such a compose service, the `path` rules below read its `command:` or "
-        "`entrypoint:`, not its `build:`, and resolve a relative path there from the "
-        "`build:` context, where the image's files come from, not from the compose "
-        "file's directory."
+        and "For a compose service this rule makes a component, the `path` rules below "
+        "read the command it runs, its `command:` or `entrypoint:` or else its "
+        "target's `CMD` or `ENTRYPOINT`, not its `build:`."
         in rule_text.get("2", "")
         and "the `path` rules below read" not in rule_text.get("1", ""),
+    )
+    # The command names a file in the image, which the Dockerfile's WORKDIR and
+    # COPY lines map back to the build context; where they don't show it, the
+    # crawl records the service at the compose file, at lower confidence.
+    check(
+        "Phase 1 resolves a compose command's path through the Dockerfile's WORKDIR "
+        "and COPY lines, and records the service at lower confidence where it can't",
+        "A path in that command is a path in the image, never one on this machine: "
+        "an absolute one names it directly, and a relative one is relative to the "
+        "image's `WORKDIR`. Trace it through the Dockerfile's `WORKDIR`, `COPY` and "
+        "`ADD` lines to the file in the `build:` context it was copied from, never to "
+        "one beside the compose file: with `WORKDIR /app` and `COPY src/ /app`, `node "
+        "worker.js` is `<context>/src/worker.js`, and a file another stage builds and "
+        "copies in with `COPY --from` is a build output, under the `path` rules below."
+        in rule_text.get("2", "")
+        and "Where the Dockerfile doesn't show which file it is, as when a build "
+        "argument sets a `COPY` source or the `WORKDIR`, don't guess: record the "
+        "service at the compose file, as the last `path` case does for a path not in "
+        "the checkout, give it a confidence of 0.5–0.7 in place of its tier's, and say "
+        "so in `discovery_method`."
+        in rule_text.get("2", "")
+        and "resolve a relative path there from the `build:` context" not in flat,
     )
     check(
         "Phase 1 makes a separate program its own component, but not a route or fork",
@@ -1596,7 +1654,7 @@ def test_phase_1_service_signals() -> None:
         "the innermost one where components nest. A component recorded at the file "
         "that holds its signal, under the last `path` case below, holds none of that "
         "file's other signals: they sit in the component around that file, such as "
-        "the stack, or in a stack recorded at that same file, its config file (see "
+        "the stack, or in a stack recorded at that same file as its own code (see "
         '"A directory that matches more than one type is one component" above). In a '
         "service or app, a listener gets an `evidence[]` entry for the listen call, "
         "and a route is one of its endpoints, which Phase 2 traces. An entry-point "
@@ -1660,7 +1718,7 @@ def test_phase_1_service_signals() -> None:
     )
     check(
         "Phase 1 gives a directory that matches several types to one, infrastructure "
-        "first, and records a stack beside the program it deploys at its config file",
+        "first, and records a stack beside the program it deploys at its own code",
         precedence.startswith(
             " It takes the first of these types whose heuristic it matches: "
             "infrastructure, then service or app, then library."
@@ -1672,8 +1730,7 @@ def test_phase_1_service_signals() -> None:
         and "Where the stack deploys a separate program from that same directory, such "
         "as a Next.js app at the repository root beside the SST v3 config that "
         "deploys it, the program keeps the directory, and the stack is recorded at "
-        "its config file (`sst.config.ts`), as the last `path` case below records a "
-        "component at a file, so neither is lost."
+        "its own code, so neither is lost."
         in precedence
         and "Tell the two apart by what the stack's code names. Its own entry point is "
         "what its tool runs to build the stack: the command `cdk.json`'s `app` names, "
@@ -1681,36 +1738,136 @@ def test_phase_1_service_signals() -> None:
         "deploys is one it names by path as a site, function or container, here that "
         "same directory"
         in precedence
+        and "a CDK `ContainerImage.fromAsset('.')` or a Pulumi image's "
+        '`context: "."` names it too'
+        in precedence
         # The rule follows the heuristics and comes before the scan, whose
         # recording rules then find each directory's one component.
         and flat.index("**Utility containers**")
         < flat.index("**A directory that matches more than one type")
         < flat.index("**Scan for service signals in every crawl.**"),
     )
-    # The stack's config file is one vld8 checks takes as a component path, and
-    # it gets the changes to that file over a program at the root.
+    # A config file holds a stack's code only for SST: CDK's is the app file and
+    # its stacks, Pulumi's the program it runs. Each tool's case is named, and a
+    # stack whose code spans directories keeps one path and cites the rest.
+    check(
+        "Phase 1 records a stack beside its program at the stack's code, for SST, "
+        "CDK and Pulumi each, with one path and the rest as evidence",
+        "Record the stack, then, at its own code: - for SST, `sst.config.ts`, or the "
+        "directory it imports its stack code from (`infra/`) when it does; - for CDK, "
+        "the directory that holds the stack definitions (`lib/` in CDK's TypeScript "
+        "layout), with the file `cdk.json`'s `app` runs (`bin/app.ts`) as evidence; - "
+        "for Pulumi, the program `Pulumi.yaml` runs: its directory when that "
+        "directory is its own, and otherwise its file (`index.ts`, `__main__.py` or "
+        "`main.go`)."
+        in precedence
+        and "A component has one `path`. Where a stack's code spans more than one "
+        "directory, record it at the one that holds the stack definitions (the one "
+        "that holds most of them, where several do), and cite the files elsewhere, "
+        "`cdk.json`, `Pulumi.yaml` or `sst.config.ts` among them, as `evidence[]`."
+        in precedence
+        and "Where the stack definitions sit in the program's directory, not one of "
+        "their own, as in a CDK app in Go, which defines its stack in the file that "
+        "holds `main()`, record the stack at that file, as the last `path` case below "
+        "records a component at a file."
+        in precedence
+        and "`vld8 checks` attributes a change to a component by its `path`, not its "
+        "`evidence[]`, so a change to a file cited only as evidence, such as "
+        "`bin/app.ts`, goes where it would without the stack; that is accepted."
+        in precedence
+        and "recorded at its config file" not in precedence,
+    )
+    # Each layout's stack path is one vld8 checks and the validator take: the
+    # stack gets the changes under it, a file cited only as evidence goes where
+    # it would without the stack, and the map validates, its evidence verified.
     from vld8 import checks as vld8_checks
 
-    prefixes = vld8_checks._extract_component_prefixes(
-        {
-            "components": [
-                {"id": "app-web", "name": "web", "type": "app", "path": "."},
-                {
-                    "id": "infra-sst",
-                    "name": "sst",
-                    "type": "infrastructure",
-                    "path": "sst.config.ts",
-                },
+    layouts = {
+        # CDK in TypeScript: the app file in bin/, the stacks in lib/.
+        "CDK": (
+            {
+                "cdk.json": '{"app": "npx ts-node bin/app.ts"}\n',
+                "bin/app.ts": "new ApiStack(app, 'Api');\n",
+                "lib/api-stack.ts": "ContainerImage.fromAsset('.');\n",
+                "Dockerfile": "FROM node:22\n",
+                "src/server.ts": "app.listen(3000);\n",
+            },
+            "lib",
+            ("lib/api-stack.ts", "bin/app.ts", "cdk.json"),
+        ),
+        # SST v3 importing its stack code from infra/.
+        "SST with infra/": (
+            {
+                "sst.config.ts": 'await import("./infra/web");\n',
+                "infra/web.ts": 'new sst.aws.Nextjs("Web");\n',
+                "app/page.tsx": "export default function Page() {}\n",
+            },
+            "infra",
+            ("infra/web.ts", "sst.config.ts"),
+        ),
+        # SST v3 with its stack code in its config file.
+        "SST": (
+            {
+                "sst.config.ts": 'new sst.aws.Nextjs("Web");\n',
+                "app/page.tsx": "export default function Page() {}\n",
+            },
+            "sst.config.ts",
+            ("sst.config.ts",),
+        ),
+        # Pulumi running index.ts at the root, beside the program it builds.
+        "Pulumi": (
+            {
+                "Pulumi.yaml": "name: web\n",
+                "index.ts": 'new docker.Image("web", {build: {context: "."}});\n',
+                "Dockerfile": "FROM node:22\n",
+                "src/server.ts": "app.listen(3000);\n",
+            },
+            "index.ts",
+            ("index.ts", "Pulumi.yaml"),
+        ),
+    }
+    for layout, (files, stack_path, cited) in layouts.items():
+        with tempfile.TemporaryDirectory(prefix="vld8-sm-stack-") as tmp:
+            repo = Path(tmp) / "sample-repo"
+            for rel, text in files.items():
+                (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+                (repo / rel).write_text(text, encoding="utf-8")
+
+            def cite(rel: str, files=files) -> dict:
+                line = files[rel].split("\n")[0]
+                return {**_cite(rel, 1, 1), "sha256": SM.hash_lines([line])}
+
+            m = _base_v12_map()
+            program, _, stack = m["components"]
+            program.update(name="web", path=".", evidence=[cite([*files][-1])])
+            stack.update(name="stack", path=stack_path, evidence=[*map(cite, cited)])
+            m["components"] = [program, stack]
+            m["metadata"]["total_components"] = 2
+            m["metadata"]["component_counts"] = {"service": 1, "infrastructure": 1}
+            m["metadata"]["repo_staleness"][0]["components"] = 2
+            res = SM.validate_map(
+                m, check_evidence=True, repo_path=repo, repo_name="sample-repo"
+            )
+            with_stack = vld8_checks._extract_component_prefixes(m)
+            without = vld8_checks._extract_component_prefixes({"components": [program]})
+            only_cited = [
+                rel for rel in cited if not vld8_checks.in_component(rel, stack_path)
             ]
-        }
-    )
-    check(
-        "vld8 checks gives a stack's config file to the stack recorded there, beside "
-        "a program at the root",
-        prefixes == [("", "web"), ("sst.config.ts", "sst")]
-        and vld8_checks._match_component("sst.config.ts", prefixes) == "sst"
-        and vld8_checks._match_component("app/page.tsx", prefixes) is None,
-    )
+            check(
+                f"a {layout} stack beside the program it deploys keeps one path, which "
+                "vld8 checks and the validator take, and cites the rest",
+                not res.errors
+                and not res.warnings
+                and res.evidence_counts["verified"] == len(cited) + 1
+                and with_stack == [("", "web"), (stack_path, "stack")]
+                and vld8_checks._match_component(cited[0], with_stack) == "stack"
+                and all(
+                    vld8_checks._match_component(rel, with_stack)
+                    == vld8_checks._match_component(rel, without)
+                    for rel in only_cited
+                )
+                and len(only_cited) == len(cited) - 1,
+            )
     check(
         "Phase 1b places a listen call or route the scan saw no caller or server "
         "for, once step 2 has recorded its components",
@@ -5517,11 +5674,19 @@ def test_map_hash() -> None:
         "hash` leaves alone and that has no valid `sha256` is deleted and reported, "
         "and a hash it prints for one of this repo's entries there is copied in."
         in flat_skill
+        # Phase 3's rules for an override's evidence include its correction of
+        # a moved entry, which the bullet names as Phase 3 says it.
         and '- **Manual overrides**: any field with `"manual_override": true` is '
         "preserved, not overwritten, except `evidence[]`: Phase 3's rules for it "
-        "apply to every component and connection, this one included. So a hash "
-        "`vld8 map hash` prints is copied in, and an entry it leaves alone that has "
-        "no valid `sha256` is deleted and reported."
+        "apply to every component and connection, this one included. So where this "
+        "crawl found the component or connection, an entry it corrects, such as one "
+        "that has moved, gets its `file` or `lines` fixed and its `sha256` dropped, "
+        "and is hashed again; a hash `vld8 map hash` prints is copied in; and an "
+        "entry it leaves alone that has no valid `sha256` is deleted and reported."
+        in flat_skill
+        and "When you correct an entry on a component or connection this crawl found, "
+        "such as one the validator reports as changed or moved, fix its `file` or "
+        "`lines`, delete its `sha256`, and run `vld8 map hash` again."
         in flat_skill
         and "entry with no valid `sha256` is deleted" not in flat_skill
         and "deletion of an `evidence[]` entry with no valid" not in flat_skill
@@ -5656,19 +5821,40 @@ def test_map_hash() -> None:
         in flat_sm_readme
         and "reads only files relative" not in flat_sm_readme
         and "- Fields with `manual_override: true` are preserved, except `evidence[]`, "
-        "where an entry is hashed or deleted as above"
+        "which follows the skill's evidence rules: in a component the crawl found, an "
+        "entry that has moved is re-pointed and hashed again, and the others are "
+        "hashed, left alone or deleted as above"
         in flat_sm_readme
         and 'Fields marked `"manual_override": true` are kept, and connections that '
-        "belong to other repos are preserved, with one exception in both: an "
-        "`evidence[]` entry with no valid hash that `vld8 map hash` can't supply, one "
-        "citing another repo or in a stale component, is deleted, and the crawl's "
-        "report lists it. The connection or field itself stays."
+        "belong to other repos are preserved, but the crawl's evidence rules still "
+        "apply to their `evidence[]`. In a component the crawl found, an entry that "
+        "has moved is re-pointed and hashed again. An entry with no valid hash gets "
+        "the one `vld8 map hash` supplies, or, where it can't supply one, as for an "
+        "entry citing another repo or in a stale component, is deleted, and the "
+        "crawl's report lists it. The connection or field itself stays."
         in flat_readme
+        and "one exception"
+        not in flat_readme.partition("Re-running it updates")[2][:600]
         and "this component's fields are preserved during incremental updates, except "
-        "`evidence[]`: `/vld8-map` applies its evidence rules to every component, "
-        "copying in the hashes `vld8 map hash` prints and deleting an entry that "
-        "command leaves alone with no valid `sha256`."
+        "`evidence[]`: `/vld8-map` applies its evidence rules to every component. In "
+        "a component the crawl found, it re-points an entry that has moved and hashes "
+        "it again; it copies in the hashes `vld8 map hash` prints; and it deletes an "
+        "entry that command leaves alone with no valid `sha256`."
         in override_row,
+    )
+    # Run directly, /vld8-map checks PATH and finds go as /vld8-setup does, and
+    # its README says so, beside what `vld8 install --crawl` does instead.
+    check(
+        "the map skill's README says a direct /vld8-map stops on an unsafe PATH "
+        "entry and runs go by a vetted path",
+        "Run directly, `/vld8-map` first checks `PATH`, as `/vld8-setup` does: it "
+        "stops, and says which entry, if one is empty, relative or inside the repo, "
+        "since a command looked up through it could run a program the repo ships. It "
+        "runs `go` by an absolute path outside the repo, asking a version manager's "
+        "shim from outside the repo where its Go is, and without one it reads the Go "
+        "modules as text. `vld8 install --crawl` makes these checks itself instead: it "
+        "takes those entries out of the crawl's `PATH` and finds Go before the crawl "
+        "starts." in flat_sm_readme,
     )
 
 

@@ -73,6 +73,13 @@ For Go it always runs `go list`, with `GOTOOLCHAIN=local`, `GOPROXY=off`, `GONOP
 `-buildvcs=false`, so it downloads nothing and runs none of the repo's code or version-control
 configuration.
 
+Run directly, `/vld8-map` first checks `PATH`, as `/vld8-setup` does: it stops, and says which
+entry, if one is empty, relative or inside the repo, since a command looked up through it could
+run a program the repo ships. It runs `go` by an absolute path outside the repo, asking a version
+manager's shim from outside the repo where its Go is, and without one it reads the Go modules as
+text. `vld8 install --crawl` makes these checks itself instead: it takes those entries out of the
+crawl's `PATH` and finds Go before the crawl starts.
+
 ## What it produces
 
 A `servicemap.json` (schema v1.2.0) containing:
@@ -293,4 +300,4 @@ Re-running the skill with an existing `servicemap.json` at the target path trigg
 - New components are added
 - Existing components are re-crawled and updated
 - Components not found in the latest crawl are marked `stale` (not deleted)
-- Fields with `manual_override: true` are preserved, except `evidence[]`, where an entry is hashed or deleted as above
+- Fields with `manual_override: true` are preserved, except `evidence[]`, which follows the skill's evidence rules: in a component the crawl found, an entry that has moved is re-pointed and hashed again, and the others are hashed, left alone or deleted as above
