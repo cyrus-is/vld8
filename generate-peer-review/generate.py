@@ -296,22 +296,39 @@ def _names_git(parent: str, name: str) -> bool:
         return False
 
 
-def _in_repo_tree(path: Path, root: Path) -> bool:
+def _laid_out_as_git_dir(path: str) -> bool:
+    """True if git would open the directory path as a git directory.
+
+    It holds a HEAD, and objects and refs or a commondir, each asked for by
+    name and of any type. This is vld8's checks._laid_out_as_git_dir.
+    """
+    if not os.path.lexists(os.path.join(path, "HEAD")):
+        return False
+    return os.path.lexists(os.path.join(path, "commondir")) or (
+        os.path.lexists(os.path.join(path, "objects"))
+        and os.path.lexists(os.path.join(path, "refs"))
+    )
+
+
+def _in_repo_tree(path: Path, root: Path, *, layout: bool = False) -> bool:
     """True if the resolved path lies inside root but in no .git/.
 
     That is the repo's own .git/ and a nested repository's, however the path
-    spells it. This is vld8's checks.in_repo_tree, less its check of a
-    directory's layout: the index takes the files of a tracked directory laid
-    out as a git directory as the repo's own.
+    spells it. With layout, it is also no other directory on the way that git
+    would open as a git directory (_laid_out_as_git_dir), as in vld8's
+    checks.in_repo_tree: --output's links are checked so, as `vld8 install`
+    checks them. The index goes without, since it takes the files of a
+    tracked directory laid out as a git directory as the repo's own.
     """
     rel = _repo_relative(path, root)
     if rel is None:
         return False
     parent = str(root)
     for name in rel.parts:
-        if _names_git(parent, name):
+        here = os.path.join(parent, name)
+        if _names_git(parent, name) or (layout and _laid_out_as_git_dir(here)):
             return False
-        parent = os.path.join(parent, name)
+        parent = here
     return True
 
 
@@ -449,8 +466,9 @@ def _output_path(raw: str, repo: Path) -> Path:
     `..` is collapsed before the check, and the collapsed path is the one
     written, so the check covers the write. `git clone` recreates a tracked
     symlink, so a symlinked directory on the way may come with the repo. Each
-    one is followed only while it resolves inside the repo and outside .git/,
-    as `vld8 install` does; a dangling one counts as leading where it names.
+    one is followed only while it resolves inside the repo and outside every
+    git directory, .git/ or one laid out as one, as `vld8 install` does; a
+    dangling one counts as leading where it names.
     _write_text refuses a symlink at the file itself. An absolute path is the
     user's choice, links and all.
     """
@@ -472,7 +490,7 @@ def _output_path(raw: str, repo: Path) -> Path:
             raise ValueError(
                 f"--output {raw}: {hop} is a symlink that can't be resolved"
             ) from None
-        if not _in_repo_tree(dest, repo):
+        if not _in_repo_tree(dest, repo, layout=True):
             if _repo_relative(dest, repo) is not None:
                 raise ValueError(f"--output {raw}: {hop} is a symlink into .git/")
             raise ValueError(

@@ -17,6 +17,7 @@ call :func:`install`. The skill passes ``service_map=`` after doing its own
 agentic crawl; the CLI lets :mod:`vld8.servicemap` resolve one.
 """
 
+import itertools
 import os
 import re
 import stat
@@ -163,7 +164,9 @@ MAX_LISTED_ENTRIES = 10_000
 # permission rules and environment variables; the hooks/ directory settings
 # conventionally run hooks from; skills, which take precedence over a command
 # of the same name; subagents; memory rules; output styles; and the memory
-# file.
+# file. A script the settings name elsewhere under .claude, such as a
+# statusLine command's, or a hook command's in .claude/scripts, isn't
+# listed: the settings aren't read to follow the paths they name.
 WATCHED_CLAUDE_ENTRIES = (
     "settings.json",
     "settings.local.json",
@@ -182,7 +185,7 @@ def _commands_listing(commands: Path) -> dict[str, tuple] | None:
     Each entry under it, by its path relative to it, maps to its type, size,
     modification time and inode, as ``lstat`` gives them: links aren't
     followed. Empty when there is no such directory; None when there are more
-    than :data:`MAX_LISTED_ENTRIES`.
+    than :data:`MAX_LISTED_ENTRIES`, read no further than one past that.
     """
     listing: dict[str, tuple] = {}
     pending = [""]
@@ -190,12 +193,16 @@ def _commands_listing(commands: Path) -> dict[str, tuple] | None:
         rel = pending.pop()
         try:
             with os.scandir(commands / rel if rel else commands) as scan:
-                entries = list(scan)
+                # No more than takes the listing past the cap, however many
+                # entries the directory holds.
+                entries = list(
+                    itertools.islice(scan, MAX_LISTED_ENTRIES + 1 - len(listing))
+                )
         except OSError:
             # Keyed apart from the directory's own entry, which a name can't be.
             if rel:
                 listing[f"{rel}/"] = ("unreadable",)
-            continue
+            entries = []
         for entry in entries:
             name = f"{rel}/{entry.name}" if rel else entry.name
             try:
@@ -211,8 +218,9 @@ def _commands_listing(commands: Path) -> dict[str, tuple] | None:
             )
             if stat.S_ISDIR(st.st_mode):
                 pending.append(name)
-            if len(listing) > MAX_LISTED_ENTRIES:
-                return None
+        # Each kind of entry counts, so the next read always has room.
+        if len(listing) > MAX_LISTED_ENTRIES:
+            return None
     return listing
 
 
@@ -612,9 +620,9 @@ def install(
         Follow a ``.claude`` or ``.claude/commands`` symlink that leads outside
         the repo, such as into the user's dotfiles. Without it such a link is
         refused, since a cloned repo can bring one. A link into ``.git/`` is
-        refused either way, and so is a ``crawl`` that changes where either
-        leads, what ``.claude/commands`` holds, or any of
-        :data:`WATCHED_CLAUDE_ENTRIES` in ``.claude``.
+        refused either way, and so is a ``crawl`` during which where either
+        leads changes, or what ``.claude/commands`` holds, or any of
+        :data:`WATCHED_CLAUDE_ENTRIES` in ``.claude``, whatever changed it.
     run_build_tools
         Let the ``crawl`` run the repo's build tools, which run code from the
         repo, to read its module graph. Only with ``crawl``; without it the
@@ -657,7 +665,9 @@ def install(
         if listing is None:
             raise ValueError(
                 f"not installing into {_shown(target)}: {crowded} holds more "
-                f"than {MAX_LISTED_ENTRIES} entries, too many to check after a crawl"
+                f"than {MAX_LISTED_ENTRIES} entries, too many to check after a "
+                "crawl; remove any dependencies installed there, such as a "
+                "node_modules or .venv, or install without --crawl"
             )
         claude_before.update(listing)
 
@@ -694,20 +704,31 @@ def install(
             "then re-run"
         )
     if sm.method == "crawl":
-        claude_after, _crowded = _claude_listing(claude_dir, commands_dir)
-        changed = (
-            ["(too many entries to compare)"]
-            if claude_after is None
-            else _listing_changes(claude_before, claude_after)
-        )
-        if changed:
+        # A change can come from the crawl or from anything else that writes
+        # there while it runs, such as another session, and nothing tells
+        # them apart. Either way the map goes too: one left in place is what
+        # the re-run would use, with no crawl and so no comparison.
+        claude_after, crowded = _claude_listing(claude_dir, commands_dir)
+        if claude_after is None:
+            what = (
+                f"{crowded} grew past {MAX_LISTED_ENTRIES} entries while the crawl "
+                "ran, too many to compare"
+            )
+        else:
+            changed = _listing_changes(claude_before, claude_after)
             shown = ", ".join(checks.safe_error_text(name) for name in changed[:5])
             more = f" and {len(changed) - 5} more" if len(changed) > 5 else ""
+            what = (
+                f"{shown}{more} in .claude changed while the crawl ran"
+                if changed
+                else ""
+            )
+        if what:
             raise ValueError(
-                f"not installing into {_shown(target)}: the crawl added, removed or "
-                f"changed {shown}{more} in .claude, so its map wasn't used"
-                f"{servicemap.drop_left_map(crawled_map)}; check what changed there, "
-                "then re-run"
+                f"not installing into {_shown(target)}: {what}, so its map wasn't "
+                f"used{servicemap.drop_left_map(crawled_map)}; check what changed "
+                "there, whether by the crawl or by something else, and re-run with "
+                "nothing else writing there"
             )
 
     # 2. Copy the static skills.

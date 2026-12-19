@@ -1758,6 +1758,12 @@ def main() -> int:
             "pnpx",
             "yarn",
             "corepack",
+            "turbo",
+            "nx",
+            "lerna",
+            "npm-run-all",
+            "run-s",
+            "run-p",
             "cargo",
             "rustup",
         )
@@ -1803,11 +1809,13 @@ def main() -> int:
             "pipenv run",
             "hatch run",
             "pdm run",
+            "pipx",
             "cdk",
             "pulumi",
             "sst",
             "firebase",
             "netlify",
+            "ntl",
             "vercel",
             "terraform",
             "tofu",
@@ -1824,23 +1832,31 @@ def main() -> int:
         # A go flag that names a program to run is denied anywhere in a
         # command: after any subcommand, in GOFLAGS, or after `env`.
         never_flags = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
-        # A program that runs a command or code handed to it as text, or a
-        # file's text as commands, would carry any of those past its rule, so it
-        # is denied too. Python only as patterns: the vld8 commands run on it.
-        runners = ("env", "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish")
+        # A program that runs a command or code handed to it, as text or as its
+        # arguments, or a file's text as commands, would carry any of those
+        # past its rule, so it is denied too: env and its kin, the shells,
+        # wrappers, version managers, and node with its TypeScript runners.
+        # Python only as patterns: the vld8 commands run on it.
+        env_like = ("env", "cross-env", "cross-env-shell", "dotenv", "dotenvx")
+        runners = ("sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish")
+        wrappers = ("caffeinate", "arch", "script", "stdbuf")
+        managers = ("mise", "asdf", "volta", "direnv", "nix", "nix-shell")
         never_rules = [
             *(f"Bash({cmd}:*)" for cmd in never_run[:6]),
             "Bash(go -C=*)",
             "Bash(go --C=*)",
             *(f"Bash({cmd}:*)" for cmd in never_run[6:]),
             *(f"Bash(*{flag}*)" for flag in never_flags),
-            *(f"Bash({cmd}:*)" for cmd in (*runners, "eval", "exec", "source", ".")),
+            *(f"Bash({cmd}:*)" for cmd in (*env_like, "env-cmd", *runners)),
+            *(f"Bash({cmd}:*)" for cmd in ("eval", "exec", "source", ".")),
+            *(f"Bash({cmd}:*)" for cmd in (*wrappers, *managers)),
             "Bash(find *-exec*)",
             "Bash(find *-ok*)",
-            "Bash(watch:*)",
-            "Bash(parallel:*)",
+            *(f"Bash({cmd}:*)" for cmd in ("watch", "parallel", "concurrently")),
             *(f"Bash({cmd}:*)" for cmd in ("awk", "gawk", "mawk", "nawk")),
-            *(f"Bash({cmd}:*)" for cmd in ("node", "perl", "ruby")),
+            *(f"Bash({cmd}:*)" for cmd in ("node", "tsx", "ts-node")),
+            "Bash(ts-node-*)",
+            *(f"Bash({cmd}:*)" for cmd in ("perl", "ruby")),
             # Spellings a prefix misses: options first, any python version.
             "Bash(go env *-w*)",
             "Bash(go env *-u*)",
@@ -1988,29 +2004,52 @@ def main() -> int:
                 "--repo-name repo\n", "--repo-name repo --run-build-tools\n"
             ).encode("utf-8"),
         )
-        # A rule matches a command by its first words, so with the flag a
-        # package runner it lets run hides the program it starts, as the README
-        # and NEVER_RUN_COMMANDS' comment say; bunx stays denied.
-        tools_rules = [
-            arg[len("Bash(") : -1]
-            for arg in tools_argv[tools_argv.index("--disallowedTools") + 1 :]
+
+        # A rule matches a command by its first words, so a program that runs
+        # another hides it, and the runners are denied whole. Those that run a
+        # command handed to them stay denied with the flag, as bunx does; the
+        # npm ecosystem's package managers and script runners don't, so with
+        # the flag they hide what they start, as the README and
+        # NEVER_RUN_COMMANDS' comment say.
+        def denier(crawl_argv: list[str]):
+            rules = [
+                arg[len("Bash(") : -1]
+                for arg in crawl_argv[crawl_argv.index("--disallowedTools") + 1 :]
+            ]
+            return lambda c: any(servicemap._bash_rule_matches(r, c) for r in rules)
+
+        denied_before, tools_denied = denier(argv), denier(tools_argv)
+        either_way = [
+            *("next build", "cdktf synth", "wrangler deploy", "ampx", "amplify push"),
+            *("ntl build", "pipx run app", "pipx install .", "bunx next build"),
+            "cross-env NODE_ENV=production next build",
+            "FOO=1 cross-env CI=1 next build",
+            *("cross-env-shell 'next build'", "dotenv -- next build"),
+            *("dotenvx run -- next build", "env-cmd -f .env next build"),
+            *('concurrently "next dev"', "node_modules/.bin/concurrently 'make'"),
+            *("tsx node_modules/next/dist/bin/next build", "ts-node build.ts"),
+            *("ts-node-esm build.ts", "./node_modules/.bin/ts-node-transpile-only x"),
+            *("caffeinate -i make", "arch -arm64 make", "/usr/bin/arch -x86_64 make"),
+            *("script -q /dev/null make", "stdbuf -oL make"),
+            *("mise exec -- next build", "mise x -- make", "mise run build"),
+            *("asdf exec make", "volta run make", "direnv exec . make"),
+            *("nix-shell --run 'make'", "nix develop -c make"),
         ]
-
-        def tools_denied(command: str) -> bool:
-            return any(servicemap._bash_rule_matches(r, command) for r in tools_rules)
-
+        npm_runners = [
+            *("npx next build", "pnpm exec next build", "yarn wrangler"),
+            *("turbo run build", "nx build web", "lerna run build", "run-s build"),
+            *("run-p dev", "npm-run-all build", "npx turbo run build"),
+        ]
+        astray = (
+            [c for c in either_way + npm_runners if not denied_before(c)],
+            [c for c in either_way if not tools_denied(c)],
+            [c for c in npm_runners if tools_denied(c)],
+        )
         check(
-            "with --run-build-tools a never-run CLI stays denied by name, and an npm "
-            "runner the flag lets run hides it",
-            all(
-                tools_denied(c)
-                for c in ("next build", "cdktf synth", "wrangler deploy", "ampx")
-                + ("amplify push", "bunx next build")
-            )
-            and not any(
-                tools_denied(c)
-                for c in ("npx next build", "pnpm exec next build", "yarn wrangler")
-            ),
+            "the runners are denied whole, those that run a command handed to them "
+            "with or without --run-build-tools, the npm ecosystem's only without it"
+            + (f": {astray}" if astray != ([], [], []) else ""),
+            astray == ([], [], []),
         )
         check(
             "the crawl's stdin is vld8's map skill with its arguments, not a slash command",
@@ -3137,6 +3176,9 @@ def main() -> int:
             *servicemap._skill_commands(Path("/x/it's"), True),
             *servicemap._skill_commands(Path("/x/next"), True, "next"),
             *servicemap._skill_commands(Path("/x/wrangler"), True),
+            *servicemap._skill_commands(Path("/x/script"), True, "script"),
+            *servicemap._skill_commands(Path("/x/ts-node-app"), True, "ts-node-app"),
+            *servicemap._skill_commands(Path("/x/turbo -x"), True, "turbo"),
             *servicemap._skill_commands(Path("/x/discord.py"), True, "discord.py"),
             *servicemap._skill_commands(Path("/x/foo--bare"), True, "foo--bare"),
             "ls -la",
@@ -4285,11 +4327,19 @@ def main() -> int:
             raised = install_crawling(repo, lambda _t: change(commands), follow)
             return repo, commands, raised
 
-        def commands_refusal(repo: Path, shown: str) -> str:
+        # Whatever changed it, the crawl or something else, which can't be
+        # told apart.
+        def commands_refusal(repo: Path, what: str) -> str:
             return (
-                f"not installing into {repo}: the crawl added, removed or changed "
-                f"{shown} in .claude, so its map wasn't used; the servicemap.json it "
-                "left was removed; check what changed there, then re-run"
+                f"not installing into {repo}: {what}, so its map wasn't used; the "
+                "servicemap.json it left was removed; check what changed there, "
+                "whether by the crawl or by something else, and re-run with nothing "
+                "else writing there"
+            )
+
+        def changed_refusal(repo: Path, shown: str) -> str:
+            return commands_refusal(
+                repo, f"{shown} in .claude changed while the crawl ran"
             )
 
         added_repo, added_dir, added = crawled_commands(
@@ -4312,14 +4362,14 @@ def main() -> int:
         check(
             "a crawl that adds, rewrites or removes a file in .claude/commands, or "
             "under a directory there, is refused before writing, naming each",
-            added == commands_refusal(added_repo, "commands/evil.md")
+            added == changed_refusal(added_repo, "commands/evil.md")
             and not (added_dir / paths.PEER_COMMAND).exists()
-            and rewritten == commands_refusal(rewritten_repo, "commands/mine.md")
+            and rewritten == changed_refusal(rewritten_repo, "commands/mine.md")
             and nested
-            == commands_refusal(nested_repo, "commands/team, commands/team/b.md")
-            and removed == commands_refusal(removed_repo, "commands/mine.md")
+            == changed_refusal(nested_repo, "commands/team, commands/team/b.md")
+            and removed == changed_refusal(removed_repo, "commands/mine.md")
             and many
-            == commands_refusal(
+            == changed_refusal(
                 many_repo,
                 "commands/a0.md, commands/a1.md, commands/a2.md, commands/a3.md, "
                 "commands/a4.md and 2 more",
@@ -4359,7 +4409,7 @@ def main() -> int:
         check(
             "with --follow-claude-link, a crawl that writes into the linked "
             ".claude/commands is refused before writing",
-            followed == commands_refusal(followed_repo, "commands/planted.md")
+            followed == changed_refusal(followed_repo, "commands/planted.md")
             and sorted(p.name for p in (outside_cmds / "commands").iterdir())
             == ["planted.md"],
         )
@@ -4377,15 +4427,25 @@ def main() -> int:
                     r / ".claude" / "commands",
                 )[-1],
             )
+        # The refusal before the crawl names the remedy: an installed
+        # node_modules or .venv is what usually crowds a directory there.
+        crowded_tail = (
+            "too many to check after a crawl; remove any dependencies installed "
+            "there, such as a node_modules or .venv, or install without --crawl"
+        )
         check(
-            "a .claude/commands too big to compare is refused before the crawl, and "
-            "one the crawl makes too big is refused after it",
+            "a .claude/commands too big to compare is refused before the crawl, "
+            "naming the remedy, and one that grows too big is refused after it",
             crowded
             == f"not installing into {crowded_repo}: .claude/commands holds more "
-            "than 2 entries, too many to check after a crawl"
+            f"than 2 entries, {crowded_tail}"
             and crowded_crawls == []
-            and grown.startswith(f"not installing into {grown_repo}: ")
-            and "(too many entries to compare)" in grown,
+            and grown
+            == commands_refusal(
+                grown_repo,
+                ".claude/commands grew past 2 entries while the crawl ran, too many "
+                "to compare",
+            ),
         )
         # .claude is listed only once a crawl is to run: with a map in place, a
         # .claude/commands too big to compare is no reason to refuse.
@@ -4453,13 +4513,13 @@ def main() -> int:
             "a crawl that changes the settings, a hook or a skill under .claude is "
             "refused before writing, naming each, and one that writes elsewhere "
             "there isn't",
-            settings == commands_refusal(settings_repo, "settings.local.json")
+            settings == changed_refusal(settings_repo, "settings.local.json")
             and skill
-            == commands_refusal(
+            == changed_refusal(
                 skill_repo, "skills, skills/vld8-peer, skills/vld8-peer/SKILL.md"
             )
-            and hook == commands_refusal(hook_repo, "hooks/pre.sh")
-            and linked == commands_refusal(linked_repo, "settings.json")
+            and hook == changed_refusal(hook_repo, "hooks/pre.sh")
+            and linked == changed_refusal(linked_repo, "settings.json")
             and notes == ""
             and (notes_dir / paths.PEER_COMMAND).is_file(),
         )
@@ -4479,7 +4539,7 @@ def main() -> int:
             "a .claude/skills too big to compare is refused before the crawl",
             skills_raised
             == f"not installing into {skills_repo}: .claude/skills holds more than 2 "
-            "entries, too many to check after a crawl"
+            f"entries, {crowded_tail}"
             and skills_crawls == [],
         )
         listing, crowded_at = installer._claude_listing(
@@ -4524,6 +4584,41 @@ def main() -> int:
             "and an absent directory as empty",
             gone_listing == {"vanished.md": ("gone",)}
             and installer._commands_listing(base / "no-such-dir") == {},
+        )
+        # A directory is read no further than one entry past the cap, however
+        # many it holds, and one that vanishes or can't be read counts too.
+        pulled: list[str] = []
+        real_scandir = os.scandir
+
+        @contextlib.contextmanager
+        def counted_scandir(path):
+            with real_scandir(path) as scan:
+                yield (pulled.append(e.name) or e for e in scan)
+
+        wide = base / "wide-commands"
+        (wide / "sub").mkdir(parents=True)
+        for n in range(6):
+            (wide / "sub" / f"c{n}.md").write_text("x\n")
+        gone_many = [GoneEntry() for _ in range(4)]
+        for n, entry in enumerate(gone_many):
+            entry.name = f"vanished{n}.md"
+
+        @contextlib.contextmanager
+        def gone_many_scandir(_path):
+            yield iter(gone_many)
+
+        with mock.patch.object(installer, "MAX_LISTED_ENTRIES", 3):
+            with mock.patch.object(installer.os, "scandir", counted_scandir):
+                wide_listing = installer._commands_listing(wide)
+            with mock.patch.object(installer.os, "scandir", gone_many_scandir):
+                gone_capped = installer._commands_listing(base)
+        check(
+            "the .claude/commands listing reads a directory no further than the cap "
+            "allows, and counts entries that vanish against it",
+            wide_listing is None
+            and pulled[0] == "sub"
+            and len(pulled) == 1 + 3
+            and gone_capped is None,
         )
         if os.geteuid() != 0:
             shut_repo = dir_repo("cmd-shut")
@@ -5314,20 +5409,20 @@ def main() -> int:
             "the error line escapes every lookalike, and the hidden characters still",
             {c for lo, hi in servicemap.LOOKALIKE_RANGES for c in range(lo, hi + 1)}
             == lookalikes
-            and servicemap._shown_name("a b　c⠀de\U000f0000f")
+            and servicemap._shown_name("a\xa0b\u3000c\u2800d\ue000e\U000f0000f")
             == "a\\xa0b\\u3000c\\u2800d\\ue000e\\U000f0000f"
-            and servicemap._shown_name("a  \U0010fffd​z")
+            and servicemap._shown_name("a\u2007\u205f\U0010fffd\u200bz")
             == "a\\u2007\\u205f\\U0010fffd\\u200bz"
             and servicemap._shown_name("a bé") == "a bé",
         )
         look = base / "lookalike"
         look.mkdir()
-        (look / "nb sp‮").symlink_to(base / "outside")
+        (look / "nb\xa0sp\u202e").symlink_to(base / "outside")
         look_rc, look_out, look_err = run_cli_inproc(
             "map", "links", "--repo", str(look)
         )
-        (look / "nb sp‮").unlink()
-        (look / "a　b⠀").symlink_to(base / "outside")
+        (look / "nb\xa0sp\u202e").unlink()
+        (look / "a\u3000b\u2800\ue000").symlink_to(base / "outside")
         look_ascii = io.TextIOWrapper(io.BytesIO(), encoding="ascii", newline="\n")
         look_ascii_err = io.StringIO()
         with (

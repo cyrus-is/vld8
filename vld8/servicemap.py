@@ -229,7 +229,9 @@ CRAWL_OPTIONS = (
 # programs to run. Other names for them: `swift-build` and its siblings are
 # swift's subcommands as programs; `xcrun` reaches swift and xcodebuild;
 # `npx`, `pnpx`, `yarn` and `corepack` reach the npm ecosystem, and yarn runs a
-# repository's `yarnPath`; `rustup run` reaches cargo.
+# repository's `yarnPath`; `turbo`, `nx`, `lerna`, `npm-run-all`, `run-s` and
+# `run-p` run a repository's package scripts through its package manager, as
+# `npm run` does; `rustup run` reaches cargo.
 BUILD_TOOL_COMMANDS = (
     "swift",
     "swift-build",
@@ -244,6 +246,12 @@ BUILD_TOOL_COMMANDS = (
     "pnpx",
     "yarn",
     "corepack",
+    "turbo",
+    "nx",
+    "lerna",
+    "npm-run-all",
+    "run-s",
+    "run-p",
     "cargo",
     "rustup",
 )
@@ -253,8 +261,9 @@ BUILD_TOOL_COMMANDS = (
 # repository ships; the JavaScript runtimes `bun`, `bunx` and `deno`, which run
 # a repository's scripts as npm does; Python's test and task runners and
 # installers, which run a repository's code (`conftest.py`, `noxfile.py`,
-# `setup.py`) or its project's scripts; and the
-# infrastructure and hosting CLIs, whose commands run the repository's code:
+# `setup.py`) or its project's scripts, `pipx` whole, since its `run` and
+# `install` take the repository as a package as readily as one from an index;
+# and the infrastructure and hosting CLIs, whose commands run the repository's code:
 # those its service-signal scan names (`cdk synth`, `pulumi preview`, `sst
 # dev`, `firebase deploy`, `netlify build`, `vercel build`), Terraform and
 # OpenTofu (`plan` runs a configuration's external programs), CDK for
@@ -267,14 +276,16 @@ BUILD_TOOL_COMMANDS = (
 # it, so `gradlew` covers a wrapper in a subdirectory, such as
 # `android/gradlew`, and `next` covers `node_modules/.bin/next`.
 # `bazelisk` is bazel, `dotnet` runs MSBuild, `tofu` is OpenTofu, `sls` is
-# serverless and `ampx` is Amplify Gen 2's CLI.
+# serverless, `ntl` is netlify and `ampx` is Amplify Gen 2's CLI.
 #
-# A rule matches a command by its first words, so a package runner hides the
-# program it starts: `npx cdk synth`, `pnpm exec next build` and `yarn
-# wrangler deploy` match no rule here. Without --run-build-tools, npx, pnpx,
-# npm, pnpm, yarn and corepack are denied whole (BUILD_TOOL_COMMANDS), and
-# bun, bunx and deno are denied either way; with it, the npm ecosystem's
-# runners reach any of these, as an npm script does.
+# A rule matches a command by its first words, so a program that runs another
+# hides it: `npx cdk synth`, `pnpm exec next build`, `turbo run build` and
+# `cross-env CI=1 next build` match no rule here. So the runners are denied
+# whole. Those that run a command handed to them (COMMAND_RUNNERS), and bun,
+# bunx and deno, are denied either way. The npm ecosystem's package managers
+# and script runners (BUILD_TOOL_COMMANDS) are denied without
+# --run-build-tools; with it they, and the repository's npm scripts, reach any
+# of these. A runner no list names reaches them too, flag or not.
 NEVER_RUN_COMMANDS = (
     "go run",
     "go test",
@@ -311,11 +322,13 @@ NEVER_RUN_COMMANDS = (
     "pipenv run",
     "hatch run",
     "pdm run",
+    "pipx",
     "cdk",
     "pulumi",
     "sst",
     "firebase",
     "netlify",
+    "ntl",
     "vercel",
     "terraform",
     "tofu",
@@ -335,17 +348,31 @@ NEVER_RUN_COMMANDS = (
 # `-extar`, which go in `-ldflags`. Each is denied anywhere in a command, so
 # with one dash or two, joined with `=` or not, in GOFLAGS, and after `env`.
 NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
-# Programs that run a command or code handed to them as text, or a file's text
-# as commands, which would carry any command above past its rule: the shells'
-# `-c`, `eval`, `exec`, `source` and `.`; `find`'s `-exec`, `-execdir`, `-ok`
-# and `-okdir`; `watch` and `parallel`; awk, whose programs can run commands;
-# and node, perl and ruby (git is denied whole: see GIT_RULES). Python itself
-# stays allowed, since the skill's vld8 commands run on it (see
-# DENIED_PATTERNS). Claude Code already looks past `env`, `command`, `nice`,
-# `nohup`, `timeout`, `time` and `xargs` to the command they run;
-# `env` is denied too, in case a version doesn't. The skill runs none of these.
+# Programs that run a command or code handed to them, as text or as their own
+# arguments, or a file's text as commands, which would carry any command above
+# past its rule, so each is denied whole: `env`, and the wrappers that set
+# variables for the command after them, `cross-env` (with its
+# `cross-env-shell`), `dotenv`, `dotenvx` and `env-cmd`; the shells' `-c`,
+# `eval`, `exec`, `source` and `.`; `caffeinate`, `arch`, `script` and
+# `stdbuf`, which run the command after their options; the version managers,
+# whose `exec`, `x` or `run` runs a command with their tools: `mise`, `asdf`,
+# `volta`, `direnv`, which also runs the repository's `.envrc`, and `nix` and
+# `nix-shell`, which also evaluate its nix files; `find`'s `-exec`,
+# `-execdir`, `-ok` and `-okdir`; `watch`, `parallel` and `concurrently`; awk,
+# whose programs can run commands; and node, with the TypeScript runners `tsx`
+# and `ts-node` (and its `ts-node-*` commands), perl and ruby (git is denied
+# whole: see GIT_RULES). Python itself stays allowed, since the skill's vld8
+# commands run on it (see DENIED_PATTERNS). Claude Code already looks past
+# `env`, `command`, `nice`, `nohup`, `timeout`, `time` and `xargs` to the
+# command they run; `env` is denied too, in case a version doesn't. The skill
+# runs none of these.
 COMMAND_RUNNERS = (
     "env",
+    "cross-env",
+    "cross-env-shell",
+    "dotenv",
+    "dotenvx",
+    "env-cmd",
     "sh",
     "bash",
     "zsh",
@@ -358,15 +385,29 @@ COMMAND_RUNNERS = (
     "exec",
     "source",
     ".",
+    "caffeinate",
+    "arch",
+    "script",
+    "stdbuf",
+    "mise",
+    "asdf",
+    "volta",
+    "direnv",
+    "nix",
+    "nix-shell",
     "find *-exec",
     "find *-ok",
     "watch",
     "parallel",
+    "concurrently",
     "awk",
     "gawk",
     "mawk",
     "nawk",
     "node",
+    "tsx",
+    "ts-node",
+    "ts-node-*",
     "perl",
     "ruby",
 )
@@ -431,13 +472,13 @@ def _deny_rule(cmd: str) -> str:
 
     ``:*`` matches whole words, so ``go -C:*`` misses ``go -C=dir``: a
     command ending in ``=``, or holding a ``*`` already, takes a plain
-    wildcard instead. A flag, starting with ``-``, is denied wherever it
-    appears in a command.
+    wildcard at its end instead, unless it ends in one (``ts-node-*``). A
+    flag, starting with ``-``, is denied wherever it appears in a command.
     """
     if cmd.startswith("-"):
         return f"Bash(*{cmd}*)"
     if cmd.endswith("=") or "*" in cmd:
-        return f"Bash({cmd}*)"
+        return f"Bash({cmd.removesuffix('*')}*)"
     return f"Bash({cmd}:*)"
 
 
