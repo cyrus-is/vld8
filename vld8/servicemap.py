@@ -261,10 +261,10 @@ BUILD_TOOL_COMMANDS = (
 # repository ships; the JavaScript runtimes `bun`, `bunx` and `deno`, which run
 # a repository's scripts as npm does; Python's test and task runners and
 # installers, which run a repository's code (`conftest.py`, `noxfile.py`,
-# `setup.py`) or its project's scripts, `pipx` whole, since its `run` and
+# `setup.py`) or its project's scripts, and `pipx` whole, since its `run` and
 # `install` take the repository as a package as readily as one from an index;
-# and the infrastructure and hosting CLIs, whose commands run the repository's code:
-# those its service-signal scan names (`cdk synth`, `pulumi preview`, `sst
+# and the infrastructure and hosting CLIs, whose commands run the repository's
+# code: those its service-signal scan names (`cdk synth`, `pulumi preview`, `sst
 # dev`, `firebase deploy`, `netlify build`, `vercel build`), Terraform and
 # OpenTofu (`plan` runs a configuration's external programs), CDK for
 # Terraform (`cdktf synth` runs the app), Terragrunt (`run_cmd`), AWS SAM
@@ -354,10 +354,10 @@ NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
 # variables for the command after them, `cross-env` (with its
 # `cross-env-shell`), `dotenv`, `dotenvx` and `env-cmd`; the shells' `-c`,
 # `eval`, `exec`, `source` and `.`; `caffeinate`, `arch`, `script` and
-# `stdbuf`, which run the command after their options; the version managers,
-# whose `exec`, `x` or `run` runs a command with their tools: `mise`, `asdf`,
-# `volta`, `direnv`, which also runs the repository's `.envrc`, and `nix` and
-# `nix-shell`, which also evaluate its nix files; `find`'s `-exec`,
+# `stdbuf`, which run the command they are given; the version managers and
+# environment loaders, whose `exec`, `x`, `run` or `-c` runs a command with
+# their tools or environment: `mise`, `asdf`, `volta`, `direnv`, and `nix` and
+# `nix-shell`, which also evaluate the repository's nix files; `find`'s `-exec`,
 # `-execdir`, `-ok` and `-okdir`; `watch`, `parallel` and `concurrently`; awk,
 # whose programs can run commands; and node, with the TypeScript runners `tsx`
 # and `ts-node` (and its `ts-node-*` commands), perl and ruby (git is denied
