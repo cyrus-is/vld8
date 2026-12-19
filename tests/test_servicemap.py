@@ -1340,9 +1340,10 @@ def test_phase_1_service_signals() -> None:
     check(
         "Phase 1's service-signal scan reads files and runs nothing",
         "**The scan reads files and runs nothing.**" in phase
-        and "Run no build, framework or infrastructure tool, such as `cdk`, "
-        "`pulumi`, `sst`, `firebase`, `netlify` or `vercel`, and not the program "
-        "itself; `--run-build-tools` doesn't change that"
+        and "Run no build, framework or infrastructure tool, and not the program "
+        "itself; `--run-build-tools` doesn't change that, since it covers only "
+        "Phase 1a's table. That includes the infrastructure, hosting and framework "
+        "CLIs `cdk`,"
         in flat
         and "never put it into a shell command, and don't read it if it is absolute "
         "or leads outside the repository, through `..` or a symlink."
@@ -1572,21 +1573,34 @@ def test_phase_1_service_signals() -> None:
         "for, once step 2 has recorded its components",
         f"as `path`. {fallback_rerun}" in flat_fallback,
     )
-    # The scan's never-run line names the infrastructure and hosting CLIs, and a
-    # headless crawl denies each of them, with or without --run-build-tools.
+    # The scan's never-run line names every command a headless crawl denies,
+    # with or without --run-build-tools, that Phase 1a doesn't name: so a
+    # command added to the deny list fails here until the skill names it too.
+    # The spellings are other names for a tool Phase 1a names: go's -C, which
+    # reaches its subcommands, and the build wrappers and launchers, which a
+    # rule also matches by path.
     from vld8 import servicemap
 
     never_scan = between(
         flat,
-        "Run no build, framework or infrastructure tool, such as ",
-        ", and not the program itself;",
+        "Run no build, framework or infrastructure tool, and not the program itself;",
+        " Follow a path",
     )
-    scan_tools = re.findall(r"`([^`]+)`", never_scan)
+    scan_tools = [t for t in re.findall(r"`([^`]+)`", never_scan) if t[0] != "-"]
+    phase_1a = re.findall(
+        r"`([^`]+)`", between(manifests, "nor any other build tool, such as ", ". ")
+    ) + re.findall(r"`([^`]+)`", between(manifests, "Never run ", " in a crawl"))
+    spellings = {"go -C", "go --C", "go -C=", "go --C=", "gradlew", "mvnw", "bazelisk"}
+    unnamed = set(servicemap.NEVER_RUN_COMMANDS) - set(phase_1a) - spellings
+    drift = (sorted(unnamed - set(scan_tools)), sorted(set(scan_tools) - unnamed))
+    shown = f": missing {drift[0]}, extra {drift[1]}" if drift != ([], []) else ""
     check(
-        "every tool the service-signal scan says never to run is one a headless "
-        "crawl denies, flag or not",
-        scan_tools == ["cdk", "pulumi", "sst", "firebase", "netlify", "vercel"]
-        and set(scan_tools) <= set(servicemap.NEVER_RUN_COMMANDS)
+        "the service-signal scan's never-run line names every command a headless "
+        f"crawl denies, flag or not, that Phase 1a doesn't, and no other{shown}",
+        sorted(scan_tools) == sorted(unnamed)
+        and "make" in phase_1a
+        and "go run" in phase_1a
+        and spellings <= set(servicemap.NEVER_RUN_COMMANDS)
         and not set(scan_tools) & set(servicemap.BUILD_TOOL_COMMANDS),
     )
     guide = flatten(between(skill_md, "\n## Confidence Scoring Guide\n", "\n### "))
@@ -2756,11 +2770,13 @@ def test_component_paths_match_vld8_checks() -> None:
 
     # The copied rules agree with vld8's on every code point inside a path:
     # the BMP, the ignorable ranges, and other format characters past it. A
-    # rule either side adds or drops for one character fails here. The extra
-    # strings check the length limit and the drive prefix.
+    # rule either side adds or drops for one character fails here. Each code
+    # point also goes before a colon, for the drive prefix, so a narrower or
+    # wider letter range there fails too. The extra strings check the length
+    # limit.
     codes = [*range(0x10000), *range(0x13430, 0x13440), 0x110BD, 0x110CD]
     codes += [c for lo, hi in checks.IGNORABLE_RANGES for c in range(lo, hi + 1)]
-    strings = [f"a{chr(c)}b" for c in codes]
+    strings = [f"a{chr(c)}b" for c in codes] + [f"{chr(c)}:x" for c in codes]
     strings += ["a" * 1024, "a" * 1025, "a/" * 512, "c:/x", "C:/x", "1:/x"]
     disagree = [
         p
@@ -2768,8 +2784,9 @@ def test_component_paths_match_vld8_checks() -> None:
         if (SM._repo_path_error(p) is None)
         != findings._validate_repo_relative_path(p, "p", [])
     ]
+    shown = f": {[ascii(p) for p in disagree[:5]]}" if disagree else ""
     check(
-        "map validate's path rules match vld8's for every code point",
+        f"map validate's path rules match vld8's for every code point{shown}",
         not disagree,
     )
 
@@ -4853,6 +4870,11 @@ def test_map_hash() -> None:
         (repo / "loop").symlink_to("loop")
         (repo / "sub" / ".git").mkdir(parents=True)
         (repo / "sub" / ".git" / "HEAD").write_text("ref\n", encoding="utf-8")
+        # A git directory kept elsewhere in the tree, by its layout.
+        for part in ("objects", "refs"):
+            (repo / "split" / part).mkdir(parents=True)
+        (repo / "split" / "HEAD").write_text("ref: refs/heads/main\n")
+        (repo / "split" / "config").write_text("[core]\n", encoding="utf-8")
         cap = SM.MAX_EVIDENCE_FILE_BYTES
         (repo / "big.txt").write_bytes(b"HASH-SECRET-CONTENT\n" * (cap // 20 + 1))
         (repo / "at-cap.txt").write_bytes(b"a" * (cap - 1) + b"\n")
@@ -4868,6 +4890,7 @@ def test_map_hash() -> None:
             ".GIT": (_cite(".GIT/config", 1, 1), "into a .git directory"),
             "nested .git": (_cite("sub/.git/HEAD", 1, 1), "into a .git directory"),
             "link into .git": (_cite("gitlink/config", 1, 1), "into a .git directory"),
+            "separate git dir": (_cite("split/config", 1, 1), "into a .git directory"),
             "link out": (_cite("out.txt", 1, 1), "leads outside the repository"),
             "dir link out": (_cite("outdir/f.txt", 1, 1), "outside the repository"),
             "dangling out": (_cite("gone.txt", 1, 1), "outside the repository"),
@@ -6008,6 +6031,16 @@ def test_evidence_paths_and_reads() -> None:
         (repo / "loop").symlink_to("loop")
         (repo / "gitlink").symlink_to(".git")
         (repo / "src" / "up").symlink_to("..")
+        # Git directories kept elsewhere in the tree: one by its objects and
+        # refs, one a linked worktree's, by its commondir.
+        for part in ("objects", "refs"):
+            (repo / "split" / part).mkdir(parents=True)
+        (repo / "split" / "HEAD").write_text("ref: refs/heads/main\n")
+        (repo / "split" / "config").write_text("[core]\n", encoding="utf-8")
+        (repo / "admin").mkdir()
+        (repo / "admin" / "HEAD").write_text("ref: refs/heads/x\n")
+        (repo / "admin" / "commondir").write_text("../split\n")
+        (repo / "src" / "HEAD").write_text("not git\n")
 
         # A lone surrogate or NUL reaching the reader is refused, not raised.
         surrogate = json.loads('"src/a\\ud800.py"')
@@ -6054,6 +6087,10 @@ def test_evidence_paths_and_reads() -> None:
             ".GIT/config",
             "gitlink/config",
             "sub/.git/HEAD",
+            "split/config",
+            "split",
+            "admin/HEAD",
+            "src/HEAD",
             "src/up/src/a.py",
             "src/up/.git/x",
             "src",

@@ -120,6 +120,7 @@ def acquire(
     service_map: Path | None = None,
     no_service_map: bool = False,
     run_build_tools: bool = False,
+    before_crawl=None,
     log=print,
 ) -> ServiceMapResult:
     """Resolve a service map for ``target``.
@@ -130,6 +131,9 @@ def acquire(
     ``crawl`` — when True and no map exists, run the headless ``claude -p`` crawl.
     ``run_build_tools`` — let that crawl run the repo's build tools (see
     :data:`BUILD_TOOL_COMMANDS`); only with ``crawl``.
+    ``before_crawl`` — called with no arguments once the crawl is to run, just
+    before it starts, and never when it doesn't; what it raises stops the
+    crawl.
     """
     if no_service_map and (service_map is not None or crawl):
         raise ValueError(
@@ -178,6 +182,8 @@ def acquire(
             "Install Claude Code, omit --crawl to skip the map, or pass --service-map."
         )
 
+    if before_crawl is not None:
+        before_crawl()
     produced = _crawl(target, run_build_tools=run_build_tools, log=log)
     # Its path is escaped, whatever it holds.
     return ServiceMapResult(
@@ -251,11 +257,24 @@ BUILD_TOOL_COMMANDS = (
 # infrastructure and hosting CLIs, whose commands run the repository's code:
 # those its service-signal scan names (`cdk synth`, `pulumi preview`, `sst
 # dev`, `firebase deploy`, `netlify build`, `vercel build`), Terraform and
-# OpenTofu (`plan` runs a configuration's external programs), Terragrunt
-# (`run_cmd`), AWS SAM (`sam build`) and the Serverless Framework. A rule for
-# a program also matches a path that ends in it, so `gradlew` covers a wrapper
-# in a subdirectory, such as `android/gradlew`. `bazelisk` is bazel, `dotnet`
-# runs MSBuild, `tofu` is OpenTofu and `sls` is serverless.
+# OpenTofu (`plan` runs a configuration's external programs), CDK for
+# Terraform (`cdktf synth` runs the app), Terragrunt (`run_cmd`), AWS SAM
+# (`sam build`), the Serverless Framework, AWS Amplify (its hooks, and a Gen 2
+# backend's code), Cloudflare's `wrangler` (a build command) and Next.js,
+# whose `build`, `dev`, `start`, `info` and `typegen` load the repository's
+# `next.config.*`: `next` alone runs `next dev`, so `next` is denied whole,
+# not only `next build`. A rule for a program also matches a path that ends in
+# it, so `gradlew` covers a wrapper in a subdirectory, such as
+# `android/gradlew`, and `next` covers `node_modules/.bin/next`.
+# `bazelisk` is bazel, `dotnet` runs MSBuild, `tofu` is OpenTofu, `sls` is
+# serverless and `ampx` is Amplify Gen 2's CLI.
+#
+# A rule matches a command by its first words, so a package runner hides the
+# program it starts: `npx cdk synth`, `pnpm exec next build` and `yarn
+# wrangler deploy` match no rule here. Without --run-build-tools, npx, pnpx,
+# npm, pnpm, yarn and corepack are denied whole (BUILD_TOOL_COMMANDS), and
+# bun, bunx and deno are denied either way; with it, the npm ecosystem's
+# runners reach any of these, as an npm script does.
 NEVER_RUN_COMMANDS = (
     "go run",
     "go test",
@@ -300,10 +319,15 @@ NEVER_RUN_COMMANDS = (
     "vercel",
     "terraform",
     "tofu",
+    "cdktf",
     "terragrunt",
     "sam",
     "serverless",
     "sls",
+    "amplify",
+    "ampx",
+    "wrangler",
+    "next",
 )
 # The go flags that name a program for go to run, which the repository can
 # ship: `-toolexec` (on build, `list -export`, vet, fix and the rest),
@@ -705,17 +729,40 @@ class Links(NamedTuple):
     reason: str = ""
 
 
+# Characters that aren't hidden but can pass for others: Unicode's space
+# separators other than U+0020, such as U+00A0 and U+3000, and the Braille
+# blank U+2800, which show as a space, and the private-use ranges, which a font
+# draws as it likes, often as nothing. checks.is_hidden_char leaves them out,
+# and the paths `vld8 map links` prints keep them as they are, since real
+# names hold them; an error escapes them (see _shown_name). The generators
+# escape the same ranges, as their _LOOKALIKE_RANGES.
+LOOKALIKE_RANGES = (
+    (0x00A0, 0x00A0),
+    (0x1680, 0x1680),
+    (0x2000, 0x200A),
+    (0x202F, 0x202F),
+    (0x205F, 0x205F),
+    (0x2800, 0x2800),
+    (0x3000, 0x3000),
+    (0xE000, 0xF8FF),
+    (0xF0000, 0xFFFFD),
+    (0x100000, 0x10FFFD),
+)
+
+
 def _shown_name(text: str) -> str:
     """``text`` for an error message, with every hidden character escaped.
 
-    So is a backslash followed by ``x``, ``u`` or ``U``, so each of those
-    sequences in the result is an escape, never the name's own text.
+    So is every lookalike (see :data:`LOOKALIKE_RANGES`), and a backslash
+    followed by ``x``, ``u`` or ``U``, so each of those sequences in the
+    result is an escape, never the name's own text.
     """
     out = []
     for i, ch in enumerate(text):
         code = ord(ch)
         if not (
             checks.is_hidden_char(ch)
+            or any(lo <= code <= hi for lo, hi in LOOKALIKE_RANGES)
             or (ch == "\\" and text[i + 1 : i + 2] in ("x", "u", "U"))
         ):
             out.append(ch)
@@ -1069,9 +1116,12 @@ def _vld8_command() -> str:
     return f"PYTHONPATH={shlex.quote(str(root))} {python} -P -m vld8"
 
 
-# The skill's paragraph on how to run vld8 when it isn't on PATH. The crawl
-# replaces it, so the crawl isn't offered a `python3` or `vld8` to look up,
-# and says it runs no git (see GIT_RULES).
+# The skill's steps for a run started directly, outside a crawl: its PATH
+# check, how to find a vld8 and a Python to run it with, and how to find a
+# `go` outside the repository. The crawl does each itself (see
+# _crawl_search_path, _vld8_command and _crawl_go), so it replaces the block,
+# and the crawl isn't offered a `python3`, `vld8` or `go` to look up; it says
+# instead how vld8 runs, and that the crawl runs no git (see GIT_RULES).
 RUN_VLD8_START = "<!-- vld8-command: start -->\n"
 RUN_VLD8_END = "<!-- vld8-command: end -->\n"
 NO_GIT_NOTE = (
@@ -1092,9 +1142,10 @@ def _crawl_prompt(
     The frontmatter goes, and the arguments are filled in as Claude Code fills
     them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
     no such placeholder. Each `vld8 map …` command names the vld8 running the
-    crawl (see :func:`_vld8_command`), and the skill's other ways to run vld8
-    give way to a line saying so, and to :data:`NO_GIT_NOTE`. RuntimeError if
-    the skill has lost the markers around them.
+    crawl (see :func:`_vld8_command`), and the skill's steps for a direct run
+    (see :data:`RUN_VLD8_START`) give way to a line saying so, and to
+    :data:`NO_GIT_NOTE`. RuntimeError if the skill has lost the markers around
+    them.
     """
     text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
     if text.startswith("---\n"):

@@ -1541,6 +1541,20 @@ def _names_git(parent: Path, name: str) -> bool:
         return False
 
 
+def _laid_out_as_git_dir(path: Path) -> bool:
+    """True if git would open the directory ``path`` as a git directory.
+
+    It holds a ``HEAD``, and ``objects`` and ``refs`` or a ``commondir``, each
+    asked for by name and of any type. A copy of
+    vld8.checks._laid_out_as_git_dir (see _repo_relative).
+    """
+    if not os.path.lexists(path / "HEAD"):
+        return False
+    return os.path.lexists(path / "commondir") or (
+        os.path.lexists(path / "objects") and os.path.lexists(path / "refs")
+    )
+
+
 def _evidence_file(entry: dict) -> str:
     """An evidence entry's string ``file``, without a leading "./", which
     names the same path (LEADING_DOT_SLASH_RE), as in a component path."""
@@ -1554,7 +1568,8 @@ def _evidence_target(
 
     ("ok", the file with every symlink resolved, its (st_dev, st_ino)), or a
     status and two Nones: "gitdir" for a file in a .git directory, the repo's
-    own or a nested one's, however the path spells it; "escape" for one
+    own or a nested one's, however the path spells it, or in another
+    directory git would open as one (_laid_out_as_git_dir); "escape" for one
     outside ``repo_root``; "missing"; "nonregular" for a directory, device,
     socket or FIFO, which is never opened; or "unreadable". Links are
     followed as vld8's resolve_links and in_repo_tree follow them: realpath
@@ -1575,9 +1590,10 @@ def _evidence_target(
         return "escape", None, None
     parent = repo_root
     for name in rel.parts:
-        if _names_git(parent, name):
+        here = parent / name
+        if _names_git(parent, name) or _laid_out_as_git_dir(here):
             return "gitdir", None, None
-        parent = parent / name
+        parent = here
     try:
         st = os.stat(resolved)
     except FileNotFoundError:

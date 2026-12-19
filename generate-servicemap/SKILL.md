@@ -218,11 +218,16 @@ Skip matches in tests, fixtures, examples and vendored code.
 
 **The scan reads files and runs nothing.** Search file contents with your file tools, and read only
 the lines a match points at and the short files it names, such as a unit or a plist. Run no build,
-framework or infrastructure tool, such as `cdk`, `pulumi`, `sst`, `firebase`, `netlify` or
-`vercel`, and not the program itself; `--run-build-tools` doesn't change that, since it covers only
-Phase 1a's table. Follow a path a signal names (a `Procfile` command, a unit's `ExecStart`, a
-handler or asset path) only with your file tools: never put it into a shell command, and don't read
-it if it is absolute or leads outside the repository, through `..` or a symlink.
+framework or infrastructure tool, and not the program itself; `--run-build-tools` doesn't change
+that, since it covers only Phase 1a's table. That includes the infrastructure, hosting and framework
+CLIs `cdk`, `cdktf`, `pulumi`, `sst`, `terraform`, `tofu`, `terragrunt`, `sam`, `serverless`,
+`sls`, `amplify`, `ampx`, `firebase`, `netlify`, `vercel`, `wrangler` and `next`; the JavaScript
+runtimes `bun`, `bunx` and `deno`; and Python's test runners, task runners and installers:
+`pytest`, `py.test`, `tox`, `nox`, `pip install`, `pip3 install`, `uv run`, `uv tool run`, `uvx`,
+`poetry run`, `pipenv run`, `hatch run` and `pdm run`. Follow a path a signal names (a `Procfile`
+command, a unit's `ExecStart`, a handler or asset path) only with your file tools: never put it into
+a shell command, and don't read it if it is absolute or leads outside the repository, through `..`
+or a symlink.
 
 For each component discovered, record:
 - `name`, `type`, `path`, `language`, `framework`, `platform`. Write `path` relative to the

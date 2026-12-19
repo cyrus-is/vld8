@@ -300,7 +300,9 @@ def _in_repo_tree(path: Path, root: Path) -> bool:
     """True if the resolved path lies inside root but in no .git/.
 
     That is the repo's own .git/ and a nested repository's, however the path
-    spells it. This is vld8's checks.in_repo_tree.
+    spells it. This is vld8's checks.in_repo_tree, less its check of a
+    directory's layout: the index takes the files of a tracked directory laid
+    out as a git directory as the repo's own.
     """
     rel = _repo_relative(path, root)
     if rel is None:

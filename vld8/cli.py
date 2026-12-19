@@ -195,16 +195,17 @@ def _cmd_links(args: argparse.Namespace) -> int:
     # character a name may hold as it is. A name this stdout can't encode is
     # refused here rather than escaped, which could make it read as another
     # path. Each goes after a prefix the lines that aren't paths don't start
-    # with, so no name can pass for one of them.
+    # with, so no name can pass for one of them. list_links has refused a name
+    # no printed path may hold, so only the encoding can fail here, and the
+    # error names the path as list_links' errors do, lookalikes escaped.
     encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
     for link in found.lines:
-        try:
-            link.encode(encoding)
-        except UnicodeEncodeError:
+        shown = servicemap.unprintable_path(link, encoding)
+        if shown is not None:
             print(
-                f"ERROR: {checks.safe_error_text(link)} can't be written in this "
-                f"output's encoding, {encoding}, so the links can't be listed as "
-                "plain text; run with a UTF-8 locale",
+                f"ERROR: {shown} can't be written in this output's encoding, "
+                f"{encoding}, so the links can't be listed as plain text; run with "
+                "a UTF-8 locale",
                 file=sys.stderr,
             )
             return 1
@@ -328,9 +329,10 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             "Bazel, MSBuild, bun, deno, Python's test runners and installers "
             "(pytest, tox, nox, pip install, uv run and the like), the go "
             "subcommands that run code, go env -w, the go flags that name a "
-            "program to run, and the infrastructure and hosting CLIs (cdk, pulumi, "
-            "sst, firebase, netlify, vercel, terraform, tofu, terragrunt, sam, "
-            "serverless) are denied either way. The flag lifts vld8's deny but "
+            "program to run, the infrastructure and hosting CLIs (cdk, cdktf, "
+            "pulumi, sst, firebase, netlify, vercel, terraform, tofu, terragrunt, "
+            "sam, serverless, amplify, wrangler) and Next.js's next are denied "
+            "either way. The flag lifts vld8's deny but "
             "grants nothing: the crawl runs in Claude Code's dontAsk permission "
             "mode, so those tools run only if your user settings allow them."
         ),

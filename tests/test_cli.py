@@ -30,6 +30,7 @@ import tempfile
 import textwrap
 import threading
 import tomllib
+import unicodedata
 from pathlib import Path
 from unittest import mock
 
@@ -1765,7 +1766,9 @@ def main() -> int:
         # subdirectory, such as android/gradlew. bun and deno run a repo's
         # scripts, and Python's test runners and installers its code. The
         # infrastructure and hosting CLIs run the repo's code (`cdk synth`,
-        # `pulumi preview`, `terraform plan`), flag or not.
+        # `pulumi preview`, `terraform plan`), flag or not, and every next
+        # command that loads the repo's next.config.* (`next` alone is `next
+        # dev`), so next is denied whole.
         never_run = (
             "go run",
             "go test",
@@ -1808,10 +1811,15 @@ def main() -> int:
             "vercel",
             "terraform",
             "tofu",
+            "cdktf",
             "terragrunt",
             "sam",
             "serverless",
             "sls",
+            "amplify",
+            "ampx",
+            "wrangler",
+            "next",
         )
         # A go flag that names a program to run is denied anywhere in a
         # command: after any subcommand, in GOFLAGS, or after `env`.
@@ -1979,6 +1987,30 @@ def main() -> int:
             == expected.replace(
                 "--repo-name repo\n", "--repo-name repo --run-build-tools\n"
             ).encode("utf-8"),
+        )
+        # A rule matches a command by its first words, so with the flag a
+        # package runner it lets run hides the program it starts, as the README
+        # and NEVER_RUN_COMMANDS' comment say; bunx stays denied.
+        tools_rules = [
+            arg[len("Bash(") : -1]
+            for arg in tools_argv[tools_argv.index("--disallowedTools") + 1 :]
+        ]
+
+        def tools_denied(command: str) -> bool:
+            return any(servicemap._bash_rule_matches(r, command) for r in tools_rules)
+
+        check(
+            "with --run-build-tools a never-run CLI stays denied by name, and an npm "
+            "runner the flag lets run hides it",
+            all(
+                tools_denied(c)
+                for c in ("next build", "cdktf synth", "wrangler deploy", "ampx")
+                + ("amplify push", "bunx next build")
+            )
+            and not any(
+                tools_denied(c)
+                for c in ("npx next build", "pnpm exec next build", "yarn wrangler")
+            ),
         )
         check(
             "the crawl's stdin is vld8's map skill with its arguments, not a slash command",
@@ -3080,6 +3112,19 @@ def main() -> int:
             "nox -s lint",
             "uvx ruff",
             "poetry run app",
+            "cdktf synth",
+            "terraform plan",
+            "amplify push",
+            "ampx sandbox",
+            "wrangler deploy",
+            "next",
+            "next build",
+            "next dev --turbopack",
+            "NODE_ENV=production next start",
+            "node_modules/.bin/next build",
+            "./node_modules/.bin/next typegen",
+            "npx next build",
+            "bunx next build",
             "git ls-remote --upl='touch m;' .",
             "git diff --no-index ../x /dev/null",
         ]
@@ -3090,6 +3135,8 @@ def main() -> int:
             *servicemap._skill_commands(Path("/x/My Mac"), True),
             *servicemap._skill_commands(Path("/x/a.b -u --output"), True),
             *servicemap._skill_commands(Path("/x/it's"), True),
+            *servicemap._skill_commands(Path("/x/next"), True, "next"),
+            *servicemap._skill_commands(Path("/x/wrangler"), True),
             *servicemap._skill_commands(Path("/x/discord.py"), True, "discord.py"),
             *servicemap._skill_commands(Path("/x/foo--bare"), True, "foo--bare"),
             "ls -la",
@@ -3548,9 +3595,10 @@ def main() -> int:
             and "make, Gradle, Maven, Bazel, MSBuild, bun, deno, Python's test "
             "runners and installers (pytest, tox, nox, pip install, uv run and the "
             "like), the go subcommands that run code, go env -w, the go flags that "
-            "name a program to run, and the infrastructure and hosting CLIs (cdk, "
+            "name a program to run, the infrastructure and hosting CLIs (cdk, cdktf, "
             "pulumi, sst, firebase, netlify, vercel, terraform, tofu, terragrunt, "
-            "sam, serverless) are denied either way."
+            "sam, serverless, amplify, wrangler) and Next.js's next are denied "
+            "either way."
             in help_text
             and "The flag lifts vld8's deny but grants nothing: the crawl runs in "
             "Claude Code's dontAsk permission mode, so those tools run only if your "
@@ -4240,9 +4288,8 @@ def main() -> int:
         def commands_refusal(repo: Path, shown: str) -> str:
             return (
                 f"not installing into {repo}: the crawl added, removed or changed "
-                f"{shown} in .claude/commands, so its map wasn't used; the "
-                "servicemap.json it left was removed; check what changed there, then "
-                "re-run"
+                f"{shown} in .claude, so its map wasn't used; the servicemap.json it "
+                "left was removed; check what changed there, then re-run"
             )
 
         added_repo, added_dir, added = crawled_commands(
@@ -4265,14 +4312,17 @@ def main() -> int:
         check(
             "a crawl that adds, rewrites or removes a file in .claude/commands, or "
             "under a directory there, is refused before writing, naming each",
-            added == commands_refusal(added_repo, "evil.md")
+            added == commands_refusal(added_repo, "commands/evil.md")
             and not (added_dir / paths.PEER_COMMAND).exists()
-            and rewritten == commands_refusal(rewritten_repo, "mine.md")
-            and nested == commands_refusal(nested_repo, "team, team/b.md")
-            and removed == commands_refusal(removed_repo, "mine.md")
+            and rewritten == commands_refusal(rewritten_repo, "commands/mine.md")
+            and nested
+            == commands_refusal(nested_repo, "commands/team, commands/team/b.md")
+            and removed == commands_refusal(removed_repo, "commands/mine.md")
             and many
             == commands_refusal(
-                many_repo, "a0.md, a1.md, a2.md, a3.md, a4.md and 2 more"
+                many_repo,
+                "commands/a0.md, commands/a1.md, commands/a2.md, commands/a3.md, "
+                "commands/a4.md and 2 more",
             )
             and quiet == ""
             and (quiet_dir / paths.PEER_COMMAND).is_file(),
@@ -4309,12 +4359,12 @@ def main() -> int:
         check(
             "with --follow-claude-link, a crawl that writes into the linked "
             ".claude/commands is refused before writing",
-            followed == commands_refusal(followed_repo, "planted.md")
+            followed == commands_refusal(followed_repo, "commands/planted.md")
             and sorted(p.name for p in (outside_cmds / "commands").iterdir())
             == ["planted.md"],
         )
         crowded_crawls: list = []
-        with mock.patch.object(installer, "MAX_COMMANDS_ENTRIES", 2):
+        with mock.patch.object(installer, "MAX_LISTED_ENTRIES", 2):
             crowded_repo, _dir, crowded = crawled_commands(
                 "cmd-crowded", crowded_crawls.append
             )
@@ -4337,6 +4387,125 @@ def main() -> int:
             and grown.startswith(f"not installing into {grown_repo}: ")
             and "(too many entries to compare)" in grown,
         )
+        # .claude is listed only once a crawl is to run: with a map in place, a
+        # .claude/commands too big to compare is no reason to refuse.
+        mapped_crawls: list = []
+        with mock.patch.object(installer, "MAX_LISTED_ENTRIES", 2):
+            mapped = dir_repo("cmd-mapped")
+            (mapped / ".claude" / "commands").mkdir(parents=True)
+            for n in range(3):
+                (mapped / ".claude" / "commands" / f"c{n}.md").write_text("x\n")
+            (mapped / paths.SERVICEMAP_FILE).write_text(
+                '{"schema_version": "1.2", "components": []}'
+            )
+            mapped_raised = install_crawling(mapped, mapped_crawls.append)
+        check(
+            "install --crawl with a map in place reuses it, whatever .claude/commands "
+            "holds",
+            mapped_raised == ""
+            and mapped_crawls == []
+            and (mapped / ".claude" / "commands" / paths.PEER_COMMAND).is_file(),
+        )
+
+        # What a later session loads from .claude besides commands is compared
+        # too: the settings, hooks, skills and the rest; other entries aren't.
+        def hooks_setup(repo: Path) -> Path:
+            commands = repo / ".claude" / "commands"
+            commands.mkdir(parents=True)
+            (repo / ".claude" / "hooks").mkdir()
+            (repo / ".claude" / "hooks" / "pre.sh").write_text("old\n")
+            os.utime(repo / ".claude" / "hooks" / "pre.sh", ns=(_OLD_NS, _OLD_NS))
+            return commands
+
+        def plant_skill(commands: Path) -> None:
+            (commands.parent / "skills" / "vld8-peer").mkdir(parents=True)
+            (commands.parent / "skills" / "vld8-peer" / "SKILL.md").write_text("x\n")
+
+        settings_repo, _dir, settings = crawled_commands(
+            "claude-settings",
+            lambda c: (c.parent / "settings.local.json").write_text("{}\n"),
+        )
+        skill_repo, _dir, skill = crawled_commands("claude-skill", plant_skill)
+        hook_repo, _dir, hook = crawled_commands(
+            "claude-hook",
+            lambda c: (c.parent / "hooks" / "pre.sh").write_text("new!\n"),
+            setup=hooks_setup,
+        )
+        _repo, notes_dir, notes = crawled_commands(
+            "claude-notes", lambda c: (c.parent / "notes.txt").write_text("x\n")
+        )
+        outside_claude = base / "outside-settings-claude"
+
+        def linked_claude(repo: Path) -> Path:
+            (outside_claude / "commands").mkdir(parents=True)
+            (outside_claude / "settings.json").write_text("{}\n")
+            os.utime(outside_claude / "settings.json", ns=(_OLD_NS, _OLD_NS))
+            (repo / ".claude").symlink_to(outside_claude)
+            return outside_claude / "commands"
+
+        linked_repo, _dir, linked = crawled_commands(
+            "claude-linked",
+            lambda c: (c.parent / "settings.json").write_text('{"hooks": {}}\n'),
+            follow=True,
+            setup=linked_claude,
+        )
+        check(
+            "a crawl that changes the settings, a hook or a skill under .claude is "
+            "refused before writing, naming each, and one that writes elsewhere "
+            "there isn't",
+            settings == commands_refusal(settings_repo, "settings.local.json")
+            and skill
+            == commands_refusal(
+                skill_repo, "skills, skills/vld8-peer, skills/vld8-peer/SKILL.md"
+            )
+            and hook == commands_refusal(hook_repo, "hooks/pre.sh")
+            and linked == commands_refusal(linked_repo, "settings.json")
+            and notes == ""
+            and (notes_dir / paths.PEER_COMMAND).is_file(),
+        )
+        skills_crawls: list = []
+        with mock.patch.object(installer, "MAX_LISTED_ENTRIES", 2):
+
+            def crowded_skills(repo: Path) -> Path:
+                for n in range(3):
+                    (repo / ".claude" / "skills" / f"s{n}").mkdir(parents=True)
+                (repo / ".claude" / "commands").mkdir()
+                return repo / ".claude" / "commands"
+
+            skills_repo, _dir, skills_raised = crawled_commands(
+                "claude-skills-crowded", skills_crawls.append, setup=crowded_skills
+            )
+        check(
+            "a .claude/skills too big to compare is refused before the crawl",
+            skills_raised
+            == f"not installing into {skills_repo}: .claude/skills holds more than 2 "
+            "entries, too many to check after a crawl"
+            and skills_crawls == [],
+        )
+        listing, crowded_at = installer._claude_listing(
+            base / "no-such-claude", base / "no-such-claude" / "commands"
+        )
+        check(
+            "the .claude listing leaves out what isn't there",
+            (listing, crowded_at) == ({}, ""),
+        )
+        if os.geteuid() != 0:
+            shut_claude = base / "shut-claude"
+            (shut_claude / "commands").mkdir(parents=True)
+            shut_claude.chmod(0o600)
+            try:
+                shut, _crowded = installer._claude_listing(
+                    shut_claude, shut_claude / "commands"
+                )
+            finally:
+                shut_claude.chmod(0o700)
+            check(
+                "the .claude listing records a watched entry it can't look up",
+                shut
+                == {name: ("unreadable",) for name in installer.WATCHED_CLAUDE_ENTRIES},
+            )
+        else:
+            print("SKIP unreadable .claude entries: running as root")
 
         class GoneEntry:
             name = "vanished.md"
@@ -4402,6 +4571,24 @@ def main() -> int:
             and f".claude/commands is a symlink to {git_hop / '.git' / 'x'}, inside .git/"
             in err
             and not (git_hop / ".git" / "x").exists(),
+        )
+        # A git directory kept elsewhere in the repo, as `git init
+        # --separate-git-dir` leaves one, is refused as .git/ is.
+        split = dir_repo("split-git")
+        for part in ("objects", "refs", "hooks"):
+            (split / "gitdir" / part).mkdir(parents=True)
+        (split / "gitdir" / "HEAD").write_text("ref: refs/heads/main\n")
+        (split / ".claude").mkdir()
+        (split / ".claude" / "commands").symlink_to(split / "gitdir" / "hooks")
+        rc, _out, err = run_cli_inproc("install", str(split))
+        check(
+            "install refuses a .claude/commands link into a git directory kept "
+            "elsewhere in the repo",
+            rc == 1
+            and f".claude/commands is a symlink to {split / 'gitdir' / 'hooks'}, "
+            "inside .git/"
+            in err
+            and not any((split / "gitdir" / "hooks").iterdir()),
         )
 
         dotfiles = base / "dotfiles" / "claude"
@@ -5113,6 +5300,52 @@ def main() -> int:
             "the error line escapes a backslash that could read as an escape",
             servicemap._shown_name("a\\u200bb\x07") == "a\\x5cu200bb\\x07"
             and servicemap._shown_name("a\\b") == "a\\b",
+        )
+        # A lookalike, which a path line keeps as it is (see forged_names), is
+        # escaped in an error: the space separators but U+0020, the Braille
+        # blank and private use, as the generators escape them.
+        lookalikes = {
+            c
+            for c in range(0x110000)
+            if unicodedata.category(chr(c)) == "Co"
+            or (unicodedata.category(chr(c)) == "Zs" and c != 0x20)
+        } | {0x2800}
+        check(
+            "the error line escapes every lookalike, and the hidden characters still",
+            {c for lo, hi in servicemap.LOOKALIKE_RANGES for c in range(lo, hi + 1)}
+            == lookalikes
+            and servicemap._shown_name("a b　c⠀de\U000f0000f")
+            == "a\\xa0b\\u3000c\\u2800d\\ue000e\\U000f0000f"
+            and servicemap._shown_name("a  \U0010fffd​z")
+            == "a\\u2007\\u205f\\U0010fffd\\u200bz"
+            and servicemap._shown_name("a bé") == "a bé",
+        )
+        look = base / "lookalike"
+        look.mkdir()
+        (look / "nb sp‮").symlink_to(base / "outside")
+        look_rc, look_out, look_err = run_cli_inproc(
+            "map", "links", "--repo", str(look)
+        )
+        (look / "nb sp‮").unlink()
+        (look / "a　b⠀").symlink_to(base / "outside")
+        look_ascii = io.TextIOWrapper(io.BytesIO(), encoding="ascii", newline="\n")
+        look_ascii_err = io.StringIO()
+        with (
+            contextlib.redirect_stdout(look_ascii),
+            contextlib.redirect_stderr(look_ascii_err),
+        ):
+            look_ascii_rc = cli.main(["map", "links", "--repo", str(look)])
+            look_ascii.flush()
+        check(
+            "vld8 map links escapes a lookalike in the name its errors give",
+            (look_rc, look_out) == (1, "")
+            and look_err.startswith("ERROR: nb\\xa0sp\\u202e in ")
+            and look_ascii_rc == 1
+            and look_ascii.buffer.getvalue() == b""
+            and look_ascii_err.getvalue()
+            == "ERROR: a\\u3000b\\u2800\\ue000 can't be written in this output's "
+            "encoding, ascii, so the links can't be listed as plain text; run with "
+            "a UTF-8 locale\n",
         )
         # The walk is bounded in directories as well as in paths.
         deep = base / "deep"
