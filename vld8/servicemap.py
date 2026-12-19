@@ -1142,10 +1142,10 @@ def _crawl_prompt(
     The frontmatter goes, and the arguments are filled in as Claude Code fills
     them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
     no such placeholder. Each `vld8 map …` command names the vld8 running the
-    crawl (see :func:`_vld8_command`), and the skill's steps for a direct run
-    (see :data:`RUN_VLD8_START`) give way to a line saying so, and to
-    :data:`NO_GIT_NOTE`. RuntimeError if the skill has lost the markers around
-    them.
+    crawl (see :func:`_vld8_command`). The skill's steps for a direct run
+    (:data:`RUN_VLD8_START`: how to run vld8, its PATH check and a vetted
+    ``go``), which the crawl does itself, give way to a line saying how vld8
+    runs, and :data:`NO_GIT_NOTE`. RuntimeError if the markers are lost.
     """
     text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
     if text.startswith("---\n"):
