@@ -1052,25 +1052,32 @@ def test_docs_and_skill_alignment() -> None:
         "absolute path outside the repository and with no PYTHONPATH into it",
         skill_md.count("<!-- vld8-command: start -->\n") == 1
         and skill_md.count("<!-- vld8-command: end -->\n") == 1
+        # Each way to run vld8, like the PATH check below, keeps out of the root
+        # and the checkout that holds it, both as that check resolved them.
+        and "Run vld8 from an absolute path outside the repository root and the "
+        "checkout that holds it, never by a name your PATH might find inside them,"
+        in flat_run
         and "the `vld8` CLI, when `command -v vld8` prints an absolute path that lies "
-        "outside the repository root, resolved with `realpath`, as its own `realpath` "
-        "does: run it as `PYTHONPATH= '<vld8>' …`, with that path;"
+        "outside the repository root and the checkout that holds it, as the `PATH` "
+        "check resolved them, and its own `realpath` does too: run it as "
+        "`PYTHONPATH= '<vld8>' …`, with that path;"
         in flat_run
         and "otherwise `'<python>' -E -P -m vld8 …` when vld8 is installed for that "
         "Python, or `PYTHONPATH='<clone>' '<python>' -P -m vld8 …` with a clone of "
-        "the vld8 repo outside the repository, run from where you are, not from "
-        "inside the clone."
+        "the vld8 repo that, like its `realpath`, lies outside them, run from where "
+        "you are, not from inside the clone."
         in flat_run
         and "`<python>` is Python 3.14 or later, which vld8 needs. Take the path "
         "`command -v python3.14`, or else `command -v python3`, prints, and check it "
         "before you run it: it must be absolute, and it and its `realpath` must both "
-        "lie outside the repository root, resolved with `realpath`. A version "
-        "manager's shim there picks its "
+        "lie outside the repository root and the checkout that holds it, as the "
+        "`PATH` check resolved them. A version manager's shim there picks its "
         "interpreter from files in the current directory, so then ask it from "
         "outside the repository: `(cd / && '<that path>' -c 'import sys; "
         "print(sys.executable)')`. Use the path that prints only when it passes the "
         "same two checks and `'<python>' --version` says 3.14 or later."
         in flat_run
+        and "resolved with `realpath`" not in flat_run
         and "python3" not in skill_md.replace(run_vld8, ""),
     )
     # Run directly, the skill checks PATH and finds go as /vld8-setup does. The
@@ -1081,39 +1088,169 @@ def test_docs_and_skill_alignment() -> None:
     setup_md = " ".join(
         (ROOT / "vld8-setup" / "SKILL.md").read_text(encoding="utf-8").split()
     )
-    # Both skills stop on an entry inside the repository too, as written or
-    # resolved, and resolve with the shell's builtins: `realpath` would itself
-    # be looked up through the PATH the check hasn't cleared.
+    # Both skills stop on an entry that is the repository root, or lies inside it
+    # or the checkout that holds it, as vld8's own program lookup leaves those
+    # out (checks.program_search_path), as written or resolved. They find that
+    # checkout by testing for a .git, a dangling link included, as
+    # checks.checkout_root does with lexists, and resolve with the shell's
+    # builtins: `realpath` would be looked up through the PATH the check hasn't
+    # cleared, and a plain `cd` could call a function the user's profile defines.
     path_check = (
-        "If any `:`-separated entry is empty, doesn't start with `/`, or lies inside "
-        "the repository root, stop, and tell the user which entry, and that they can "
-        "take it out of `PATH` and restart Claude Code. Compare each entry, and the "
-        "directory it resolves to, with the repository root and the directory that "
-        "resolves to. Resolve a directory with the shell's own `cd` and `pwd -P`, as "
-        "`(cd -- '<directory>' && pwd -P)`, not with `realpath`, which is looked up "
-        "through the `PATH` this check hasn't cleared yet; compare an entry that "
+        "If any `:`-separated entry is empty, doesn't start with `/`, or is, or lies "
+        "inside, the repository root or the checkout that holds it, stop, and tell "
+        "the user which entry, and that they can take it out of `PATH` and restart "
+        "Claude Code. That checkout is the nearest of the repository root, as it "
+        "resolves, and its parents that holds a `.git`, whether a directory, a file "
+        "or a link: test each with `builtin test -e '<directory>/.git' || builtin "
+        "test -L '<directory>/.git'`, never with git. Where none holds one, there is "
+        "no such checkout. Compare each entry, and the directory it resolves to, with "
+        "the repository root, the directory that resolves to, and that checkout. "
+        "Resolve a directory with the shell's own `cd` and `pwd -P`, as `(builtin cd "
+        "-- '<directory>' && builtin pwd -P)`, not with `realpath`, which is looked "
+        "up through the `PATH` this check hasn't cleared yet; compare an entry that "
         "doesn't exist as written."
     )
     check(
-        "SKILL.md checks PATH for an empty or relative entry, or one inside the "
-        "repository, before it runs anything, as /vld8-setup does",
+        "SKILL.md checks PATH for an empty or relative entry, or one that is or lies "
+        "inside the repository or its checkout, before it runs anything, as "
+        "/vld8-setup does",
         flat_run.startswith(
             "**Check `PATH` first.** Before this skill runs anything else, run "
             "`printf '%s\\n' \"$PATH\"`."
         )
         and "and an absolute entry inside the repository, such as a project "
-        "virtualenv's `bin` or one direnv adds, is the repository's own: through "
-        "either, a command could run a program the repository ships."
+        "virtualenv's `bin` or one direnv adds, is the repository's own, as is one "
+        "inside the checkout that holds it, such as a monorepo the repository is part "
+        "of: through either, a command could run a program the repository ships."
         in flat_run
         and path_check in flat_run
         and path_check.replace("the repository root", "the target repo") in setup_md
         and "The target repo is the directory the next item names." in setup_md
-        and "doesn't start with `/`, stop" not in flat_run + setup_md,
+        and "doesn't start with `/`, stop" not in flat_run + setup_md
+        and "or lies inside the repository root, stop" not in flat_run
+        and "(cd -- " not in flat_run + setup_md,
     )
+    # Done as it says, the PATH check stops on the entries that vld8's own lookup
+    # of a program run in the root leaves out (checks.program_search_path). Its
+    # .git test, run in a shell, finds the checkout checks.checkout_root does, a
+    # .git file or a dangling .git link included, and its builtins resolve as
+    # vld8 does even where the user's profile defines cd, pwd and test.
+    from vld8 import checks as vld8_checks
+
+    shell = shutil.which("bash") or "/bin/sh"
+    shadow = "cd() { :; }; pwd() { echo /; }; test() { return 0; }; "
+
+    def run_sh(script: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [shell, "-c", shadow + script, "_", *args],
+            capture_output=True,
+            text=True,
+            check=False,
+            cwd="/",
+        )
+
+    def resolved(directory: str) -> str | None:
+        proc = run_sh('(builtin cd -- "$1" && builtin pwd -P)', directory)
+        return proc.stdout.strip() if proc.returncode == 0 else None
+
+    def skill_checkout(root: str) -> str | None:
+        start = Path(resolved(root) or root)
+        for directory in (start, *start.parents):
+            holds = run_sh(
+                'builtin test -e "$1/.git" || builtin test -L "$1/.git"',
+                str(directory),
+            )
+            if holds.returncode == 0:
+                return str(directory)
+        return None
+
+    def skill_stops(entry: str, root: str) -> bool:
+        if not entry.startswith("/"):
+            return True
+        bounds = {root, resolved(root), skill_checkout(root)} - {None}
+        forms = {entry, resolved(entry) or entry}
+        return any(
+            form == bound or form.startswith(bound.rstrip("/") + "/")
+            for form in forms
+            for bound in bounds
+        )
+
+    with tempfile.TemporaryDirectory(prefix="vld8-sm-path-") as tmp:
+        base = Path(tmp)
+
+        def made(rel: str) -> str:
+            (base / rel).mkdir(parents=True, exist_ok=True)
+            return str(base / rel)
+
+        # A monorepo checkout whose package is the root, named through a link.
+        (base / "mono" / ".git").mkdir(parents=True)
+        made("mono/packages/api/bin")
+        (base / "alias").symlink_to(base / "mono")
+        (base / "linked-bin").symlink_to(Path(made("mono/tools")))
+        # A root with a .git file, inside another checkout it isn't part of.
+        (base / "outer" / ".git").mkdir(parents=True)
+        made("outer/sub/bin")
+        (base / "outer" / "sub" / ".git").write_text("gitdir: elsewhere\n")
+        # A checkout marked by a .git link that names nothing.
+        made("dangling/pkg")
+        (base / "dangling" / ".git").symlink_to(base / "nowhere")
+        elsewhere, absent = made("elsewhere/bin"), str(base / "absent")
+        # Each layout: the root, PATH's entries, and the ones vld8 keeps.
+        layouts = {
+            "a package of a monorepo, named through a link": (
+                str(base / "alias" / "packages" / "api"),
+                [
+                    str(base / "alias" / "packages" / "api"),
+                    str(base / "alias" / "packages" / "api" / "bin"),
+                    made("mono/.venv/bin"),
+                    str(base / "mono"),
+                    str(base / "linked-bin"),
+                    elsewhere,
+                    absent,
+                    "bin",
+                    "",
+                ],
+                [elsewhere, absent],
+            ),
+            "a root with a .git file inside another checkout": (
+                str(base / "outer" / "sub"),
+                [str(base / "outer" / "sub" / "bin"), made("outer/bin")],
+                [str(base / "outer" / "bin")],
+            ),
+            "a checkout marked by a dangling .git link": (
+                str(base / "dangling" / "pkg"),
+                [made("dangling/bin"), elsewhere],
+                [elsewhere],
+            ),
+        }
+        for layout, (root, entries, expected) in layouts.items():
+            search = vld8_checks.program_search_path(
+                Path(root), {"PATH": os.pathsep.join(entries)}
+            )
+            kept = [entry for entry in search.split(os.pathsep) if entry]
+            found = vld8_checks.checkout_root(Path(root))
+            check(
+                f"the skills' PATH check, done as written, stops on the entries vld8 "
+                f"leaves out of a program's search path, for {layout}",
+                [entry for entry in entries if skill_stops(entry, root)]
+                == [entry for entry in entries if entry not in kept]
+                and kept == expected
+                and found is not None
+                and skill_checkout(root) == str(found),
+            )
+        check(
+            "a plain cd or test in the PATH check would run the user's functions, "
+            "and test -e alone misses a dangling .git link",
+            run_sh('(cd -- "$1" && pwd -P)', str(base / "mono")).stdout.strip() == "/"
+            and run_sh('builtin test -e "$1/.git"', str(base / "dangling")).returncode
+            != 0
+            and resolved(str(base / "alias")) == str((base / "mono").resolve()),
+        )
     find_go = (
         "Take the path `command -v go` prints, if any, and check it before you run "
         "it: it must be absolute, and it and its `realpath` must both lie outside the "
-        "repository root, resolved with `realpath`."
+        "repository root and the checkout that holds it, as the `PATH` check "
+        "resolved them."
     )
     goroot = (
         "`(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`. `<go>` is "
@@ -1125,7 +1262,9 @@ def test_docs_and_skill_alignment() -> None:
         "version manager's shim from outside it, as /vld8-setup does",
         find_go in flat_run
         and find_go.replace(
-            "the repository root, resolved with `realpath`", "`<target>`"
+            "the repository root and the checkout that holds it, as the `PATH` check "
+            "resolved them",
+            "`<target>` and its checkout",
         )
         in setup_md
         and goroot in flat_run
@@ -1322,9 +1461,10 @@ def test_phase_1_service_signals() -> None:
             "supervisord",
             "Celery, Sidekiq or RQ workers",
             "a docker-compose service whose `command:` or `entrypoint:`, or the build "
-            "`target:` it names, runs a program from this repository, its image built "
-            "from a `build:` in this repository (`command: node worker.js`, or "
-            "`target: worker`), with or without `ports:`.",
+            "`dockerfile:` or `target:` it names, runs a program from this repository, "
+            "its image built from a `build:` in this repository (`command: node "
+            "worker.js`, `dockerfile: Dockerfile.worker` or `target: worker`), with or "
+            "without `ports:`.",
         ),
         "Infrastructure defined in code": (
             "CDK, Pulumi or SST",
@@ -1497,9 +1637,9 @@ def test_phase_1_service_signals() -> None:
         and all(low <= high for low, high in ranges)
         and all(ranges[i][0] > ranges[i + 1][1] for i in range(len(ranges) - 1))
         and "close to a declaration" in tiers
-        and "(a process-manager entry, a compose service's `command:`, `entrypoint:` "
-        "or build `target:`, a function defined in infrastructure code or by "
-        "convention,"
+        and "(a process-manager entry, a compose service's `command:`, `entrypoint:`, "
+        "or build `dockerfile:` or `target:`, a function defined in infrastructure "
+        "code or by convention,"
         in tiers
         and "a `listen` call or a route in library code, outside every recorded "
         "component, that no recorded service or app is seen to call or serve."
@@ -1533,8 +1673,8 @@ def test_phase_1_service_signals() -> None:
         in record
         and "- then, the signals that run or deploy a program: process-manager files, "
         "infrastructure in code, launchd plists, `SMAppService`, a Dockerfile's "
-        "`EXPOSE`, and a compose service's `ports:`, `command:`, `entrypoint:` or "
-        "build `target:`;"
+        "`EXPOSE`, and a compose service's `ports:`, `command:`, `entrypoint:`, or "
+        "build `dockerfile:` or `target:`;"
         in record
         and "- last, every other listen call and route, which becomes a new component "
         "only if no rule places it then. A top-level listen call in a module that "
@@ -1565,67 +1705,130 @@ def test_phase_1_service_signals() -> None:
         and "Add an `evidence[]` entry for the signal to that component."
         in rule_text.get("1", "")
         and "Another program from the same code, such as a second binary, another "
-        "`Procfile` process type, or a compose service that runs another command or "
-        "builds another `target:`, falls under rule 2."
+        "`Procfile` process type, or a compose service that starts it in another "
+        "role, falls under rule 2."
         in rule_text.get("1", ""),
     )
-    # Rule 1 takes a compose service for the program its image is only by the
-    # whole command, as a Procfile line is: the same entry point started in
-    # another role, or another build target, is another process type.
+    # Rule 1 takes a compose service for the program its image is when it runs
+    # that program in the component's role, as a Procfile line is judged: with
+    # other options, a launcher or a wrapping shell, or by another server for the
+    # same app, it is that program; with another subcommand or role, or a flag
+    # that picks one, it is another process type.
     check(
-        "Phase 1 folds a compose service into the program its image is only when it "
-        "runs that program's whole command",
-        "A compose service built from that image runs that program only when it "
-        "sets no `command:` or `entrypoint:` and builds the same image, from the same "
-        "Dockerfile and the same `target:`, or when it sets the same command that "
-        "component runs as (`command: node server.js` for a recorded service whose "
-        "image runs `node server.js`)."
+        "Phase 1 folds a compose service into the program its image is when it runs "
+        "that program in the component's role, wrapped or with other options",
+        "A compose service that builds its image from that component's code runs that "
+        "program only when it runs it in that component's role. Read the command the "
+        "service runs as Docker puts it together, from its `entrypoint:` and "
+        "`command:` and the `ENTRYPOINT` and `CMD` of the Dockerfile and `target:` it "
+        "builds. It runs the program in that role when: - it sets no `command:` or "
+        "`entrypoint:` and builds the same image, from the same Dockerfile and the "
+        "same `target:`;"
         in rule_text.get("1", "")
-        and "Judge by the whole command, as for a `Procfile` line: the same entry "
-        "point started in another role, such as `command: bin/rails "
-        "solid_queue:start` where the recorded service runs `bin/rails server`, or "
+        # A wrapped case, an options-only case, and a flag that picks another
+        # role, which isn't the same role.
+        and "- that command starts the component's own entry point with the same "
+        "subcommand, whatever the options, environment, launcher (`bundle exec`, an "
+        "entrypoint script) or wrapping shell, unless one of them picks another role: "
+        '`bash -c "rm -f tmp/pids/server.pid && bundle exec rails s -b 0.0.0.0"` runs '
+        "a recorded service whose image runs `rails server`, and `gunicorn app:app "
+        "--reload` one whose image runs `gunicorn app:app`, but `/app --mode=worker` "
+        "doesn't run one whose image runs `/app`; or"
+        in rule_text.get("1", "")
+        and "- that command starts another server for the same app object, such as "
+        "`python manage.py runserver` for a Django service that `gunicorn` runs."
+        in rule_text.get("1", "")
+        and "Where nothing shows the command a component runs as, as for a Django "
+        "service whose Dockerfile has no `CMD`, its role is the one it was recorded "
+        "in, so a compose service that serves its app (`command: python manage.py "
+        "runserver 0.0.0.0:8000`) runs it in that role."
+        in rule_text.get("1", "")
+        # Round 1's cases: the same entry point in another role stays apart.
+        and "Judge by role, as for a `Procfile` line: the same entry point started "
+        "with another subcommand or in another role, such as `command: bin/rails "
+        "solid_queue:start` where the recorded service runs `bin/rails server`, "
+        "`command: python manage.py process_tasks` beside a Django service, or "
         '`command: ["/app", "worker"]` where it runs `/app serve`, is another process '
         "type, under rule 2."
         in rule_text.get("1", "")
-        and "own entry point" not in rule_text.get("1", "").partition("compose")[2],
+        and "sets the same command that component runs as" not in flat
+        and "Judge by the whole command" not in flat,
+    )
+    # A compose service's image is told apart by its build's dockerfile: as
+    # well as its target:, in the scan, the second pass, the tier and rule 2,
+    # so a worker built from Dockerfile.worker with no ports or command is
+    # found, and isn't folded into the service at its build context.
+    compose_targets = re.findall(r"(.{0,40})`target:`", flat)
+    check(
+        "Phase 1 names a compose build's `dockerfile:` beside its `target:` wherever "
+        "it tells images apart",
+        len(compose_targets) == 6
+        and all(
+            before.endswith(("`dockerfile:` or ", "Dockerfile and the same "))
+            or before.endswith("`CMD` of the Dockerfile and ")
+            for before in compose_targets
+        )
+        and "another image than the recorded service's, from another `dockerfile:` or "
+        "`target:`, whose `CMD` or `ENTRYPOINT` starts another program or role,"
+        in rule_text.get("2", "")
+        and "`dockerfile: Dockerfile.worker`"
+        in groups.get("Process-manager files", ""),
     )
     # A compose service that runs a program of this repository's is a run
     # signal with or without ports:, and rule 2 reads its path from the
-    # command, as the image's files sit, wherever no recorded component is it.
+    # command, as the container's files sit, wherever no recorded component is it.
     check(
         "Phase 1 makes a compose service that starts another program of this "
         "repository a component, its path read from its command",
-        "a compose service built from this repository that sets a command no "
-        "recorded component runs as (`command: node worker.js` where the image's "
-        "recorded service runs `node server.js`), or sets none and builds another "
-        "`target:` than that service's image, with or without `ports:`,"
+        "a compose service built from this repository that runs no recorded "
+        "component's program in that component's role, as rule 1 judges it "
+        "(`command: node worker.js` where the image's recorded service runs `node "
+        "server.js`), including one that sets no command and builds another image "
+        "than the recorded service's, from another `dockerfile:` or `target:`, whose "
+        "`CMD` or `ENTRYPOINT` starts another program or role, with or without "
+        "`ports:`,"
         in rule_text.get("2", "")
         and "For a compose service this rule makes a component, the `path` rules below "
-        "read the command it runs, its `command:` or `entrypoint:` or else its "
-        "target's `CMD` or `ENTRYPOINT`, not its `build:`."
+        "read the command it runs, put together as rule 1 says, not its `build:`."
         in rule_text.get("2", "")
         and "the `path` rules below read" not in rule_text.get("1", ""),
     )
-    # The command names a file in the image, which the Dockerfile's WORKDIR and
-    # COPY lines map back to the build context; where they don't show it, the
-    # crawl records the service at the compose file, at lower confidence.
+    # The command names a file in the container: a relative one is relative to
+    # working_dir: before WORKDIR, a bind mount over it names the host file, and
+    # otherwise the Dockerfile's WORKDIR and COPY lines map it back to the build
+    # context. Where neither file shows it, the crawl records the service at
+    # the compose file, at lower confidence.
     check(
-        "Phase 1 resolves a compose command's path through the Dockerfile's WORKDIR "
-        "and COPY lines, and records the service at lower confidence where it can't",
-        "A path in that command is a path in the image, never one on this machine: "
-        "an absolute one names it directly, and a relative one is relative to the "
-        "image's `WORKDIR`. Trace it through the Dockerfile's `WORKDIR`, `COPY` and "
+        "Phase 1 resolves a compose command's path through working_dir:, a bind "
+        "mount, or the Dockerfile's WORKDIR and COPY lines, and records the service "
+        "at lower confidence where it can't",
+        "A path in that command is a path in the container, never one on this "
+        "machine: an absolute one names it directly, and a relative one is relative "
+        "to the service's `working_dir:` when it sets one, and otherwise to the "
+        "image's `WORKDIR`."
+        in rule_text.get("2", "")
+        and "Where a bind mount in the service's `volumes:` covers that path, the file "
+        "is the one under the mount's host directory, read from the compose file's "
+        "directory when it is relative: with `- .:/app`, `node /app/worker.js` is the "
+        "`worker.js` beside the compose file. A mount whose host directory is "
+        "absolute, starts with `~` or leads outside the repository names a path not "
+        "in the checkout, under the last `path` case."
+        in rule_text.get("2", "")
+        and "Otherwise, trace the path through the Dockerfile's `WORKDIR`, `COPY` and "
         "`ADD` lines to the file in the `build:` context it was copied from, never to "
         "one beside the compose file: with `WORKDIR /app` and `COPY src/ /app`, `node "
         "worker.js` is `<context>/src/worker.js`, and a file another stage builds and "
         "copies in with `COPY --from` is a build output, under the `path` rules below."
         in rule_text.get("2", "")
-        and "Where the Dockerfile doesn't show which file it is, as when a build "
-        "argument sets a `COPY` source or the `WORKDIR`, don't guess: record the "
-        "service at the compose file, as the last `path` case does for a path not in "
-        "the checkout, give it a confidence of 0.5–0.7 in place of its tier's, and say "
-        "so in `discovery_method`."
+        and "Where the Dockerfile and the compose file don't show which file it is, as "
+        "when a build argument or a variable sets a `COPY` source, the `WORKDIR`, the "
+        "`working_dir:` or a mount's host directory, don't guess: record the service "
+        "at the compose file, as the last `path` case does for a path not in the "
+        "checkout, give it a confidence of 0.5–0.7 in place of its tier's, and say so "
+        "in `discovery_method`."
         in rule_text.get("2", "")
+        and rule_text.get("2", "").index("bind mount")
+        < rule_text.get("2", "").index("never to one beside the compose file")
         and "resolve a relative path there from the `build:` context" not in flat,
     )
     check(
@@ -5682,8 +5885,10 @@ def test_map_hash() -> None:
         "crawl found the component or connection, an entry it corrects, such as one "
         "that has moved, gets its `file` or `lines` fixed and its `sha256` dropped, "
         "and is hashed again; a hash `vld8 map hash` prints is copied in; and an "
-        "entry it leaves alone that has no valid `sha256` is deleted and reported."
+        "entry `vld8 map hash` leaves alone that has no valid `sha256` is deleted and "
+        "reported."
         in flat_skill
+        and "an entry it leaves alone" not in flat_skill
         and "When you correct an entry on a component or connection this crawl found, "
         "such as one the validator reports as changed or moved, fix its `file` or "
         "`lines`, delete its `sha256`, and run `vld8 map hash` again."
@@ -5848,10 +6053,11 @@ def test_map_hash() -> None:
         "the map skill's README says a direct /vld8-map stops on an unsafe PATH "
         "entry and runs go by a vetted path",
         "Run directly, `/vld8-map` first checks `PATH`, as `/vld8-setup` does: it "
-        "stops, and says which entry, if one is empty, relative or inside the repo, "
-        "since a command looked up through it could run a program the repo ships. It "
-        "runs `go` by an absolute path outside the repo, asking a version manager's "
-        "shim from outside the repo where its Go is, and without one it reads the Go "
+        "stops, and says which entry, if one is empty, relative, or inside the repo "
+        "or the checkout that holds it, since a command looked up through it could "
+        "run a program the repo ships. It runs `go` by an absolute path outside both, "
+        "asking a version manager's shim from outside the repo where its Go is, and "
+        "without one it reads the Go "
         "modules as text. `vld8 install --crawl` makes these checks itself instead: it "
         "takes those entries out of the crawl's `PATH` and finds Go before the crawl "
         "starts." in flat_sm_readme,
