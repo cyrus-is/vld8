@@ -47,6 +47,13 @@ path you fill in, such as the repository root or `<path>`, in single quotes, wri
 it as `'\''`.
 
 <!-- vld8-command: start -->
+**Check `PATH` first.** Before this skill runs anything else, run `printf '%s\n' "$PATH"`. Every
+command this skill runs by name is looked up through it, from `command -v` and `realpath` below to
+`ls` and `grep` in the crawl. An empty entry, `.`, or any other relative entry is looked up from
+the current directory, which is often inside the repository: through one, a command could run a
+program the repository ships. If any `:`-separated entry is empty or doesn't start with `/`, stop,
+and tell the user which entry, and that they can take it out of `PATH` and restart Claude Code.
+
 **Running vld8.** This skill's commands are written as `vld8 …`. Run vld8 from an absolute path
 outside the repository root, never by a name your PATH might find inside it, and never with a
 `PYTHONPATH` that could lead it into the repository:
@@ -66,6 +73,15 @@ when it passes the same two checks and `'<python>' --version` says 3.14 or later
 `-P` keeps Python from importing a `vld8/` folder in the current directory, and `-E`, or an empty
 `PYTHONPATH`, from following one into the repository. Use the same form for every `vld8` command
 below.
+
+**Running Go.** Phase 1a runs `go` in every crawl, so find `<go>` before it starts. Take the path
+`command -v go` prints, if any, and check it before you run it: it must be absolute, and it and its
+`realpath` must both lie outside the repository root. A version manager's shim picks its Go from
+files in the current directory, so then ask it from outside the repository:
+`(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`. `<go>` is `<GOROOT>/bin/go` from what that
+prints, used only when it passes the same two checks. Wherever Phase 1a runs `go`, run `'<go>'` in
+its place, with the rest of the command exactly as written. If `go` isn't found, or a check fails,
+there is no `<go>`: treat `go` as not installed, as Phase 1a says.
 <!-- vld8-command: end -->
 
 1. **Locate the schema**: run `vld8 map schema`, which prints the path of the schema bundled with
@@ -167,7 +183,8 @@ Scan the repository structure to identify:
   (`cdk.json`, `sst.config.ts`). Each module, stack or app is a component. A directory with
   `cdk.json`, `sst.config.ts` or `Pulumi.yaml` is infrastructure even when its build file has an
   entry point, such as a CDK app's `main()` or a `package.json` `bin`: that entry point runs the
-  stack, not a service.
+  stack, not a service. Where the stack also deploys a separate program from that directory, the
+  rule after this list decides.
 - **CI/CD Pipelines**: GitHub Actions workflows, GitLab CI, CircleCI, Jenkins, etc. Scan ALL
   workflow files, not just the obvious ones — repos often have 10-20+ workflows for linting,
   security scanning, ephemeral environments, dependency updates, etc.
@@ -177,6 +194,19 @@ Scan the repository structure to identify:
   reverse proxies, setup/initialization containers, database seed tools, static file servers.
   Check `util/`, `tools/`, `scripts/`, `deploy/` directories and CI build matrices for Docker
   images that are built and shipped but aren't traditional services. These are components too.
+
+**A directory that matches more than one type is one component.** It takes the first of these
+types whose heuristic it matches: infrastructure, then service or app, then library. A stack's own
+entry point, such as a CDK app's `main()`, still runs the stack, as the infrastructure heuristic
+says, so the directory stays infrastructure. Where the stack deploys a separate program from that
+same directory, such as a Next.js app at the repository root beside the SST v3 config that deploys
+it, the program keeps the directory, and the stack is recorded at its config file
+(`sst.config.ts`), as the last `path` case below records a component at a file, so neither is
+lost. Tell the two apart by what the stack's code names. Its own entry point is what its tool runs
+to build the stack: the command `cdk.json`'s `app` names, the program `Pulumi.yaml` runs, or
+`sst.config.ts` itself. A program it deploys is one it names by path as a site, function or
+container, here that same directory (SST's `Nextjs` takes `.`, its config file's directory, when
+given no `path`).
 
 **Scan for service signals in every crawl.** The heuristics above find what something declares. A
 worker a `Procfile` starts, a metrics or debug server a thread opens, or an XPC service an app
@@ -190,8 +220,10 @@ the manifests:
   controllers.
 - **Process-manager files:** `Procfile` lines; systemd units, timers and sockets (`*.service`,
   `*.timer`, and `*.socket` with its `ListenStream=`); launchd plists (a `Label` with
-  `ProgramArguments`); crontabs; supervisord `[program:…]` sections; and Celery, Sidekiq or RQ
-  workers, from the command that starts one or the worker's configuration.
+  `ProgramArguments`); crontabs; supervisord `[program:…]` sections; Celery, Sidekiq or RQ
+  workers, from the command that starts one or the worker's configuration; and a docker-compose
+  service whose `command:` or `entrypoint:` runs a program from this repository, its image built
+  from a `build:` in this repository (`command: node worker.js`), with or without `ports:`.
 - **Infrastructure defined in code:** CDK, Pulumi or SST code, in a language such as TypeScript,
   Python, Go, Java or C# rather than YAML, that defines a function, a container service, a queue
   consumer or a scheduled job (`cdk.json`, `Pulumi.yaml` and `sst.config.ts` lead to it). Each
@@ -239,7 +271,8 @@ finds what it matches already recorded:
   `if __name__ == "__main__"` block, or top-level code that starts a server, in a file that is run
   rather than imported);
 - then, the signals that run or deploy a program: process-manager files, infrastructure in code,
-  launchd plists, `SMAppService`, a Dockerfile's `EXPOSE` and a compose service's `ports:`;
+  launchd plists, `SMAppService`, a Dockerfile's `EXPOSE`, and a compose service's `ports:`,
+  `command:` or `entrypoint:`;
 - last, every other listen call and route, which becomes a new component only if no rule places it
   then. A top-level listen call in a module that other code imports or preloads waits for this
   pass, and rule 4 counts importing or preloading it as calling it.
@@ -254,21 +287,26 @@ serves it: one that runs the server or app object the route is registered on.
    that component's own entry point or code, a build output built from it (such as
    `services/worker/dist`), the binary it builds (a unit's `ExecStart=/usr/local/bin/api` for a
    recorded `cmd/api`), or the image it builds (its Dockerfile, or a compose service's `build:`).
-   Add an `evidence[]` entry for the signal to that component. A route that infrastructure code
-   wires to that program (an API Gateway method with a Lambda integration, a Pulumi or SST route
-   map) is one of its endpoints, which Phase 2 traces. Another program from the same code, such as
-   a second binary, another `Procfile` process type, or a compose service whose `command:` or
-   `entrypoint:` runs another program, falls under rule 2. For that compose service, the `path`
-   rules below read its `command:` or `entrypoint:`, not its `build:`, and resolve a relative path
-   there from the `build:` context, where the image's files come from, not from the compose file's
-   directory.
+   Add an `evidence[]` entry for the signal to that component. A compose service built from that
+   image runs that program when it sets no `command:` or `entrypoint:`, or sets one that starts
+   that component's own entry point (`command: node server.js` for a recorded service whose entry
+   point is `server.js`). A route that infrastructure code wires to that program (an API Gateway
+   method with a Lambda integration, a Pulumi or SST route map) is one of its endpoints, which
+   Phase 2 traces. Another program from the same code, such as a second binary, another `Procfile`
+   process type, or a compose service whose `command:` or `entrypoint:` runs another program,
+   falls under rule 2.
 2. **It is a separate program:** one built or started on its own, with its own entry point, target
    or process-manager entry, that no recorded component already is. That includes a second binary
    (`cmd/<name>/main.go`), a `Procfile` process type other than the one a recorded component runs
-   as, a functions directory with its own handlers (a Vercel `api/` directory, Netlify or Firebase
-   functions), a function a stack defines, with its code inline or elsewhere, and an app
-   extension, XPC service or helper, which runs as its own process even inside the app's bundle.
-   It is a component of its own, even inside a recorded component. A thread, worker or child that
+   as, a compose service whose `command:` or `entrypoint:` starts such a program from this
+   repository (`command: node worker.js` where the image's recorded service starts `server.js`),
+   with or without `ports:`, a functions directory with its own handlers (a Vercel `api/`
+   directory, Netlify or Firebase functions), a function a stack defines, with its code inline or
+   elsewhere, and an app extension, XPC service or helper, which runs as its own process even
+   inside the app's bundle. It is a component of its own, even inside a recorded component. For
+   such a compose service, the `path` rules below read its `command:` or `entrypoint:`, not its
+   `build:`, and resolve a relative path there from the `build:` context, where the image's files
+   come from, not from the compose file's directory. A thread, worker or child that
    a component forks from its own code is not a separate program, and neither is a framework's
    route: Next.js `app/api/` and `pages/api/` routes inside a recorded app are that app's
    endpoints, even where the platform deploys each route as its own function. A compose service
@@ -277,9 +315,10 @@ serves it: one that runs the server or app object the route is registered on.
    above and Phase 2 do.
 3. **It sits inside a recorded component,** the innermost one where components nest. A component
    recorded at the file that holds its signal, under the last `path` case below, holds none of
-   that file's other signals: they sit in the component around that file, such as the stack. In a
-   service or app, a listener gets an `evidence[]` entry for the listen call, and a route is one of
-   its endpoints, which Phase 2 traces. An entry-point file adds nothing more. Rule 4 applies
+   that file's other signals: they sit in the component around that file, such as the stack, or
+   in a stack recorded at that same file, its config file (see "A directory that matches more
+   than one type is one component" above). In a service or app, a listener gets an `evidence[]`
+   entry for the listen call, and a route is one of its endpoints, which Phase 2 traces. An entry-point file adds nothing more. Rule 4 applies
    instead to a listen call or route in any other kind of component, such as a library or a stack,
    to a listen call in code that another service or app, nested inside this component or outside
    it, is seen to call, and to a route that another serves.
@@ -312,8 +351,9 @@ component, which gets:
     attributes changes to that file to this component, or to one of several that share it; that
     is accepted.
 - a confidence below 1.0 that reflects how direct the signal is: 0.8–0.9 for a signal close to a
-  declaration, one that names a program or function to run (a process-manager entry, a function
-  defined in infrastructure code or by convention, an Apple extension, XPC or helper target);
+  declaration, one that names a program or function to run (a process-manager entry, a compose
+  service's `command:` or `entrypoint:`, a function defined in infrastructure code or by
+  convention, an Apple extension, XPC or helper target);
   0.5–0.7 for a server a program starts in its own code; 0.3–0.4 for an entry-point file with
   nothing else to show it runs, or a `listen` call or a route in library code, outside every
   recorded component, that no recorded service or app is seen to call or serve.
@@ -614,9 +654,11 @@ the crawler **adds to it** — it never deletes components from other repos.
 
 ### Core Principle: Never Delete Unless Explicitly Asked
 
-Running the crawler against repo B does not touch repo A's components, except to delete an
-`evidence[]` entry with no valid `sha256`, as Phase 3 says. It also makes the mechanical fixes of
-a break of a 1.2 rule that "When an existing servicemap.json is found" lists, and no others.
+Running the crawler against repo B does not touch repo A's components, except in their
+`evidence[]`, as Phase 3 says: it deletes an entry that `vld8 map hash` leaves alone and that has
+no valid `sha256`, and copies in a hash `vld8 map hash` prints for one of repo B's entries there.
+It also makes the mechanical fixes of a break of a 1.2 rule that "When an existing
+servicemap.json is found" lists, and no others.
 Components are never removed from the map automatically. They can only be:
 - **Updated** (re-crawled from their source repo)
 - **Marked stale** (not found in their own source repo during a re-crawl)
@@ -662,16 +704,22 @@ Components are never removed from the map automatically. They can only be:
      added. Components previously from this repo but not found in this crawl get marked
      `"stale": true` with `"stale_since": "<timestamp>"`. They are NOT removed.
    - **Components from other repos**: left completely untouched. Not updated, not marked stale,
-     not removed, except that an `evidence[]` entry with no valid `sha256` is deleted and
-     reported, as Phase 3 says. They belong to their source repo's crawl cycle. The one other
-     change is step 2's mechanical fixes of a break of a 1.2 rule.
-   - **Manual overrides**: any field with `"manual_override": true` is preserved, not overwritten.
+     not removed. Only their `evidence[]` changes, as Phase 3 says: an entry that `vld8 map hash`
+     leaves alone and that has no valid `sha256` is deleted and reported, and a hash
+     `vld8 map hash` prints for one of this repo's entries there is copied in. They belong to
+     their source repo's crawl cycle. The one other change is step 2's mechanical fixes of a break
+     of a 1.2 rule.
+   - **Manual overrides**: any field with `"manual_override": true` is preserved, not overwritten,
+     except `evidence[]`: Phase 3's rules for it apply to every component and connection, this one
+     included. So a hash `vld8 map hash` prints is copied in, and an entry it leaves alone that has
+     no valid `sha256` is deleted and reported.
    - **Stub resolution**: if a component discovered in this crawl matches a stub (by ID or name),
      the stub is replaced with the full entry and `source_repo` is set to this repo.
    - **Connections**: connections where the `source` belongs to the current repo are rebuilt from
      the crawl. Connections where the `source` belongs to another repo are preserved, apart from
-     that same deletion of an `evidence[]` entry with no valid `sha256`. Step 2's mechanical
-     fixes apply to them too. Cross-repo
+     the same changes to their `evidence[]`: an entry that `vld8 map hash` leaves alone and that
+     has no valid `sha256` is deleted and reported, and a hash it prints for one of this repo's
+     entries there is copied in. Step 2's mechanical fixes apply to them too. Cross-repo
      connections (source in one repo, target in another) are rebuilt if the source repo is being
      crawled.
 6. Update `last_crawled` on all components from this repo.

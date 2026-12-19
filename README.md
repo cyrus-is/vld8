@@ -34,7 +34,7 @@ The crawl has four phases:
 3. **Trace connections:** how the components talk to each other (HTTP, gRPC, queues, databases, plus `process`, `ipc`, and `file` boundaries, CLI-mediated `http` calls with `via`, and container `mounts`), with `evidence[]` line hashes.
 4. **Assemble:** validate and write `servicemap.json` (schema 1.2.0), with a confidence score on each entry. Findings and security observations are reported separately and never written into the map.
 
-Re-running it updates the map in place. Fields marked `"manual_override": true` are kept, and connections that belong to other repos are preserved. The schema is in [`references/schema.md`](references/schema.md), and `vld8 map validate servicemap.json` checks a map against it (`--check-evidence [--repo PATH] [--strict]` recomputes `evidence[]` SHA-256 line hashes offline to detect moved or drifted citations).
+Re-running it updates the map in place. Fields marked `"manual_override": true` are kept, and connections that belong to other repos are preserved, with one exception in both: an `evidence[]` entry with no valid hash that `vld8 map hash` can't supply, one citing another repo or in a stale component, is deleted, and the crawl's report lists it. The connection or field itself stays. The schema is in [`references/schema.md`](references/schema.md), and `vld8 map validate servicemap.json` checks a map against it (`--check-evidence [--repo PATH] [--strict]` recomputes `evidence[]` SHA-256 line hashes offline to detect moved or drifted citations).
 
 The map is useful on its own as architecture documentation, and it feeds the reviews:
 - the code review uses its components to scope component reviews and to split large diffs;

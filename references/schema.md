@@ -113,7 +113,7 @@ Every component shares these base fields regardless of type.
 | `stub_reason` | string | conditional | Required when `stub: true`. Why this is a stub (e.g., "Referenced in env var SERVICE_URL but no matching service found in repo"). |
 | `stale` | boolean | optional | True if this component was not found in its `source_repo` during the most recent crawl of that repo. Components are never marked stale by crawls of *other* repos. |
 | `stale_since` | string (ISO 8601) | conditional | Required when `stale: true`. When this component was first marked stale. |
-| `manual_override` | boolean | optional | If true, this component's fields are preserved during incremental updates. Defaults to false. |
+| `manual_override` | boolean | optional | If true, this component's fields are preserved during incremental updates, except `evidence[]`: `/vld8-map` applies its evidence rules to every component, copying in the hashes `vld8 map hash` prints and deleting an entry that command leaves alone with no valid `sha256`. Defaults to false. |
 | `tags` | array of strings | optional | Freeform tags for categorization. |
 | `ownership` | object | optional | See Ownership section. |
 | `observability` | object | optional | See Observability section. |
