@@ -382,9 +382,13 @@ a `claude` found in PATH's absolute directories outside the checkout that holds 
 when that checkout is your home directory: install `claude` outside it, or link it from a PATH directory
 outside it. Outside any checkout, the current directory and what's below it are left out, unless the current
 directory is your home directory or holds it, and the current directory itself is never searched. `claude`
-runs from an empty directory, with none of the repository's project settings, hooks, `CLAUDE.md` or
-commands; it needs a `claude` CLI that has `--tools`, `--setting-sources`, `--permission-mode dontAsk`,
-`--disable-slash-commands` and `--strict-mcp-config`. In an interactive review, do the same reasoning inline.
+runs from an empty directory in its `--restricted` mode, which loads no settings file: none of the
+repository's project settings, hooks, `CLAUDE.md` or commands apply, and nor do your user settings, so
+your own hooks, plugins and memory are off, and auth comes from your Claude Code login or the shell's
+environment (`ANTHROPIC_API_KEY`), not an `apiKeyHelper` or `env` block in your user settings. It needs
+a `claude` CLI that has `--tools`, `--restricted`, `--permission-mode dontAsk`, `--disable-slash-commands`
+and `--strict-mcp-config`; an older one refuses the option, and the sweep fails. In an interactive review,
+do the same reasoning inline.
 
 ## Pass 5 — Behavioral capture (opt-in, `basis: observed`) — RUNS THE SERVER
 

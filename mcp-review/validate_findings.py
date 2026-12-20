@@ -29,11 +29,12 @@ Usage:
   python validate_findings.py --analysis analysis.json --emit-prompt
 
   # 2. run the agentic sweep directly. Needs a `claude` CLI on PATH that has
-  #    --tools, --setting-sources, --disable-slash-commands and
-  #    --strict-mcp-config: the model runs with no tools and no
-  #    MCP servers, because the prompt carries the reviewed server's text, and
-  #    with none of the current repository's project settings, hooks,
-  #    CLAUDE.md or commands.
+  #    --tools, --restricted, --permission-mode dontAsk,
+  #    --disable-slash-commands and --strict-mcp-config: the model runs with
+  #    no tools and no MCP servers, because the prompt carries the reviewed
+  #    server's text, and with no settings file loaded, so none of the current
+  #    repository's project settings, hooks, CLAUDE.md or commands apply, nor
+  #    the user's own hooks, plugins or memory.
   python validate_findings.py --analysis analysis.json --run --model haiku --out validated.json
 
   # 3. apply a triage produced elsewhere
@@ -361,18 +362,29 @@ def _claude_missing(here: Path | None, excluded: Path | None) -> str:
 
 
 # How the sweep runs claude, as vld8's map crawl does (vld8/servicemap.py):
-# project and local settings aren't loaded, so the repository can add no hooks
-# or permissions, nor CLAUDE.md; a tool use no rule allows is denied, whatever
-# default mode the user's settings name; no skill or slash command can be
-# invoked; and only MCP servers named on the command line (none) start.
+# --restricted loads no settings file, the project's, the local one or the
+# user's, so neither the repository nor the user's own settings add hooks,
+# permissions, plugins or memory, nor CLAUDE.md; a tool use no rule allows is
+# denied; no skill or slash command can be invoked; and only MCP servers named
+# on the command line (none) start. The sweep doesn't share the crawl's check
+# of claude's version, since these scripts run standalone and import no vld8:
+# a claude without --restricted refuses the option, and the sweep fails.
 CLAUDE_OPTIONS = (
     "-p",
-    "--setting-sources",
-    "user",
+    "--restricted",
     "--permission-mode",
     "dontAsk",
     "--disable-slash-commands",
     "--strict-mcp-config",
+)
+# What a failed sweep's error adds when claude exits 1, as it does when it
+# isn't logged in: the sweep loads no user settings (see CLAUDE_OPTIONS), so a
+# key that only they supply doesn't reach it. vld8's crawl says the same.
+CLAUDE_AUTH_HINT = (
+    "If claude said it isn't logged in: the sweep doesn't load your user "
+    "settings, so an apiKeyHelper or env block there doesn't apply; auth comes "
+    "from a Claude Code login or the shell's environment, such as "
+    "ANTHROPIC_API_KEY."
 )
 
 
@@ -389,7 +401,9 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
     that PATH and no PYTHONPATH, under :data:`CLAUDE_OPTIONS`. The prompt goes
     in on stdin, because Linux caps a single argument at 128 KiB, and
     ``--model=`` keeps the model name from being read as a flag. Errors never
-    print raw model output.
+    print raw model output: a failed exit shows claude's stderr, or when that
+    is empty the start of its stdout, escaped either way, and an exit 1 adds
+    :data:`CLAUDE_AUTH_HINT`.
     """
     if not MODEL_NAME_RE.match(model):
         raise ModelError("invalid model name")
@@ -449,7 +463,15 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
 
     if proc.returncode != 0:
         detail = terminal_safe(err[0].decode("utf-8", "replace").strip(), 300)
-        raise ModelError(f"claude -p failed (exit {proc.returncode}): {detail}")
+        if not detail:
+            # claude reports some failures on stdout alone, "Not logged in"
+            # among them. Stdout can hold model output, which can quote the
+            # server under review, so it is escaped and cut short, as below.
+            detail = terminal_safe(out[0].decode("utf-8", "replace").strip(), 200)
+        message = f"claude -p failed (exit {proc.returncode}): {detail}"
+        if proc.returncode == 1:
+            message = f"{message.rstrip()} ({CLAUDE_AUTH_HINT})"
+        raise ModelError(message)
     if len(out[0]) > limit:
         raise ModelError(f"model output is over the {limit}-byte limit")
     text = out[0].decode("utf-8", "replace")
