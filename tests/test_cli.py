@@ -23,6 +23,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import sysconfig
@@ -5055,6 +5056,45 @@ def main() -> int:
             failed_read == ("", "Input/output error")
             and installer._commands_listing(base / "plain-file") == {}
             and installer._commands_listing(base / "plain-file" / "x") == {},
+        )
+        # A directory in it gone by the time it is read, removed or put back as
+        # a file, keeps its entry from its parent's read and is no refusal;
+        # any other error reading one still is.
+        racing = base / "racing-commands"
+        for name in ("gone", "filed", "broken"):
+            (racing / name).mkdir(parents=True)
+            (racing / name / "c.md").write_text("x\n")
+        (racing / "kept.md").write_text("x\n")
+        vanished = {
+            "gone": FileNotFoundError(2, "No such file or directory"),
+            "filed": NotADirectoryError(20, "Not a directory"),
+        }
+
+        def racing_scandir(errors: dict):
+            @contextlib.contextmanager
+            def scandir(path):
+                error = errors.get(Path(path).name)
+                if error is not None:
+                    raise error
+                with real_scandir(path) as scan:
+                    yield scan
+
+            return scandir
+
+        with mock.patch.object(installer.os, "scandir", racing_scandir(vanished)):
+            raced = installer._commands_listing(racing)
+        with mock.patch.object(
+            installer.os,
+            "scandir",
+            racing_scandir({"broken": OSError(5, "Input/output error")}),
+        ):
+            raced_broken = unlisted(racing)
+        check(
+            "the .claude/commands listing keeps the entry of a directory in it that "
+            "is gone when read, and refuses one any other error keeps from it",
+            sorted(raced) == ["broken", "broken/c.md", "filed", "gone", "kept.md"]
+            and raced["gone"][0] == raced["filed"][0] == stat.S_IFDIR
+            and raced_broken == ("broken", "Input/output error"),
         )
         if os.geteuid() != 0:
             # Search without read lets a name be written there, but not listed.

@@ -210,7 +210,8 @@ def _commands_listing(commands: Path) -> dict[str, tuple] | None:
     than :data:`MAX_LISTED_ENTRIES`, read no further than one past that.
     :class:`_Unlisted` when it, or a directory in it, can't be read, as one
     with search but no read permission can't: what a crawl wrote there by
-    name wouldn't show.
+    name wouldn't show. A directory in it that is gone by the time it is
+    read is listed by its entry alone.
     """
     listing: dict[str, tuple] = {}
     pending = [""]
@@ -223,9 +224,13 @@ def _commands_listing(commands: Path) -> dict[str, tuple] | None:
                 entries = list(
                     itertools.islice(scan, MAX_LISTED_ENTRIES + 1 - len(listing))
                 )
-        except OSError as exc:
-            if not rel and isinstance(exc, (FileNotFoundError, NotADirectoryError)):
+        except FileNotFoundError, NotADirectoryError:
+            if not rel:
                 return {}  # No such directory, so nothing is in it.
+            # Gone since its parent was read, whose entry for it is kept; the
+            # listing after the crawl tells whether that changed.
+            continue
+        except OSError as exc:
             raise _Unlisted(rel, checks.safe_error_text(exc.strerror or exc)) from None
         for entry in entries:
             name = f"{rel}/{entry.name}" if rel else entry.name
