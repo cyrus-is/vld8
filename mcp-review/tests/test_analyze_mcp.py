@@ -1274,13 +1274,13 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         )
         _rcall = json.loads(_rlog.read_text(encoding="utf-8"))
         check(
-            "validator run: claude -p gets no tools, no MCP servers, no project "
-            "settings or slash commands, the dontAsk mode, and --model=",
+            "validator run: claude -p runs --restricted, loading no settings files, "
+            "and gets no tools, no MCP servers or slash commands, the dontAsk mode, "
+            "and --model=",
             _rcall["argv"]
             == [
                 "-p",
-                "--setting-sources",
-                "user",
+                "--restricted",
                 "--permission-mode",
                 "dontAsk",
                 "--disable-slash-commands",
@@ -2402,9 +2402,14 @@ with tempfile.TemporaryDirectory(prefix="vld8-vpath-") as _ptmp:
 
 from vld8 import servicemap  # noqa: E402
 
+# The crawl names its tools; the validator passes `--tools ""` itself.
+_crawl_options = list(servicemap.CRAWL_OPTIONS)
+_tools_at = _crawl_options.index("--tools")
+del _crawl_options[_tools_at : _tools_at + 2]
 check(
-    "validator run: claude runs with the map crawl's options (copy held equal)",
-    V.CLAUDE_OPTIONS == servicemap.CRAWL_OPTIONS,
+    "validator run: claude runs with the map crawl's options, its tools aside "
+    "(copy held equal)",
+    list(V.CLAUDE_OPTIONS) == _crawl_options and "--restricted" in V.CLAUDE_OPTIONS,
 )
 
 with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:

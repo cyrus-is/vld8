@@ -29,11 +29,12 @@ Usage:
   python validate_findings.py --analysis analysis.json --emit-prompt
 
   # 2. run the agentic sweep directly. Needs a `claude` CLI on PATH that has
-  #    --tools, --setting-sources, --disable-slash-commands and
-  #    --strict-mcp-config: the model runs with no tools and no
-  #    MCP servers, because the prompt carries the reviewed server's text, and
-  #    with none of the current repository's project settings, hooks,
-  #    CLAUDE.md or commands.
+  #    --tools, --restricted, --permission-mode dontAsk,
+  #    --disable-slash-commands and --strict-mcp-config: the model runs with
+  #    no tools and no MCP servers, because the prompt carries the reviewed
+  #    server's text, and with no settings file loaded, so none of the current
+  #    repository's project settings, hooks, CLAUDE.md or commands apply, nor
+  #    the user's own hooks, plugins or memory.
   python validate_findings.py --analysis analysis.json --run --model haiku --out validated.json
 
   # 3. apply a triage produced elsewhere
@@ -361,14 +362,16 @@ def _claude_missing(here: Path | None, excluded: Path | None) -> str:
 
 
 # How the sweep runs claude, as vld8's map crawl does (vld8/servicemap.py):
-# project and local settings aren't loaded, so the repository can add no hooks
-# or permissions, nor CLAUDE.md; a tool use no rule allows is denied, whatever
-# default mode the user's settings name; no skill or slash command can be
-# invoked; and only MCP servers named on the command line (none) start.
+# --restricted loads no settings file, the project's, the local one or the
+# user's, so neither the repository nor the user's own settings add hooks,
+# permissions, plugins or memory, nor CLAUDE.md; a tool use no rule allows is
+# denied; no skill or slash command can be invoked; and only MCP servers named
+# on the command line (none) start. The sweep doesn't share the crawl's check
+# of claude's version, since these scripts run standalone and import no vld8:
+# a claude without --restricted refuses the option, and the sweep fails.
 CLAUDE_OPTIONS = (
     "-p",
-    "--setting-sources",
-    "user",
+    "--restricted",
     "--permission-mode",
     "dontAsk",
     "--disable-slash-commands",
