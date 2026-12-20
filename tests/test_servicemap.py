@@ -1937,8 +1937,8 @@ def test_phase_1_service_signals() -> None:
         "together, from its `entrypoint:` and `command:` and the `ENTRYPOINT` and "
         "`CMD` of the Dockerfile and `target:` it builds, when it builds one. It runs "
         "the program in that role when: - it sets no `command:` or `entrypoint:` and "
-        "builds the same image, from the same Dockerfile, the same `target:` and the "
-        "same build `args:`;"
+        "builds its image from the same Dockerfile, the same `target:` and the same "
+        "value of each build arg that picks a role, as below;"
         in rule_text.get("1", "")
         # A wrapped case, an options-only case, and a flag that picks another
         # role, which isn't the same role.
@@ -1969,25 +1969,35 @@ def test_phase_1_service_signals() -> None:
         and "sets the same command that component runs as" not in flat
         and "Judge by the whole command" not in flat,
     )
-    # Build args and a role variable pick a role as a subcommand does, so two
-    # services from one Dockerfile or image that differ only there stay apart.
+    # A build arg the Dockerfile picks its program or role by, and a role
+    # variable, set in `environment:` or an `env_file:` in the repository, pick
+    # a role as a subcommand does, so two services from one Dockerfile or image
+    # that differ only there stay apart. Any other build arg is like an option.
     check(
-        "Phase 1 takes a compose service built with other build args, or started "
-        "with a role variable set otherwise, for another role, whatever its command",
-        "Build `args:` and the environment pick a role too, as a subcommand does. Two "
-        "services built from the same Dockerfile with different build `args:` run "
-        "different roles, whatever their commands, and so do two started from one "
-        "image with a variable that sets the role, such as `ROLE=worker` or "
-        "`MODE=api`, set differently in their `environment:`. So a compose service "
-        "built with other build `args:` than the component's image is built with, or "
-        "with such a variable set to another role than the component runs in, doesn't "
-        "run it in that role, even where a case above matches: it is a component of "
-        "its own, as another subcommand is, under rule 2."
+        "Phase 1 takes a compose service built with a role-picking build arg, or "
+        "started with a role variable, set otherwise, for another role, and other "
+        "build args for options",
+        "A build arg or a variable in the environment can pick a role too, as a "
+        "subcommand does. A build arg picks one when the Dockerfile uses it to choose "
+        "what it copies, builds or runs, such as an `ARG APP`, `SERVICE` or `ROLE` "
+        "that feeds a `COPY`, `RUN` or `CMD` line (`COPY services/${APP} /app`). Any "
+        "other build arg, such as `NODE_VERSION`, `NODE_ENV`, `GIT_SHA` or `UID`, is "
+        "like an option, and keeps the role. A variable picks one when it sets the "
+        "role the program runs in, such as `ROLE=worker` or `MODE=api`, in the "
+        "service's `environment:`, or in an `env_file:` it names that is in this "
+        "repository. So a compose service whose build sets such an arg to another "
+        "value than the component's image is built with, or that sets such a "
+        "variable to another role than the component runs in, doesn't run it in that "
+        "role, even where a case above matches: it is a component of its own, as "
+        "another subcommand is, under rule 2."
         in rule_text.get("1", "")
+        and "whatever their commands" not in flat
+        and "the same build `args:`" not in flat
+        and "from other build `args:`" not in flat
         # It follows the three cases it overrides, and comes before the rule
         # for a component whose command nothing shows.
         and rule_text.get("1", "").index("another server for the same app object")
-        < rule_text.get("1", "").index("Build `args:` and the environment pick")
+        < rule_text.get("1", "").index("A build arg or a variable in the environment")
         < rule_text.get("1", "").index("Where nothing shows the command"),
     )
     # A unit, supervisord program, launchd job or crontab line that runs a
@@ -2004,6 +2014,16 @@ def test_phase_1_service_signals() -> None:
         "runs it in its role, but `ExecStart=/usr/local/bin/app worker`, or a crontab "
         "line that runs `/usr/local/bin/app worker`, is another process type, under "
         "rule 2."
+        in rule_text.get("1", "")
+        # Where the recorded binary's role isn't shown, one entry folds in, by
+        # the role that serves its listener or routes, or else by path order.
+        and "Where nothing shows the role the recorded binary runs in, and several "
+        "entries start it in different roles, as `app-api.service` runs `app api` and "
+        "`app-worker.service` runs `app worker`, the entry whose role serves the "
+        "component's recorded listener or routes folds in, and each other is a "
+        "component of its own, under rule 2. Where that can't be told either, the "
+        "entry first in path order, and in line order within one file, folds in, so "
+        "that every crawl records the same."
         in rule_text.get("1", "")
         and "a unit, supervisord program, launchd job or crontab line that runs a "
         "recorded component's binary in another role, as rule 1 judges it,"
@@ -2023,9 +2043,9 @@ def test_phase_1_service_signals() -> None:
             or before.endswith("`CMD` of the Dockerfile and ")
             for before in compose_targets
         )
-        and "another image than the recorded service's, from other build `args:`, or "
-        "from another `dockerfile:` or `target:` whose `CMD` or `ENTRYPOINT` starts "
-        "another program or role,"
+        and "another image than the recorded service's, with a build arg that picks "
+        "another role, or from another `dockerfile:` or `target:` whose `CMD` or "
+        "`ENTRYPOINT` starts another program or role,"
         in rule_text.get("2", "")
         and "`dockerfile: Dockerfile.worker`"
         in groups.get("Process-manager files", ""),
@@ -2041,10 +2061,10 @@ def test_phase_1_service_signals() -> None:
         "component's program in that component's role, as rule 1 judges it "
         "(`command: node worker.js` where the image's recorded service runs `node "
         "server.js`), including one that sets no command and builds another image "
-        "than the recorded service's, from other build `args:`, or from another "
-        "`dockerfile:` or `target:` whose `CMD` or `ENTRYPOINT` starts another program "
-        "or role, and one whose `environment:` sets the role otherwise, with or "
-        "without `ports:`,"
+        "than the recorded service's, with a build arg that picks another role, or "
+        "from another `dockerfile:` or `target:` whose `CMD` or `ENTRYPOINT` starts "
+        "another program or role, and one whose `environment:` or `env_file:` sets the "
+        "role otherwise, with or without `ports:`,"
         in rule_text.get("2", "")
         and "For a compose service this rule makes a component, the `path` rules below "
         "read the command it runs, put together as rule 1 says, not its `build:`."
@@ -2065,6 +2085,12 @@ def test_phase_1_service_signals() -> None:
         "to the service's `working_dir:` when it sets one, and otherwise to the "
         "image's `WORKDIR`."
         in rule_text.get("2", "")
+        # A module or package script is read from the same directory.
+        and "A module it runs, as `python -m app.worker` or `uvicorn app.main:app` "
+        "names one, is that module's file in the same directory (`app/worker.py`, or "
+        "`app/worker/__main__.py` for a package), and a package script, as `npm run "
+        "dev` names one, runs the command the `package.json` there gives it."
+        in rule_text.get("2", "")
         and "Where a bind mount in the service's `volumes:` covers that path, the file "
         "is the one under the mount's host directory, read from the compose file's "
         "directory when it is relative: with `- .:/app`, `node /app/worker.js` is the "
@@ -2079,8 +2105,9 @@ def test_phase_1_service_signals() -> None:
         "copies in with `COPY --from` is a build output, under the `path` rules below."
         in rule_text.get("2", "")
         and "Where the Dockerfile and the compose file don't show which file it is, as "
-        "when a build argument or a variable sets a `COPY` source, the `WORKDIR`, the "
-        "`working_dir:` or a mount's host directory, don't guess: record the service "
+        "when the image's own command serves a mounted directory, or a build argument "
+        "or a variable sets a `COPY` source, the `WORKDIR`, the `working_dir:` or a "
+        "mount's host directory, don't guess: record the service "
         "at the compose file, as the last `path` case does for a path not in the "
         "checkout, give it a confidence of 0.5–0.7 in place of its tier's, and say so "
         "in `discovery_method`."
@@ -2156,22 +2183,39 @@ def test_phase_1_service_signals() -> None:
         "repository, such as `postgres`, is no component of this scan: record it as a "
         "data store or external dependency"
         in rule_text.get("2", "")
-        # A published image that runs this repository's code through a bind
-        # mount is a run signal, recorded at the mounted file, its image its
-        # runtime; with no such mount it stays external.
+        # A published image that runs this repository's code from a bind mount,
+        # by a file, module or package script under it or by the image's own
+        # command serving it, is a run signal, recorded at the file it runs, its
+        # image its runtime. Where the file can't be told, it folds into the
+        # service or app the mount maps, or else sits at the compose file. With
+        # no such mount, or a mount of configuration alone, it stays external.
         and "A docker-compose service on a published `image:`, with no `build:`, is "
-        "one too when its `command:` or `entrypoint:` runs a file that a bind mount in "
-        "its `volumes:` maps from this repository (`image: node:22` with `command: "
-        "node /app/worker.js` and `- ./worker:/app`)."
+        "one too when it runs code from a directory of this repository that a bind "
+        "mount in its `volumes:` maps in: a file, module or package script under the "
+        "mount, read from its `working_dir:` when the command names it by a relative "
+        "path (`image: node:22` with `working_dir: /app`, `- .:/app` and `command: "
+        "npm run dev`, or `command: uvicorn app.main:app --reload`), or the image's "
+        "own command serving the mounted directory (`image: php:8-apache` with `- "
+        "./src:/var/www/html`). A mount of configuration alone, such as an "
+        "`nginx.conf` or dashboards, is no such signal."
         in groups.get("Process-manager files", "")
-        and "One on a published image, with no `build:`, whose `command:` or "
-        "`entrypoint:` runs a file that a bind mount in its `volumes:` maps from this "
-        "repository runs this repository's code: where rule 1 doesn't place it, it is "
-        "a component of this repository, recorded at the mounted host path, the file "
-        "the `path` rules below find through the mount, and its image is its "
-        "`runtime`, not an external dependency. A published image with no such mount "
-        "stays a data store or external dependency."
-        in rule_text.get("2", ""),
+        and "So does a service on a published image that runs code from a bind mount "
+        "where nothing shows which file it runs, as `image: php:8-apache` with `- "
+        "./src:/var/www/html` serves what it mounts: it runs the program of the "
+        "service or app recorded at the mount's host directory, or of the innermost "
+        "one that holds it, in that component's role."
+        in rule_text.get("1", "")
+        and "One on a published image, with no `build:`, that runs this repository's "
+        "code from a bind mount, as the scan above tells it, is no external "
+        "dependency: where rule 1 doesn't place it, it is a component of this "
+        "repository, and its image is its `runtime`. Record it at the file it runs "
+        "under the mount's host directory, which the `path` rules below find through "
+        "the mount, or, where they can't tell which file that is, at the compose "
+        "file, as those rules say. A published image with no mount of this "
+        "repository, or whose mounts hold only configuration, such as an "
+        "`nginx.conf` or dashboards, stays a data store or external dependency."
+        in rule_text.get("2", "")
+        and "runs a file that a bind mount" not in flat,
     )
     check(
         "Phase 1's infrastructure heuristic covers CDK and SST apps",
@@ -2214,9 +2258,10 @@ def test_phase_1_service_signals() -> None:
         and "Tell the two apart by what the stack's code names. Its own entry point is "
         "what its tool runs to build the stack: the command `cdk.json`'s `app` names, "
         "the program `Pulumi.yaml` runs, or `sst.config.ts` itself; Terraform, "
-        "OpenTofu, CloudFormation and SAM run no program of their own, and their `.tf` "
-        "or `.tofu` files and templates are the stack. A program it deploys is one it "
-        "names by path as a site, function or container, here that same directory"
+        "OpenTofu, CloudFormation and SAM run no program of their own, and their "
+        "`.tf`, `.tf.json`, `.tofu` or `.tofu.json` files and templates are the stack. "
+        "A program it deploys is one it names by path as a site, function or "
+        "container, here that same directory"
         in precedence
         and "a CDK `ContainerImage.fromAsset('.')` or a Pulumi image's "
         '`context: "."` names it too'
@@ -2250,9 +2295,10 @@ def test_phase_1_service_signals() -> None:
         "for Pulumi, the program `Pulumi.yaml` runs: its directory when that "
         "directory is its own, and otherwise its file (`index.ts`, `__main__.py` or "
         "`main.go`); - for Terraform or OpenTofu, the module directory that holds its "
-        "`.tf` or `.tofu` files, and, where those sit in the program's directory, the "
-        "one of them that holds most of its resources (`main.tf`), with the others as "
-        "evidence; - for CloudFormation or SAM, its template file (`template.yaml`, "
+        "`.tf`, `.tf.json`, `.tofu` or `.tofu.json` files, and, where those sit in the "
+        "program's directory, the one of them that holds most of its resources "
+        "(`main.tf`), with the others as evidence; - for CloudFormation or SAM, its "
+        "template file (`template.yaml`, "
         "`template.json` and the like), with `samconfig.toml` as evidence when there "
         "is one."
         in precedence
@@ -2574,6 +2620,31 @@ def test_phase_1a_build_tools() -> None:
         len(commands) == len(rows)
         and all(cmd.split()[0] in servicemap.BUILD_TOOL_COMMANDS for cmd in commands)
         and "pnpm -r list --json" in rows[2][2],
+    )
+    # `npm query .workspace` prints `[]` with no installed tree, which is no
+    # workspace list; and a headless crawl refuses a compound shell command, so
+    # the skill reads files with the Read tool. Both lines reach the crawl.
+    npm_empty = (
+        "where `npm query .workspace` prints `[]`, as it does with no installed "
+        "`node_modules` tree, read the workspaces from `package.json` as text, as the "
+        '"Read as text" column says'
+    )
+    read_tool = (
+        "- Read files with your Read tool, not with a shell loop or chain of commands "
+        "over `cat`, `head` or the like: a headless crawl refuses such a compound "
+        "command, and each refusal costs a turn."
+    )
+    crawl_prompts = [servicemap._crawl_prompt(flag) for flag in (False, True)]
+    check(
+        "Phase 1a reads npm workspaces as text when `npm query` finds none, and the "
+        "skill reads files with the Read tool, in the headless crawl too",
+        rows[2][2].endswith(npm_empty)
+        and read_tool in " ".join(skill_md.split())
+        and all(
+            npm_empty in " ".join(prompt.split())
+            and read_tool in " ".join(prompt.split())
+            for prompt in crawl_prompts
+        ),
     )
     others = flat.split("nor any other build tool, such as ", 1)[1].split(". ", 1)[0]
     never_go = flat.split("Never run ", 1)[1].split(" in a crawl", 1)[0]
@@ -6223,8 +6294,9 @@ def test_map_hash() -> None:
         and "Add `--repo-name '<name>'` if `vld8 map hash` needed it. Never ship a "
         "map that `vld8 map validate` fails: fix every error it reports, or, where "
         'step 9 of "When an existing servicemap.json is found" says to, stop and '
-        "tell the user. Fix its warnings in the entries this crawl found; leave the "
-        "rest as step 2 says, and report them. A stale component's evidence stays as "
+        "tell the user. Fix its warnings in the entries this crawl found, except in "
+        "the fields a `manual_override` component keeps; leave the rest as step 2 "
+        "says, and report them. A stale component's evidence stays as "
         "it is, drift included (see Phase 3). No valid `sha256` on an entry `vld8 "
         "map hash` leaves alone is fixed by deleting that entry, as Phase 3 says."
         in flat_skill
@@ -6249,16 +6321,20 @@ def test_map_hash() -> None:
         "and a hash it prints for one of this repo's entries there is copied in."
         in flat_skill
         # A manual override keeps its fields as written, apart from step 2's
-        # mechanical fixes, the crawl's own record (`vld8 map hash` skips a stale
-        # component's evidence, so `stale` follows the crawl), and Phase 3's
-        # rules for its evidence, including the correction of a moved entry.
+        # mechanical fixes, the crawl's own record of one of this repo's
+        # components (`vld8 map hash` skips a stale component's evidence, so
+        # `stale` follows the crawl; another repo's is never marked stale), and
+        # Phase 3's rules for its evidence, including the correction of a moved
+        # entry.
         and '- **Manual overrides**: a component with `"manual_override": true` keeps '
         "every field as written: what this crawl finds never replaces one. Three "
         "things still change in it: - step 2's mechanical fixes of a break of a 1.2 "
-        "rule, which mend a field's form, never its value; - the crawl's own record of "
-        "it, as for any of this repo's components: `last_crawled` (step 6), and "
-        "`stale` and `stale_since`, set when this crawl doesn't find it and dropped "
-        "when it does (Phase 3); - `evidence[]`: Phase 3's rules for it apply to every "
+        "rule, which mend a field's form, never its value; - in one of this repo's "
+        "components, the crawl's own record of it, as for any other: `last_crawled` "
+        "(step 6), and `stale` and `stale_since`, set when this crawl doesn't find it "
+        "and dropped when it does (Phase 3); another repository's keeps these as they "
+        "are, as that repository's other components do; - `evidence[]`: Phase 3's "
+        "rules for it apply to every "
         "component and connection, this one included. So where this crawl found the "
         "component, an entry it corrects, such as one that has moved, gets its `file` "
         "or `lines` fixed and its `sha256` dropped, and is hashed again; a hash `vld8 "
@@ -6414,8 +6490,9 @@ def test_map_hash() -> None:
         "entry that has moved is re-pointed and hashed again, and the others are "
         "hashed, left alone or deleted as above. Such a component still gets the "
         "mechanical schema 1.2 fixes the skill makes in other repos' entries, such as "
-        "a `path`'s leading `./` dropped, and its `last_crawled`, `stale` and "
-        "`stale_since` follow the crawl as any component's do"
+        "a `path`'s leading `./` dropped, and, in one of the crawled repo's "
+        "components, its `last_crawled`, `stale` and `stale_since` follow the crawl "
+        "as that repo's other components' do"
         in flat_sm_readme
         and 'Fields marked `"manual_override": true` are kept, and connections that '
         "belong to other repos are preserved, but the crawl's evidence rules still "
@@ -6433,9 +6510,11 @@ def test_map_hash() -> None:
         "[Schema 1.2 rule](#schema-12-rules) that it makes in entries it didn't find, "
         "such as dropping a leading `./` from `path`, which mend a field's form, never "
         "its value; a break they don't mend stays, and the crawl reports it for the "
-        "user to fix. It keeps its own record of the component, as for any other: "
-        "`last_crawled`, and `stale` and `stale_since`, set when the crawl doesn't "
-        "find the component and dropped when it does. And it applies its evidence "
+        "user to fix. In a component of the repository it crawls, it keeps its own "
+        "record of the component, as for any other: `last_crawled`, and `stale` and "
+        "`stale_since`, set when the crawl doesn't find the component and dropped "
+        "when it does; a crawl of another repository leaves them as they are. And it "
+        "applies its evidence "
         "rules to `evidence[]`, as to every component: in a component the crawl found, "
         "it re-points an entry that has moved and hashes it again; it copies in the "
         "hashes `vld8 map hash` prints; and it deletes an entry that command leaves "

@@ -185,6 +185,8 @@ it.
   `v/l/../key` goes through a printed `v/l`, since the link is followed first. Only then collapse
   `.`, `..` and repeated `/`, and compare again, ignoring case and Unicode normalisation: on many
   file systems `SECRETS/key` reaches a printed `secrets`.
+- Read files with your Read tool, not with a shell loop or chain of commands over `cat`, `head`
+  or the like: a headless crawl refuses such a compound command, and each refusal costs a turn.
 - A command reads everything it expands or walks to. So don't use a shell glob that a printed path
   could match, never use a search or listing that follows links (`grep -R`, `rg -L` or
   `--follow`, `find -L`, `ls -L`, `tree -l`), and drop any result beneath a printed path.
@@ -234,23 +236,24 @@ it, the program keeps the directory, and the stack is recorded at its own code, 
 lost. Tell the two apart by what the stack's code names. Its own entry point is what its tool runs
 to build the stack: the command `cdk.json`'s `app` names, the program `Pulumi.yaml` runs, or
 `sst.config.ts` itself; Terraform, OpenTofu, CloudFormation and SAM run no program of their own,
-and their `.tf` or `.tofu` files and templates are the stack. A program it deploys is one it names
-by path as a site, function or container, here that same directory (SST's `Nextjs` takes `.`, its
-config file's directory, when given no `path`, and a CDK `ContainerImage.fromAsset('.')` or a
-Pulumi image's `context: "."` names it too). It is also one whose image the stack builds from that
-directory's Dockerfile, whatever build context it gives, by a setting that names that
-`Dockerfile`: Pulumi's `dockerfile`, CDK's `file`, SAM's `Dockerfile` in a function's `Metadata`,
-or the `dockerfile` in a Terraform `docker_image`'s `build`. That program keeps the directory too,
-as one named by path does. Record the stack, then, at its own code:
+and their `.tf`, `.tf.json`, `.tofu` or `.tofu.json` files and templates are the stack. A program
+it deploys is one it names by path as a site, function or container, here that same directory
+(SST's `Nextjs` takes `.`, its config file's directory, when given no `path`, and a CDK
+`ContainerImage.fromAsset('.')` or a Pulumi image's `context: "."` names it too). It is also one
+whose image the stack builds from that directory's Dockerfile, whatever build context it gives,
+by a setting that names that `Dockerfile`: Pulumi's `dockerfile`, CDK's `file`, SAM's
+`Dockerfile` in a function's `Metadata`, or the `dockerfile` in a Terraform `docker_image`'s
+`build`. That program keeps the directory too, as one named by path does. Record the stack, then,
+at its own code:
 - for SST, `sst.config.ts`, or the directory it imports its stack code from (`infra/`) when it
   does;
 - for CDK, the directory that holds the stack definitions (`lib/` in CDK's TypeScript layout),
   with the file `cdk.json`'s `app` runs (`bin/app.ts`) as evidence;
 - for Pulumi, the program `Pulumi.yaml` runs: its directory when that directory is its own, and
   otherwise its file (`index.ts`, `__main__.py` or `main.go`);
-- for Terraform or OpenTofu, the module directory that holds its `.tf` or `.tofu` files, and,
-  where those sit in the program's directory, the one of them that holds most of its resources
-  (`main.tf`), with the others as evidence;
+- for Terraform or OpenTofu, the module directory that holds its `.tf`, `.tf.json`, `.tofu` or
+  `.tofu.json` files, and, where those sit in the program's directory, the one of them that holds
+  most of its resources (`main.tf`), with the others as evidence;
 - for CloudFormation or SAM, its template file (`template.yaml`, `template.json` and the like),
   with `samconfig.toml` as evidence when there is one.
 
@@ -282,9 +285,13 @@ the manifests:
   runs a program from this repository, its image built from a `build:` in this repository
   (`command: node worker.js`, `dockerfile: Dockerfile.worker` or `target: worker`), with or
   without `ports:`. A docker-compose service on a published `image:`, with no `build:`, is one
-  too when its `command:` or `entrypoint:` runs a file that a bind mount in its `volumes:` maps
-  from this repository (`image: node:22` with `command: node /app/worker.js` and
-  `- ./worker:/app`).
+  too when it runs code from a directory of this repository that a bind mount in its `volumes:`
+  maps in: a file, module or package script under the mount, read from its `working_dir:` when
+  the command names it by a relative path (`image: node:22` with `working_dir: /app`,
+  `- .:/app` and `command: npm run dev`, or `command: uvicorn app.main:app --reload`), or the
+  image's own command serving the mounted directory (`image: php:8-apache` with
+  `- ./src:/var/www/html`). A mount of configuration alone, such as an `nginx.conf` or
+  dashboards, is no such signal.
 - **Infrastructure defined in code:** CDK, Pulumi or SST code, in a language such as TypeScript,
   Python, Go, Java or C# rather than YAML, that defines a function, a container service, a queue
   consumer or a scheduled job (`cdk.json`, `Pulumi.yaml` and `sst.config.ts` lead to it). Each
@@ -358,8 +365,8 @@ serves it: one that runs the server or app object the route is registered on.
    when it runs it in that component's role. Read the command the service runs as Docker puts it
    together, from its `entrypoint:` and `command:` and the `ENTRYPOINT` and `CMD` of the
    Dockerfile and `target:` it builds, when it builds one. It runs the program in that role when:
-   - it sets no `command:` or `entrypoint:` and builds the same image, from the same Dockerfile,
-     the same `target:` and the same build `args:`;
+   - it sets no `command:` or `entrypoint:` and builds its image from the same Dockerfile, the
+     same `target:` and the same value of each build arg that picks a role, as below;
    - that command starts the component's own entry point with the same subcommand, whatever the
      options, environment, launcher (`bundle exec`, an entrypoint script) or wrapping shell,
      unless one of them picks another role:
@@ -369,33 +376,45 @@ serves it: one that runs the server or app object the route is registered on.
    - that command starts another server for the same app object, such as
      `python manage.py runserver` for a Django service that `gunicorn` runs.
 
-   Build `args:` and the environment pick a role too, as a subcommand does. Two services built
-   from the same Dockerfile with different build `args:` run different roles, whatever their
-   commands, and so do two started from one image with a variable that sets the role, such as
-   `ROLE=worker` or `MODE=api`, set differently in their `environment:`. So a compose service
-   built with other build `args:` than the component's image is built with, or with such a
-   variable set to another role than the component runs in, doesn't run it in that role, even
-   where a case above matches: it is a component of its own, as another subcommand is, under
-   rule 2.
+   A build arg or a variable in the environment can pick a role too, as a subcommand does. A
+   build arg picks one when the Dockerfile uses it to choose what it copies, builds or runs, such
+   as an `ARG APP`, `SERVICE` or `ROLE` that feeds a `COPY`, `RUN` or `CMD` line
+   (`COPY services/${APP} /app`). Any other build arg, such as `NODE_VERSION`, `NODE_ENV`,
+   `GIT_SHA` or `UID`, is like an option, and keeps the role. A variable picks one when it sets
+   the role the program runs in, such as `ROLE=worker` or `MODE=api`, in the service's
+   `environment:`, or in an `env_file:` it names that is in this repository. So a compose
+   service whose build sets such an arg to another value than the component's image is built
+   with, or that sets such a variable to another role than the component runs in, doesn't run
+   it in that role, even where a case above matches: it is a component of its own, as another
+   subcommand is, under rule 2.
 
    Where nothing shows the command a component runs as, as for a Django service whose Dockerfile
    has no `CMD`, its role is the one it was recorded in, so a compose service that serves its app
-   (`command: python manage.py runserver 0.0.0.0:8000`) runs it in that role. Judge by role, as
-   for a `Procfile` line: the same entry point started with another subcommand or in another role,
-   such as `command: bin/rails solid_queue:start` where the recorded service runs
-   `bin/rails server`, `command: python manage.py process_tasks` beside a Django service, or
+   (`command: python manage.py runserver 0.0.0.0:8000`) runs it in that role. So does a service
+   on a published image that runs code from a bind mount where nothing shows which file it runs,
+   as `image: php:8-apache` with `- ./src:/var/www/html` serves what it mounts: it runs the
+   program of the service or app recorded at the mount's host directory, or of the innermost one
+   that holds it, in that component's role. Judge by role, as for a `Procfile` line: the same
+   entry point started with another subcommand or in another role, such as
+   `command: bin/rails solid_queue:start` where the recorded service runs `bin/rails server`,
+   `command: python manage.py process_tasks` beside a Django service, or
    `command: ["/app", "worker"]` where it runs `/app serve`, is another process type, under
    rule 2. Judge a process-manager entry that runs the binary a recorded component builds by role
    the same way, from the arguments it starts the binary with: a systemd unit's `ExecStart=`, a
    supervisord `[program:x]` section's `command=`, a launchd plist's `ProgramArguments`, or a
    crontab line. Where the recorded `cmd/app` runs as `app api`, `ExecStart=/usr/local/bin/app api`
    runs it in its role, but `ExecStart=/usr/local/bin/app worker`, or a crontab line that runs
-   `/usr/local/bin/app worker`, is another process type, under rule 2. A route that
-   infrastructure code wires to that program (an API Gateway method with a Lambda integration, a
-   Pulumi or SST route map) is one of its endpoints, which Phase 2 traces. Another program from
-   the same code, such as a second binary, another `Procfile` process type, a compose service that
-   starts it in another role, or a process-manager entry that runs its binary in another role,
-   falls under rule 2.
+   `/usr/local/bin/app worker`, is another process type, under rule 2. Where nothing shows the
+   role the recorded binary runs in, and several entries start it in different roles, as
+   `app-api.service` runs `app api` and `app-worker.service` runs `app worker`, the entry whose
+   role serves the component's recorded listener or routes folds in, and each other is a
+   component of its own, under rule 2. Where that can't be told either, the entry first in path
+   order, and in line order within one file, folds in, so that every crawl records the same. A
+   route that infrastructure code wires to that program (an API Gateway method with a Lambda
+   integration, a Pulumi or SST route map) is one of its endpoints, which Phase 2 traces. Another
+   program from the same code, such as a second binary, another `Procfile` process type, a compose
+   service that starts it in another role, or a process-manager entry that runs its binary in
+   another role, falls under rule 2.
 2. **It is a separate program:** one built or started on its own, with its own entry point, target
    or process-manager entry, that no recorded component already is. That includes a second binary
    (`cmd/<name>/main.go`), a `Procfile` process type other than the one a recorded component runs
@@ -404,41 +423,49 @@ serves it: one that runs the server or app object the route is registered on.
    running this repository's code from a bind mount on a published image, that runs no recorded
    component's program in that component's role, as rule 1 judges it (`command: node worker.js`
    where the image's recorded service runs `node server.js`), including one that sets no command
-   and builds another image than the recorded service's, from other build `args:`, or from another
-   `dockerfile:` or `target:` whose `CMD` or `ENTRYPOINT` starts another program or role, and one
-   whose `environment:` sets the role otherwise, with or without `ports:`, a functions directory
-   with its own handlers (a Vercel `api/` directory, Netlify or Firebase functions), a function a
-   stack defines, with its code inline or elsewhere, and an app extension, XPC service or helper,
-   which runs as its own process even inside the app's bundle. It is a component of its own, even
-   inside a recorded component. A thread, worker or child that a component forks from its own code
-   is not a separate program, and neither is a framework's route: Next.js `app/api/` and
-   `pages/api/` routes inside a recorded app are that app's endpoints, even where the platform
-   deploys each route as its own function. A compose service that only runs a published image not
-   built from this repository, such as `postgres`, is no component of this scan: record it as a
-   data store or external dependency, as the heuristics above and Phase 2 do. One on a published
-   image, with no `build:`, whose `command:` or `entrypoint:` runs a file that a bind mount in its
-   `volumes:` maps from this repository runs this repository's code: where rule 1 doesn't place
-   it, it is a component of this repository, recorded at the mounted host path, the file the
-   `path` rules below find through the mount, and its image is its `runtime`, not an external
-   dependency. A published image with no such mount stays a data store or external dependency.
+   and builds another image than the recorded service's, with a build arg that picks another
+   role, or from another `dockerfile:` or `target:` whose `CMD` or `ENTRYPOINT` starts another
+   program or role, and one whose `environment:` or `env_file:` sets the role otherwise, with or
+   without `ports:`, a functions directory with its own handlers (a Vercel `api/` directory,
+   Netlify or Firebase functions), a function a stack defines, with its code inline or elsewhere,
+   and an app extension, XPC service or helper, which runs as its own process even inside the
+   app's bundle. It is a component of its own, even inside a recorded component. A thread, worker
+   or child that a component forks from its own code is not a separate program, and neither is a
+   framework's route: Next.js `app/api/` and `pages/api/` routes inside a recorded app are that
+   app's endpoints, even where the platform deploys each route as its own function. A compose
+   service that only runs a published image not built from this repository, such as `postgres`,
+   is no component of this scan: record it as a data store or external dependency, as the
+   heuristics above and Phase 2 do. One on a published image, with no `build:`, that runs this
+   repository's code from a bind mount, as the scan above tells it, is no external dependency:
+   where rule 1 doesn't place it, it is a component of this repository, and its image is its
+   `runtime`. Record it at the file it runs under the mount's host directory, which the `path`
+   rules below find through the mount, or, where they can't tell which file that is, at the
+   compose file, as those rules say. A published image with no mount of this repository, or whose
+   mounts hold only configuration, such as an `nginx.conf` or dashboards, stays a data store or
+   external dependency.
 
    For a compose service this rule makes a component, the `path` rules below read the command it
    runs, put together as rule 1 says, not its `build:`. A path in that command is a path in the
    container, never one on this machine: an absolute one names it directly, and a relative one is
    relative to the service's `working_dir:` when it sets one, and otherwise to the image's
-   `WORKDIR`. Where a bind mount in the service's `volumes:` covers that path, the file is the one
-   under the mount's host directory, read from the compose file's directory when it is relative:
-   with `- .:/app`, `node /app/worker.js` is the `worker.js` beside the compose file. A mount whose
-   host directory is absolute, starts with `~` or leads outside the repository names a path not in
-   the checkout, under the last `path` case. Otherwise, trace the path through the Dockerfile's
-   `WORKDIR`, `COPY` and `ADD` lines to the file in the `build:` context it was copied from, never
-   to one beside the compose file: with `WORKDIR /app` and `COPY src/ /app`, `node worker.js` is
-   `<context>/src/worker.js`, and a file another stage builds and copies in with `COPY --from` is a
-   build output, under the `path` rules below. Where the Dockerfile and the compose file don't show
-   which file it is, as when a build argument or a variable sets a `COPY` source, the `WORKDIR`, the
-   `working_dir:` or a mount's host directory, don't guess: record the service at the compose file,
-   as the last `path` case does for a path not in the checkout, give it a confidence of 0.5–0.7 in
-   place of its tier's, and say so in `discovery_method`.
+   `WORKDIR`. A module it runs, as `python -m app.worker` or `uvicorn app.main:app` names one, is
+   that module's file in the same directory (`app/worker.py`, or `app/worker/__main__.py` for a
+   package), and a package script, as `npm run dev` names one, runs the command the
+   `package.json` there gives it. Where a bind mount in the service's `volumes:` covers that
+   path, the file is the one under the mount's host directory, read from the compose file's
+   directory when it is relative: with `- .:/app`, `node /app/worker.js` is the `worker.js`
+   beside the compose file. A mount whose host directory is absolute, starts with `~` or leads
+   outside the repository names a path not in the checkout, under the last `path` case.
+   Otherwise, trace the path through the Dockerfile's `WORKDIR`, `COPY` and `ADD` lines to the
+   file in the `build:` context it was copied from, never to one beside the compose file: with
+   `WORKDIR /app` and `COPY src/ /app`, `node worker.js` is `<context>/src/worker.js`, and a file
+   another stage builds and copies in with `COPY --from` is a build output, under the `path`
+   rules below. Where the Dockerfile and the compose file don't show which file it is, as when
+   the image's own command serves a mounted directory, or a build argument or a variable sets a
+   `COPY` source, the `WORKDIR`, the `working_dir:` or a mount's host directory, don't guess:
+   record the service at the compose file, as the last `path` case does for a path not in the
+   checkout, give it a confidence of 0.5–0.7 in place of its tier's, and say so in
+   `discovery_method`.
 3. **It sits inside a recorded component,** the innermost one where components nest. A component
    recorded at the file that holds its signal, under the last `path` case below, holds none of
    that file's other signals: they sit in the component around that file, such as the stack, or
@@ -513,7 +540,7 @@ read the manifest as text instead.
 |---|---|---|
 | `Package.swift` | `Package.swift`: the targets (`.target`, `.executableTarget`, `.testTarget`, `.macro`, `.plugin`, `.binaryTarget`, `.systemLibrary`), each target's `dependencies:`, the `products:`, the package `dependencies:` and the `platforms:` floors | `swift package dump-package`: the same as JSON, including anything the manifest computes |
 | `*.xcodeproj` / `*.xcworkspace` | `project.pbxproj` inside each `.xcodeproj`: each `PBXNativeTarget`'s `name`, `productType` and `packageProductDependencies`; shared scheme names under `xcshareddata/xcschemes/`; a workspace's projects in its `contents.xcworkspacedata` | `xcodebuild -list -json`: scheme and target names |
-| `package.json` workspaces | the root `package.json`'s `workspaces`, or `pnpm-workspace.yaml`'s `packages`, with the globs expanded by listing directories; each member's `package.json` `name`, and its dependencies that name another member | `npm query .workspace` / `pnpm -r list --json` |
+| `package.json` workspaces | the root `package.json`'s `workspaces`, or `pnpm-workspace.yaml`'s `packages`, with the globs expanded by listing directories; each member's `package.json` `name`, and its dependencies that name another member | `npm query .workspace` / `pnpm -r list --json`; where `npm query .workspace` prints `[]`, as it does with no installed `node_modules` tree, read the workspaces from `package.json` as text, as the "Read as text" column says |
 | `Cargo.toml` workspace | the root `Cargo.toml`'s `[workspace]` `members` (globs expanded) and `exclude`; each member's `[package]` `name`, and its dependencies that have a `path`, directly or through `workspace = true` on a root `[workspace.dependencies]` entry that has one (a dependency renamed with `package` names that package) | `cargo metadata --format-version 1` |
 
 Expand a manifest's globs with your file tools, never by putting text from a manifest into a shell
@@ -839,9 +866,10 @@ Components are never removed from the map automatically. They can only be:
      written: what this crawl finds never replaces one. Three things still change in it:
      - step 2's mechanical fixes of a break of a 1.2 rule, which mend a field's form, never its
        value;
-     - the crawl's own record of it, as for any of this repo's components: `last_crawled`
-       (step 6), and `stale` and `stale_since`, set when this crawl doesn't find it and dropped
-       when it does (Phase 3);
+     - in one of this repo's components, the crawl's own record of it, as for any other:
+       `last_crawled` (step 6), and `stale` and `stale_since`, set when this crawl doesn't find
+       it and dropped when it does (Phase 3); another repository's keeps these as they are, as
+       that repository's other components do;
      - `evidence[]`: Phase 3's rules for it apply to every component and connection, this one
        included. So where this crawl found the component, an entry it corrects, such as one that
        has moved, gets its `file` or `lines` fixed and its `sha256` dropped, and is hashed again;
@@ -960,7 +988,7 @@ reached through a vendor SDK is `storage` or `database` by what it stores.
 
 Run `vld8 map validate '<location>' --check-evidence --repo '<repository root>'` when you are done,
 where `<location>` is what `vld8 map check-path` printed and the repository root is the one Before
-You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Never ship a map that `vld8 map validate` fails: fix every error it reports, or, where step 9 of "When an existing servicemap.json is found" says to, stop and tell the user. Fix its warnings in the entries this crawl found; leave the rest as step 2 says, and report them. A stale component's evidence stays as it is, drift included (see Phase 3). No valid `sha256` on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, as Phase 3 says. Keep security/code findings out of `servicemap.json`
+You Start found. Add `--repo-name '<name>'` if `vld8 map hash` needed it. Never ship a map that `vld8 map validate` fails: fix every error it reports, or, where step 9 of "When an existing servicemap.json is found" says to, stop and tell the user. Fix its warnings in the entries this crawl found, except in the fields a `manual_override` component keeps; leave the rest as step 2 says, and report them. A stale component's evidence stays as it is, drift included (see Phase 3). No valid `sha256` on an entry `vld8 map hash` leaves alone is fixed by deleting that entry, as Phase 3 says. Keep security/code findings out of `servicemap.json`
 and list them separately in your final report.
 
 ## Output
