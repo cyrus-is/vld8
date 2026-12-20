@@ -377,6 +377,15 @@ CLAUDE_OPTIONS = (
     "--disable-slash-commands",
     "--strict-mcp-config",
 )
+# What a failed sweep's error adds when claude exits 1, as it does when it
+# isn't logged in: the sweep loads no user settings (see CLAUDE_OPTIONS), so a
+# key that only they supply doesn't reach it. vld8's crawl says the same.
+CLAUDE_AUTH_HINT = (
+    "If claude said it isn't logged in: the sweep doesn't load your user "
+    "settings, so an apiKeyHelper or env block there doesn't apply; auth comes "
+    "from a Claude Code login or the shell's environment, such as "
+    "ANTHROPIC_API_KEY."
+)
 
 
 def run_claude(prompt: str, model: str = "haiku") -> dict:
@@ -392,7 +401,7 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
     that PATH and no PYTHONPATH, under :data:`CLAUDE_OPTIONS`. The prompt goes
     in on stdin, because Linux caps a single argument at 128 KiB, and
     ``--model=`` keeps the model name from being read as a flag. Errors never
-    print raw model output.
+    print raw model output, and an exit 1 adds :data:`CLAUDE_AUTH_HINT`.
     """
     if not MODEL_NAME_RE.match(model):
         raise ModelError("invalid model name")
@@ -452,7 +461,10 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
 
     if proc.returncode != 0:
         detail = terminal_safe(err[0].decode("utf-8", "replace").strip(), 300)
-        raise ModelError(f"claude -p failed (exit {proc.returncode}): {detail}")
+        message = f"claude -p failed (exit {proc.returncode}): {detail}"
+        if proc.returncode == 1:
+            message = f"{message.rstrip()} ({CLAUDE_AUTH_HINT})"
+        raise ModelError(message)
     if len(out[0]) > limit:
         raise ModelError(f"model output is over the {limit}-byte limit")
     text = out[0].decode("utf-8", "replace")

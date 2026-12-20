@@ -1483,6 +1483,28 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             and "\\x1b[2Jboom\\u202e\\nforged \\\\x1b" in _rerr
             and not any(ch in _rerr for ch in "\x1b\u202e\n"),
         )
+        check(
+            "validator run: a failure other than exit 1 adds no auth hint",
+            "apiKeyHelper" not in _rerr,
+        )
+        # claude exits 1 when it isn't logged in, which a key that only the
+        # user's settings supply no longer prevents.
+        _rauth_hint = (
+            "(If claude said it isn't logged in: the sweep doesn't load your user "
+            "settings, so an apiKeyHelper or env block there doesn't apply; auth "
+            "comes from a Claude Code login or the shell's environment, such as "
+            "ANTHROPIC_API_KEY.)"
+        )
+        _fake_reply(err="Not logged in", code=1)
+        _rlogged_out = _run_error()
+        _fake_reply(code=1)
+        _rlogged_out_quiet = _run_error()
+        check(
+            "validator run: a claude that exits 1 says where the sweep's auth "
+            "comes from, after its stderr or with none",
+            _rlogged_out == f"claude -p failed (exit 1): Not logged in {_rauth_hint}"
+            and _rlogged_out_quiet == f"claude -p failed (exit 1): {_rauth_hint}",
+        )
         _fake_reply(out="no json here \x07")
         check(
             "validator run: a reply without JSON is refused, escaped",
@@ -1564,9 +1586,11 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
         _fake_reply(err="\x1b]0;title\x07denied", code=1)
         _vcode, _vout, _verr = _vmain("--analysis", str(_ranalysis), "--run")
         check(
-            "validator CLI: a failed --run exits 1 with one escaped line",
+            "validator CLI: a failed --run exits 1 with one escaped line, which "
+            "ends with the auth hint",
             _vcode == 1
             and _verr.startswith("Error: claude -p failed (exit 1): ")
+            and _verr.endswith(f" {_rauth_hint}\n")
             and _verr.count("\n") == 1
             and "\x1b" not in _verr,
         )
@@ -2410,6 +2434,11 @@ check(
     "validator run: claude runs with the map crawl's options, its tools aside "
     "(copy held equal)",
     list(V.CLAUDE_OPTIONS) == _crawl_options and "--restricted" in V.CLAUDE_OPTIONS,
+)
+check(
+    "validator run: the exit-1 auth hint is the map crawl's, for the sweep "
+    "(copy held equal)",
+    V.CLAUDE_AUTH_HINT == servicemap.CRAWL_AUTH_HINT.replace("crawl", "sweep"),
 )
 
 with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
