@@ -304,4 +304,4 @@ Re-running the skill with an existing `servicemap.json` at the target path trigg
 - New components are added
 - Existing components are re-crawled and updated
 - Components not found in the latest crawl are marked `stale` (not deleted)
-- Fields with `manual_override: true` are preserved, except `evidence[]`, which follows the skill's evidence rules: in a component the crawl found, an entry that has moved is re-pointed and hashed again, and the others are hashed, left alone or deleted as above
+- Fields with `manual_override: true` are preserved, except `evidence[]`, which follows the skill's evidence rules: in a component the crawl found, an entry that has moved is re-pointed and hashed again, and the others are hashed, left alone or deleted as above. Such a component still gets the mechanical schema 1.2 fixes the skill makes in other repos' entries, such as a `path`'s leading `./` dropped, and, in one of the crawled repo's components, its `last_crawled`, `stale` and `stale_since` follow the crawl as that repo's other components' do
