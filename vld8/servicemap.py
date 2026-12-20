@@ -1403,7 +1403,7 @@ def _crawl_prompt(
     them for a skill: in place of ``$ARGUMENTS``, or after the text when it has
     no such placeholder. Each `vld8 map …` command names the vld8 running the
     crawl (see :func:`_vld8_command`). The skill's steps for a direct run
-    (:data:`RUN_VLD8_START`: how to run vld8, its PATH check and a vetted
+    (:data:`RUN_VLD8_START`: its PATH check, how to run vld8 and a vetted
     ``go``), which the crawl does itself, give way to a line saying how vld8
     runs, and :data:`NO_GIT_NOTE`. RuntimeError if the markers are lost.
     """
