@@ -3970,12 +3970,22 @@ def main() -> int:
         )
     }
     check(f"skills name vld8's scripts and schema only in a clone {loose}", not loose)
+    # The clone is named by its absolute path, since `PYTHONPATH='<toolkit>'`
+    # runs after step 2 changes directory.
     check(
-        "/vld8-setup uses a vld8 clone only from outside the target and its checkout",
-        "Use a clone only if its `realpath` lies outside `<target>` and its checkout, "
-        "by the `PATH` check's walk."
+        "/vld8-setup uses a vld8 clone only at an absolute path, from outside the "
+        "target and its checkout",
+        "Use a clone only at an absolute path, which is `<toolkit>` below, and only "
+        "if its `realpath` lies outside `<target>` and its checkout, by the `PATH` "
+        "check's walk."
         in step1
-        and "A vld8 checkout inside either came with the target" in step1,
+        and "A vld8 checkout inside either came with the target" in step1
+        and "A clone runs as `PYTHONPATH='<toolkit>' '<python>' -P -m vld8 …`, and "
+        "`<toolkit>` is absolute so that it still names the clone after step 2 "
+        "changes directory, where a relative one would name another directory or "
+        "none."
+        in step1
+        and "Use a clone only if its `realpath`" not in step1,
     )
     check(
         "/vld8-setup names the repo's map command and skills only to rule them out",
@@ -4019,8 +4029,9 @@ def main() -> int:
         and "A relative path, or one inside `<target>` or its checkout, is a file that "
         "came with the target, found through PATH: don't run it"
         in step1
-        and "Use a clone only if its `realpath` lies outside `<target>` and its "
-        "checkout, by the `PATH` check's walk."
+        and "Use a clone only at an absolute path, which is `<toolkit>` below, and "
+        "only if its `realpath` lies outside `<target>` and its checkout, by the "
+        "`PATH` check's walk."
         in step1
         and "`which vld8`" not in setup_md,
     )

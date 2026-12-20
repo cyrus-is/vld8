@@ -92,17 +92,19 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
      `<target>` or its checkout, is a file that came with the target, found through PATH: don't
      run it, and go on to the next option.
   2. Else look for a local clone of the vld8 repo; if you cannot find one, ask the user for its path.
-     Use a clone only if its `realpath` lies outside `<target>` and its checkout, by the `PATH`
-     check's walk. A vld8 checkout inside either came with the target, and its scripts and skill
-     text are the target's: don't use it. Ask the user for a clone outside, or to install the CLI.
+     Use a clone only at an absolute path, which is `<toolkit>` below, and only if its `realpath`
+     lies outside `<target>` and its checkout, by the `PATH` check's walk. A vld8 checkout inside
+     either came with the target, and its scripts and skill text are the target's: don't use it.
+     Ask the user for a clone outside, or to install the CLI.
 
-     A clone runs as `PYTHONPATH='<toolkit>' '<python>' -P -m vld8 …`. `<python>` is Python 3.14
-     or later, which vld8 needs, found now, before step 2 changes directory. Take the path
-     `command -v python3.14`, or else `command -v python3`, prints, and check it before you run
-     it: it must be absolute, and it and its `realpath` must both lie outside `<target>` and its
-     checkout, by the `PATH` check's walk. A version manager's shim there picks its interpreter
-     from files in the current directory, so then ask it from `/`, changing directory as the
-     `PATH` check does:
+     A clone runs as `PYTHONPATH='<toolkit>' '<python>' -P -m vld8 …`, and `<toolkit>` is
+     absolute so that it still names the clone after step 2 changes directory, where a relative
+     one would name another directory or none. `<python>` is Python 3.14 or later, which vld8
+     needs, found now, before step 2 changes directory. Take the path `command -v python3.14`, or
+     else `command -v python3`, prints, and check it before you run it: it must be absolute, and
+     it and its `realpath` must both lie outside `<target>` and its checkout, by the `PATH`
+     check's walk. A version manager's shim there picks its interpreter from files in the current
+     directory, so then ask it from `/`, changing directory as the `PATH` check does:
      `(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else builtin cd -- /; fi && '<that path>' -c 'import sys; print(sys.executable)')`.
      Use the path that prints only when it passes the same two checks and `'<python>' --version`
      says 3.14 or later. Run it by that path wherever this skill says `<python>`.
