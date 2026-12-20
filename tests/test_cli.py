@@ -5249,6 +5249,91 @@ def main() -> int:
             and (plain_rc, plain_out.strip()) == (0, str(base / "outside" / "m.json"))
             and servicemap.check_map_path(str(repo / "map.json"), repo)[1] is False,
         )
+        # A symlinked directory in the repo on the way is refused wherever it
+        # leads, since the location printed would hold the names it supplies.
+        # The root may still be reached through a link outside it.
+        (repo / "docs" / "deep").mkdir()
+        (repo / "docs-link").symlink_to("docs")
+        (repo / "docs" / "up").symlink_to("..")
+        os.chdir(repo)
+        try:
+            through = {
+                raw: where(raw)
+                for raw in (
+                    "docs-link/servicemap.json",
+                    "docs/up/docs/servicemap.json",
+                    "docs/../docs-link/deep/servicemap.json",
+                    "docs-link/../map.json",
+                    str(repo / "docs-link" / "servicemap.json"),
+                    str(base / "alias" / "docs-link" / "servicemap.json"),
+                )
+            }
+            nested = where("docs/deep/servicemap.json")
+            via_alias = where("../alias/docs/deep/servicemap.json")
+            alias_repo = where("docs/deep/servicemap.json", base / "alias")
+            link_rc, link_out, link_err = run_cli_inproc(
+                "map", "check-path", "docs-link/x.json"
+            )
+        finally:
+            os.chdir(cwd)
+        tail = (
+            ", a symlinked directory in the repository, and vld8 does not read or "
+            "write through one; name the directory it leads to instead, or pass "
+            "another path"
+        )
+        check(
+            "check-path refuses a path through a symlinked directory in the repo, "
+            "naming the link as typed",
+            through
+            == {
+                "docs-link/servicemap.json": "refused: docs-link/servicemap.json "
+                f"passes through docs-link{tail}",
+                "docs/up/docs/servicemap.json": "refused: docs/up/docs/servicemap.json "
+                f"passes through docs/up{tail}",
+                "docs/../docs-link/deep/servicemap.json": "refused: "
+                "docs/../docs-link/deep/servicemap.json passes through "
+                f"docs/../docs-link{tail}",
+                "docs-link/../map.json": "refused: docs-link/../map.json passes "
+                f"through docs-link{tail}",
+                str(repo / "docs-link" / "servicemap.json"): f"refused: {repo}/"
+                f"docs-link/servicemap.json passes through {repo}/docs-link{tail}",
+                str(base / "alias" / "docs-link" / "servicemap.json"): f"refused: "
+                f"{base}/alias/docs-link/servicemap.json passes through "
+                f"{base}/alias/docs-link{tail}",
+            }
+            and (link_rc, link_out) == (1, "")
+            and link_err == f"ERROR: docs-link/x.json passes through docs-link{tail}\n",
+        )
+        deep_map = str(repo / "docs" / "deep" / "servicemap.json")
+        check(
+            "check-path takes a nested path of plain directories, and a root reached "
+            "through a link outside it, as --repo or on the way",
+            nested == via_alias == alias_repo == deep_map
+            and where(str(base / "alias" / "docs" / "deep" / "servicemap.json"))
+            == deep_map
+            and servicemap.check_map_path(
+                str(base / "alias" / "docs" / "deep" / "servicemap.json"), repo
+            )[1]
+            is False,
+        )
+        # Outside the repo as typed, a path is the user's, whatever is on its way.
+        check(
+            "check-path leaves an absolute path outside the repo to the user, even "
+            "one through a link in it",
+            where(str(repo / "docs-link" / ".." / ".." / "outside" / "m.json"))
+            == str(base / "outside" / "m.json"),
+        )
+        with mock.patch.object(
+            servicemap,
+            "_repo_link_on_way",
+            side_effect=PermissionError(13, "Permission denied"),
+        ):
+            unchecked = where(str(repo / "docs" / "deep" / "m.json"))
+        check(
+            "check-path refuses a path whose way it can't look up, saying why",
+            unchecked
+            == f"refused: cannot check {repo}/docs/deep/m.json: Permission denied",
+        )
         # The skill reads and writes the map where check-path prints, so the
         # path is printed exactly or not at all: escaped, it names another file.
         esc_rc, esc_out, esc_err = run_cli_inproc(

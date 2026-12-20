@@ -1349,6 +1349,39 @@ def resolve_repo(repo: str | Path) -> Path:
     return root
 
 
+def _repo_link_on_way(path: Path, root: Path) -> Path | None:
+    """The first directory on the way to ``path`` that is a symlink in ``root``.
+
+    Returned as typed, a leading part of ``path``; None when there is none.
+    The way is walked as the system walks it: from the current directory for
+    a relative path, each ``..`` from the directory reached so far, and a
+    symlink outside ``root`` followed, since the root itself may be reached
+    through one (on macOS, /tmp is a link to /private/tmp). A symlink in
+    ``root`` or below it is returned wherever it leads. The walk stops at the
+    first part that isn't there. OSError when a part can't be looked up or
+    followed.
+    """
+    absolute = path.is_absolute()
+    here = Path(path.anchor) if absolute else checks.resolve_links(Path.cwd())
+    for i in range(1 if absolute else 0, len(path.parts) - 1):
+        name = path.parts[i]
+        if name == "..":
+            here = here.parent
+            continue
+        step = here / name
+        try:
+            mode = os.lstat(step).st_mode
+        except FileNotFoundError, NotADirectoryError:
+            return None
+        if not stat.S_ISLNK(mode):
+            here = step
+        elif checks.repo_relative(here, root) is not None:
+            return Path(*path.parts[: i + 1])
+        else:
+            here = checks.resolve_links(step)
+    return None
+
+
 def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
     """Where a map at ``raw`` would be read and written; ValueError to refuse it.
 
@@ -1356,8 +1389,11 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
     (_existing_map, `review size`, `review prepare`), for a path /vld8-map is
     about to use. ``raw`` may not be a symlink, dangling or not, nor anything
     but a regular file. A relative path, and an absolute one
-    inside ``repo``, must resolve inside ``repo`` and outside its .git/. An
-    absolute path outside ``repo`` is the user's choice.
+    inside ``repo``, must resolve inside ``repo`` and outside its .git/, and
+    may not pass through a symlinked directory in ``repo`` on the way (see
+    :func:`_repo_link_on_way`): the location printed would then hold names
+    the link supplies. The repo's own map is at its root, so no directory
+    is on its way. An absolute path outside ``repo`` is the user's choice.
 
     Returns the resolved location, and whether it is an outside path that a
     symlink sends somewhere other than what was typed, which the skill then
@@ -1398,6 +1434,21 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
         raise ValueError(
             f"{shown} leads {where}, to {checks.safe_error_text(str(resolved))}"
         )
+    if inside:
+        try:
+            link = _repo_link_on_way(path, root)
+        except OSError as exc:
+            raise ValueError(
+                f"cannot check {shown}: {checks.safe_error_text(exc.strerror or exc)}"
+            ) from None
+        if link is not None:
+            # Where the link leads comes from the repo, so it isn't printed.
+            raise ValueError(
+                f"{shown} passes through {checks.safe_error_text(str(link))}, a "
+                "symlinked directory in the repository, and vld8 does not read or "
+                "write through one; name the directory it leads to instead, or "
+                "pass another path"
+            )
     return resolved, not inside and resolved != typed
 
 

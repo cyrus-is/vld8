@@ -112,7 +112,8 @@ there is no `<go>`: treat `go` as not installed, as Phase 1a says.
    check applies the rule every vld8 command holds the repo's own map to:
    - It refuses a `--path` that is a symlink, even one that names nothing, or isn't a regular file.
    - It refuses a relative `--path`, the default included, or an absolute one inside the
-     repository, that leads outside the repository or into its `.git/`, through `..` or links.
+     repository, that leads outside the repository or into its `.git/`, through `..` or links,
+     or that passes through a symlinked directory inside the repository on the way.
    - Otherwise it prints the location where the map will be read and written, exactly as it is.
      It refuses a location it can't print exactly: one holding a control, bidi or tag character.
 
