@@ -151,7 +151,8 @@ def split_pypi_spec(spec: str) -> tuple[str, str]:
 def _without_userinfo(spec: str, *, bare_host: bool = False) -> str:
     """``spec`` with any userinfo (``user:token@``) before its host left out.
 
-    For repeating a spec in a plan or a message. The host is what follows
+    Applied before a spec is parsed, and to one repeated in a message, so
+    no plan, request or error holds the userinfo. The host is what follows
     the first ``://`` up to the next ``/``, and everything in it up to its
     last ``@`` goes, however the scheme is spelled. That ``@`` is found
     before a ``#`` or ``?`` is split off, since a password may hold either.
@@ -173,10 +174,14 @@ def _without_userinfo(spec: str, *, bare_host: bool = False) -> str:
     return host_without_userinfo(head + sep, rest) if sep else spec
 
 
+_LEADING_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
 def parse_github_spec(spec: str) -> tuple[str, str, str]:
     """Parse a github/git spec into (owner, repo, ref). ref may be '' if none.
     Accepts 'github:owner/repo#ref', 'git+https://github.com/owner/repo.git#ref',
-    'https://github.com/owner/repo#ref', and bare 'owner/repo'."""
+    'https://github.com/owner/repo#ref', 'github.com/owner/repo',
+    'git@github.com:owner/repo', and bare 'owner/repo'."""
     s = (spec or "").strip()
     ref = ""
     if "#" in s:
@@ -186,10 +191,13 @@ def parse_github_spec(spec: str) -> tuple[str, str, str]:
     # Drop any userinfo (user:token@) BEFORE the host so a credential in a
     # tokenized clone URL is never carried into the constructed codeload URL.
     s = re.sub(r"^https?://[^/@]*@", "https://", s)
-    if "://" not in s:
+    if not _LEADING_SCHEME.match(s):
         # The same with no scheme, as in user:token@host/owner/repo, or the
-        # scp-like user:token@host:owner/repo.
+        # scp-like user:token@host:owner/repo; a "://" later in the spec is
+        # no scheme. Then github.com's own name goes, so github.com/owner/repo
+        # and git@github.com:owner/repo name owner/repo.
         s = _without_userinfo(s, bare_host=True)
+        s = re.sub(r"^github\.com[/:]", "", s, flags=re.IGNORECASE)
     s = re.sub(r"^https?://github\.com/", "", s)
     s = re.sub(r"\.git$", "", s).strip("/")
     parts = s.split("/")
@@ -212,19 +220,18 @@ def predict_match(ecosystem: str, exact: bool) -> str:
 
 
 def plan_npm(spec: str) -> dict:
-    # The plan shows the spec without its userinfo; --fetch resolves the spec
-    # as given, kept in "_spec".
-    shown = _without_userinfo(spec)
-    name, ver = split_npm_spec(shown)
+    # A URL's userinfo goes before the spec is parsed, as for a github spec,
+    # so neither the plan nor what --fetch requests holds it.
+    spec = _without_userinfo(spec)
+    name, ver = split_npm_spec(spec)
     exact = is_exact_npm_version(ver)
     plan = {
         "ecosystem": "npm",
-        "requested": shown,
+        "requested": spec,
         "name": name,
         "version_spec": ver or "(unspecified)",
         "pin_is_exact": exact,
         "predicted_match": predict_match("npm", exact),
-        "_spec": spec,
     }
     if exact:
         unscoped = name.split("/")[-1]
@@ -239,14 +246,12 @@ def plan_npm(spec: str) -> dict:
 
 
 def plan_pypi(spec: str) -> dict:
-    # As for npm: the userinfo is left out of the plan, not out of --fetch.
-    shown = _without_userinfo(spec)
-    name, ver = split_pypi_spec(shown)
+    spec = _without_userinfo(spec)  # As for npm.
+    name, ver = split_pypi_spec(spec)
     exact = bool(ver)
     return {
         "ecosystem": "pypi",
-        "requested": shown,
-        "_spec": spec,
+        "requested": spec,
         "name": name,
         "version_spec": ver or "(unspecified/range)",
         "pin_is_exact": exact,
@@ -355,7 +360,11 @@ def verify_npm_integrity(data: bytes, integrity: str):
 
 
 def resolve_npm(spec: str) -> dict:
-    """Resolve an npm spec to a concrete artifact via the registry API."""
+    """Resolve an npm spec to a concrete artifact via the registry API.
+
+    A URL's userinfo goes first, as for a plan, so no request or error holds it.
+    """
+    spec = _without_userinfo(spec)
     name, ver = split_npm_spec(spec)
     meta = http_get_json(f"{NPM_REGISTRY}/{quote(name, safe='@/')}")
     versions = _shaped(meta.get("versions", {}), dict, "versions")
@@ -371,8 +380,7 @@ def resolve_npm(spec: str) -> dict:
         _shaped(resolved, str, "a dist-tag's version")
     if not resolved or resolved not in versions:
         raise ValueError(
-            f"could not resolve npm version for "
-            f"'{terminal_safe(_without_userinfo(spec))}' "
+            f"could not resolve npm version for '{terminal_safe(spec)}' "
             f"(resolved={terminal_safe(str(resolved))})"
         )
     entry = _shaped(versions[resolved], dict, "the resolved version's entry")
@@ -392,6 +400,7 @@ def resolve_npm(spec: str) -> dict:
 
 
 def resolve_pypi(spec: str) -> dict:
+    spec = _without_userinfo(spec)  # As for npm.
     name, ver = split_pypi_spec(spec)
     meta = http_get_json(f"{PYPI_JSON}/{quote(name)}/json")
     exact = bool(ver)
@@ -405,7 +414,7 @@ def resolve_pypi(spec: str) -> dict:
         if not files:
             raise ValueError(
                 f"version {terminal_safe(ver)} not found on PyPI for "
-                f"{terminal_safe(_without_userinfo(name))}"
+                f"{terminal_safe(name)}"
             )
     else:
         resolved = _shaped(meta.get("info", {}), dict, "info").get("version")
@@ -418,8 +427,8 @@ def resolve_pypi(spec: str) -> dict:
     sdist = next((f for f in files if f.get("packagetype") == "sdist"), None)
     if sdist is None:
         raise ValueError(
-            "no source distribution (sdist) published for "
-            f"{terminal_safe(_without_userinfo(name))} {terminal_safe(str(resolved))}"
+            f"no source distribution (sdist) published for {terminal_safe(name)} "
+            f"{terminal_safe(str(resolved))}"
         )
     url = _shaped(sdist.get("url", ""), str, "the sdist's url")
     sha256 = _shaped(sdist.get("digests") or {}, dict, "the sdist's digests").get(
@@ -803,9 +812,9 @@ def plan_to_resolved(plan: dict) -> dict:
     """Run the network resolve step for a plan (only called under --fetch)."""
     eco = plan["ecosystem"]
     if eco == "npm":
-        return resolve_npm(plan["_spec"])
+        return resolve_npm(plan["requested"])
     if eco == "pypi":
-        return resolve_pypi(plan["_spec"])
+        return resolve_pypi(plan["requested"])
     if eco == "github":
         return resolve_github(plan["_owner"], plan["_repo"], plan["_ref"])
     raise ValueError(f"nothing fetchable for ecosystem '{terminal_safe(str(eco))}'")
