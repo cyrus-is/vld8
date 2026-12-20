@@ -401,7 +401,9 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
     that PATH and no PYTHONPATH, under :data:`CLAUDE_OPTIONS`. The prompt goes
     in on stdin, because Linux caps a single argument at 128 KiB, and
     ``--model=`` keeps the model name from being read as a flag. Errors never
-    print raw model output, and an exit 1 adds :data:`CLAUDE_AUTH_HINT`.
+    print raw model output: a failed exit shows claude's stderr, or when that
+    is empty the start of its stdout, escaped either way, and an exit 1 adds
+    :data:`CLAUDE_AUTH_HINT`.
     """
     if not MODEL_NAME_RE.match(model):
         raise ModelError("invalid model name")
@@ -461,6 +463,11 @@ def run_claude(prompt: str, model: str = "haiku") -> dict:
 
     if proc.returncode != 0:
         detail = terminal_safe(err[0].decode("utf-8", "replace").strip(), 300)
+        if not detail:
+            # claude reports some failures on stdout alone, "Not logged in"
+            # among them. Stdout can hold model output, which can quote the
+            # server under review, so it is escaped and cut short, as below.
+            detail = terminal_safe(out[0].decode("utf-8", "replace").strip(), 200)
         message = f"claude -p failed (exit {proc.returncode}): {detail}"
         if proc.returncode == 1:
             message = f"{message.rstrip()} ({CLAUDE_AUTH_HINT})"

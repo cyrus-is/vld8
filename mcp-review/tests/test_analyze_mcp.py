@@ -1495,15 +1495,34 @@ with tempfile.TemporaryDirectory(prefix="vld8-vrun-") as _rtmp:
             "comes from a Claude Code login or the shell's environment, such as "
             "ANTHROPIC_API_KEY.)"
         )
-        _fake_reply(err="Not logged in", code=1)
+        # A logged-out claude says so on stdout alone, with stderr empty.
+        _fake_reply(out="Not logged in · Please run /login\n", code=1)
         _rlogged_out = _run_error()
         _fake_reply(code=1)
         _rlogged_out_quiet = _run_error()
         check(
             "validator run: a claude that exits 1 says where the sweep's auth "
-            "comes from, after its stderr or with none",
-            _rlogged_out == f"claude -p failed (exit 1): Not logged in {_rauth_hint}"
+            "comes from, after what it said on stdout or with nothing said",
+            _rlogged_out
+            == "claude -p failed (exit 1): Not logged in · Please run /login "
+            f"{_rauth_hint}"
             and _rlogged_out_quiet == f"claude -p failed (exit 1): {_rauth_hint}",
+        )
+        _fake_reply(out="model text", err="Not logged in", code=1)
+        check(
+            "validator run: a failure's stderr is shown, not its stdout, when it "
+            "has both",
+            _run_error() == f"claude -p failed (exit 1): Not logged in {_rauth_hint}",
+        )
+        _fake_reply(out="API Error: 529\nretry \x1b[2J‮" + "x" * 500, code=2)
+        check(
+            "validator run: a failure with stderr empty shows the start of its "
+            "stdout, escaped onto one line and cut short, and no auth hint off "
+            "exit 1",
+            _run_error()
+            == "claude -p failed (exit 2): API Error: 529\\nretry \\x1b[2J\\u202e"
+            + "x" * 174
+            + "...",
         )
         _fake_reply(out="no json here \x07")
         check(
