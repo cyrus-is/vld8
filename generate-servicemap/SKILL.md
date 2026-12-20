@@ -114,7 +114,9 @@ there is no `<go>`: treat `go` as not installed, as Phase 1a says.
    - It refuses a relative `--path`, the default included, or an absolute one inside the
      repository, that leads outside the repository, through `..` or links.
    - It refuses a `--path` that resolves inside the repository, however it is spelled, that leads
-     into its `.git/` or passes through a symlinked directory inside the repository on the way.
+     into its `.git/`.
+   - It refuses any `--path`, relative or absolute, that passes through a symlinked directory
+     inside the repository on the way, wherever that link leads.
    - Otherwise it prints the location where the map will be read and written, exactly as it is.
      It refuses a location it can't print exactly: one holding a control, bidi or tag character.
 

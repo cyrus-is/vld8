@@ -36,8 +36,9 @@ for an installed vld8, or `PYTHONPATH=<clone> <python> -P -m vld8 map check-path
 with Python 3.14 or later. A relative
 `--path`, or an absolute one inside the repo, must stay inside the repo. One that resolves inside the
 repo, however it is spelled, must stay outside `.git/` and any other directory git would open as a
-git directory, such as one `git init --separate-git-dir` put there, and may not pass through a
-symlinked directory in the repo on the way: name the directory it leads to instead. A `--path`
+git directory, such as one `git init --separate-git-dir` put there. No `--path`, relative or
+absolute, may pass through a symlinked directory in the repo on the way, wherever that link leads:
+name the directory it leads to instead. A `--path`
 that is a symlink is refused; replace the link with a regular file or pass another `--path`. So is one
 whose location holds a control, bidi or tag character, which can't be printed exactly.
 

@@ -1351,8 +1351,9 @@ def resolve_repo(repo: str | Path) -> Path:
 
 
 # The most symlinks outside the repository that a walk to a map's location
-# follows, as the system limits a lookup; checks.resolve_links has already
-# followed them, so only a link changed since then can take it past this.
+# follows. checks.resolve_links, which is os.path.realpath, refuses a loop of
+# links but sets no limit on how many it follows, so the walk caps them
+# itself: past this many it stops, and check-path refuses the path.
 MAX_FOLLOWED_LINKS = 40
 
 
@@ -1421,14 +1422,15 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
     (_existing_map, `review size`, `review prepare`), for a path /vld8-map is
     about to use. ``raw`` may not be a symlink, dangling or not, nor anything
     but a regular file, and may not resolve to anything else, as
-    ``missing/..`` resolves to a directory. A relative path, and an absolute
-    one inside ``repo``, must resolve inside ``repo``. One that resolves
-    inside it, however it is spelled, must resolve outside its .git/, and may
-    not pass through a symlinked directory in ``repo`` on the way (see
-    :func:`_repo_link_on_way`): the location printed would then hold names
-    the link supplies. The repo's own map is at its root, so no directory is
-    on its way. Any other absolute path, outside ``repo``, is the user's
-    choice.
+    ``missing/..`` resolves to a directory. No path, relative or absolute,
+    may pass through a symlinked directory in ``repo`` on the way, wherever
+    the link leads (see :func:`_repo_link_on_way`): the location printed
+    would then hold names the link supplies. A relative path, and an
+    absolute one inside ``repo``, must resolve inside ``repo``. One that
+    resolves inside it, however it is spelled, must resolve outside its
+    .git/. The repo's own map is at its root, so no directory is on its way.
+    Any other absolute path, outside ``repo`` and through no link in it, is
+    the user's choice.
 
     Returns the resolved location, and whether it is an outside path that a
     symlink sends somewhere other than what was typed, which the skill then
@@ -1481,28 +1483,30 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
         raise ValueError(
             f"{shown} leads {where}, to {checks.safe_error_text(str(resolved))}"
         )
-    if inside:
-        try:
-            link, end = _repo_link_on_way(path, root)
-        except OSError as exc:
-            raise ValueError(
-                f"cannot check {shown}: {checks.safe_error_text(exc.strerror or exc)}"
-            ) from None
-        if link == path:
-            # Its last part, reached past a part that isn't there and a "..",
-            # where the lstat above can't look.
-            raise ValueError(is_link)
-        if link is not None:
-            # Where the link leads comes from the repo, so it isn't printed.
-            raise ValueError(
-                f"{shown} passes through {checks.safe_error_text(str(link))}, a "
-                "symlinked directory in the repository, and vld8 does not read or "
-                "write through one; name the directory it leads to instead, or "
-                "pass another path"
-            )
-        if end != resolved:
-            # The location printed is the one the walk checked, or none.
-            raise ValueError(f"cannot check {shown}: it changed while it was checked")
+    # Every path is walked, outside ones too: one typed through the repo, past
+    # a link in it and then "..", resolves outside it in a directory the link
+    # chose.
+    try:
+        link, end = _repo_link_on_way(path, root)
+    except OSError as exc:
+        raise ValueError(
+            f"cannot check {shown}: {checks.safe_error_text(exc.strerror or exc)}"
+        ) from None
+    if link == path:
+        # Its last part, reached past a part that isn't there and a "..",
+        # where the lstat above can't look.
+        raise ValueError(is_link)
+    if link is not None:
+        # Where the link leads comes from the repo, so it isn't printed.
+        raise ValueError(
+            f"{shown} passes through {checks.safe_error_text(str(link))}, a "
+            "symlinked directory in the repository, and vld8 does not read or "
+            "write through one; name the directory it leads to instead, or "
+            "pass another path"
+        )
+    if end != resolved:
+        # The location printed is the one the walk checked, or none.
+        raise ValueError(f"cannot check {shown}: it changed while it was checked")
     return resolved, not inside and resolved != typed
 
 

@@ -5451,12 +5451,17 @@ def main() -> int:
             )[1]
             is False,
         )
-        # Outside the repo as typed, a path is the user's, whatever is on its way.
+        # An absolute path that resolves outside the repo is held to the link
+        # rule too; one through no link in the repo is still the user's, even
+        # when it passes through the repo.
         check(
-            "check-path leaves an absolute path outside the repo to the user, even "
-            "one through a link in it",
+            "check-path refuses an absolute path outside the repo through a link "
+            "in it, and leaves one through none to the user",
             where(str(repo / "docs-link" / ".." / ".." / "outside" / "m.json"))
-            == str(base / "outside" / "m.json"),
+            == f"refused: {repo}/docs-link/../../outside/m.json passes through "
+            f"{repo}/docs-link{tail}"
+            and servicemap.check_map_path(str(repo / ".." / "outside" / "m.json"), repo)
+            == (base / "outside" / "m.json", False),
         )
         with mock.patch.object(
             servicemap,
@@ -5562,6 +5567,51 @@ def main() -> int:
                 f"{base}/via-link/servicemap.json": f"refused: {base}/via-link/"
                 f"servicemap.json passes through {repo}/docs-link{tail}",
             },
+        )
+        # A link in the repo to an absolute place outside it, then "..", resolves
+        # outside the repo in a directory the link chose: refused when typed
+        # through the repo, or through a link outside it to the root.
+        (base / "far" / "a" / "b").mkdir(parents=True)
+        (repo / "far-link").symlink_to(base / "far" / "a" / "b")
+        (base / "to-root").symlink_to(repo)
+        far = {
+            raw: where(raw)
+            for raw in (
+                f"{repo}/far-link/../../m.json",
+                f"{base}/to-root/far-link/../../m.json",
+            )
+        }
+        far_rc, far_out, far_err = run_cli_inproc(
+            "map", "check-path", "--repo", str(repo), f"{repo}/far-link/../../m.json"
+        )
+        check(
+            "check-path refuses a path typed through a link in the repo to a place "
+            "outside it and then '..', with no outside note",
+            far
+            == {
+                f"{repo}/far-link/../../m.json": f"refused: {repo}/far-link/../../"
+                f"m.json passes through {repo}/far-link{tail}",
+                f"{base}/to-root/far-link/../../m.json": f"refused: {base}/to-root/"
+                f"far-link/../../m.json passes through {base}/to-root/far-link{tail}",
+            }
+            and (far_rc, far_out) == (1, "")
+            and "note:" not in far_err,
+        )
+        # Outside the repo too, a last part that is a link is refused when it is
+        # reached past a part that isn't there and a "..", as when typed plainly.
+        (base / "outside" / "flink.json").symlink_to("m.json")
+        check(
+            "check-path refuses an outside path whose last part is a link past a "
+            "part that isn't there",
+            where(f"{base}/outside/nosuch/../flink.json")
+            == f"refused: {base}/outside/nosuch/../flink.json is a symlink, and vld8 "
+            "does not read or write through one; replace it with a regular file or "
+            "pass another path"
+            and where(f"{base}/outside/flink.json").endswith(
+                "is a symlink, and vld8 "
+                "does not read or write through one; replace it with a regular file or "
+                "pass another path"
+            ),
         )
         check(
             "check-path takes, without the outside note, a path a link outside the "
