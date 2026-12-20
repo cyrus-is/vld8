@@ -3972,7 +3972,8 @@ def main() -> int:
     check(f"skills name vld8's scripts and schema only in a clone {loose}", not loose)
     check(
         "/vld8-setup uses a vld8 clone only from outside the target and its checkout",
-        "Use a clone only if its `realpath` lies outside `<target>` and its checkout."
+        "Use a clone only if its `realpath` lies outside `<target>` and its checkout, "
+        "by the `PATH` check's walk."
         in step1
         and "A vld8 checkout inside either came with the target" in step1,
     )
@@ -4009,7 +4010,8 @@ def main() -> int:
         "/vld8-setup uses a vld8 CLI only at an absolute path outside the target and "
         "its checkout, with an empty PYTHONPATH",
         "Run `command -v vld8`. If it prints an absolute path that lies outside "
-        "`<target>` and its checkout, as its `realpath` does, use that CLI"
+        "`<target>` and its checkout, by the `PATH` check's walk, as its `realpath` "
+        "does, use that CLI"
         in step1
         and "run it as `PYTHONPATH= '<vld8>' …`, with that path, wherever this skill "
         "says `vld8`"
@@ -4017,9 +4019,16 @@ def main() -> int:
         and "A relative path, or one inside `<target>` or its checkout, is a file that "
         "came with the target, found through PATH: don't run it"
         in step1
-        and "Use a clone only if its `realpath` lies outside `<target>` and its checkout."
+        and "Use a clone only if its `realpath` lies outside `<target>` and its "
+        "checkout, by the `PATH` check's walk."
         in step1
         and "`which vld8`" not in setup_md,
+    )
+    # How the Python and Go checks change to `/` before asking a shim, as the
+    # PATH check changes directory, so no chpwd hook or cd function runs.
+    cd_root = (
+        '(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else '
+        "builtin cd -- /; fi && "
     )
     check(
         "/vld8-setup finds Python 3.14 by an absolute path outside the target and its "
@@ -4027,13 +4036,14 @@ def main() -> int:
         "directory, and runs it by that path",
         "Take the path `command -v python3.14`, or else `command -v python3`, prints, "
         "and check it before you run it: it must be absolute, and it and its "
-        "`realpath` must both lie outside `<target>` and its checkout. A version "
-        "manager's shim there "
-        "picks its interpreter from files in the current directory, so then ask it "
-        "from outside the target: `(cd / && '<that path>' -c 'import sys; "
-        "print(sys.executable)')`. Use the path that prints only when it passes the "
-        "same two checks and `'<python>' --version` says 3.14 or later."
+        "`realpath` must both lie outside `<target>` and its checkout, by the `PATH` "
+        "check's walk. A version manager's shim there picks its interpreter from "
+        "files in the current directory, so then ask it from `/`, changing directory "
+        f"as the `PATH` check does: `{cd_root}'<that path>' -c 'import sys; "
+        "print(sys.executable)')`. Use the path that prints only when it passes "
+        "the same two checks and `'<python>' --version` says 3.14 or later."
         in step1
+        and "(cd / &&" not in setup_md
         and "found now, before step 2 changes directory" in step1
         and not re.search(r"(?<![\w.'-])python3 (?!--)", setup_md)
         # Every command template quotes the paths it fills in.
@@ -4042,8 +4052,10 @@ def main() -> int:
     # The skill runs commands by name from step 1 on, `realpath` among them,
     # often in the target, so an empty or relative PATH entry, or one that is or
     # lies inside the target or the checkout that holds it, would find programs
-    # the target ships. The check comes first, whatever the flags, and resolves
-    # with shell builtins, not `realpath` or a `cd` the user's profile defines.
+    # the target ships. The check comes first, whatever the flags, resolves with
+    # shell builtins, not `realpath`, a `cd` the user's profile defines or the
+    # chpwd hooks zsh's own `cd` runs, and tests an entry by file identity, so a
+    # spelling in another letter case still counts as the target.
     check(
         "/vld8-setup checks PATH for an empty or relative entry, or one that is or "
         "lies inside the target or its checkout, before it runs anything",
@@ -4065,11 +4077,25 @@ def main() -> int:
         "each with `builtin test -e '<directory>/.git' || builtin test -L "
         "'<directory>/.git'`, never with git."
         in step1
-        and "Compare each entry, and the directory it resolves to, with the target "
-        "repo, the directory that resolves to, and that checkout. Resolve a directory "
-        "with the shell's own `cd` and `pwd -P`, as `(builtin cd -- '<directory>' && "
-        "builtin pwd -P)`, not with `realpath`"
+        and "Resolve a directory with the shell's own `cd` and `pwd -P`, and in zsh "
+        "with `cd -q`, which runs no `chpwd` hook, as `(if builtin test -n "
+        '"${ZSH_VERSION-}"; then builtin cd -q -- '
+        "'<directory>'; else builtin cd -- '<directory>'; fi && builtin pwd -P)`, not "
+        "with `realpath`"
         in step1
+        and "Then test each entry, and the directory it resolves to, by file identity, "
+        "not by how it is spelled: `pwd -P` can keep the letter case a name was typed "
+        "in. Walk it and its parents, and stop at one that is the same directory as "
+        "the target repo or that checkout, as `d='<entry>'; while builtin test -n "
+        '"$d"; do if builtin test "$d" -ef '
+        "'<target repo>' || builtin test \"$d\" -ef '<checkout>'; then builtin echo "
+        "inside; break; fi; d=${d%/*}; done`"
+        in step1
+        and "Every check below that a path lies outside the target repo and the "
+        "checkout that holds it runs this walk, with that path as `<entry>`: the path "
+        "lies outside them when the walk prints nothing."
+        in step1
+        and "the directory that resolves to" not in step1
         and step1.index("check `PATH`")
         < step1.index("The **target repo** is the current working directory")
         and "--no-servicemap` was passed, check `PATH`" not in step1,
@@ -4079,9 +4105,9 @@ def main() -> int:
         "checkout, asking a version manager's shim from outside it",
         "Take the path `command -v go` prints, if any, and check it before you run "
         "it: it must be absolute, and it and its `realpath` must both lie outside "
-        "`<target>` and its checkout."
+        "`<target>` and its checkout, by the `PATH` check's walk."
         in step1
-        and "`(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`" in step1
+        and f"`{cd_root}GOTOOLCHAIN=local '<that path>' env GOROOT)`" in step1
         and "`<go>` is `<GOROOT>/bin/go` from what that prints, used only when it "
         "passes the same two checks."
         in step1

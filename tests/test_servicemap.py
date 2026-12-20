@@ -952,6 +952,26 @@ def test_offline_drift_and_security() -> None:
         )
 
 
+# The PATH check's commands, as both skills write them: its test for a .git,
+# how it resolves a directory, and its walk that tests an entry by identity.
+GIT_TEST = "builtin test -e '<directory>/.git' || builtin test -L '<directory>/.git'"
+RESOLVE = (
+    '(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- '
+    "'<directory>'; else builtin cd -- '<directory>'; fi && builtin pwd -P)"
+)
+WALK = (
+    'd=\'<entry>\'; while builtin test -n "$d"; do if builtin test "$d" -ef '
+    "'<repository root>' || builtin test \"$d\" -ef '<checkout>'; then builtin "
+    "echo inside; break; fi; d=${d%/*}; done"
+)
+# How the Python and Go checks change to `/` before asking a shim, as the PATH
+# check changes directory: the command they run follows.
+CD_ROOT = (
+    '(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else builtin '
+    "cd -- /; fi && "
+)
+
+
 def test_docs_and_skill_alignment() -> None:
     schema_md = (ROOT / "references" / "schema.md").read_text(encoding="utf-8")
     skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
@@ -1053,31 +1073,34 @@ def test_docs_and_skill_alignment() -> None:
         skill_md.count("<!-- vld8-command: start -->\n") == 1
         and skill_md.count("<!-- vld8-command: end -->\n") == 1
         # Each way to run vld8, like the PATH check below, keeps out of the root
-        # and the checkout that holds it, both as that check resolved them.
+        # and the checkout that holds it, tested by that check's identity walk,
+        # the clone included, never by comparing path strings.
         and "Run vld8 from an absolute path outside the repository root and the "
         "checkout that holds it, never by a name your PATH might find inside them,"
         in flat_run
         and "the `vld8` CLI, when `command -v vld8` prints an absolute path that lies "
-        "outside the repository root and the checkout that holds it, as the `PATH` "
-        "check resolved them, and its own `realpath` does too: run it as "
+        "outside the repository root and the checkout that holds it, by the `PATH` "
+        "check's walk, and its own `realpath` does too: run it as "
         "`PYTHONPATH= '<vld8>' …`, with that path;"
         in flat_run
         and "otherwise `'<python>' -E -P -m vld8 …` when vld8 is installed for that "
         "Python, or `PYTHONPATH='<clone>' '<python>' -P -m vld8 …` with a clone of "
-        "the vld8 repo that, like its `realpath`, lies outside them, run from where "
-        "you are, not from inside the clone."
+        "the vld8 repo that, like its `realpath`, lies outside them by that walk, run "
+        "from where you are, not from inside the clone."
         in flat_run
         and "`<python>` is Python 3.14 or later, which vld8 needs. Take the path "
         "`command -v python3.14`, or else `command -v python3`, prints, and check it "
         "before you run it: it must be absolute, and it and its `realpath` must both "
-        "lie outside the repository root and the checkout that holds it, as the "
-        "`PATH` check resolved them. A version manager's shim there picks its "
-        "interpreter from files in the current directory, so then ask it from "
-        "outside the repository: `(cd / && '<that path>' -c 'import sys; "
+        "lie outside the repository root and the checkout that holds it, by the "
+        "`PATH` check's walk. A version manager's shim there picks its interpreter "
+        "from files in the current directory, so then ask it from `/`, changing "
+        f"directory as the `PATH` check does: `{CD_ROOT}'<that path>' -c 'import sys; "
         "print(sys.executable)')`. Use the path that prints only when it passes the "
         "same two checks and `'<python>' --version` says 3.14 or later."
         in flat_run
         and "resolved with `realpath`" not in flat_run
+        and "as the `PATH` check resolved them" not in flat_run
+        and "(cd / &&" not in flat_run
         and "python3" not in skill_md.replace(run_vld8, ""),
     )
     # Run directly, the skill checks PATH and finds go as /vld8-setup does. The
@@ -1094,26 +1117,37 @@ def test_docs_and_skill_alignment() -> None:
     # checkout by testing for a .git, a dangling link included, as
     # checks.checkout_root does with lexists, and resolve with the shell's
     # builtins: `realpath` would be looked up through the PATH the check hasn't
-    # cleared, and a plain `cd` could call a function the user's profile defines.
+    # cleared, a plain `cd` could call a function the user's profile defines,
+    # and zsh's `cd` runs the profile's chpwd hooks unless given -q. They test
+    # an entry by file identity, walking it and its parents, as vld8 finds the
+    # root (checks.repo_relative): bash's `pwd -P` keeps the case a name was
+    # typed in, so comparing strings misses a spelling in another case.
     path_check = (
         "If any `:`-separated entry is empty, doesn't start with `/`, or is, or lies "
         "inside, the repository root or the checkout that holds it, stop, and tell "
         "the user which entry, and that they can take it out of `PATH` and restart "
         "Claude Code. That checkout is the nearest of the repository root, as it "
         "resolves, and its parents that holds a `.git`, whether a directory, a file "
-        "or a link: test each with `builtin test -e '<directory>/.git' || builtin "
-        "test -L '<directory>/.git'`, never with git. Where none holds one, there is "
-        "no such checkout. Compare each entry, and the directory it resolves to, with "
-        "the repository root, the directory that resolves to, and that checkout. "
-        "Resolve a directory with the shell's own `cd` and `pwd -P`, as `(builtin cd "
-        "-- '<directory>' && builtin pwd -P)`, not with `realpath`, which is looked "
-        "up through the `PATH` this check hasn't cleared yet; compare an entry that "
-        "doesn't exist as written."
+        f"or a link: test each with `{GIT_TEST}`, never with git. Where none holds "
+        "one, there is no such checkout. Resolve a directory with the shell's own `cd` "
+        "and `pwd -P`, and in zsh with `cd -q`, which runs no `chpwd` hook, as "
+        f"`{RESOLVE}`, not with `realpath`, which is looked up through the `PATH` this "
+        "check hasn't cleared yet. Then test each entry, and the directory it "
+        "resolves to, by file identity, not by how it is spelled: `pwd -P` can keep "
+        "the letter case a name was typed in. Walk it and its parents, and stop at one "
+        "that is the same directory as the repository root or that checkout, as "
+        f"`{WALK}`, leaving out the checkout's test where there is none. It prints "
+        "`inside` for an entry that is, or lies inside, either of them, however the "
+        "entry spells it: in another letter case or Unicode form, or through a link. "
+        "Test an entry that doesn't exist as written. Every check below that a path "
+        "lies outside the repository root and the checkout that holds it runs this "
+        "walk, with that path as `<entry>`: the path lies outside them when the walk "
+        "prints nothing."
     )
     check(
         "SKILL.md checks PATH for an empty or relative entry, or one that is or lies "
-        "inside the repository or its checkout, before it runs anything, as "
-        "/vld8-setup does",
+        "inside the repository or its checkout, by file identity, before it runs "
+        "anything, as /vld8-setup does",
         flat_run.startswith(
             "**Check `PATH` first.** Before this skill runs anything else, run "
             "`printf '%s\\n' \"$PATH\"`."
@@ -1124,56 +1158,69 @@ def test_docs_and_skill_alignment() -> None:
         "of: through either, a command could run a program the repository ships."
         in flat_run
         and path_check in flat_run
-        and path_check.replace("the repository root", "the target repo") in setup_md
+        # The same words in both skills, but for the root's name.
+        and path_check.replace("repository root", "target repo") in setup_md
         and "The target repo is the directory the next item names." in setup_md
         and "doesn't start with `/`, stop" not in flat_run + setup_md
         and "or lies inside the repository root, stop" not in flat_run
+        and "the directory that resolves to" not in flat_run + setup_md
+        and "(builtin cd -- '<directory>' &&" not in flat_run + setup_md
         and "(cd -- " not in flat_run + setup_md,
     )
     # Done as it says, the PATH check stops on the entries that vld8's own lookup
     # of a program run in the root leaves out (checks.program_search_path). Its
     # .git test, run in a shell, finds the checkout checks.checkout_root does, a
     # .git file or a dangling .git link included, and its builtins resolve as
-    # vld8 does even where the user's profile defines cd, pwd and test.
+    # vld8 does even where the user's profile defines cd, pwd and test, or a
+    # chpwd hook that prints. Each command runs as the skill writes it, in bash
+    # (macOS's is 3.2) and, where it is installed, zsh.
     from vld8 import checks as vld8_checks
 
-    shell = shutil.which("bash") or "/bin/sh"
-    shadow = "cd() { :; }; pwd() { echo /; }; test() { return 0; }; "
+    shells = [s for s in (shutil.which("bash"), shutil.which("zsh")) if s]
+    shadow = (
+        "cd() { :; }; pwd() { echo /; }; test() { return 0; }; "
+        "chpwd() { echo hook-ran; }; chpwd_functions=(chpwd); "
+    )
 
-    def run_sh(script: str, *args: str) -> subprocess.CompletedProcess:
+    def fill(template: str, **values: str) -> str:
+        # As the skill fills a path in: inside its single quotes, `'` as `'\''`.
+        for name, value in values.items():
+            template = template.replace(f"<{name}>", value.replace("'", "'\\''"))
+        return template
+
+    def run_sh(shell: str, script: str) -> subprocess.CompletedProcess:
         return subprocess.run(
-            [shell, "-c", shadow + script, "_", *args],
+            [shell, "-c", shadow + script],
             capture_output=True,
             text=True,
             check=False,
             cwd="/",
         )
 
-    def resolved(directory: str) -> str | None:
-        proc = run_sh('(builtin cd -- "$1" && builtin pwd -P)', directory)
-        return proc.stdout.strip() if proc.returncode == 0 else None
+    def resolved(shell: str, directory: str) -> str | None:
+        proc = run_sh(shell, fill(RESOLVE, directory=directory))
+        return proc.stdout.removesuffix("\n") if proc.returncode == 0 else None
 
-    def skill_checkout(root: str) -> str | None:
-        start = Path(resolved(root) or root)
+    def skill_checkout(shell: str, root: str) -> str | None:
+        start = Path(resolved(shell, root) or root)
         for directory in (start, *start.parents):
-            holds = run_sh(
-                'builtin test -e "$1/.git" || builtin test -L "$1/.git"',
-                str(directory),
-            )
-            if holds.returncode == 0:
+            if run_sh(shell, fill(GIT_TEST, directory=str(directory))).returncode == 0:
                 return str(directory)
         return None
 
-    def skill_stops(entry: str, root: str) -> bool:
+    def walk_says_inside(shell: str, entry: str, root: str, checkout: str | None):
+        walk = WALK
+        if checkout is None:
+            walk = walk.replace(" || builtin test \"$d\" -ef '<checkout>'", "")
+        values = {"entry": entry, "repository root": root, "checkout": checkout or ""}
+        return run_sh(shell, fill(walk, **values)).stdout == "inside\n"
+
+    def skill_stops(shell: str, entry: str, root: str) -> bool:
         if not entry.startswith("/"):
             return True
-        bounds = {root, resolved(root), skill_checkout(root)} - {None}
-        forms = {entry, resolved(entry) or entry}
-        return any(
-            form == bound or form.startswith(bound.rstrip("/") + "/")
-            for form in forms
-            for bound in bounds
-        )
+        checkout = skill_checkout(shell, root)
+        forms = [entry, *filter(None, [resolved(shell, entry)])]
+        return any(walk_says_inside(shell, form, root, checkout) for form in forms)
 
     with tempfile.TemporaryDirectory(prefix="vld8-sm-path-") as tmp:
         base = Path(tmp)
@@ -1187,6 +1234,9 @@ def test_docs_and_skill_alignment() -> None:
         made("mono/packages/api/bin")
         (base / "alias").symlink_to(base / "mono")
         (base / "linked-bin").symlink_to(Path(made("mono/tools")))
+        # A link straight to the root, with an entry beneath it that doesn't
+        # exist: vld8 resolves the part that does, and the walk reaches the link.
+        (base / "api-link").symlink_to(base / "mono" / "packages" / "api")
         # A root with a .git file, inside another checkout it isn't part of.
         (base / "outer" / ".git").mkdir(parents=True)
         made("outer/sub/bin")
@@ -1195,6 +1245,10 @@ def test_docs_and_skill_alignment() -> None:
         made("dangling/pkg")
         (base / "dangling" / ".git").symlink_to(base / "nowhere")
         elsewhere, absent = made("elsewhere/bin"), str(base / "absent")
+        # On a case-insensitive filesystem, such as macOS's default, an entry in
+        # another case names the root, and bash's `pwd -P` keeps that case.
+        folds_case = (base / "MONO").exists()
+        other_case = [str(base / "MONO" / "packages" / "API" / "bin")] * folds_case
         # Each layout: the root, PATH's entries, and the ones vld8 keeps.
         layouts = {
             "a package of a monorepo, named through a link": (
@@ -1205,6 +1259,8 @@ def test_docs_and_skill_alignment() -> None:
                     made("mono/.venv/bin"),
                     str(base / "mono"),
                     str(base / "linked-bin"),
+                    str(base / "api-link" / "missing" / "bin"),
+                    *other_case,
                     elsewhere,
                     absent,
                     "bin",
@@ -1223,48 +1279,100 @@ def test_docs_and_skill_alignment() -> None:
                 [elsewhere],
             ),
         }
-        for layout, (root, entries, expected) in layouts.items():
-            search = vld8_checks.program_search_path(
-                Path(root), {"PATH": os.pathsep.join(entries)}
-            )
-            kept = [entry for entry in search.split(os.pathsep) if entry]
-            found = vld8_checks.checkout_root(Path(root))
+        for shell in shells:
+            name = Path(shell).name
+            for layout, (root, entries, expected) in layouts.items():
+                search = vld8_checks.program_search_path(
+                    Path(root), {"PATH": os.pathsep.join(entries)}
+                )
+                kept = [entry for entry in search.split(os.pathsep) if entry]
+                found = vld8_checks.checkout_root(Path(root))
+                check(
+                    f"the skills' PATH check, done as written in {name}, stops on the "
+                    f"entries vld8 leaves out of a program's search path, for {layout}",
+                    [entry for entry in entries if skill_stops(shell, entry, root)]
+                    == [entry for entry in entries if entry not in kept]
+                    and kept == expected
+                    and found is not None
+                    and skill_checkout(shell, root) == str(found),
+                )
+            # The cases the walk is for: comparing the resolved strings, as the
+            # check did before, keeps the entry beneath the link to the root,
+            # and one in another case, which bash resolves as typed.
+            api_root = str(base / "alias" / "packages" / "api")
+            bounds = {
+                api_root,
+                resolved(shell, api_root),
+                skill_checkout(shell, api_root),
+            }
+
+            def by_string(entry: str, shell=shell, bounds=bounds) -> bool:
+                forms = {entry, resolved(shell, entry) or entry}
+                return any(
+                    form == bound or form.startswith(bound + "/")
+                    for form in forms
+                    for bound in bounds - {None}
+                )
+
             check(
-                f"the skills' PATH check, done as written, stops on the entries vld8 "
-                f"leaves out of a program's search path, for {layout}",
-                [entry for entry in entries if skill_stops(entry, root)]
-                == [entry for entry in entries if entry not in kept]
-                and kept == expected
-                and found is not None
-                and skill_checkout(root) == str(found),
+                f"the PATH check's walk in {name} finds the root by identity, where "
+                "comparing resolved strings misses it",
+                not by_string(str(base / "api-link" / "missing" / "bin"))
+                and skill_stops(
+                    shell, str(base / "api-link" / "missing" / "bin"), api_root
+                )
+                and (
+                    not folds_case
+                    or (
+                        (name != "bash" or not by_string(other_case[0]))
+                        and skill_stops(shell, other_case[0], api_root)
+                    )
+                ),
             )
+            check(
+                f"a plain cd or test in the PATH check would run the user's functions "
+                f"in {name}, and test -e alone misses a dangling .git link",
+                run_sh(
+                    shell, fill("(cd -- '<d>' && pwd -P)", d=str(base / "mono"))
+                ).stdout.strip()
+                == "/"
+                and run_sh(
+                    shell, fill("builtin test -e '<d>/.git'", d=str(base / "dangling"))
+                ).returncode
+                != 0
+                and resolved(shell, str(base / "alias"))
+                == str((base / "mono").resolve()),
+            )
+        zsh = shutil.which("zsh")
         check(
-            "a plain cd or test in the PATH check would run the user's functions, "
-            "and test -e alone misses a dangling .git link",
-            run_sh('(cd -- "$1" && pwd -P)', str(base / "mono")).stdout.strip() == "/"
-            and run_sh('builtin test -e "$1/.git"', str(base / "dangling")).returncode
-            != 0
-            and resolved(str(base / "alias")) == str((base / "mono").resolve()),
+            "zsh's builtin cd runs the user's chpwd hooks, which the skill's cd -q "
+            "skips",
+            zsh is None
+            or (
+                "hook-ran"
+                in run_sh(
+                    zsh, fill("(builtin cd -- '<d>' && builtin pwd -P)", d=str(base))
+                ).stdout
+                and resolved(zsh, str(base)) == str(base.resolve())
+            ),
         )
     find_go = (
         "Take the path `command -v go` prints, if any, and check it before you run "
         "it: it must be absolute, and it and its `realpath` must both lie outside the "
-        "repository root and the checkout that holds it, as the `PATH` check "
-        "resolved them."
+        "repository root and the checkout that holds it, by the `PATH` check's walk."
     )
     goroot = (
-        "`(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`. `<go>` is "
+        f"`{CD_ROOT}GOTOOLCHAIN=local '<that path>' env GOROOT)`. `<go>` is "
         "`<GOROOT>/bin/go` from what that prints, used only when it passes the same "
         "two checks."
     )
     check(
         "SKILL.md runs go by an absolute path outside the repository, asking a "
-        "version manager's shim from outside it, as /vld8-setup does",
+        "version manager's shim from `/`, as /vld8-setup does",
         find_go in flat_run
         and find_go.replace(
-            "the repository root and the checkout that holds it, as the `PATH` check "
-            "resolved them",
-            "`<target>` and its checkout",
+            "the repository root and the checkout that holds it, by",
+            "`<target>` and its checkout, by",
         )
         in setup_md
         and goroot in flat_run
@@ -1278,11 +1386,15 @@ def test_docs_and_skill_alignment() -> None:
         and "<go>" not in skill_md.replace(run_vld8, ""),
     )
     prompt = servicemap._crawl_prompt()
+    # The crawl denies `builtin` (see COMMAND_RUNNERS), so the shell builtins
+    # the PATH check runs stay in the paragraph the crawl replaces.
     check(
         "the headless crawl's prompt leaves the PATH check and finding go to vld8, "
         "and keeps the go list its allow rule names",
         "Check `PATH` first" not in prompt
         and "<go>" not in prompt
+        and "builtin" not in prompt
+        and "builtin" in servicemap.COMMAND_RUNNERS
         and f"\n{servicemap.GO_LIST_COMMAND}\n" in prompt,
     )
     assemble = skill_section("Phase 4: Assemble and Validate")
@@ -1706,8 +1818,9 @@ def test_phase_1_service_signals() -> None:
         and "Add an `evidence[]` entry for the signal to that component."
         in rule_text.get("1", "")
         and "Another program from the same code, such as a second binary, another "
-        "`Procfile` process type, or a compose service that starts it in another "
-        "role, falls under rule 2."
+        "`Procfile` process type, a compose service that starts it in another role, "
+        "or a process-manager entry that runs its binary in another role, falls under "
+        "rule 2."
         in rule_text.get("1", ""),
     )
     # Rule 1 takes a compose service for the program its image is when it runs
@@ -1718,13 +1831,14 @@ def test_phase_1_service_signals() -> None:
     check(
         "Phase 1 folds a compose service into the program its image is when it runs "
         "that program in the component's role, wrapped or with other options",
-        "A compose service that builds its image from that component's code runs that "
-        "program only when it runs it in that component's role. Read the command the "
-        "service runs as Docker puts it together, from its `entrypoint:` and "
-        "`command:` and the `ENTRYPOINT` and `CMD` of the Dockerfile and `target:` it "
-        "builds. It runs the program in that role when: - it sets no `command:` or "
-        "`entrypoint:` and builds the same image, from the same Dockerfile and the "
-        "same `target:`;"
+        "A compose service that builds its image from that component's code, or runs "
+        "that code from a bind mount, runs that program only when it runs it in that "
+        "component's role. Read the command the service runs as Docker puts it "
+        "together, from its `entrypoint:` and `command:` and the `ENTRYPOINT` and "
+        "`CMD` of the Dockerfile and `target:` it builds, when it builds one. It runs "
+        "the program in that role when: - it sets no `command:` or `entrypoint:` and "
+        "builds the same image, from the same Dockerfile, the same `target:` and the "
+        "same build `args:`;"
         in rule_text.get("1", "")
         # A wrapped case, an options-only case, and a flag that picks another
         # role, which isn't the same role.
@@ -1755,6 +1869,46 @@ def test_phase_1_service_signals() -> None:
         and "sets the same command that component runs as" not in flat
         and "Judge by the whole command" not in flat,
     )
+    # Build args and a role variable pick a role as a subcommand does, so two
+    # services from one Dockerfile or image that differ only there stay apart.
+    check(
+        "Phase 1 takes a compose service built with other build args, or started "
+        "with a role variable set otherwise, for another role, whatever its command",
+        "Build `args:` and the environment pick a role too, as a subcommand does. Two "
+        "services built from the same Dockerfile with different build `args:` run "
+        "different roles, whatever their commands, and so do two started from one "
+        "image with a variable that sets the role, such as `ROLE=worker` or "
+        "`MODE=api`, set differently in their `environment:`. So a compose service "
+        "built with other build `args:` than the component's image is built with, or "
+        "with such a variable set to another role than the component runs in, doesn't "
+        "run it in that role, even where a case above matches: it is a component of "
+        "its own, as another subcommand is, under rule 2."
+        in rule_text.get("1", "")
+        # It follows the three cases it overrides, and comes before the rule
+        # for a component whose command nothing shows.
+        and rule_text.get("1", "").index("another server for the same app object")
+        < rule_text.get("1", "").index("Build `args:` and the environment pick")
+        < rule_text.get("1", "").index("Where nothing shows the command"),
+    )
+    # A unit, supervisord program, launchd job or crontab line that runs a
+    # recorded component's binary is judged by role from its arguments, as a
+    # Procfile line is, not folded in by the binary's path alone.
+    check(
+        "Phase 1 judges a process-manager entry that runs a recorded binary by the "
+        "role its arguments pick",
+        "Judge a process-manager entry that runs the binary a recorded component "
+        "builds by role the same way, from the arguments it starts the binary with: a "
+        "systemd unit's `ExecStart=`, a supervisord `[program:x]` section's "
+        "`command=`, a launchd plist's `ProgramArguments`, or a crontab line. Where "
+        "the recorded `cmd/app` runs as `app api`, `ExecStart=/usr/local/bin/app api` "
+        "runs it in its role, but `ExecStart=/usr/local/bin/app worker`, or a crontab "
+        "line that runs `/usr/local/bin/app worker`, is another process type, under "
+        "rule 2."
+        in rule_text.get("1", "")
+        and "a unit, supervisord program, launchd job or crontab line that runs a "
+        "recorded component's binary in another role, as rule 1 judges it,"
+        in rule_text.get("2", ""),
+    )
     # A compose service's image is told apart by its build's dockerfile: as
     # well as its target:, in the scan, the second pass, the tier and rule 2,
     # so a worker built from Dockerfile.worker with no ports or command is
@@ -1765,12 +1919,13 @@ def test_phase_1_service_signals() -> None:
         "it tells images apart",
         len(compose_targets) == 6
         and all(
-            before.endswith(("`dockerfile:` or ", "Dockerfile and the same "))
+            before.endswith(("`dockerfile:` or ", "Dockerfile, the same "))
             or before.endswith("`CMD` of the Dockerfile and ")
             for before in compose_targets
         )
-        and "another image than the recorded service's, from another `dockerfile:` or "
-        "`target:`, whose `CMD` or `ENTRYPOINT` starts another program or role,"
+        and "another image than the recorded service's, from other build `args:`, or "
+        "from another `dockerfile:` or `target:` whose `CMD` or `ENTRYPOINT` starts "
+        "another program or role,"
         in rule_text.get("2", "")
         and "`dockerfile: Dockerfile.worker`"
         in groups.get("Process-manager files", ""),
@@ -1781,13 +1936,15 @@ def test_phase_1_service_signals() -> None:
     check(
         "Phase 1 makes a compose service that starts another program of this "
         "repository a component, its path read from its command",
-        "a compose service built from this repository that runs no recorded "
+        "a compose service, built from this repository or running this repository's "
+        "code from a bind mount on a published image, that runs no recorded "
         "component's program in that component's role, as rule 1 judges it "
         "(`command: node worker.js` where the image's recorded service runs `node "
         "server.js`), including one that sets no command and builds another image "
-        "than the recorded service's, from another `dockerfile:` or `target:`, whose "
-        "`CMD` or `ENTRYPOINT` starts another program or role, with or without "
-        "`ports:`,"
+        "than the recorded service's, from other build `args:`, or from another "
+        "`dockerfile:` or `target:` whose `CMD` or `ENTRYPOINT` starts another program "
+        "or role, and one whose `environment:` sets the role otherwise, with or "
+        "without `ports:`,"
         in rule_text.get("2", "")
         and "For a compose service this rule makes a component, the `path` rules below "
         "read the command it runs, put together as rule 1 says, not its `build:`."
@@ -1893,10 +2050,28 @@ def test_phase_1_service_signals() -> None:
         "registered on." in record,
     )
     check(
-        "Phase 1 records a compose service on a published image as a data store",
+        "Phase 1 records a compose service on a published image as a data store, "
+        "unless it runs this repository's code from a bind mount",
         "A compose service that only runs a published image not built from this "
         "repository, such as `postgres`, is no component of this scan: record it as a "
-        "data store or external dependency" in rule_text.get("2", ""),
+        "data store or external dependency"
+        in rule_text.get("2", "")
+        # A published image that runs this repository's code through a bind
+        # mount is a run signal, recorded at the mounted file, its image its
+        # runtime; with no such mount it stays external.
+        and "A docker-compose service on a published `image:`, with no `build:`, is "
+        "one too when its `command:` or `entrypoint:` runs a file that a bind mount in "
+        "its `volumes:` maps from this repository (`image: node:22` with `command: "
+        "node /app/worker.js` and `- ./worker:/app`)."
+        in groups.get("Process-manager files", "")
+        and "One on a published image, with no `build:`, whose `command:` or "
+        "`entrypoint:` runs a file that a bind mount in its `volumes:` maps from this "
+        "repository runs this repository's code: where rule 1 doesn't place it, it is "
+        "a component of this repository, recorded at the mounted host path, the file "
+        "the `path` rules below find through the mount, and its image is its "
+        "`runtime`, not an external dependency. A published image with no such mount "
+        "stays a data store or external dependency."
+        in rule_text.get("2", ""),
     )
     check(
         "Phase 1's infrastructure heuristic covers CDK and SST apps",
@@ -1938,12 +2113,21 @@ def test_phase_1_service_signals() -> None:
         in precedence
         and "Tell the two apart by what the stack's code names. Its own entry point is "
         "what its tool runs to build the stack: the command `cdk.json`'s `app` names, "
-        "the program `Pulumi.yaml` runs, or `sst.config.ts` itself. A program it "
-        "deploys is one it names by path as a site, function or container, here that "
-        "same directory"
+        "the program `Pulumi.yaml` runs, or `sst.config.ts` itself; Terraform, "
+        "OpenTofu, CloudFormation and SAM run no program of their own, and their `.tf` "
+        "or `.tofu` files and templates are the stack. A program it deploys is one it "
+        "names by path as a site, function or container, here that same directory"
         in precedence
         and "a CDK `ContainerImage.fromAsset('.')` or a Pulumi image's "
         '`context: "."` names it too'
+        in precedence
+        # A stack that builds the program's image from that directory's
+        # Dockerfile deploys it too, whatever build context it names.
+        and "It is also one whose image the stack builds from that directory's "
+        "Dockerfile, whatever build context it gives, by a setting that names that "
+        "`Dockerfile`: Pulumi's `dockerfile`, CDK's `file`, SAM's `Dockerfile` in a "
+        "function's `Metadata`, or the `dockerfile` in a Terraform `docker_image`'s "
+        "`build`. That program keeps the directory too, as one named by path does."
         in precedence
         # The rule follows the heuristics and comes before the scan, whose
         # recording rules then find each directory's one component.
@@ -1952,23 +2136,31 @@ def test_phase_1_service_signals() -> None:
         < flat.index("**Scan for service signals in every crawl.**"),
     )
     # A config file holds a stack's code only for SST: CDK's is the app file and
-    # its stacks, Pulumi's the program it runs. Each tool's case is named, and a
-    # stack whose code spans directories keeps one path and cites the rest.
+    # its stacks, Pulumi's the program it runs, Terraform's its module's files,
+    # and CloudFormation's its template. Each tool's case is named, and a stack
+    # whose code spans directories keeps one path and cites the rest.
     check(
         "Phase 1 records a stack beside its program at the stack's code, for SST, "
-        "CDK and Pulumi each, with one path and the rest as evidence",
+        "CDK, Pulumi, Terraform and CloudFormation each, with one path and the rest "
+        "as evidence",
         "Record the stack, then, at its own code: - for SST, `sst.config.ts`, or the "
         "directory it imports its stack code from (`infra/`) when it does; - for CDK, "
         "the directory that holds the stack definitions (`lib/` in CDK's TypeScript "
         "layout), with the file `cdk.json`'s `app` runs (`bin/app.ts`) as evidence; - "
         "for Pulumi, the program `Pulumi.yaml` runs: its directory when that "
         "directory is its own, and otherwise its file (`index.ts`, `__main__.py` or "
-        "`main.go`)."
+        "`main.go`); - for Terraform or OpenTofu, the module directory that holds its "
+        "`.tf` or `.tofu` files, and, where those sit in the program's directory, the "
+        "one of them that holds most of its resources (`main.tf`), with the others as "
+        "evidence; - for CloudFormation or SAM, its template file (`template.yaml`, "
+        "`template.json` and the like), with `samconfig.toml` as evidence when there "
+        "is one."
         in precedence
         and "A component has one `path`. Where a stack's code spans more than one "
         "directory, record it at the one that holds the stack definitions (the one "
         "that holds most of them, where several do), and cite the files elsewhere, "
-        "`cdk.json`, `Pulumi.yaml` or `sst.config.ts` among them, as `evidence[]`."
+        "`cdk.json`, `Pulumi.yaml`, `sst.config.ts` or `samconfig.toml` among them, "
+        "as `evidence[]`."
         in precedence
         and "Where the stack definitions sit in the program's directory, not one of "
         "their own, as in a CDK app in Go, which defines its stack in the file that "
@@ -2017,6 +2209,38 @@ def test_phase_1_service_signals() -> None:
             },
             "sst.config.ts",
             ("sst.config.ts",),
+        ),
+        # Terraform at the root, beside the program whose image it builds from
+        # the root's Dockerfile: the stack is its file with the resources.
+        "Terraform in the program's directory": (
+            {
+                "main.tf": 'resource "docker_image" "web" {\n',
+                "variables.tf": 'variable "region" {}\n',
+                "Dockerfile": "FROM node:22\n",
+                "src/server.ts": "app.listen(3000);\n",
+            },
+            "main.tf",
+            ("main.tf", "variables.tf"),
+        ),
+        # An OpenTofu module of its own, citing the root's Dockerfile it builds.
+        "OpenTofu in its own module": (
+            {
+                "infra/main.tofu": 'resource "docker_image" "web" {\n',
+                "Dockerfile": "FROM node:22\n",
+                "src/server.ts": "app.listen(3000);\n",
+            },
+            "infra",
+            ("infra/main.tofu", "Dockerfile"),
+        ),
+        # SAM at the root, its template naming the function's code there.
+        "SAM": (
+            {
+                "template.yaml": "Transform: AWS::Serverless-2016-10-31\n",
+                "samconfig.toml": "version = 0.1\n",
+                "app.py": "def handler(event, context):\n",
+            },
+            "template.yaml",
+            ("template.yaml", "samconfig.toml"),
         ),
         # Pulumi running index.ts at the root, beside the program it builds.
         "Pulumi": (
@@ -5924,17 +6148,24 @@ def test_map_hash() -> None:
         "hash` leaves alone and that has no valid `sha256` is deleted and reported, "
         "and a hash it prints for one of this repo's entries there is copied in."
         in flat_skill
-        # Phase 3's rules for an override's evidence include its correction of
-        # a moved entry, which the bullet names as Phase 3 says it.
-        and '- **Manual overrides**: any field with `"manual_override": true` is '
-        "preserved, not overwritten, except `evidence[]`: Phase 3's rules for it "
-        "apply to every component and connection, this one included. So where this "
-        "crawl found the component or connection, an entry it corrects, such as one "
-        "that has moved, gets its `file` or `lines` fixed and its `sha256` dropped, "
-        "and is hashed again; a hash `vld8 map hash` prints is copied in; and an "
-        "entry `vld8 map hash` leaves alone that has no valid `sha256` is deleted and "
-        "reported."
+        # A manual override keeps its fields as written, apart from step 2's
+        # mechanical fixes, the crawl's own record (`vld8 map hash` skips a stale
+        # component's evidence, so `stale` follows the crawl), and Phase 3's
+        # rules for its evidence, including the correction of a moved entry.
+        and '- **Manual overrides**: a component with `"manual_override": true` keeps '
+        "every field as written: what this crawl finds never replaces one. Three "
+        "things still change in it: - step 2's mechanical fixes of a break of a 1.2 "
+        "rule, which mend a field's form, never its value; - the crawl's own record of "
+        "it, as for any of this repo's components: `last_crawled` (step 6), and "
+        "`stale` and `stale_since`, set when this crawl doesn't find it and dropped "
+        "when it does (Phase 3); - `evidence[]`: Phase 3's rules for it apply to every "
+        "component and connection, this one included. So where this crawl found the "
+        "component, an entry it corrects, such as one that has moved, gets its `file` "
+        "or `lines` fixed and its `sha256` dropped, and is hashed again; a hash `vld8 "
+        "map hash` prints is copied in; and an entry `vld8 map hash` leaves alone that "
+        "has no valid `sha256` is deleted and reported."
         in flat_skill
+        and "keep every `manual_override` field" not in flat_skill
         and "an entry it leaves alone" not in flat_skill
         and "When you correct an entry on a component or connection this crawl found, "
         "such as one the validator reports as changed or moved, fix its `file` or "
@@ -5944,11 +6175,13 @@ def test_map_hash() -> None:
         and "deletion of an `evidence[]` entry with no valid" not in flat_skill
         and "except to delete an `evidence[]` entry with no valid" not in flat_skill
         and "In every other entry (another repository's, or one of this "
-        "repository's that the crawl marks stale) make only these mechanical fixes:"
+        "repository's that the crawl marks stale), and in the fields a "
+        "`manual_override` component keeps as written (see step 5), make only these "
+        "mechanical fixes:"
         in flat_skill
-        and "Don't guess any other value in an entry this crawl didn't find: leave it "
-        "as it is, and keep every `manual_override` field. Step 9 sets "
-        "`schema_version`, once the merge has marked this repository's stale entries."
+        and "Don't guess any other value in those entries and fields: leave it as it "
+        "is. Step 9 sets `schema_version`, once the merge has marked this "
+        "repository's stale entries."
         in flat_skill
         # The version is set after the merge, which is when a break left in this
         # repository's stale entries is known.
@@ -5958,8 +6191,9 @@ def test_map_hash() -> None:
         and "9. If no break of a 1.2 rule is left in the map, set `schema_version` to "
         '`"1.2.0"`, unless the map already declared a later version: keep that one, '
         "since a crawl never lowers a map's version. A break can be left only where "
-        "step 2 allows mechanical fixes alone: in another repository's entries, or in "
-        "this repository's stale ones."
+        "step 2 allows mechanical fixes alone: in another repository's entries, in "
+        "this repository's stale ones, or in a field a `manual_override` component "
+        "keeps."
         in flat_skill
         and '- If the map already declared `"1.2.0"` or later, each such break is an '
         "error, and the map would fail `vld8 map validate`. Stop and tell the user "
@@ -5980,8 +6214,9 @@ def test_map_hash() -> None:
         "tell the user, as in Before You Start."
         in flat_skill
         and "and report it: another repository's entry needs a re-crawl of that "
-        "repository, and one of this repository's stale entries needs the user to "
-        "remove it, since a crawl never removes a stale component."
+        "repository, one of this repository's stale entries needs the user to remove "
+        "it, since a crawl never removes a stale component, and a field a "
+        "`manual_override` component keeps needs the user to fix it."
         in flat_skill
         and "While the map stays below 1.2, it can't hold the connection types 1.2 "
         "added: take every `process`, `ipc` and `file` connection this crawl found "
@@ -6010,8 +6245,10 @@ def test_map_hash() -> None:
         'an existing servicemap.json is found" lists, and no others.'
         in flat_skill
         and "- **Breaks of a 1.2 rule left in the map**: each rule, and where: another "
-        "repository's entries, naming the repository, which needs a re-crawl; or this "
-        "repository's stale entries, naming each, which the user needs to remove."
+        "repository's entries, naming the repository, which needs a re-crawl; this "
+        "repository's stale entries, naming each, which the user needs to remove; or a "
+        "field a `manual_override` component keeps, naming the component, which the "
+        "user needs to fix."
         in flat_skill
         and "- **Connections left out below schema 1.2**: each `process`, `ipc` or "
         "`file` connection this crawl found while the map stays below 1.2"
@@ -6075,7 +6312,10 @@ def test_map_hash() -> None:
         and "- Fields with `manual_override: true` are preserved, except `evidence[]`, "
         "which follows the skill's evidence rules: in a component the crawl found, an "
         "entry that has moved is re-pointed and hashed again, and the others are "
-        "hashed, left alone or deleted as above"
+        "hashed, left alone or deleted as above. Such a component still gets the "
+        "mechanical schema 1.2 fixes the skill makes in other repos' entries, such as "
+        "a `path`'s leading `./` dropped, and its `last_crawled`, `stale` and "
+        "`stale_since` follow the crawl as any component's do"
         in flat_sm_readme
         and 'Fields marked `"manual_override": true` are kept, and connections that '
         "belong to other repos are preserved, but the crawl's evidence rules still "
@@ -6087,11 +6327,19 @@ def test_map_hash() -> None:
         in flat_readme
         and "one exception"
         not in flat_readme.partition("Re-running it updates")[2][:600]
-        and "this component's fields are preserved during incremental updates, except "
-        "`evidence[]`: `/vld8-map` applies its evidence rules to every component. In "
-        "a component the crawl found, it re-points an entry that has moved and hashes "
-        "it again; it copies in the hashes `vld8 map hash` prints; and it deletes an "
-        "entry that command leaves alone with no valid `sha256`."
+        and "If true, `/vld8-map` keeps this component's fields as written during "
+        "incremental updates: what a crawl finds never replaces one. Three things "
+        "still change in it. The crawl makes the mechanical fixes of a break of a "
+        "[Schema 1.2 rule](#schema-12-rules) that it makes in entries it didn't find, "
+        "such as dropping a leading `./` from `path`, which mend a field's form, never "
+        "its value; a break they don't mend stays, and the crawl reports it for the "
+        "user to fix. It keeps its own record of the component, as for any other: "
+        "`last_crawled`, and `stale` and `stale_since`, set when the crawl doesn't "
+        "find the component and dropped when it does. And it applies its evidence "
+        "rules to `evidence[]`, as to every component: in a component the crawl found, "
+        "it re-points an entry that has moved and hashes it again; it copies in the "
+        "hashes `vld8 map hash` prints; and it deletes an entry that command leaves "
+        "alone with no valid `sha256`."
         in override_row,
     )
     # Run directly, /vld8-map checks PATH and finds go as /vld8-setup does, and

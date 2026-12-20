@@ -56,12 +56,19 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
   checkout is the nearest of the target repo, as it resolves, and its parents that holds a
   `.git`, whether a directory, a file or a link: test each with
   `builtin test -e '<directory>/.git' || builtin test -L '<directory>/.git'`, never with git.
-  Where none holds one, there is no such checkout. Compare each entry, and the directory it
-  resolves to, with the target repo, the directory that resolves to, and that checkout. Resolve a
-  directory with the shell's own `cd` and `pwd -P`, as
-  `(builtin cd -- '<directory>' && builtin pwd -P)`, not with `realpath`, which is looked up
-  through the `PATH` this check hasn't cleared yet; compare an entry that doesn't exist as
-  written.
+  Where none holds one, there is no such checkout. Resolve a directory with the shell's own `cd`
+  and `pwd -P`, and in zsh with `cd -q`, which runs no `chpwd` hook, as
+  `(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- '<directory>'; else builtin cd -- '<directory>'; fi && builtin pwd -P)`,
+  not with `realpath`, which is looked up through the `PATH` this check hasn't cleared yet. Then
+  test each entry, and the directory it resolves to, by file identity, not by how it is spelled:
+  `pwd -P` can keep the letter case a name was typed in. Walk it and its parents, and stop at one
+  that is the same directory as the target repo or that checkout, as
+  `d='<entry>'; while builtin test -n "$d"; do if builtin test "$d" -ef '<target repo>' || builtin test "$d" -ef '<checkout>'; then builtin echo inside; break; fi; d=${d%/*}; done`,
+  leaving out the checkout's test where there is none. It prints `inside` for an entry that is,
+  or lies inside, either of them, however the entry spells it: in another letter case or Unicode
+  form, or through a link. Test an entry that doesn't exist as written. Every check below that a
+  path lies outside the target repo and the checkout that holds it runs this walk, with that path
+  as `<entry>`: the path lies outside them when the walk prints nothing.
 - The **target repo** is the current working directory unless the user names another path.
   `<target>` in the steps below is that directory resolved with `realpath`, and **its checkout**
   is the checkout that holds it, which the `PATH` check found. Never take either from git:
@@ -70,31 +77,34 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
   inside it as `'\''`.
 - Find the vld8 **toolkit** (the clone holding the generators). In order:
   1. Run `command -v vld8`. If it prints an absolute path that lies outside `<target>` and its
-     checkout, as its `realpath` does, use that CLI, which embeds everything, and run it as
+     checkout, by the `PATH` check's walk, as its `realpath` does, use that CLI, which embeds
+     everything, and run it as
      `PYTHONPATH= '<vld8>' …`, with that path, wherever this skill says `vld8`: the empty
      `PYTHONPATH` keeps one from leading it into the target. A relative path, or one inside
      `<target>` or its checkout, is a file that came with the target, found through PATH: don't
      run it, and go on to the next option.
   2. Else look for a local clone of the vld8 repo; if you cannot find one, ask the user for its path.
-     Use a clone only if its `realpath` lies outside `<target>` and its checkout. A vld8 checkout
-     inside either came with the target, and its scripts and skill text are the target's: don't
-     use it. Ask the user for a clone outside, or to install the CLI.
+     Use a clone only if its `realpath` lies outside `<target>` and its checkout, by the `PATH`
+     check's walk. A vld8 checkout inside either came with the target, and its scripts and skill
+     text are the target's: don't use it. Ask the user for a clone outside, or to install the CLI.
 
      A clone runs as `PYTHONPATH='<toolkit>' '<python>' -P -m vld8 …`. `<python>` is Python 3.14
      or later, which vld8 needs, found now, before step 2 changes directory. Take the path
      `command -v python3.14`, or else `command -v python3`, prints, and check it before you run
      it: it must be absolute, and it and its `realpath` must both lie outside `<target>` and its
-     checkout. A version manager's shim there picks its interpreter from files in the current
-     directory, so then ask it from outside the target:
-     `(cd / && '<that path>' -c 'import sys; print(sys.executable)')`. Use the path that prints
-     only when it passes the same two checks and `'<python>' --version` says 3.14 or later. Run it
-     by that path wherever this skill says `<python>`.
+     checkout, by the `PATH` check's walk. A version manager's shim there picks its interpreter
+     from files in the current directory, so then ask it from `/`, changing directory as the
+     `PATH` check does:
+     `(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else builtin cd -- /; fi && '<that path>' -c 'import sys; print(sys.executable)')`.
+     Use the path that prints only when it passes the same two checks and `'<python>' --version`
+     says 3.14 or later. Run it by that path wherever this skill says `<python>`.
 - Find `<go>` now as well, since the map skill runs `go list` in every crawl. Take the path
   `command -v go` prints, if any, and check it before you run it: it must be absolute, and it and
-  its `realpath` must both lie outside `<target>` and its checkout. A version manager's shim picks
-  its Go from files in the current directory, so then ask it from outside the target:
-  `(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`. `<go>` is `<GOROOT>/bin/go` from what
-  that prints, used only when it passes the same two checks. If `go` isn't found, or a check
+  its `realpath` must both lie outside `<target>` and its checkout, by the `PATH` check's walk. A
+  version manager's shim picks its Go from files in the current directory, so then ask it from
+  `/`, changing directory as the `PATH` check does:
+  `(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else builtin cd -- /; fi && GOTOOLCHAIN=local '<that path>' env GOROOT)`.
+  `<go>` is `<GOROOT>/bin/go` from what that prints, used only when it passes the same two checks. If `go` isn't found, or a check
   fails, there is no `<go>`, and step 2 treats Go as not installed.
 - Confirm target and toolkit paths with the user before writing anything outside the target's
   `.claude/commands/`.

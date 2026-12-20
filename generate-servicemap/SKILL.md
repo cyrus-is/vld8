@@ -59,29 +59,38 @@ stop, and tell the user which entry, and that they can take it out of `PATH` and
 Code. That checkout is the nearest of the repository root, as it resolves, and its parents that
 holds a `.git`, whether a directory, a file or a link: test each with
 `builtin test -e '<directory>/.git' || builtin test -L '<directory>/.git'`, never with git. Where
-none holds one, there is no such checkout. Compare each entry, and the directory it resolves to,
-with the repository root, the directory that resolves to, and that checkout. Resolve a directory
-with the shell's own `cd` and `pwd -P`, as `(builtin cd -- '<directory>' && builtin pwd -P)`, not
-with `realpath`, which is looked up through the `PATH` this check hasn't cleared yet; compare an
-entry that doesn't exist as written.
+none holds one, there is no such checkout. Resolve a directory with the shell's own `cd` and
+`pwd -P`, and in zsh with `cd -q`, which runs no `chpwd` hook, as
+`(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- '<directory>'; else builtin cd -- '<directory>'; fi && builtin pwd -P)`,
+not with `realpath`, which is looked up through the `PATH` this check hasn't cleared yet. Then
+test each entry, and the directory it resolves to, by file identity, not by how it is spelled:
+`pwd -P` can keep the letter case a name was typed in. Walk it and its parents, and stop at one
+that is the same directory as the repository root or that checkout, as
+`d='<entry>'; while builtin test -n "$d"; do if builtin test "$d" -ef '<repository root>' || builtin test "$d" -ef '<checkout>'; then builtin echo inside; break; fi; d=${d%/*}; done`,
+leaving out the checkout's test where there is none. It prints `inside` for an entry that is, or
+lies inside, either of them, however the entry spells it: in another letter case or Unicode form,
+or through a link. Test an entry that doesn't exist as written. Every check below that a path lies
+outside the repository root and the checkout that holds it runs this walk, with that path as
+`<entry>`: the path lies outside them when the walk prints nothing.
 
 **Running vld8.** This skill's commands are written as `vld8 …`. Run vld8 from an absolute path
 outside the repository root and the checkout that holds it, never by a name your PATH might find
 inside them, and never with a `PYTHONPATH` that could lead it into the repository:
 - the `vld8` CLI, when `command -v vld8` prints an absolute path that lies outside the repository
-  root and the checkout that holds it, as the `PATH` check resolved them, and its own `realpath`
-  does too: run it as `PYTHONPATH= '<vld8>' …`, with that path;
+  root and the checkout that holds it, by the `PATH` check's walk, and its own `realpath` does
+  too: run it as `PYTHONPATH= '<vld8>' …`, with that path;
 - otherwise `'<python>' -E -P -m vld8 …` when vld8 is installed for that Python, or
   `PYTHONPATH='<clone>' '<python>' -P -m vld8 …` with a clone of the vld8 repo that, like its
-  `realpath`, lies outside them, run from where you are, not from inside the clone.
+  `realpath`, lies outside them by that walk, run from where you are, not from inside the clone.
 
 `<python>` is Python 3.14 or later, which vld8 needs. Take the path `command -v python3.14`, or else
 `command -v python3`, prints, and check it before you run it: it must be absolute, and it and its
-`realpath` must both lie outside the repository root and the checkout that holds it, as the
-`PATH` check resolved them. A version manager's shim there picks its interpreter from files in the
-current directory, so then ask it from outside the repository:
-`(cd / && '<that path>' -c 'import sys; print(sys.executable)')`. Use the path that prints only
-when it passes the same two checks and `'<python>' --version` says 3.14 or later.
+`realpath` must both lie outside the repository root and the checkout that holds it, by the
+`PATH` check's walk. A version manager's shim there picks its interpreter from files in the
+current directory, so then ask it from `/`, changing directory as the `PATH` check does:
+`(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else builtin cd -- /; fi && '<that path>' -c 'import sys; print(sys.executable)')`.
+Use the path that prints only when it passes the same two checks and `'<python>' --version` says
+3.14 or later.
 
 `-P` keeps Python from importing a `vld8/` folder in the current directory, and `-E`, or an empty
 `PYTHONPATH`, from following one into the repository. Use the same form for every `vld8` command
@@ -89,13 +98,14 @@ below.
 
 **Running Go.** Phase 1a runs `go` in every crawl, so find `<go>` before it starts. Take the path
 `command -v go` prints, if any, and check it before you run it: it must be absolute, and it and its
-`realpath` must both lie outside the repository root and the checkout that holds it, as the
-`PATH` check resolved them. A version manager's shim picks its Go from files in the current
-directory, so then ask it from outside the repository:
-`(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`. `<go>` is `<GOROOT>/bin/go` from what that
-prints, used only when it passes the same two checks. Wherever Phase 1a runs `go`, run `'<go>'` in
-its place, with the rest of the command exactly as written. If `go` isn't found, or a check fails,
-there is no `<go>`: treat `go` as not installed, as Phase 1a says.
+`realpath` must both lie outside the repository root and the checkout that holds it, by the
+`PATH` check's walk. A version manager's shim picks its Go from files in the current directory,
+so then ask it from `/`, changing directory as the `PATH` check does:
+`(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else builtin cd -- /; fi && GOTOOLCHAIN=local '<that path>' env GOROOT)`.
+`<go>` is `<GOROOT>/bin/go` from what that prints, used only when it passes the same two checks.
+Wherever Phase 1a runs `go`, run `'<go>'` in its place, with the rest of the command exactly as
+written. If `go` isn't found, or a check fails, there is no `<go>`: treat `go` as not installed,
+as Phase 1a says.
 <!-- vld8-command: end -->
 
 1. **Locate the schema**: run `vld8 map schema`, which prints the path of the schema bundled with
@@ -217,23 +227,33 @@ same directory, such as a Next.js app at the repository root beside the SST v3 c
 it, the program keeps the directory, and the stack is recorded at its own code, so neither is
 lost. Tell the two apart by what the stack's code names. Its own entry point is what its tool runs
 to build the stack: the command `cdk.json`'s `app` names, the program `Pulumi.yaml` runs, or
-`sst.config.ts` itself. A program it deploys is one it names by path as a site, function or
-container, here that same directory (SST's `Nextjs` takes `.`, its config file's directory, when
-given no `path`, and a CDK `ContainerImage.fromAsset('.')` or a Pulumi image's `context: "."`
-names it too). Record the stack, then, at its own code:
+`sst.config.ts` itself; Terraform, OpenTofu, CloudFormation and SAM run no program of their own,
+and their `.tf` or `.tofu` files and templates are the stack. A program it deploys is one it names
+by path as a site, function or container, here that same directory (SST's `Nextjs` takes `.`, its
+config file's directory, when given no `path`, and a CDK `ContainerImage.fromAsset('.')` or a
+Pulumi image's `context: "."` names it too). It is also one whose image the stack builds from that
+directory's Dockerfile, whatever build context it gives, by a setting that names that
+`Dockerfile`: Pulumi's `dockerfile`, CDK's `file`, SAM's `Dockerfile` in a function's `Metadata`,
+or the `dockerfile` in a Terraform `docker_image`'s `build`. That program keeps the directory too,
+as one named by path does. Record the stack, then, at its own code:
 - for SST, `sst.config.ts`, or the directory it imports its stack code from (`infra/`) when it
   does;
 - for CDK, the directory that holds the stack definitions (`lib/` in CDK's TypeScript layout),
   with the file `cdk.json`'s `app` runs (`bin/app.ts`) as evidence;
 - for Pulumi, the program `Pulumi.yaml` runs: its directory when that directory is its own, and
-  otherwise its file (`index.ts`, `__main__.py` or `main.go`).
+  otherwise its file (`index.ts`, `__main__.py` or `main.go`);
+- for Terraform or OpenTofu, the module directory that holds its `.tf` or `.tofu` files, and,
+  where those sit in the program's directory, the one of them that holds most of its resources
+  (`main.tf`), with the others as evidence;
+- for CloudFormation or SAM, its template file (`template.yaml`, `template.json` and the like),
+  with `samconfig.toml` as evidence when there is one.
 
 A component has one `path`. Where a stack's code spans more than one directory, record it at the
 one that holds the stack definitions (the one that holds most of them, where several do), and
-cite the files elsewhere, `cdk.json`, `Pulumi.yaml` or `sst.config.ts` among them, as
-`evidence[]`. Where the stack definitions sit in the program's directory, not one of their own,
-as in a CDK app in Go, which defines its stack in the file that holds `main()`, record the stack
-at that file, as the last `path` case below records a component at a file. `vld8 checks`
+cite the files elsewhere, `cdk.json`, `Pulumi.yaml`, `sst.config.ts` or `samconfig.toml` among
+them, as `evidence[]`. Where the stack definitions sit in the program's directory, not one of
+their own, as in a CDK app in Go, which defines its stack in the file that holds `main()`, record
+the stack at that file, as the last `path` case below records a component at a file. `vld8 checks`
 attributes a change to a component by its `path`, not its `evidence[]`, so a change to a file
 cited only as evidence, such as `bin/app.ts`, goes where it would without the stack; that is
 accepted.
@@ -255,7 +275,10 @@ the manifests:
   service whose `command:` or `entrypoint:`, or the build `dockerfile:` or `target:` it names,
   runs a program from this repository, its image built from a `build:` in this repository
   (`command: node worker.js`, `dockerfile: Dockerfile.worker` or `target: worker`), with or
-  without `ports:`.
+  without `ports:`. A docker-compose service on a published `image:`, with no `build:`, is one
+  too when its `command:` or `entrypoint:` runs a file that a bind mount in its `volumes:` maps
+  from this repository (`image: node:22` with `command: node /app/worker.js` and
+  `- ./worker:/app`).
 - **Infrastructure defined in code:** CDK, Pulumi or SST code, in a language such as TypeScript,
   Python, Go, Java or C# rather than YAML, that defines a function, a container service, a queue
   consumer or a scheduled job (`cdk.json`, `Pulumi.yaml` and `sst.config.ts` lead to it). Each
@@ -325,12 +348,12 @@ serves it: one that runs the server or app object the route is registered on.
    `services/worker/dist`), the binary it builds (a unit's `ExecStart=/usr/local/bin/api` for a
    recorded `cmd/api`), or the image it builds (its Dockerfile, or a compose service's `build:`).
    Add an `evidence[]` entry for the signal to that component. A compose service that builds its
-   image from that component's code runs that program only when it runs it in that component's
-   role. Read the command the service runs as Docker puts it together, from its `entrypoint:` and
-   `command:` and the `ENTRYPOINT` and `CMD` of the Dockerfile and `target:` it builds. It runs the
-   program in that role when:
-   - it sets no `command:` or `entrypoint:` and builds the same image, from the same Dockerfile
-     and the same `target:`;
+   image from that component's code, or runs that code from a bind mount, runs that program only
+   when it runs it in that component's role. Read the command the service runs as Docker puts it
+   together, from its `entrypoint:` and `command:` and the `ENTRYPOINT` and `CMD` of the
+   Dockerfile and `target:` it builds, when it builds one. It runs the program in that role when:
+   - it sets no `command:` or `entrypoint:` and builds the same image, from the same Dockerfile,
+     the same `target:` and the same build `args:`;
    - that command starts the component's own entry point with the same subcommand, whatever the
      options, environment, launcher (`bundle exec`, an entrypoint script) or wrapping shell,
      unless one of them picks another role:
@@ -340,6 +363,15 @@ serves it: one that runs the server or app object the route is registered on.
    - that command starts another server for the same app object, such as
      `python manage.py runserver` for a Django service that `gunicorn` runs.
 
+   Build `args:` and the environment pick a role too, as a subcommand does. Two services built
+   from the same Dockerfile with different build `args:` run different roles, whatever their
+   commands, and so do two started from one image with a variable that sets the role, such as
+   `ROLE=worker` or `MODE=api`, set differently in their `environment:`. So a compose service
+   built with other build `args:` than the component's image is built with, or with such a
+   variable set to another role than the component runs in, doesn't run it in that role, even
+   where a case above matches: it is a component of its own, as another subcommand is, under
+   rule 2.
+
    Where nothing shows the command a component runs as, as for a Django service whose Dockerfile
    has no `CMD`, its role is the one it was recorded in, so a compose service that serves its app
    (`command: python manage.py runserver 0.0.0.0:8000`) runs it in that role. Judge by role, as
@@ -347,27 +379,42 @@ serves it: one that runs the server or app object the route is registered on.
    such as `command: bin/rails solid_queue:start` where the recorded service runs
    `bin/rails server`, `command: python manage.py process_tasks` beside a Django service, or
    `command: ["/app", "worker"]` where it runs `/app serve`, is another process type, under
-   rule 2. A route that infrastructure code wires to that program (an API Gateway method with a
-   Lambda integration, a Pulumi or SST route map) is one of its endpoints, which Phase 2 traces.
-   Another program from the same code, such as a second binary, another `Procfile` process type,
-   or a compose service that starts it in another role, falls under rule 2.
+   rule 2. Judge a process-manager entry that runs the binary a recorded component builds by role
+   the same way, from the arguments it starts the binary with: a systemd unit's `ExecStart=`, a
+   supervisord `[program:x]` section's `command=`, a launchd plist's `ProgramArguments`, or a
+   crontab line. Where the recorded `cmd/app` runs as `app api`, `ExecStart=/usr/local/bin/app api`
+   runs it in its role, but `ExecStart=/usr/local/bin/app worker`, or a crontab line that runs
+   `/usr/local/bin/app worker`, is another process type, under rule 2. A route that
+   infrastructure code wires to that program (an API Gateway method with a Lambda integration, a
+   Pulumi or SST route map) is one of its endpoints, which Phase 2 traces. Another program from
+   the same code, such as a second binary, another `Procfile` process type, a compose service that
+   starts it in another role, or a process-manager entry that runs its binary in another role,
+   falls under rule 2.
 2. **It is a separate program:** one built or started on its own, with its own entry point, target
    or process-manager entry, that no recorded component already is. That includes a second binary
    (`cmd/<name>/main.go`), a `Procfile` process type other than the one a recorded component runs
-   as, a compose service built from this repository that runs no recorded component's program in
-   that component's role, as rule 1 judges it (`command: node worker.js` where the image's recorded
-   service runs `node server.js`), including one that sets no command and builds another image than
-   the recorded service's, from another `dockerfile:` or `target:`, whose `CMD` or `ENTRYPOINT`
-   starts another program or role, with or without `ports:`, a functions directory with its own
-   handlers (a Vercel `api/` directory, Netlify or Firebase functions), a function a stack defines,
-   with its code inline or elsewhere, and an app extension, XPC service or helper, which runs as its
-   own process even inside the app's bundle. It is a component of its own, even inside a recorded
-   component. A thread, worker or child that a component forks from its own code is not a separate
-   program, and neither is a framework's route: Next.js `app/api/` and `pages/api/` routes inside a
-   recorded app are that app's endpoints, even where the platform deploys each route as its own
-   function. A compose service that only runs a published image not built from this repository, such
-   as `postgres`, is no component of this scan: record it as a data store or external dependency, as
-   the heuristics above and Phase 2 do.
+   as, a unit, supervisord program, launchd job or crontab line that runs a recorded component's
+   binary in another role, as rule 1 judges it, a compose service, built from this repository or
+   running this repository's code from a bind mount on a published image, that runs no recorded
+   component's program in that component's role, as rule 1 judges it (`command: node worker.js`
+   where the image's recorded service runs `node server.js`), including one that sets no command
+   and builds another image than the recorded service's, from other build `args:`, or from another
+   `dockerfile:` or `target:` whose `CMD` or `ENTRYPOINT` starts another program or role, and one
+   whose `environment:` sets the role otherwise, with or without `ports:`, a functions directory
+   with its own handlers (a Vercel `api/` directory, Netlify or Firebase functions), a function a
+   stack defines, with its code inline or elsewhere, and an app extension, XPC service or helper,
+   which runs as its own process even inside the app's bundle. It is a component of its own, even
+   inside a recorded component. A thread, worker or child that a component forks from its own code
+   is not a separate program, and neither is a framework's route: Next.js `app/api/` and
+   `pages/api/` routes inside a recorded app are that app's endpoints, even where the platform
+   deploys each route as its own function. A compose service that only runs a published image not
+   built from this repository, such as `postgres`, is no component of this scan: record it as a
+   data store or external dependency, as the heuristics above and Phase 2 do. One on a published
+   image, with no `build:`, whose `command:` or `entrypoint:` runs a file that a bind mount in its
+   `volumes:` maps from this repository runs this repository's code: where rule 1 doesn't place
+   it, it is a component of this repository, recorded at the mounted host path, the file the
+   `path` rules below find through the mount, and its image is its `runtime`, not an external
+   dependency. A published image with no such mount stays a data store or external dependency.
 
    For a compose service this rule makes a component, the `path` rules below read the command it
    runs, put together as rule 1 says, not its `build:`. A path in that command is a path in the
@@ -751,8 +798,8 @@ Components are never removed from the map automatically. They can only be:
    The validator reports a break of a rule 1.2 added (the schema's "Schema 1.2 rules", such as the
    `path` form or a repeated connection `id`) as a warning in a map below 1.2 and as an error from
    1.2.0. The entries this crawl finds, it writes in that form. In every other entry (another
-   repository's, or one of this repository's that the crawl marks stale) make only these
-   mechanical fixes:
+   repository's, or one of this repository's that the crawl marks stale), and in the fields a
+   `manual_override` component keeps as written (see step 5), make only these mechanical fixes:
    - in a `path`, `root_path` or `paths[]` entry, drop a leading `./`, write each `\` as `/`, write
      a `/./` or `//` inside it as `/` (`infra/./lambda` and `infra//lambda` become
      `infra/lambda`), drop a trailing `/.` (`services/api/.` becomes `services/api`), and collapse
@@ -765,9 +812,8 @@ Components are never removed from the map automatically. They can only be:
      `2026-03-14T00:00:00Z`);
    - recompute `metadata.repo_staleness` (step 8).
 
-   Don't guess any other value in an entry this crawl didn't find: leave it as it is, and keep
-   every `manual_override` field. Step 9 sets `schema_version`, once the merge has marked this
-   repository's stale entries.
+   Don't guess any other value in those entries and fields: leave it as it is. Step 9 sets
+   `schema_version`, once the merge has marked this repository's stale entries.
 3. Identify the current repo: its name is the `--repo-name` argument when one is given, and
    otherwise comes from git remote or is the repository root's directory name. A headless crawl
    denies every git command, so there a denied git command is expected and no reason to stop:
@@ -783,12 +829,18 @@ Components are never removed from the map automatically. They can only be:
      `vld8 map hash` prints for one of this repo's entries there is copied in. They belong to
      their source repo's crawl cycle. The one other change is step 2's mechanical fixes of a break
      of a 1.2 rule.
-   - **Manual overrides**: any field with `"manual_override": true` is preserved, not overwritten,
-     except `evidence[]`: Phase 3's rules for it apply to every component and connection, this one
-     included. So where this crawl found the component or connection, an entry it corrects, such
-     as one that has moved, gets its `file` or `lines` fixed and its `sha256` dropped, and is
-     hashed again; a hash `vld8 map hash` prints is copied in; and an entry `vld8 map hash` leaves
-     alone that has no valid `sha256` is deleted and reported.
+   - **Manual overrides**: a component with `"manual_override": true` keeps every field as
+     written: what this crawl finds never replaces one. Three things still change in it:
+     - step 2's mechanical fixes of a break of a 1.2 rule, which mend a field's form, never its
+       value;
+     - the crawl's own record of it, as for any of this repo's components: `last_crawled`
+       (step 6), and `stale` and `stale_since`, set when this crawl doesn't find it and dropped
+       when it does (Phase 3);
+     - `evidence[]`: Phase 3's rules for it apply to every component and connection, this one
+       included. So where this crawl found the component, an entry it corrects, such as one that
+       has moved, gets its `file` or `lines` fixed and its `sha256` dropped, and is hashed again;
+       a hash `vld8 map hash` prints is copied in; and an entry `vld8 map hash` leaves alone that
+       has no valid `sha256` is deleted and reported.
    - **Stub resolution**: if a component discovered in this crawl matches a stub (by ID or name),
      the stub is replaced with the full entry and `source_repo` is set to this repo.
    - **Connections**: connections where the `source` belongs to the current repo are rebuilt from
@@ -804,7 +856,7 @@ Components are never removed from the map automatically. They can only be:
 9. If no break of a 1.2 rule is left in the map, set `schema_version` to `"1.2.0"`, unless the map
    already declared a later version: keep that one, since a crawl never lowers a map's version. A
    break can be left only where step 2 allows mechanical fixes alone: in another repository's
-   entries, or in this repository's stale ones.
+   entries, in this repository's stale ones, or in a field a `manual_override` component keeps.
    - If the map already declared `"1.2.0"` or later, each such break is an error, and the map
      would fail `vld8 map validate`. Stop and tell the user which entries hold one, rather than
      write the map.
@@ -818,11 +870,11 @@ Components are never removed from the map automatically. They can only be:
      write: stop and tell the user, as in Before You Start.
    - Otherwise keep the version the map declared (`"1.1.0"` for a map migrated from 1.0), so the
      validator reports each break as a warning, and report it: another repository's entry needs a
-     re-crawl of that repository, and one of this repository's stale entries needs the user to
-     remove it, since a crawl never removes a stale component. While the map stays below 1.2, it
-     can't hold the connection types 1.2 added: take every `process`, `ipc` and `file` connection
-     this crawl found out of the map, and list each in your report until the map can declare
-     `"1.2.0"`.
+     re-crawl of that repository, one of this repository's stale entries needs the user to remove
+     it, since a crawl never removes a stale component, and a field a `manual_override` component
+     keeps needs the user to fix it. While the map stays below 1.2, it can't hold the connection
+     types 1.2 added: take every `process`, `ipc` and `file` connection this crawl found out of
+     the map, and list each in your report until the map can declare `"1.2.0"`.
 
 ### Staleness reporting
 
@@ -926,9 +978,10 @@ After writing the file, report to the user:
 - **Evidence entries deleted for having no valid `sha256`**: each one's position, file and range,
   and for another repository's entry, that the repository needs a re-crawl (see Phase 3).
 - **Breaks of a 1.2 rule left in the map**: each rule, and where: another repository's entries,
-  naming the repository, which needs a re-crawl; or this repository's stale entries, naming each,
-  which the user needs to remove. The map can declare `schema_version` `"1.2.0"` once none is left
-  (see "When an existing servicemap.json is found").
+  naming the repository, which needs a re-crawl; this repository's stale entries, naming each,
+  which the user needs to remove; or a field a `manual_override` component keeps, naming the
+  component, which the user needs to fix. The map can declare `schema_version` `"1.2.0"` once
+  none is left (see "When an existing servicemap.json is found").
 - **Connections left out below schema 1.2**: each `process`, `ipc` or `file` connection this crawl
   found while the map stays below 1.2, with its source, target and type.
 
