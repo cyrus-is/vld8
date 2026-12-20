@@ -290,10 +290,15 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         action="store_true",
         help=(
             "If no servicemap.json exists, create one with a headless `claude -p` "
-            "crawl that runs vld8's own map skill, with the repo's project "
-            "settings, skills and commands turned off. A crawl still running "
-            f"after {servicemap.CRAWL_TIMEOUT_HOURS} hours, or one under a vld8 "
-            "that gets SIGTERM, is stopped, and no map is used."
+            "crawl that runs vld8's own map skill in Claude Code's --restricted "
+            "mode. It loads no settings files, the repo's or yours, so the repo's "
+            "project settings, skills and commands, and your own allow rules, "
+            "hooks, plugins and memory, are off, and only vld8's own rules allow a "
+            "tool. Auth comes from a Claude Code login or the shell's environment "
+            "(ANTHROPIC_API_KEY), not from your settings. Needs Claude Code "
+            f"{'.'.join(map(str, servicemap.CLAUDE_MIN_VERSION))} or later. "
+            f"A crawl still running after {servicemap.CRAWL_TIMEOUT_HOURS} hours, "
+            "or one under a vld8 that gets SIGTERM, is stopped, and no map is used."
         ),
     )
     sm.add_argument(
@@ -321,23 +326,17 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         "--run-build-tools",
         action="store_true",
         help=(
-            "With --crawl, let the crawl run the repo's build tools (swift "
-            "package dump-package, xcodebuild -list, npm, pnpm, cargo) to read "
-            "its module graph exactly. They run code from the repo, so pass it "
-            "only for a repo you trust. Without it the crawl reads the build "
-            "manifests as text and those tools are denied. make, Gradle, Maven, "
-            "Bazel, MSBuild, bun, deno, Python's test runners, installers and "
-            "build tools (pytest, tox, nox, pip, uv, poetry and the like), the go "
-            "subcommands that run code, go env -w, the go flags that name a "
-            "program to run, the infrastructure and hosting CLIs (cdk, cdktf, "
-            "pulumi, sst, firebase, netlify, vercel, terraform, tofu, terragrunt, "
-            "sam, serverless, amplify, wrangler) and Next.js's next are denied "
-            "either way. So are the programs that run another command, such as "
-            "the shells, env and its kin, node, perl, ruby, the version managers "
-            "and the secret loaders: the README lists them. "
-            "The flag lifts vld8's deny but "
-            "grants nothing: the crawl runs in Claude Code's dontAsk permission "
-            "mode, so those tools run only if your user settings allow them."
+            "With --crawl, let the crawl run these build-tool commands, and only "
+            "these, to read the repo's module graph exactly: "
+            f"{', '.join(servicemap.RUN_BUILD_TOOL_RULES[:-1])} and "
+            f"{servicemap.RUN_BUILD_TOOL_RULES[-1]}. They run code from the repo, "
+            "so pass it only for a repo you trust. Without it the crawl reads the "
+            "build manifests as text and runs none of them. No other build "
+            "command runs, with the flag or without it: the crawl doesn't load "
+            "your user settings, so only vld8's own rules allow a command. As a "
+            "second layer, vld8 also denies the commands the map skill never "
+            "runs, such as make, Gradle and the programs that run a command or "
+            "code handed to them (vld8/servicemap.py lists them)."
         ),
     )
     p.add_argument(
