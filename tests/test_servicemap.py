@@ -1987,14 +1987,13 @@ def test_phase_1_service_signals() -> None:
     check(
         "Phase 1 folds a compose service into the program its image is when it runs "
         "that program in the component's role, wrapped or with other options",
-        "A compose service that builds its image from that component's code, or runs "
-        "that code from a bind mount, runs that program only when it runs it in that "
-        "component's role. Read the command the service runs as Docker puts it "
-        "together, from its `entrypoint:` and `command:` and the `ENTRYPOINT` and "
-        "`CMD` of the Dockerfile and `target:` it builds, when it builds one. It runs "
-        "the program in that role when: - it sets no `command:` or `entrypoint:` and "
-        "builds its image from the same Dockerfile, the same `target:` and the same "
-        "value of each build arg that picks a role, as below;"
+        "A compose service that builds its image from that component's code runs that "
+        "program only when it runs it in that component's role. Read the command the "
+        "service runs as Docker puts it together, from its `entrypoint:` and "
+        "`command:` and the `ENTRYPOINT` and `CMD` of the Dockerfile and `target:` it "
+        "builds. It runs the program in that role when: - it sets no `command:` or "
+        "`entrypoint:` and builds its image from the same Dockerfile, the same "
+        "`target:` and the same value of each build arg that picks a role, as below;"
         in rule_text.get("1", "")
         # A wrapped case, an options-only case, and a flag that picks another
         # role, which isn't the same role.
@@ -2120,8 +2119,7 @@ def test_phase_1_service_signals() -> None:
     check(
         "Phase 1 makes a compose service that starts another program of this "
         "repository a component, its path read from its command",
-        "a compose service, built from this repository or running this repository's "
-        "code from a bind mount on a published image, that runs no recorded "
+        "a compose service built from this repository that runs no recorded "
         "component's program in that component's role, as rule 1 judges it "
         "(`command: node worker.js` where the image's recorded service runs `node "
         "server.js`), including one that sets no command and builds another image "
@@ -2149,12 +2147,6 @@ def test_phase_1_service_signals() -> None:
         "to the service's `working_dir:` when it sets one, and otherwise to the "
         "image's `WORKDIR`."
         in rule_text.get("2", "")
-        # A module or package script is read from the same directory.
-        and "A module it runs, as `python -m app.worker` or `uvicorn app.main:app` "
-        "names one, is that module's file in the same directory (`app/worker.py`, or "
-        "`app/worker/__main__.py` for a package), and a package script, as `npm run "
-        "dev` names one, runs the command the `package.json` there gives it."
-        in rule_text.get("2", "")
         and "Where a bind mount in the service's `volumes:` covers that path, the file "
         "is the one under the mount's host directory, read from the compose file's "
         "directory when it is relative: with `- .:/app`, `node /app/worker.js` is the "
@@ -2169,14 +2161,15 @@ def test_phase_1_service_signals() -> None:
         "copies in with `COPY --from` is a build output, under the `path` rules below."
         in rule_text.get("2", "")
         and "Where the Dockerfile and the compose file don't show which file it is, as "
-        "when a published image's own server runs the app a mount maps in, or a build "
-        "argument or a variable sets a `COPY` source, the `WORKDIR`, the "
+        "when a build argument or a variable sets a `COPY` source, the `WORKDIR`, the "
         "`working_dir:` or a mount's host directory, don't guess: record the service "
         "at the compose file, as the last `path` case does for a path not in the "
         "checkout, give it a confidence of 0.5–0.7 in place of its tier's, and say so "
         "in `discovery_method`."
         in rule_text.get("2", "")
-        and rule_text.get("2", "").index("bind mount")
+        and rule_text.get("2", "").index(
+            "Where a bind mount in the service's `volumes:`"
+        )
         < rule_text.get("2", "").index("never to one beside the compose file")
         and "resolve a relative path there from the `build:` context" not in flat,
     )
@@ -2240,74 +2233,56 @@ def test_phase_1_service_signals() -> None:
         "that serves it: one that runs the server or app object the route is "
         "registered on." in record,
     )
+    # A published image not built from this repository stays a data store or
+    # external dependency, even where a bind mount maps this repository's files
+    # in and the image runs them; the mount is cited as that dependency's
+    # evidence.
     check(
-        "Phase 1 records a compose service on a published image as a data store, "
-        "unless the image runs this repository's code from a bind mount as its "
-        "program",
+        "Phase 1 records a compose service on a published image as a data store or "
+        "external dependency, even where it runs this repository's files from a "
+        "bind mount",
         "A compose service that only runs a published image not built from this "
         "repository, such as `postgres`, is no component of this scan: record it as a "
-        "data store or external dependency"
+        "data store or external dependency, as the heuristics above and Phase 2 do. A "
+        "bind mount in its `volumes:` that maps this repository's files into the "
+        "container doesn't change that, even where the image runs them: cite the "
+        "compose file's lines that mount them in that dependency's `evidence[]`."
         in rule_text.get("2", "")
-        # A published image that runs this repository's code from a bind mount
-        # as its program, a runtime or app server running a file, module,
-        # package script or served app in its language under the mount, is a
-        # run signal, recorded at the file it runs, its image its runtime. A
-        # product image that only serves or loads the files it mounts, such as
-        # nginx serving static files, a docs or notebook server, or a data
-        # store's init scripts, stays a data store or external dependency, as a
-        # mount of configuration alone does, with the mount as evidence.
-        and "A docker-compose service on a published `image:`, with no `build:`, is "
-        "one too when the image runs code of this repository, which a bind mount in "
-        "its `volumes:` maps in, as its program: a language runtime or app server "
-        "image, such as `node:22`, `python:3.12`, `php:8-apache`, `php:8-fpm` or a "
-        "servlet container serving its `webapps`, running a file, module, package "
-        "script or served app in its language under the mount, read from its "
-        "`working_dir:` when the command names it by a relative path (`image: node:22` "
-        "with `working_dir: "
-        "/app`, `- .:/app` and `command: npm run dev`; `command: uvicorn app.main:app "
-        "--reload`; or `image: php:8-apache` with `- ./src:/var/www/html`, which runs "
-        "the PHP app in `src`). A product image that only serves or loads the files it "
-        "mounts is no such signal: nginx, httpd or Caddy serving static files, a docs "
-        "or notebook server (`squidfunk/mkdocs-material`, Jupyter), or a data store "
-        "that loads init or seed scripts from `/docker-entrypoint-initdb.d`, as "
-        "`mongo:7` loads a mounted `mongo-init.js`. Nor is a mount of configuration "
-        "alone, such as an `nginx.conf` or dashboards. Each of these stays a data "
-        "store or external dependency, with the mount as evidence."
-        in groups.get("Process-manager files", "")
-        # Where the file can't be told, it folds only into a service or app
-        # whose program the image runs, in that component's language and app,
-        # and otherwise sits at the compose file.
-        and "So does a service on a published image that runs code from a bind "
-        "mount, as the scan above tells it, where nothing shows which file it runs, "
-        "but only where its image runs the program of the service or app recorded "
-        "at the mount's host directory, or of the innermost one that holds it: where "
-        "the image is a runtime or server for that component's language and runs "
-        "that component's app, as `image: php:8-apache` with `- ./src:/var/www/html` "
-        "runs a PHP app recorded at `src`. It runs that program in that component's "
-        "role. Where the image runs another language or app than that component, as "
-        "the same `php:8-apache` does beside a Go service recorded at `.` and nothing "
-        "recorded at `src`, it runs no recorded component's program, under rule 2, "
-        "which records it at the compose file."
-        in rule_text.get("1", "")
-        and "One on a published image, with no `build:`, that runs this repository's "
-        "code from a bind mount, as the scan above tells it, is no external "
-        "dependency: where rule 1 doesn't place it, it is a component of this "
-        "repository, and its image is its `runtime`. Record it at the file it runs "
-        "under the mount's host directory, which the `path` rules below find through "
-        "the mount, or, where they can't tell which file that is, at the compose "
-        "file, at a confidence of 0.5–0.7, as those rules say. A published image with "
-        "no mount of this repository, one that only serves or loads the files it "
-        "mounts, as nginx serving static files, a docs server or a data store's init "
-        "scripts do, or one whose mounts hold only configuration, such as an "
-        "`nginx.conf` or dashboards, stays a data store or external dependency, with "
-        "the mount as evidence, as the scan above says."
-        in rule_text.get("2", "")
-        and "runs a file that a bind mount" not in flat
-        # Round 1's broader trigger and unchecked fold.
-        and "own command serving the mounted directory" not in flat
-        and "serves a mounted directory" not in flat
-        and "runs code from a directory of this repository" not in flat
-        and "serves what it mounts" not in flat,
+        and "its image built from a `build:` in this repository"
+        in groups.get("Process-manager files", ""),
+    )
+    # No bind-mount run signal for a published image, no fold for one whose
+    # file can't be told, and no module or package-script path rule written for
+    # it: none of that wording is anywhere in the skill.
+    whole = flatten(skill_md)
+    check(
+        "the skill has no run signal for a published image that runs this "
+        "repository's code from a bind mount",
+        not any(
+            dropped in whole
+            for dropped in (
+                "A docker-compose service on a published `image:`",
+                "a language runtime or app server image",
+                "A product image that only serves or loads",
+                "or runs that code from a bind mount",
+                "`target:` it builds, when it builds one",
+                "So does a service on a published image",
+                "a runtime or server for that component's language",
+                "running this repository's code from a bind mount",
+                "One on a published image, with no `build:`",
+                "its image is its `runtime`",
+                "A module it runs, as `python -m app.worker`",
+                "a package script, as `npm run dev` names one",
+                "a published image's own server runs the app",
+                "/docker-entrypoint-initdb.d",
+                "php:8-apache",
+                "runs a file that a bind mount",
+                "own command serving the mounted directory",
+                "serves a mounted directory",
+                "runs code from a directory of this repository",
+                "serves what it mounts",
+            )
+        ),
     )
     check(
         "Phase 1's infrastructure heuristic covers CDK and SST apps",
