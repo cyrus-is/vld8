@@ -15,6 +15,7 @@ the CLI actually accepts.
 
 import contextlib
 import dataclasses
+import errno
 import io
 import itertools
 import json
@@ -5191,6 +5192,68 @@ def main() -> int:
             f"entries, {crowded_tail}"
             and skills_crawls == [],
         )
+        # A directory listed that can't be read is refused as one over the cap
+        # is: with search but no read permission, a crawl could write a name
+        # there that no listing shows.
+        if os.geteuid() != 0:
+            shut_dirs: list[Path] = []
+
+            def shut(path: Path) -> Path:
+                path.mkdir(parents=True, exist_ok=True)
+                path.chmod(0o300)
+                shut_dirs.append(path)
+                return path
+
+            def shut_setup(rel: str):
+                def setup(repo: Path) -> Path:
+                    shut(repo / rel)
+                    (repo / ".claude" / "commands").mkdir(exist_ok=True)
+                    return repo / ".claude" / "commands"
+
+                return setup
+
+            unread_crawls: list = []
+            try:
+                unread = {
+                    rel: crawled_commands(
+                        f"claude-unread-{n}",
+                        unread_crawls.append,
+                        setup=shut_setup(rel),
+                    )
+                    for n, rel in enumerate(
+                        (".claude/commands", ".claude/hooks", ".claude/skills/s1")
+                    )
+                }
+                locked_repo, _dir, locked = crawled_commands(
+                    "claude-locked-after", lambda c: shut(c / "team")
+                )
+            finally:
+                for path in shut_dirs:
+                    path.chmod(0o755)
+            check(
+                "install --crawl refuses, before the crawl, a .claude directory it "
+                "can't read, or one in it, naming it",
+                {rel: raised for rel, (_r, _d, raised) in unread.items()}
+                == {
+                    rel: f"not installing into {repo}: {rel} can't be read "
+                    "(Permission denied), so what a crawl changes there couldn't be "
+                    "checked; make it readable, or install without --crawl"
+                    for rel, (repo, _d, _raised) in unread.items()
+                }
+                and unread_crawls == [],
+            )
+            check(
+                "install --crawl refuses a crawl after which a directory it listed "
+                "can't be read",
+                locked
+                == commands_refusal(
+                    locked_repo,
+                    ".claude/commands/team can't be read since the crawl ran "
+                    "(Permission denied), so it couldn't be compared",
+                ),
+            )
+        else:
+            print("SKIP unreadable .claude directories around a crawl: running as root")
         listing, crowded_at = installer._claude_listing(
             base / "no-such-claude", base / "no-such-claude" / "commands"
         )
@@ -5204,14 +5267,21 @@ def main() -> int:
             shut_claude.chmod(0o600)
             try:
                 shut, _crowded = installer._claude_listing(
-                    shut_claude, shut_claude / "commands"
+                    shut_claude, base / "no-such-claude" / "commands"
                 )
+                try:
+                    installer._claude_listing(shut_claude, shut_claude / "commands")
+                    shut_commands = None
+                except installer._Unlisted as exc:
+                    shut_commands = (exc.where, exc.reason)
             finally:
                 shut_claude.chmod(0o700)
             check(
-                "the .claude listing records a watched entry it can't look up",
+                "the .claude listing records a watched entry it can't look up, and "
+                "refuses a .claude/commands it can't read",
                 shut
-                == {name: ("unreadable",) for name in installer.WATCHED_CLAUDE_ENTRIES},
+                == {name: ("unreadable",) for name in installer.WATCHED_CLAUDE_ENTRIES}
+                and shut_commands == (".claude/commands", "Permission denied"),
             )
         else:
             print("SKIP unreadable .claude entries: running as root")
@@ -5269,21 +5339,86 @@ def main() -> int:
             and len(pulled) == 1 + 3
             and gone_capped is None,
         )
-        if os.geteuid() != 0:
-            shut_repo = dir_repo("cmd-shut")
-            (shut_repo / ".claude" / "commands" / "locked").mkdir(parents=True)
-            (shut_repo / ".claude" / "commands" / "locked").chmod(0)
+
+        def unlisted(directory: Path) -> tuple[str, str] | None:
             try:
-                shut_listing = installer._commands_listing(
-                    shut_repo / ".claude" / "commands"
-                )
+                installer._commands_listing(directory)
+            except installer._Unlisted as exc:
+                return exc.where, exc.reason
+            return None
+
+        @contextlib.contextmanager
+        def failing_scandir(_path):
+            raise OSError(5, "Input/output error")
+            yield  # A generator, so the error comes from entering it.
+
+        (base / "plain-file").write_text("")
+        with mock.patch.object(installer.os, "scandir", failing_scandir):
+            failed_read = unlisted(base)
+        check(
+            "the .claude/commands listing refuses a directory any OSError keeps it "
+            "from reading, and lists one that is a file as empty",
+            failed_read == ("", "Input/output error")
+            and installer._commands_listing(base / "plain-file") == {}
+            and installer._commands_listing(base / "plain-file" / "x") == {},
+        )
+        # A directory in it gone by the time it is read, removed or put back as
+        # a file, keeps its entry from its parent's read and is no refusal;
+        # any other error reading one still is.
+        racing = base / "racing-commands"
+        for name in ("gone", "filed", "broken"):
+            (racing / name).mkdir(parents=True)
+            (racing / name / "c.md").write_text("x\n")
+        (racing / "kept.md").write_text("x\n")
+        vanished = {
+            "gone": FileNotFoundError(2, "No such file or directory"),
+            "filed": NotADirectoryError(20, "Not a directory"),
+        }
+
+        def racing_scandir(errors: dict):
+            @contextlib.contextmanager
+            def scandir(path):
+                error = errors.get(Path(path).name)
+                if error is not None:
+                    raise error
+                with real_scandir(path) as scan:
+                    yield scan
+
+            return scandir
+
+        with mock.patch.object(installer.os, "scandir", racing_scandir(vanished)):
+            raced = installer._commands_listing(racing)
+        with mock.patch.object(
+            installer.os,
+            "scandir",
+            racing_scandir({"broken": OSError(5, "Input/output error")}),
+        ):
+            raced_broken = unlisted(racing)
+        check(
+            "the .claude/commands listing keeps the entry of a directory in it that "
+            "is gone when read, and refuses one any other error keeps from it",
+            sorted(raced) == ["broken", "broken/c.md", "filed", "gone", "kept.md"]
+            and raced["gone"][0] == raced["filed"][0] == stat.S_IFDIR
+            and raced_broken == ("broken", "Input/output error"),
+        )
+        if os.geteuid() != 0:
+            # Search without read lets a name be written there, but not listed.
+            shut_repo = dir_repo("cmd-shut")
+            shut_commands = shut_repo / ".claude" / "commands"
+            (shut_commands / "team" / "locked").mkdir(parents=True)
+            (shut_commands / "team" / "locked").chmod(0o300)
+            try:
+                nested_shut = unlisted(shut_commands)
+                shut_commands.chmod(0o300)
+                top_shut = unlisted(shut_commands)
             finally:
-                (shut_repo / ".claude" / "commands" / "locked").chmod(0o755)
+                shut_commands.chmod(0o755)
+                (shut_commands / "team" / "locked").chmod(0o755)
             check(
-                "a directory in .claude/commands that can't be read is recorded apart "
-                "from its own entry",
-                shut_listing["locked/"] == ("unreadable",)
-                and shut_listing["locked"][0] == stat.S_IFDIR,
+                "the .claude/commands listing refuses it, or a directory in it, when "
+                "it has search but no read permission, naming which",
+                nested_shut == ("team/locked", "Permission denied")
+                and top_shut == ("", "Permission denied"),
             )
         else:
             print("SKIP unreadable .claude/commands directory: running as root")
@@ -5553,6 +5688,260 @@ def main() -> int:
             and sent_out.splitlines()[1].startswith("note: this path is outside")
             and (plain_rc, plain_out.strip()) == (0, str(base / "outside" / "m.json"))
             and servicemap.check_map_path(str(repo / "map.json"), repo)[1] is False,
+        )
+        # A symlinked directory in the repo on the way is refused wherever it
+        # leads, since the location printed would hold the names it supplies.
+        # The root may still be reached through a link outside it.
+        (repo / "docs" / "deep").mkdir()
+        (repo / "docs-link").symlink_to("docs")
+        (repo / "docs" / "up").symlink_to("..")
+        os.chdir(repo)
+        try:
+            through = {
+                raw: where(raw)
+                for raw in (
+                    "docs-link/servicemap.json",
+                    "docs/up/docs/servicemap.json",
+                    "docs/../docs-link/deep/servicemap.json",
+                    "docs-link/../map.json",
+                    str(repo / "docs-link" / "servicemap.json"),
+                    str(base / "alias" / "docs-link" / "servicemap.json"),
+                )
+            }
+            nested = where("docs/deep/servicemap.json")
+            via_alias = where("../alias/docs/deep/servicemap.json")
+            alias_repo = where("docs/deep/servicemap.json", base / "alias")
+            link_rc, link_out, link_err = run_cli_inproc(
+                "map", "check-path", "docs-link/x.json"
+            )
+        finally:
+            os.chdir(cwd)
+        tail = (
+            ", a symlinked directory in the repository, and vld8 does not read or "
+            "write through one; name the directory it leads to instead, or pass "
+            "another path"
+        )
+        check(
+            "check-path refuses a path through a symlinked directory in the repo, "
+            "naming the link as typed",
+            through
+            == {
+                "docs-link/servicemap.json": "refused: docs-link/servicemap.json "
+                f"passes through docs-link{tail}",
+                "docs/up/docs/servicemap.json": "refused: docs/up/docs/servicemap.json "
+                f"passes through docs/up{tail}",
+                "docs/../docs-link/deep/servicemap.json": "refused: "
+                "docs/../docs-link/deep/servicemap.json passes through "
+                f"docs/../docs-link{tail}",
+                "docs-link/../map.json": "refused: docs-link/../map.json passes "
+                f"through docs-link{tail}",
+                str(repo / "docs-link" / "servicemap.json"): f"refused: {repo}/"
+                f"docs-link/servicemap.json passes through {repo}/docs-link{tail}",
+                str(base / "alias" / "docs-link" / "servicemap.json"): f"refused: "
+                f"{base}/alias/docs-link/servicemap.json passes through "
+                f"{base}/alias/docs-link{tail}",
+            }
+            and (link_rc, link_out) == (1, "")
+            and link_err == f"ERROR: docs-link/x.json passes through docs-link{tail}\n",
+        )
+        deep_map = str(repo / "docs" / "deep" / "servicemap.json")
+        check(
+            "check-path takes a nested path of plain directories, and a root reached "
+            "through a link outside it, as --repo or on the way",
+            nested == via_alias == alias_repo == deep_map
+            and where(str(base / "alias" / "docs" / "deep" / "servicemap.json"))
+            == deep_map
+            and servicemap.check_map_path(
+                str(base / "alias" / "docs" / "deep" / "servicemap.json"), repo
+            )[1]
+            is False,
+        )
+        # An absolute path that resolves outside the repo is held to the link
+        # rule too; one through no link in the repo is still the user's, even
+        # when it passes through the repo.
+        check(
+            "check-path refuses an absolute path outside the repo through a link "
+            "in it, and leaves one through none to the user",
+            where(str(repo / "docs-link" / ".." / ".." / "outside" / "m.json"))
+            == f"refused: {repo}/docs-link/../../outside/m.json passes through "
+            f"{repo}/docs-link{tail}"
+            and servicemap.check_map_path(str(repo / ".." / "outside" / "m.json"), repo)
+            == (base / "outside" / "m.json", False),
+        )
+        with mock.patch.object(
+            servicemap,
+            "_repo_link_on_way",
+            side_effect=PermissionError(13, "Permission denied"),
+        ):
+            unchecked = where(str(repo / "docs" / "deep" / "m.json"))
+        check(
+            "check-path refuses a path whose way it can't look up, saying why",
+            unchecked
+            == f"refused: cannot check {repo}/docs/deep/m.json: Permission denied",
+        )
+        # The walk follows the path as resolve_links does: past a part that
+        # isn't there, which a later ".." takes off again, and through each
+        # part a link outside the repo names. A path abspath puts outside the
+        # repo is held to the rule when it resolves inside.
+        (repo / "a" / "b" / "c").mkdir(parents=True)
+        (repo / "deep-link").symlink_to("a/b/c")
+        (repo / "docs" / "flink").symlink_to("../map.json")
+        (base / "into-docs").symlink_to(repo / "docs")
+        (base / "via-link").symlink_to(repo / "docs-link")
+        (base / "loop-a").symlink_to("loop-b")
+        (base / "loop-b").symlink_to("loop-a")
+        os.chdir(repo)
+        try:
+            past_missing = {
+                raw: where(raw)
+                for raw in (
+                    "nosuch/../docs-link/servicemap.json",
+                    "nosuch/deeper/../../docs-link/m.json",
+                    str(repo / "nosuch" / ".." / "docs-link" / "servicemap.json"),
+                    "nosuch/../docs/flink",
+                    "missing/..",
+                )
+            }
+            agreed = [
+                raw
+                for raw in (
+                    "docs/deep/x.json",
+                    "nosuch/../docs/deep/x.json",
+                    "nosuch/deeper/../../map.json",
+                    "docs/deep/../../a/b/c/x.json",
+                    "../alias/docs/x.json",
+                    str(base / "into-docs" / "deep" / ".." / "x.json"),
+                )
+                if servicemap._repo_link_on_way(Path(raw), repo)
+                != (None, checks.resolve_links(Path(raw)))
+            ]
+            try:
+                servicemap._repo_link_on_way(Path("map.json/../x.json"), repo)
+                file_on_way = None
+            except NotADirectoryError as exc:
+                file_on_way = exc.errno
+            file_refused = where("map.json/../x.json")
+        finally:
+            os.chdir(cwd)
+        check(
+            "check-path follows a path past a part that isn't there and a '..', as "
+            "resolve_links does, refusing a link, or a directory, it reaches",
+            past_missing
+            == {
+                "nosuch/../docs-link/servicemap.json": "refused: "
+                "nosuch/../docs-link/servicemap.json passes through "
+                f"nosuch/../docs-link{tail}",
+                "nosuch/deeper/../../docs-link/m.json": "refused: "
+                "nosuch/deeper/../../docs-link/m.json passes through "
+                f"nosuch/deeper/../../docs-link{tail}",
+                str(repo / "nosuch" / ".." / "docs-link" / "servicemap.json"): (
+                    f"refused: {repo}/nosuch/../docs-link/servicemap.json passes "
+                    f"through {repo}/nosuch/../docs-link{tail}"
+                ),
+                "nosuch/../docs/flink": "refused: nosuch/../docs/flink is a symlink, "
+                "and vld8 does not read or write through one; replace it with a "
+                "regular file or pass another path",
+                "missing/..": "refused: missing/.. is not a regular file",
+            },
+        )
+        check(
+            "the check-path walk ends where resolve_links resolves the path, and "
+            "refuses as it does a part on the way that is a file",
+            agreed == []
+            and file_on_way == errno.ENOTDIR
+            and file_refused
+            == "refused: map.json/../x.json can't be resolved: Not a directory",
+        )
+        typed_out = {
+            raw: where(raw)
+            for raw in (
+                f"{repo}/deep-link/../../m.json",
+                f"{repo}/deep-link/../../../.git/m.json",
+                f"{base}/via-link/servicemap.json",
+            )
+        }
+        check(
+            "check-path holds a path typed outside the repo that resolves inside to "
+            "the rule: a link on the way, and .git/",
+            typed_out
+            == {
+                f"{repo}/deep-link/../../m.json": f"refused: {repo}/deep-link/../../"
+                f"m.json passes through {repo}/deep-link{tail}",
+                f"{repo}/deep-link/../../../.git/m.json": f"refused: {repo}/deep-link/"
+                f"../../../.git/m.json leads into .git/, to {repo}/.git/m.json",
+                f"{base}/via-link/servicemap.json": f"refused: {base}/via-link/"
+                f"servicemap.json passes through {repo}/docs-link{tail}",
+            },
+        )
+        # A link in the repo to an absolute place outside it, then "..", resolves
+        # outside the repo in a directory the link chose: refused when typed
+        # through the repo, or through a link outside it to the root.
+        (base / "far" / "a" / "b").mkdir(parents=True)
+        (repo / "far-link").symlink_to(base / "far" / "a" / "b")
+        (base / "to-root").symlink_to(repo)
+        far = {
+            raw: where(raw)
+            for raw in (
+                f"{repo}/far-link/../../m.json",
+                f"{base}/to-root/far-link/../../m.json",
+            )
+        }
+        far_rc, far_out, far_err = run_cli_inproc(
+            "map", "check-path", "--repo", str(repo), f"{repo}/far-link/../../m.json"
+        )
+        check(
+            "check-path refuses a path typed through a link in the repo to a place "
+            "outside it and then '..', with no outside note",
+            far
+            == {
+                f"{repo}/far-link/../../m.json": f"refused: {repo}/far-link/../../"
+                f"m.json passes through {repo}/far-link{tail}",
+                f"{base}/to-root/far-link/../../m.json": f"refused: {base}/to-root/"
+                f"far-link/../../m.json passes through {base}/to-root/far-link{tail}",
+            }
+            and (far_rc, far_out) == (1, "")
+            and "note:" not in far_err,
+        )
+        # Outside the repo too, a last part that is a link is refused when it is
+        # reached past a part that isn't there and a "..", as when typed plainly.
+        (base / "outside" / "flink.json").symlink_to("m.json")
+        check(
+            "check-path refuses an outside path whose last part is a link past a "
+            "part that isn't there",
+            where(f"{base}/outside/nosuch/../flink.json")
+            == f"refused: {base}/outside/nosuch/../flink.json is a symlink, and vld8 "
+            "does not read or write through one; replace it with a regular file or "
+            "pass another path"
+            and where(f"{base}/outside/flink.json").endswith(
+                "is a symlink, and vld8 "
+                "does not read or write through one; replace it with a regular file or "
+                "pass another path"
+            ),
+        )
+        check(
+            "check-path takes, without the outside note, a path a link outside the "
+            "repo sends into it with no link in it on the way",
+            servicemap.check_map_path(
+                str(base / "into-docs" / "deep" / "servicemap.json"), repo
+            )
+            == (Path(deep_map), False),
+        )
+        try:
+            servicemap._repo_link_on_way(base / "loop-a" / "x", repo)
+            looped = None
+        except OSError as exc:
+            looped = exc.errno
+        with mock.patch.object(
+            servicemap, "_repo_link_on_way", return_value=(None, base / "elsewhere")
+        ):
+            moved = where(str(repo / "docs" / "deep" / "m.json"))
+        check(
+            "the check-path walk gives up on a loop of links, and check-path "
+            "refuses a location the walk didn't end at",
+            looped == errno.ELOOP
+            and moved
+            == f"refused: cannot check {repo}/docs/deep/m.json: it "
+            "changed while it was checked",
         )
         # The skill reads and writes the map where check-path prints, so the
         # path is printed exactly or not at all: escaped, it names another file.

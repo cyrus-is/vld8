@@ -2017,7 +2017,7 @@ def _names_git(parent: Path, name: str) -> bool:
         return False
 
 
-def _laid_out_as_git_dir(path: Path) -> bool:
+def _laid_out_as_git_dir(path: Path | str, *, dir_fd: int | None = None) -> bool:
     """True if git would open the directory ``path`` as a git directory.
 
     As git's is_git_directory tells one: it holds a ``HEAD``, and ``objects``
@@ -2026,16 +2026,22 @@ def _laid_out_as_git_dir(path: Path) -> bool:
     since git follows links: this errs toward yes. Only a ``HEAD`` that is a
     directory doesn't count, since git reads HEAD as a file: on a filesystem
     that ignores case, a ``Head/`` beside ``Objects/`` and ``Refs/`` is found
-    by those names, and is an ordinary directory.
+    by those names, and is an ordinary directory. With ``dir_fd``, ``path``
+    is relative to that open directory, as os.lstat takes it, so a walk that
+    holds a directory open asks about it as ``"."``.
     """
-    try:
-        head = os.lstat(path / "HEAD")
-    except OSError, ValueError:
+
+    def there(name: str) -> os.stat_result | None:
+        try:
+            return os.lstat(os.path.join(path, name), dir_fd=dir_fd)
+        except OSError, ValueError:
+            return None
+
+    head = there("HEAD")
+    if head is None or stat.S_ISDIR(head.st_mode):
         return False
-    if stat.S_ISDIR(head.st_mode):
-        return False
-    return os.path.lexists(path / "commondir") or (
-        os.path.lexists(path / "objects") and os.path.lexists(path / "refs")
+    return there("commondir") is not None or (
+        there("objects") is not None and there("refs") is not None
     )
 
 

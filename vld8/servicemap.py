@@ -26,6 +26,7 @@ installer via ``service_map=``.
 """
 
 import contextlib
+import errno
 import heapq
 import json
 import os
@@ -1398,15 +1399,87 @@ def resolve_repo(repo: str | Path) -> Path:
     return root
 
 
+# The most symlinks outside the repository that a walk to a map's location
+# follows. checks.resolve_links, which is os.path.realpath, refuses a loop of
+# links but sets no limit on how many it follows, so the walk caps them
+# itself: past this many it stops, and check-path refuses the path.
+MAX_FOLLOWED_LINKS = 40
+
+
+def _repo_link_on_way(path: Path, root: Path) -> tuple[Path | None, Path]:
+    """The first symlink in ``root`` on the way to ``path``, and where the way ends.
+
+    The way is walked one part at a time as checks.resolve_links walks it,
+    which is how os.path.realpath does: from the current directory for a
+    relative path; each ``..`` from the directory reached so far; a part
+    that isn't there taken as a plain name, so a later ``..`` takes it off
+    again; and a symlink outside ``root`` followed through each part of what
+    it names, since the root itself may be reached through one, as on macOS,
+    where /tmp is a link. A symlink in ``root`` or below it on the way is
+    returned wherever it leads, and so is ``path``'s last part when it is a
+    symlink anywhere: as typed, a leading part of ``path``, or where it is
+    when a link outside ``root`` names it. With none, the second value is
+    where the way ends, which is where resolve_links resolves ``path``.
+    OSError when a part can't be looked up or followed, or, as
+    resolve_links, when a part before the last is neither a directory nor a
+    link.
+    """
+    absolute = path.is_absolute()
+    here = Path("/") if absolute else checks.resolve_links(Path.cwd())
+    # The parts still to walk, the next one last, each with its name as
+    # typed, or None for a part a link names.
+    pending: list[tuple[str, Path | None]] = [
+        (path.parts[i], Path(*path.parts[: i + 1]))
+        for i in reversed(range(1 if absolute else 0, len(path.parts)))
+    ]
+    followed = 0
+    while pending:
+        name, typed = pending.pop()
+        if name == "..":
+            here = here.parent
+            continue
+        step = here / name
+        try:
+            mode = os.lstat(step).st_mode
+        except FileNotFoundError:
+            here = step  # A later ".." takes it off again, as for realpath.
+            continue
+        if not stat.S_ISLNK(mode):
+            if pending and not stat.S_ISDIR(mode):
+                raise NotADirectoryError(
+                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(step)
+                )
+            here = step
+            continue
+        if not pending or checks.repo_relative(here, root) is not None:
+            return (step if typed is None else typed), step
+        followed += 1
+        if followed > MAX_FOLLOWED_LINKS:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(step))
+        target = Path(os.readlink(step))
+        if target.is_absolute():
+            here = Path("/")
+            target = target.relative_to(target.anchor)
+        pending.extend((part, None) for part in reversed(target.parts))
+    return None, here
+
+
 def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
     """Where a map at ``raw`` would be read and written; ValueError to refuse it.
 
     The rule every vld8 command holds the repo's own servicemap.json to
     (_existing_map, `review size`, `review prepare`), for a path /vld8-map is
     about to use. ``raw`` may not be a symlink, dangling or not, nor anything
-    but a regular file. A relative path, and an absolute one
-    inside ``repo``, must resolve inside ``repo`` and outside its .git/. An
-    absolute path outside ``repo`` is the user's choice.
+    but a regular file, and may not resolve to anything else, as
+    ``missing/..`` resolves to a directory. No path, relative or absolute,
+    may pass through a symlinked directory in ``repo`` on the way, wherever
+    the link leads (see :func:`_repo_link_on_way`): the location printed
+    would then hold names the link supplies. A relative path, and an
+    absolute one inside ``repo``, must resolve inside ``repo``. One that
+    resolves inside it, however it is spelled, must resolve outside its
+    .git/. The repo's own map is at its root, so no directory is on its way.
+    Any other absolute path, outside ``repo`` and through no link in it, is
+    the user's choice.
 
     Returns the resolved location, and whether it is an outside path that a
     symlink sends somewhere other than what was typed, which the skill then
@@ -1415,6 +1488,10 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
     shown = checks.safe_error_text(raw)
     root = resolve_repo(repo)
     path = Path(raw)
+    is_link = (
+        f"{shown} is a symlink, and vld8 does not read or write through one; "
+        "replace it with a regular file or pass another path"
+    )
     try:
         mode = os.lstat(path).st_mode
     except FileNotFoundError, NotADirectoryError:
@@ -1424,10 +1501,7 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
             f"cannot check {shown}: {checks.safe_error_text(exc.strerror or exc)}"
         ) from None
     if mode is not None and stat.S_ISLNK(mode):
-        raise ValueError(
-            f"{shown} is a symlink, and vld8 does not read or write through one; "
-            "replace it with a regular file or pass another path"
-        )
+        raise ValueError(is_link)
     if mode is not None and not stat.S_ISREG(mode):
         raise ValueError(f"{shown} is not a regular file")
     try:
@@ -1436,8 +1510,19 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
         raise ValueError(
             f"{shown} can't be resolved: {checks.safe_error_text(exc.strerror or exc)}"
         ) from None
+    # Past a part that isn't there, a ".." resolves where the system can't
+    # look, so what is there is checked where the path resolves too.
+    if os.path.exists(resolved) and not os.path.isfile(resolved):
+        raise ValueError(f"{shown} is not a regular file")
     typed = Path(os.path.abspath(path))
-    inside = not path.is_absolute() or _names_root(typed, root)
+    # abspath takes a ".." off as text, so a path it puts outside the repo can
+    # resolve inside, through a link before the ".." or one outside the repo:
+    # a path that resolves there is held to the rule too.
+    inside = (
+        not path.is_absolute()
+        or _names_root(typed, root)
+        or checks.repo_relative(resolved, root) is not None
+    )
     if inside and not checks.in_repo_tree(resolved, root):
         where = (
             "into .git/"
@@ -1447,6 +1532,30 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
         raise ValueError(
             f"{shown} leads {where}, to {checks.safe_error_text(str(resolved))}"
         )
+    # Every path is walked, outside ones too: one typed through the repo, past
+    # a link in it and then "..", resolves outside it in a directory the link
+    # chose.
+    try:
+        link, end = _repo_link_on_way(path, root)
+    except OSError as exc:
+        raise ValueError(
+            f"cannot check {shown}: {checks.safe_error_text(exc.strerror or exc)}"
+        ) from None
+    if link == path:
+        # Its last part, reached past a part that isn't there and a "..",
+        # where the lstat above can't look.
+        raise ValueError(is_link)
+    if link is not None:
+        # Where the link leads comes from the repo, so it isn't printed.
+        raise ValueError(
+            f"{shown} passes through {checks.safe_error_text(str(link))}, a "
+            "symlinked directory in the repository, and vld8 does not read or "
+            "write through one; name the directory it leads to instead, or "
+            "pass another path"
+        )
+    if end != resolved:
+        # The location printed is the one the walk checked, or none.
+        raise ValueError(f"cannot check {shown}: it changed while it was checked")
     return resolved, not inside and resolved != typed
 
 
