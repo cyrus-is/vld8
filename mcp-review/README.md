@@ -300,9 +300,10 @@ contain only placeholders — no live-looking secrets are committed.
 - `pyyaml>=6.0`
 - [Claude Code](https://claude.ai/code) to run the `/vld8-mcp` skill
 - For `validate_findings.py --run`: a `claude` CLI that supports `--tools`, `--restricted`,
-  `--permission-mode dontAsk` and `--strict-mcp-config`, in a PATH directory outside the checkout you run it
-  from, even when that checkout is your home directory. It loads none of your user settings, so it
-  authenticates with your Claude Code login or the shell's environment (`ANTHROPIC_API_KEY`)
+  `--permission-mode dontAsk`, `--disable-slash-commands` and `--strict-mcp-config`, in a PATH directory
+  outside the checkout you run it from, even when that checkout is your home directory. It loads none of
+  your user settings, so it authenticates with your Claude Code login or the shell's environment
+  (`ANTHROPIC_API_KEY`)
 
 ## Status
 
