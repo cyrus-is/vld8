@@ -4080,13 +4080,17 @@ def main() -> int:
         "each with `builtin test -e '<directory>/.git' || builtin test -L "
         "'<directory>/.git'`, never with git."
         in step1
-        and "Resolve a directory with the shell's own `cd` and `pwd -P`, with `CDPATH` "
-        "empty, so that `cd` finds a relative directory in the current one and never "
-        "in a `CDPATH` entry, and in zsh with `cd -q`, which runs no `chpwd` hook, as "
-        '`(CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- '
-        "'<directory>'; else builtin cd -- '<directory>'; fi && builtin pwd -P)`, not "
-        "with `realpath`"
+        and "Resolve a directory with the shell's own `cd -P` and `pwd -P`: `-P` takes "
+        "a `..` from where a link before it leads, as the system does, where a plain "
+        "`cd` drops the link's name. Do it with `CDPATH` empty, so that `cd` finds a "
+        "relative directory in the current one and never in a `CDPATH` entry, and in "
+        "zsh with `cd -q`, which runs no `chpwd` hook, as "
+        '`(CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -P -- '
+        "'<directory>'; else builtin cd -P -- '<directory>'; fi && builtin pwd -P)`, "
+        "not with `realpath`"
         in step1
+        and "builtin cd -q -- '<directory>'" not in step1
+        and "builtin cd -- '<directory>'" not in step1
         and "Then test each entry, and the directory it resolves to, by file identity, "
         "not by how it is spelled: `pwd -P` can keep the letter case a name was typed "
         "in. Walk it and its parents, and stop at one that is the same directory as "
@@ -4099,10 +4103,15 @@ def main() -> int:
         "`/` left."
         in step1
         and "Where `cd` can't resolve an entry, as when it doesn't exist, walk the "
-        "entry as written, then resolve its parents in turn, nearest first, until `cd` "
-        "resolves one, and walk the directory that prints in place of the one the "
-        "entry would resolve to: a link on the way can lead inside either."
+        "entry as written, then resolve the nearest of its parents that `cd` can, as "
+        "`p='<entry>'; until (CDPATH=; if builtin test -n \"${ZSH_VERSION-}\"; then "
+        'builtin cd -q -P -- "$p"; else builtin cd -P -- "$p"; fi && builtin pwd -P); '
+        "do case $p in /*/*) p=${p%/*};; /?*) p=/;; *) break;; esac; done`, whose "
+        "`case` takes each parent in turn and ends at `/`, and walk the directory that "
+        "prints in place of the one the entry would resolve to: a link on the way can "
+        "lead inside either."
         in step1
+        and "then resolve its parents in turn, nearest first" not in step1
         and "Every check below that a path lies outside the target repo and the "
         "checkout that holds it runs this walk, with that path as `<entry>`: the path "
         "lies outside them when the walk prints nothing."

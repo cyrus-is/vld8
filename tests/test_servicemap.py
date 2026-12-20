@@ -953,16 +953,22 @@ def test_offline_drift_and_security() -> None:
 
 
 # The PATH check's commands, as both skills write them: its test for a .git,
-# how it resolves a directory, and its walk that tests an entry by identity.
+# how it resolves a directory, its walk that tests an entry by identity, and
+# how it resolves the nearest parent cd can of an entry cd can't resolve.
 GIT_TEST = "builtin test -e '<directory>/.git' || builtin test -L '<directory>/.git'"
 RESOLVE = (
-    '(CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- '
-    "'<directory>'; else builtin cd -- '<directory>'; fi && builtin pwd -P)"
+    '(CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -P -- '
+    "'<directory>'; else builtin cd -P -- '<directory>'; fi && builtin pwd -P)"
 )
 WALK = (
     'd=\'<entry>\'; while builtin test -n "$d"; do if builtin test "$d" -ef '
     "'<repository root>' || builtin test \"$d\" -ef '<checkout>'; then builtin "
     "echo inside; break; fi; case $d in */*) d=${d%/*};; *) d=;; esac; done"
+)
+NEAREST = (
+    "p='<entry>'; until "
+    + RESOLVE.replace("'<directory>'", '"$p"')
+    + "; do case $p in /*/*) p=${p%/*};; /?*) p=/;; *) break;; esac; done"
 )
 # How the Python and Go checks change to `/` before asking a shim, as the PATH
 # check changes directory: the command they run follows.
@@ -1129,12 +1135,14 @@ def test_docs_and_skill_alignment() -> None:
         "Claude Code. That checkout is the nearest of the repository root, as it "
         "resolves, and its parents that holds a `.git`, whether a directory, a file "
         f"or a link: test each with `{GIT_TEST}`, never with git. Where none holds "
-        "one, there is no such checkout. Resolve a directory with the shell's own `cd` "
-        "and `pwd -P`, with `CDPATH` empty, so that `cd` finds a relative directory in "
-        "the current one and never in a `CDPATH` entry, and in zsh with `cd -q`, which "
-        f"runs no `chpwd` hook, as `{RESOLVE}`, not with `realpath`, which is looked "
-        "up through the `PATH` this check hasn't cleared yet. Then test each entry, "
-        "and the directory it resolves to, by file identity, not by how it is "
+        "one, there is no such checkout. Resolve a directory with the shell's own "
+        "`cd -P` and `pwd -P`: `-P` takes a `..` from where a link before it leads, as "
+        "the system does, where a plain `cd` drops the link's name. Do it with "
+        "`CDPATH` empty, so that `cd` finds a relative directory in the current one "
+        "and never in a `CDPATH` entry, and in zsh with `cd -q`, which runs no `chpwd` "
+        f"hook, as `{RESOLVE}`, not with `realpath`, which is looked up through the "
+        "`PATH` this check hasn't cleared yet. Then test each entry, and the "
+        "directory it resolves to, by file identity, not by how it is "
         "spelled: `pwd -P` can keep the letter case a name was typed in. Walk it and "
         "its parents, and stop at one that is the same directory as the repository "
         f"root or that checkout, as `{WALK}`, leaving out the checkout's test where "
@@ -1142,10 +1150,11 @@ def test_docs_and_skill_alignment() -> None:
         "path with no `/` left. It prints `inside` for an entry that is, or lies "
         "inside, either of them, however the entry spells it: in another letter case "
         "or Unicode form, or through a link. Where `cd` can't resolve an entry, as "
-        "when it doesn't exist, walk the entry as written, then resolve its parents "
-        "in turn, nearest first, until `cd` resolves one, and walk the directory that "
-        "prints in place of the one the entry would resolve to: a link on the way can "
-        "lead inside either. Every check below that a path lies outside the "
+        "when it doesn't exist, walk the entry as written, then resolve the nearest "
+        f"of its parents that `cd` can, as `{NEAREST}`, whose `case` takes each parent "
+        "in turn and ends at `/`, and walk the directory that prints in place of the "
+        "one the entry would resolve to: a link on the way can lead inside either. "
+        "Every check below that a path lies outside the "
         "repository root and the checkout that holds it runs this walk, with that "
         "path as `<entry>`: the path lies outside them when the walk prints nothing."
     )
@@ -1170,8 +1179,12 @@ def test_docs_and_skill_alignment() -> None:
         and "or lies inside the repository root, stop" not in flat_run
         and "the directory that resolves to" not in flat_run + setup_md
         and "(builtin cd -- '<directory>' &&" not in flat_run + setup_md
-        # The resolve form before CDPATH was emptied.
+        # The resolve forms before CDPATH was emptied, and before cd was -P.
         and "(" + RESOLVE.removeprefix("(CDPATH=; ") not in flat_run + setup_md
+        and "builtin cd -q -- '<directory>'" not in flat_run + setup_md
+        and "builtin cd -- '<directory>'" not in flat_run + setup_md
+        and "then resolve its parents in turn, nearest first, until `cd` resolves one"
+        not in flat_run + setup_md
         and "fi; d=${d%/*}; done" not in flat_run + setup_md
         and "Test an entry that doesn't exist as written." not in flat_run + setup_md
         and "(cd -- " not in flat_run + setup_md,
@@ -1182,10 +1195,12 @@ def test_docs_and_skill_alignment() -> None:
     # .git file or a dangling .git link included, and its builtins resolve as
     # vld8 does even where the user's profile defines cd, pwd and test, or a
     # chpwd hook that prints. Each command runs as the skill writes it, in bash
-    # (macOS's is 3.2) and, where it is installed, zsh.
+    # and, where it is installed, zsh. The bash is /bin/bash where there is one,
+    # macOS's 3.2 there, even where another bash comes first on PATH.
     from vld8 import checks as vld8_checks
 
-    shells = [s for s in (shutil.which("bash"), shutil.which("zsh")) if s]
+    bash = "/bin/bash" if os.access("/bin/bash", os.X_OK) else shutil.which("bash")
+    shells = [s for s in (bash, shutil.which("zsh")) if s]
     if shutil.which("zsh") is None:
         print("SKIP the PATH check's runs in zsh, and its chpwd check (no zsh)")
     shadow = (
@@ -1222,13 +1237,14 @@ def test_docs_and_skill_alignment() -> None:
         proc = run_sh(shell, fill(RESOLVE, directory=directory), cwd, env)
         return proc.stdout.removesuffix("\n") if proc.returncode == 0 else None
 
-    def nearest_resolved(shell: str, entry: str) -> str | None:
+    def nearest_resolved(shell: str, entry: str, cwd: str = "/") -> str | None:
         # What the entry resolves to, or where cd can't resolve it, what the
-        # nearest of its parents that cd can resolve resolves to.
-        for directory in (entry, *map(str, Path(entry).parents)):
-            if (found := resolved(shell, directory)) is not None:
-                return found
-        return None
+        # skill's command for the nearest of its parents that cd can prints.
+        if (found := resolved(shell, entry, cwd)) is not None:
+            return found
+        proc = run_sh(shell, fill(NEAREST, entry=entry), cwd)
+        found = proc.stdout.removesuffix("\n")
+        return found if proc.returncode == 0 and found.startswith("/") else None
 
     def skill_checkout(shell: str, root: str) -> str | None:
         start = Path(resolved(shell, root) or root)
@@ -1244,11 +1260,11 @@ def test_docs_and_skill_alignment() -> None:
         values = {"entry": entry, "repository root": root, "checkout": checkout or ""}
         return run_sh(shell, fill(walk, **values)).stdout == "inside\n"
 
-    def skill_stops(shell: str, entry: str, root: str) -> bool:
+    def skill_stops(shell: str, entry: str, root: str, cwd: str = "/") -> bool:
         if not entry.startswith("/"):
             return True
         checkout = skill_checkout(shell, root)
-        forms = [entry, *filter(None, [nearest_resolved(shell, entry)])]
+        forms = [entry, *filter(None, [nearest_resolved(shell, entry, cwd)])]
         return any(walk_says_inside(shell, form, root, checkout) for form in forms)
 
     with tempfile.TemporaryDirectory(prefix="vld8-sm-path-") as tmp:
@@ -1275,6 +1291,12 @@ def test_docs_and_skill_alignment() -> None:
             str(base / "bin-link" / "missing"),
             str(base / "linked-bin" / "missing" / "bin"),
         ]
+        # A `..` after a link to a directory inside the root: the system takes
+        # it from where the link leads, to the root's `a/bin`, where a plain cd
+        # drops the link's name, to `<base>/bin`.
+        (base / "deep").symlink_to(Path(made("mono/packages/api/a/b")))
+        through_link = str(base / "deep" / ".." / "bin")
+        inner_bin, outer_bin = made("mono/packages/api/a/bin"), made("bin")
         # A root with a .git file, inside another checkout it isn't part of.
         (base / "outer" / ".git").mkdir(parents=True)
         made("outer/sub/bin")
@@ -1304,6 +1326,7 @@ def test_docs_and_skill_alignment() -> None:
                     str(base / "linked-bin"),
                     str(base / "api-link" / "missing" / "bin"),
                     *beneath_links,
+                    through_link,
                     *other_case,
                     elsewhere,
                     absent,
@@ -1400,6 +1423,39 @@ def test_docs_and_skill_alignment() -> None:
                     and skill_stops(shell, entry, api_root)
                     for entry in beneath_links
                 ),
+            )
+            # A `..` after a link: `cd -P` takes it from where the link leads,
+            # as the system and vld8 do, so the check stops on the entry, which
+            # the walk of it as written misses, and a plain cd sends elsewhere.
+            logical = RESOLVE.replace(" -P -- ", " -- ")
+            check(
+                f"the PATH check in {name} resolves a `..` after a link as the system "
+                "does, where a plain cd drops the link's name",
+                resolved(shell, through_link)
+                == str(Path(inner_bin).resolve())
+                == os.path.realpath(through_link)
+                and not walk_says_inside(shell, through_link, api_root, api_checkout)
+                and skill_stops(shell, through_link, api_root)
+                and run_sh(shell, fill(logical, directory=through_link)).stdout
+                == str(Path(outer_bin).resolve()) + "\n",
+            )
+            # An entry beneath a top-level directory that doesn't exist: the
+            # nearest-parent command's `case` ends at `/`, so run from inside
+            # the root, as the skill is, the check keeps it, as vld8 does.
+            # Stripping with `${p%/*}` alone would reach an empty path, which
+            # zsh's cd takes for the current directory, and bash's cd -P never
+            # resolves.
+            missing_top = f"/{base.name}-missing-top/bin"
+            check(
+                f"the PATH check in {name} keeps an entry beneath a top-level "
+                "directory that doesn't exist, run from inside the root",
+                not Path(missing_top).parent.exists()
+                and nearest_resolved(shell, missing_top, api_root) == "/"
+                and not skill_stops(shell, missing_top, api_root, api_root)
+                and vld8_checks.program_search_path(
+                    Path(api_root), {"PATH": missing_top}
+                )
+                == missing_top,
             )
             # The walk takes an absolute path; given a relative one, its `case`
             # still ends it, where `${d%/*}` alone leaves a path with no `/`
