@@ -22,7 +22,6 @@ import re
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import sysconfig
@@ -4886,6 +4885,68 @@ def main() -> int:
             f"entries, {crowded_tail}"
             and skills_crawls == [],
         )
+        # A directory listed that can't be read is refused as one over the cap
+        # is: with search but no read permission, a crawl could write a name
+        # there that no listing shows.
+        if os.geteuid() != 0:
+            shut_dirs: list[Path] = []
+
+            def shut(path: Path) -> Path:
+                path.mkdir(parents=True, exist_ok=True)
+                path.chmod(0o300)
+                shut_dirs.append(path)
+                return path
+
+            def shut_setup(rel: str):
+                def setup(repo: Path) -> Path:
+                    shut(repo / rel)
+                    (repo / ".claude" / "commands").mkdir(exist_ok=True)
+                    return repo / ".claude" / "commands"
+
+                return setup
+
+            unread_crawls: list = []
+            try:
+                unread = {
+                    rel: crawled_commands(
+                        f"claude-unread-{n}",
+                        unread_crawls.append,
+                        setup=shut_setup(rel),
+                    )
+                    for n, rel in enumerate(
+                        (".claude/commands", ".claude/hooks", ".claude/skills/s1")
+                    )
+                }
+                locked_repo, _dir, locked = crawled_commands(
+                    "claude-locked-after", lambda c: shut(c / "team")
+                )
+            finally:
+                for path in shut_dirs:
+                    path.chmod(0o755)
+            check(
+                "install --crawl refuses, before the crawl, a .claude directory it "
+                "can't read, or one in it, naming it",
+                {rel: raised for rel, (_r, _d, raised) in unread.items()}
+                == {
+                    rel: f"not installing into {repo}: {rel} can't be read "
+                    "(Permission denied), so what a crawl changes there couldn't be "
+                    "checked; make it readable, or install without --crawl"
+                    for rel, (repo, _d, _raised) in unread.items()
+                }
+                and unread_crawls == [],
+            )
+            check(
+                "install --crawl refuses a crawl after which a directory it listed "
+                "can't be read",
+                locked
+                == commands_refusal(
+                    locked_repo,
+                    ".claude/commands/team can't be read since the crawl ran "
+                    "(Permission denied), so it couldn't be compared",
+                ),
+            )
+        else:
+            print("SKIP unreadable .claude directories around a crawl: running as root")
         listing, crowded_at = installer._claude_listing(
             base / "no-such-claude", base / "no-such-claude" / "commands"
         )
@@ -4899,14 +4960,21 @@ def main() -> int:
             shut_claude.chmod(0o600)
             try:
                 shut, _crowded = installer._claude_listing(
-                    shut_claude, shut_claude / "commands"
+                    shut_claude, base / "no-such-claude" / "commands"
                 )
+                try:
+                    installer._claude_listing(shut_claude, shut_claude / "commands")
+                    shut_commands = None
+                except installer._Unlisted as exc:
+                    shut_commands = (exc.where, exc.reason)
             finally:
                 shut_claude.chmod(0o700)
             check(
-                "the .claude listing records a watched entry it can't look up",
+                "the .claude listing records a watched entry it can't look up, and "
+                "refuses a .claude/commands it can't read",
                 shut
-                == {name: ("unreadable",) for name in installer.WATCHED_CLAUDE_ENTRIES},
+                == {name: ("unreadable",) for name in installer.WATCHED_CLAUDE_ENTRIES}
+                and shut_commands == (".claude/commands", "Permission denied"),
             )
         else:
             print("SKIP unreadable .claude entries: running as root")
@@ -4964,21 +5032,47 @@ def main() -> int:
             and len(pulled) == 1 + 3
             and gone_capped is None,
         )
-        if os.geteuid() != 0:
-            shut_repo = dir_repo("cmd-shut")
-            (shut_repo / ".claude" / "commands" / "locked").mkdir(parents=True)
-            (shut_repo / ".claude" / "commands" / "locked").chmod(0)
+
+        def unlisted(directory: Path) -> tuple[str, str] | None:
             try:
-                shut_listing = installer._commands_listing(
-                    shut_repo / ".claude" / "commands"
-                )
+                installer._commands_listing(directory)
+            except installer._Unlisted as exc:
+                return exc.where, exc.reason
+            return None
+
+        @contextlib.contextmanager
+        def failing_scandir(_path):
+            raise OSError(5, "Input/output error")
+            yield  # A generator, so the error comes from entering it.
+
+        (base / "plain-file").write_text("")
+        with mock.patch.object(installer.os, "scandir", failing_scandir):
+            failed_read = unlisted(base)
+        check(
+            "the .claude/commands listing refuses a directory any OSError keeps it "
+            "from reading, and lists one that is a file as empty",
+            failed_read == ("", "Input/output error")
+            and installer._commands_listing(base / "plain-file") == {}
+            and installer._commands_listing(base / "plain-file" / "x") == {},
+        )
+        if os.geteuid() != 0:
+            # Search without read lets a name be written there, but not listed.
+            shut_repo = dir_repo("cmd-shut")
+            shut_commands = shut_repo / ".claude" / "commands"
+            (shut_commands / "team" / "locked").mkdir(parents=True)
+            (shut_commands / "team" / "locked").chmod(0o300)
+            try:
+                nested_shut = unlisted(shut_commands)
+                shut_commands.chmod(0o300)
+                top_shut = unlisted(shut_commands)
             finally:
-                (shut_repo / ".claude" / "commands" / "locked").chmod(0o755)
+                shut_commands.chmod(0o755)
+                (shut_commands / "team" / "locked").chmod(0o755)
             check(
-                "a directory in .claude/commands that can't be read is recorded apart "
-                "from its own entry",
-                shut_listing["locked/"] == ("unreadable",)
-                and shut_listing["locked"][0] == stat.S_IFDIR,
+                "the .claude/commands listing refuses it, or a directory in it, when "
+                "it has search but no read permission, naming which",
+                nested_shut == ("team/locked", "Permission denied")
+                and top_shut == ("", "Permission denied"),
             )
         else:
             print("SKIP unreadable .claude/commands directory: running as root")
