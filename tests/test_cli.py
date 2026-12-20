@@ -15,6 +15,7 @@ the CLI actually accepts.
 
 import contextlib
 import dataclasses
+import errno
 import io
 import json
 import os
@@ -5427,6 +5428,125 @@ def main() -> int:
             "check-path refuses a path whose way it can't look up, saying why",
             unchecked
             == f"refused: cannot check {repo}/docs/deep/m.json: Permission denied",
+        )
+        # The walk follows the path as resolve_links does: past a part that
+        # isn't there, which a later ".." takes off again, and through each
+        # part a link outside the repo names. A path abspath puts outside the
+        # repo is held to the rule when it resolves inside.
+        (repo / "a" / "b" / "c").mkdir(parents=True)
+        (repo / "deep-link").symlink_to("a/b/c")
+        (repo / "docs" / "flink").symlink_to("../map.json")
+        (base / "into-docs").symlink_to(repo / "docs")
+        (base / "via-link").symlink_to(repo / "docs-link")
+        (base / "loop-a").symlink_to("loop-b")
+        (base / "loop-b").symlink_to("loop-a")
+        os.chdir(repo)
+        try:
+            past_missing = {
+                raw: where(raw)
+                for raw in (
+                    "nosuch/../docs-link/servicemap.json",
+                    "nosuch/deeper/../../docs-link/m.json",
+                    str(repo / "nosuch" / ".." / "docs-link" / "servicemap.json"),
+                    "nosuch/../docs/flink",
+                    "missing/..",
+                )
+            }
+            agreed = [
+                raw
+                for raw in (
+                    "docs/deep/x.json",
+                    "nosuch/../docs/deep/x.json",
+                    "nosuch/deeper/../../map.json",
+                    "docs/deep/../../a/b/c/x.json",
+                    "../alias/docs/x.json",
+                    str(base / "into-docs" / "deep" / ".." / "x.json"),
+                )
+                if servicemap._repo_link_on_way(Path(raw), repo)
+                != (None, checks.resolve_links(Path(raw)))
+            ]
+            try:
+                servicemap._repo_link_on_way(Path("map.json/../x.json"), repo)
+                file_on_way = None
+            except NotADirectoryError as exc:
+                file_on_way = exc.errno
+            file_refused = where("map.json/../x.json")
+        finally:
+            os.chdir(cwd)
+        check(
+            "check-path follows a path past a part that isn't there and a '..', as "
+            "resolve_links does, refusing a link, or a directory, it reaches",
+            past_missing
+            == {
+                "nosuch/../docs-link/servicemap.json": "refused: "
+                "nosuch/../docs-link/servicemap.json passes through "
+                f"nosuch/../docs-link{tail}",
+                "nosuch/deeper/../../docs-link/m.json": "refused: "
+                "nosuch/deeper/../../docs-link/m.json passes through "
+                f"nosuch/deeper/../../docs-link{tail}",
+                str(repo / "nosuch" / ".." / "docs-link" / "servicemap.json"): (
+                    f"refused: {repo}/nosuch/../docs-link/servicemap.json passes "
+                    f"through {repo}/nosuch/../docs-link{tail}"
+                ),
+                "nosuch/../docs/flink": "refused: nosuch/../docs/flink is a symlink, "
+                "and vld8 does not read or write through one; replace it with a "
+                "regular file or pass another path",
+                "missing/..": "refused: missing/.. is not a regular file",
+            },
+        )
+        check(
+            "the check-path walk ends where resolve_links resolves the path, and "
+            "refuses as it does a part on the way that is a file",
+            agreed == []
+            and file_on_way == errno.ENOTDIR
+            and file_refused
+            == "refused: map.json/../x.json can't be resolved: Not a directory",
+        )
+        typed_out = {
+            raw: where(raw)
+            for raw in (
+                f"{repo}/deep-link/../../m.json",
+                f"{repo}/deep-link/../../../.git/m.json",
+                f"{base}/via-link/servicemap.json",
+            )
+        }
+        check(
+            "check-path holds a path typed outside the repo that resolves inside to "
+            "the rule: a link on the way, and .git/",
+            typed_out
+            == {
+                f"{repo}/deep-link/../../m.json": f"refused: {repo}/deep-link/../../"
+                f"m.json passes through {repo}/deep-link{tail}",
+                f"{repo}/deep-link/../../../.git/m.json": f"refused: {repo}/deep-link/"
+                f"../../../.git/m.json leads into .git/, to {repo}/.git/m.json",
+                f"{base}/via-link/servicemap.json": f"refused: {base}/via-link/"
+                f"servicemap.json passes through {repo}/docs-link{tail}",
+            },
+        )
+        check(
+            "check-path takes, without the outside note, a path a link outside the "
+            "repo sends into it with no link in it on the way",
+            servicemap.check_map_path(
+                str(base / "into-docs" / "deep" / "servicemap.json"), repo
+            )
+            == (Path(deep_map), False),
+        )
+        try:
+            servicemap._repo_link_on_way(base / "loop-a" / "x", repo)
+            looped = None
+        except OSError as exc:
+            looped = exc.errno
+        with mock.patch.object(
+            servicemap, "_repo_link_on_way", return_value=(None, base / "elsewhere")
+        ):
+            moved = where(str(repo / "docs" / "deep" / "m.json"))
+        check(
+            "the check-path walk gives up on a loop of links, and check-path "
+            "refuses a location the walk didn't end at",
+            looped == errno.ELOOP
+            and moved
+            == f"refused: cannot check {repo}/docs/deep/m.json: it "
+            "changed while it was checked",
         )
         # The skill reads and writes the map where check-path prints, so the
         # path is printed exactly or not at all: escaped, it names another file.
