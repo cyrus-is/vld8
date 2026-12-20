@@ -332,7 +332,10 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
             "program to run, the infrastructure and hosting CLIs (cdk, cdktf, "
             "pulumi, sst, firebase, netlify, vercel, terraform, tofu, terragrunt, "
             "sam, serverless, amplify, wrangler) and Next.js's next are denied "
-            "either way. The flag lifts vld8's deny but "
+            "either way. So are the programs that run another command, such as "
+            "the shells, env and its kin, node, perl, ruby, the version managers "
+            "and the secret loaders: the README lists them. "
+            "The flag lifts vld8's deny but "
             "grants nothing: the crawl runs in Claude Code's dontAsk permission "
             "mode, so those tools run only if your user settings allow them."
         ),

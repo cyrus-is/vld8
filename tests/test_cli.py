@@ -1775,7 +1775,8 @@ def main() -> int:
         # dev`), so next is denied whole.
         never_run = (
             *("go1*", "gotip", "make", "gmake", "gnumake", "bmake", "bsdmake"),
-            *("pmake", "gradle", "gradlew", "./gradlew", "mvn", "mvnw", "./mvnw"),
+            *("pmake", "make-first-existing-target", "gradle", "gradlew"),
+            *("./gradlew", "mvn", "mvnw", "./mvnw"),
             *("mvnd", "mvnDebug", "mvnyjp", "mvnsh", "bazel", "bazel-*"),
             *("bazelisk", "ibazel", "msbuild", "xbuild", "dotnet", "dotnet-*"),
             *("bun", "bunx", "deno", "pytest", "py.test", "pytest-3*"),
@@ -1798,11 +1799,11 @@ def main() -> int:
         # only as patterns: the vld8 commands run on it.
         env_like = ("env", "genv", "cross-env", "cross-env-shell", "dotenv")
         env_like += ("dotenv-cli", "dotenvx", "dx", "env-cmd")
-        shells = ("sh", "bash", "bash-static", "rbash", "zsh", "zsh-*", "dash")
-        shells += ("ash", "ksh", "lksh", "rlksh", "ksh93", "mksh", "rmksh")
-        shells += ("mksh-*", "oksh", "loksh", "pdksh", "yash", "posh")
-        shells += ("csh", "tcsh", "fish", "rc", "es", "pwsh", "nu", "elvish")
-        shells += ("xonsh", "osh", "ysh", "oils-for-unix")
+        shells = ("sh", "bash", "bash-static", "rbash", "zsh", "zsh-*", "zsh5")
+        shells += ("rzsh", "dash", "ash", "ksh", "rksh", "lksh", "rlksh", "ksh93")
+        shells += ("rksh93", "mksh", "rmksh", "mksh-*", "oksh", "loksh", "pdksh")
+        shells += ("yash", "posh", "csh", "bsd-csh", "tcsh", "fish", "rc", "es")
+        shells += ("pwsh", "nu", "elvish", "xonsh", "osh", "ysh", "oils-for-unix")
         shell_words = ("eval", "exec", "source", ".", "builtin", "busybox", "toybox")
         wrappers = ("caffeinate", "arch", "sandbox-exec", "taskpolicy", "script")
         wrappers += ("scriptlive", "setsid", "setpgid", "setpriv", "setarch")
@@ -1811,7 +1812,7 @@ def main() -> int:
         wrappers += ("choom", "prlimit", "uclampset", "coresched", "enosys")
         wrappers += ("flock", "pipesz", "stdbuf", "gstdbuf", "chroot", "gchroot")
         wrappers += ("runcon", "gnice", "gnohup", "gtimeout", "gtime", "gxargs")
-        wrappers += ("sudo", "sudoedit", "unbuffer", "expect", "autoexpect")
+        wrappers += ("sudo", "sudoedit", "unbuffer", "expect*", "autoexpect")
         wrappers += ("timed-run", "dislocate", "chronic", "ifne", "lckdo")
         wrappers += ("mispipe", "pee", "zrun")
         managers = ("mise", "asdf", "volta", "direnv", "fnm", "nodenv", "nodenv-*")
@@ -1823,8 +1824,9 @@ def main() -> int:
         interpreters = ("awk", "gawk", "gawk-*", "mawk", "nawk", "original-awk")
         interpreters += ("goawk", "node", "node-*", "nodejs", "tsx", "esno")
         interpreters += ("ts-node", "ts-node-*", "ts-script", "tsnd", "vite-node")
-        interpreters += ("perl*", "cpan*", "prove*", "ruby*", "irb*", "erb*")
-        interpreters += ("rake*", "gem*", "bundle*", "rdbg*", "pypy*", "graalpy*")
+        interpreters += ("perl*", "cpan*", "prove*", "xsubpp*", "ruby*", "irb*")
+        interpreters += ("erb*", "rake*", "gem*", "bundle*", "rdbg*", "rbs*")
+        interpreters += ("pypy*", "graalpy*")
         modules = ("pytest", "py.test", "pip", "tox", "nox", "uv", "build")
         modules += ("poetry", "hatch", "pdm", "samcli", "dotenv", "xonsh", "deno")
         modules += ("vercel", "nodejs")
@@ -1846,9 +1848,12 @@ def main() -> int:
             'Bash(python* -*c "*)',
             *(f"Bash(python* -m {m}*)" for m in modules),
             *(f"Bash(python* -m{m}*)" for m in modules),
-            # git, whole, and its commands run as programs of their own.
+            # git, whole, its commands run as programs of their own, and its
+            # own programs by other names.
             "Bash(git:*)",
             "Bash(git-*)",
+            "Bash(scalar:*)",
+            "Bash(gitk:*)",
         ]
         schema_reads = [
             f"Read(/{schema})"
@@ -2044,7 +2049,8 @@ def main() -> int:
         names_either_way = [
             # Other gos, other makes, Maven's launchers, bazel's, MSBuild's.
             *("go1.22.0 run .", "gotip test ./...", "gmake", "bmake all", "bsdmake"),
-            *("gnumake", "/usr/bin/gnumake -C x"),
+            *("gnumake", "/usr/bin/gnumake -C x", "make-first-existing-target all"),
+            "/usr/bin/make-first-existing-target all",
             *("pmake", "mvnd package", "mvnDebug test", "mvnyjp", "mvnsh"),
             *("bazel-real build //...", "bazel-7.4.1 build", "ibazel run //app"),
             *("xbuild x.sln", "dotnet-ef migrations add x"),
@@ -2080,7 +2086,8 @@ def main() -> int:
             *("pwsh -c make", "nu -c make", "elvish -c make", "xonsh -c make"),
             *("osh -c make", "ysh -c make", "oils-for-unix osh -c make"),
             *("bash-static -c make", "lksh -c make", "rlksh -c make"),
-            *("rmksh -c make", "mksh-static -c make"),
+            *("rmksh -c make", "mksh-static -c make", "zsh5 -c make", "rzsh -c make"),
+            *("rksh -c make", "rksh93 -c make", "bsd-csh -c make"),
             *("builtin eval make", "busybox sh -c make", "toybox sh -c make"),
             *("sandbox-exec -n no-network make", "taskpolicy -b make", "scriptlive x"),
             *("setsid make", "setpriv make", "setarch x86_64 make", "linux32 make"),
@@ -2093,7 +2100,8 @@ def main() -> int:
             *("runcon x make", "gnice make", "gnohup make", "gtimeout 9 make"),
             *("gtime make", "gxargs make", "sudo make", "sudoedit x", "unbuffer make"),
             *("expect -c 'spawn make'", "autoexpect make", "chronic make"),
-            *("timed-run 10 make", "dislocate make"),
+            *("timed-run 10 make", "dislocate make", "expect_unbuffer make"),
+            "expect_timed-run 10 make",
             *(
                 "ifne make",
                 "lckdo l make",
@@ -2125,7 +2133,9 @@ def main() -> int:
             *("rdbg -c -- make", "pypy3 -c 1", "pypy3 -m pytest", "graalpy -c 1"),
             *("cpan5.34 .", "cpanm .", "prove5.34 -r t", "bundle3.3 exec make"),
             *("bundler3.3 exec make", "erb3.3 x.erb", "gem3.3 build x.gemspec"),
-            *("irb3.3 x.rb", "rake3.3 build", "rdbg3.3 -c -- make"),
+            *("irb3.3 x.rb", "rake3.3 build", "rdbg3.3 -c -- make", "xsubpp x.xs"),
+            *("xsubpp5.34 x.xs", "rbs prototype runtime -R x.rb"),
+            "rbs3.3 prototype runtime -R x.rb",
         ]
         names_npm = [
             *("pn exec next build", "pnx next build", "yarnpkg next build"),
@@ -3263,6 +3273,11 @@ def main() -> int:
             "bunx next build",
             "git ls-remote --upl='touch m;' .",
             "git diff --no-index ../x /dev/null",
+            "scalar register",
+            "scalar -C /tmp run config",
+            "/usr/bin/scalar list",
+            "gitk",
+            "gitk --all",
         ]
         own = servicemap._vld8_command()
         allowed = [
@@ -3293,6 +3308,8 @@ def main() -> int:
                     *("mksh-x", "pytest-3-plugins", "py.test", "gnumake", "gchroot"),
                     *("pipesz", "setpgid", "timed-run", "dislocate", "bash-static"),
                     *("samcli", "dotenv", "xonsh-x", "deno", "vercel", "nodejs"),
+                    *("zsh5", "rksh93", "bsd-csh", "expect_x", "rbs3.3", "xsubpp"),
+                    *("make-first-existing-target", "scalar", "gitk"),
                 )
                 for command in servicemap._skill_commands(Path("/x") / name, True, name)
             ),
@@ -3307,6 +3324,7 @@ def main() -> int:
             *("cat rust-toolchain.toml", "ls bazel-bin", "cat Rakefile", "cat Gemfile"),
             *("cat Gemfile.lock", "ls node-gyp", "cat deno.json", "cat vercel.json"),
             *("cat samconfig.toml", "cat .env.example"),
+            *("cat sig/app.rbs", "cat t/expected.txt", "cat typemap"),
         ]
         check(
             "the crawl's deny rules catch each spelling of what the skill never "
@@ -3762,6 +3780,10 @@ def main() -> int:
             "pulumi, sst, firebase, netlify, vercel, terraform, tofu, terragrunt, "
             "sam, serverless, amplify, wrangler) and Next.js's next are denied "
             "either way."
+            in help_text
+            and "So are the programs that run another command, such as the shells, "
+            "env and its kin, node, perl, ruby, the version managers and the secret "
+            "loaders: the README lists them."
             in help_text
             and "The flag lifts vld8's deny but grants nothing: the crawl runs in "
             "Claude Code's dontAsk permission mode, so those tools run only if your "

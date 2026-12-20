@@ -304,7 +304,8 @@ BUILD_TOOL_COMMANDS = (
 #   dl's `go1.N.M` and `gotip`, other gos, are denied whole;
 # - the other build tools it names, with the wrappers a repository ships, and
 #   their other names: `gmake`, macOS's `gnumake`, `bmake`, `bsdmake` and
-#   `pmake` are make; `mvnd`, `mvnDebug`, `mvnyjp` and `mvnsh` run Maven;
+#   `pmake` are make, and Debian's `make-first-existing-target` runs it;
+#   `mvnd`, `mvnDebug`, `mvnyjp` and `mvnsh` run Maven;
 #   `bazelisk`, `bazel-*` (`bazel-real` and a version's `bazel-<version>`) and
 #   `ibazel` run bazel; `xbuild` is Mono's MSBuild, `dotnet` runs MSBuild, and
 #   `dotnet-*` are its tools as programs;
@@ -360,6 +361,7 @@ NEVER_RUN_COMMANDS = (
     "bmake",
     "bsdmake",
     "pmake",
+    "make-first-existing-target",
     "gradle",
     "gradlew",
     "./gradlew",
@@ -455,8 +457,9 @@ NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
 #   `gchroot`, and its names for the ones Claude Code looks past (below),
 #   `gnice`, `gnohup`, `gtimeout`, `gtime` and `gxargs`; `sudo` and
 #   `sudoedit`; expect's `unbuffer`, `expect`, `autoexpect`, `timed-run` and
-#   `dislocate`; and moreutils' `chronic`, `ifne`, `lckdo`, `mispipe`, `pee`
-#   and `zrun`;
+#   `dislocate`, with `expect` by any name that starts so, for Debian's
+#   `expect_<name>` copies of its scripts, such as `expect_unbuffer`; and
+#   moreutils' `chronic`, `ifne`, `lckdo`, `mispipe`, `pee` and `zrun`;
 # - the version managers and environment loaders, whose `exec`, `x`, `run` or
 #   `-c` runs a command with their tools or environment: `mise`, `asdf`,
 #   `volta`, `direnv`, `fnm`, `nodenv`, `pyenv` and `rbenv` (with their
@@ -473,11 +476,11 @@ NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
 #   and Fedora's versioned `node-*`, such as `node-22`), with the TypeScript
 #   runners `tsx` (and the alias package `esno`), `ts-node` (with its
 #   `ts-node-*` and `ts-script`), ts-node-dev's `tsnd` and `vite-node`; and
-#   perl and ruby, with perl's `cpan` and `prove`, and ruby's `irb`, `erb`,
-#   `rake`, `gem`, `bundle` (and `bundler`) and `rdbg`, each by any name that
-#   starts so, such as macOS's `perl5.34` and `cpan5.34` or Debian's
-#   `ruby3.3` and `gem3.3`; and the other Pythons, `pypy*` and `graalpy*`,
-#   which vld8 doesn't run on.
+#   perl and ruby, with perl's `cpan`, `prove` and `xsubpp`, and ruby's `irb`,
+#   `erb`, `rake`, `gem`, `bundle` (and `bundler`), `rdbg` and `rbs`, each by
+#   any name that starts so, such as macOS's `perl5.34`, `cpan5.34` and
+#   `xsubpp5.34` or Debian's `ruby3.3`, `gem3.3` and `rbs3.3`; and the other
+#   Pythons, `pypy*` and `graalpy*`, which vld8 doesn't run on.
 # git is denied whole: see GIT_RULES. Python itself stays allowed, since the
 # skill's vld8 commands run on it (see DENIED_PATTERNS). Claude Code already
 # looks past `env`, `command`, `nice`, `nohup`, `timeout`, `time` and `xargs`
@@ -499,12 +502,16 @@ COMMAND_RUNNERS = (
     "rbash",
     "zsh",
     "zsh-*",
+    "zsh5",
+    "rzsh",
     "dash",
     "ash",
     "ksh",
+    "rksh",
     "lksh",
     "rlksh",
     "ksh93",
+    "rksh93",
     "mksh",
     "rmksh",
     "mksh-*",
@@ -514,6 +521,7 @@ COMMAND_RUNNERS = (
     "yash",
     "posh",
     "csh",
+    "bsd-csh",
     "tcsh",
     "fish",
     "rc",
@@ -574,7 +582,7 @@ COMMAND_RUNNERS = (
     "sudo",
     "sudoedit",
     "unbuffer",
-    "expect",
+    "expect*",
     "autoexpect",
     "timed-run",
     "dislocate",
@@ -634,6 +642,7 @@ COMMAND_RUNNERS = (
     "perl*",
     "cpan*",
     "prove*",
+    "xsubpp*",
     "ruby*",
     "irb*",
     "erb*",
@@ -641,6 +650,7 @@ COMMAND_RUNNERS = (
     "gem*",
     "bundle*",
     "rdbg*",
+    "rbs*",
     "pypy*",
     "graalpy*",
 )
@@ -710,9 +720,12 @@ DENIED_PATTERNS = (
 # that names only one, `-C`, `--work-tree`, `--no-index` and the user's
 # aliases. The skill needs none: the crawl names the repository for it (see
 # _crawl_repo_name). `git-*` covers git's commands run as programs of their
-# own, such as `git-upload-pack`. The git that claude runs itself, which no
-# rule covers, runs with CRAWL_GIT_CONFIG.
-GIT_RULES = ("git:*", "git-*")
+# own, such as `git-upload-pack`, and `scalar` and `gitk` are git's own
+# programs by other names: scalar takes `-C` and `-c` as git does, its
+# commands run git, and `scalar register` schedules background maintenance
+# that outlasts the crawl; gitk runs git. The git that claude runs itself,
+# which no rule covers, runs with CRAWL_GIT_CONFIG.
+GIT_RULES = ("git:*", "git-*", "scalar:*", "gitk:*")
 # The skill's Go command, exactly as it runs it from each directory that holds
 # a go.mod. The crawl allows it when it lets go run: nothing else allows it in
 # the dontAsk mode, and the crawl's environment sets the same variables, for a

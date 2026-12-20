@@ -2100,6 +2100,7 @@ def test_phase_1_service_signals() -> None:
         **dict.fromkeys(("go -C", "go --C", "go -C=", "go --C="), "go run"),
         **dict.fromkeys(("go1*", "gotip"), "go run"),
         **dict.fromkeys(("gmake", "gnumake", "bmake", "bsdmake", "pmake"), "make"),
+        "make-first-existing-target": "make",
         "gradlew": "./gradlew",
         **dict.fromkeys(("mvnw", "mvnd", "mvnDebug", "mvnyjp", "mvnsh"), "mvn"),
         **dict.fromkeys(("bazelisk", "bazel-*", "ibazel"), "bazel"),
