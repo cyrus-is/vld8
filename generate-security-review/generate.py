@@ -296,20 +296,45 @@ def _names_git(parent: str, name: str) -> bool:
         return False
 
 
-def _in_repo_tree(path: Path, root: Path) -> bool:
+def _laid_out_as_git_dir(path: str) -> bool:
+    """True if git would open the directory path as a git directory.
+
+    It holds a HEAD that isn't a directory, and objects and refs or a
+    commondir, each asked for by name and of any type. This is vld8's
+    checks._laid_out_as_git_dir.
+    """
+    try:
+        head = os.lstat(os.path.join(path, "HEAD"))
+    except OSError, ValueError:
+        return False
+    if stat.S_ISDIR(head.st_mode):
+        return False
+    return os.path.lexists(os.path.join(path, "commondir")) or (
+        os.path.lexists(os.path.join(path, "objects"))
+        and os.path.lexists(os.path.join(path, "refs"))
+    )
+
+
+def _in_repo_tree(path: Path, root: Path, *, layout: bool = False) -> bool:
     """True if the resolved path lies inside root but in no .git/.
 
     That is the repo's own .git/ and a nested repository's, however the path
-    spells it. This is vld8's checks.in_repo_tree.
+    spells it. With layout, it is also no other directory on the way that git
+    would open as a git directory (_laid_out_as_git_dir), as in vld8's
+    checks.in_repo_tree: --output's links are checked so, as `vld8 install`
+    checks them, and the index's untracked files, which no clone brings. Its
+    tracked files go without, since a tracked directory laid out as a git
+    directory holds the repo's own files, such as test data.
     """
     rel = _repo_relative(path, root)
     if rel is None:
         return False
     parent = str(root)
     for name in rel.parts:
-        if _names_git(parent, name):
+        here = os.path.join(parent, name)
+        if _names_git(parent, name) or (layout and _laid_out_as_git_dir(here)):
             return False
-        parent = os.path.join(parent, name)
+        parent = here
     return True
 
 
@@ -447,8 +472,9 @@ def _output_path(raw: str, repo: Path) -> Path:
     `..` is collapsed before the check, and the collapsed path is the one
     written, so the check covers the write. `git clone` recreates a tracked
     symlink, so a symlinked directory on the way may come with the repo. Each
-    one is followed only while it resolves inside the repo and outside .git/,
-    as `vld8 install` does; a dangling one counts as leading where it names.
+    one is followed only while it resolves inside the repo and outside every
+    git directory, .git/ or one laid out as one, as `vld8 install` does; a
+    dangling one counts as leading where it names.
     _write_text refuses a symlink at the file itself. An absolute path is the
     user's choice, links and all.
     """
@@ -470,7 +496,7 @@ def _output_path(raw: str, repo: Path) -> Path:
             raise ValueError(
                 f"--output {raw}: {hop} is a symlink that can't be resolved"
             ) from None
-        if not _in_repo_tree(dest, repo):
+        if not _in_repo_tree(dest, repo, layout=True):
             if _repo_relative(dest, repo) is not None:
                 raise ValueError(f"--output {raw}: {hop} is a symlink into .git/")
             raise ValueError(
@@ -747,9 +773,15 @@ class RepoAnalyzer:
 
         untracked_skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
         kept: set[str] = set()
+        # The untracked files kept: these can't be the repo's own test data,
+        # so a directory on their way laid out as a git directory is one made
+        # locally, such as by `git init --separate-git-dir` (see _repo_file).
+        untracked: set[str] = set()
         kept_bytes = 0
 
-        def keep(rel: str, skipped: set[str], top_vendor: bool) -> None:
+        def keep(
+            rel: str, skipped: set[str], top_vendor: bool, tracked: bool = True
+        ) -> None:
             nonlocal kept_bytes
             parts = Path(rel).parts
             if (
@@ -759,6 +791,8 @@ class RepoAnalyzer:
             ):
                 return
             kept.add(rel)
+            if not tracked:
+                untracked.add(rel)
             if len(kept) > MAX_INDEXED_FILES:
                 raise self._too_many_files()
             kept_bytes += len(os.fsencode(rel))
@@ -785,7 +819,7 @@ class RepoAnalyzer:
                 return None
             run_git(
                 ["ls-files", "-z", "--others", "--exclude-standard", "--", *excludes],
-                lambda rel: keep(rel, untracked_skip, False),
+                lambda rel: keep(rel, untracked_skip, False, tracked=False),
             )
         except OSError, subprocess.SubprocessError:
             return None
@@ -793,7 +827,7 @@ class RepoAnalyzer:
         files = []
         for rel in sorted(kept):
             f = self.repo_path / rel
-            real = self._repo_file(f)
+            real = self._repo_file(f, layout=rel in untracked)
             if real is not None and real.is_file():
                 self._real[str(f)] = real
                 files.append(f)
@@ -832,18 +866,20 @@ class RepoAnalyzer:
             f"than {MAX_INDEXED_PATH_BYTES} bytes"
         )
 
-    def _repo_file(self, f: Path) -> Path | None:
+    def _repo_file(self, f: Path, *, layout: bool = False) -> Path | None:
         """f with every symlink resolved, or None outside the repo or inside .git/.
 
         A symlink in the analysed repo may point anywhere. Following one out
         would read, and name in the skill, a file that isn't the repo's. A file
-        under .git/ is git's, not the repo's, whatever links to it.
+        under .git/ is git's, not the repo's, whatever links to it. With
+        layout, as for an untracked file, so is one in any other directory git
+        would open as a git directory (see _in_repo_tree).
         """
         try:
             real = _resolve(f)
         except OSError:
             return None
-        return real if _in_repo_tree(real, self.repo_path) else None
+        return real if _in_repo_tree(real, self.repo_path, layout=layout) else None
 
     def relative_paths(self) -> list[str]:
         return [str(f.relative_to(self.repo_path)) for f in self.file_index]

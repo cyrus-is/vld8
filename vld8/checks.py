@@ -2017,20 +2017,48 @@ def _names_git(parent: Path, name: str) -> bool:
         return False
 
 
+def _laid_out_as_git_dir(path: Path) -> bool:
+    """True if git would open the directory ``path`` as a git directory.
+
+    As git's is_git_directory tells one: it holds a ``HEAD``, and ``objects``
+    and ``refs``, or a ``commondir`` naming where those are. Each is asked for
+    by name, as git asks for it, and counts whatever it is, a link included,
+    since git follows links: this errs toward yes. Only a ``HEAD`` that is a
+    directory doesn't count, since git reads HEAD as a file: on a filesystem
+    that ignores case, a ``Head/`` beside ``Objects/`` and ``Refs/`` is found
+    by those names, and is an ordinary directory.
+    """
+    try:
+        head = os.lstat(path / "HEAD")
+    except OSError, ValueError:
+        return False
+    if stat.S_ISDIR(head.st_mode):
+        return False
+    return os.path.lexists(path / "commondir") or (
+        os.path.lexists(path / "objects") and os.path.lexists(path / "refs")
+    )
+
+
 def in_repo_tree(path: Path, root: Path) -> bool:
-    """True if the resolved ``path`` lies inside ``root`` but in no .git/.
+    """True if the resolved ``path`` lies inside ``root`` but in no git directory.
 
     That is the repo's own .git/ and a nested repository's, however the path
-    spells it (see :func:`_names_git`).
+    spells it (see :func:`_names_git`), and any other directory below ``root``
+    on the way to ``path``, or ``path`` itself, that git would open as a git
+    directory (see :func:`_laid_out_as_git_dir`): one kept elsewhere in the
+    tree, as ``git init --separate-git-dir`` can put it, or the Android repo
+    tool's ``.repo/projects/*.git``. Only the directories on the way are
+    looked at, a few lookups each, so nothing is walked.
     """
     rel = repo_relative(path, root)
     if rel is None:
         return False
     parent = root
     for name in rel.parts:
-        if _names_git(parent, name):
+        here = parent / name
+        if _names_git(parent, name) or _laid_out_as_git_dir(here):
             return False
-        parent = parent / name
+        parent = here
     return True
 
 

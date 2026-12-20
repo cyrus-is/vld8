@@ -264,6 +264,65 @@ def test_repo_tree() -> None:
             and checks.in_repo_tree(root / "sub" / "real" / "x", root)
             and checks.in_repo_tree(root / "sub" / "new" / "x", root),
         )
+        # A git directory kept elsewhere in the tree is refused by its layout,
+        # as git tells one: HEAD, with objects and refs or a commondir, of any
+        # type but a directory's, since git reads HEAD as a file. A directory
+        # with only some of those is the repo's, and so is one whose HEAD is a
+        # directory: on a filesystem that ignores case, Head/ beside Objects/
+        # and Refs/ is found by git's names.
+        split = base / "split"
+        split.mkdir()
+        _git(split, "init", "-q", f"--separate-git-dir={split / 'gitdir'}")
+        projects = root / ".repo" / "projects" / "app.git"
+        (projects / "refs").mkdir(parents=True)
+        (projects / "HEAD").write_text("ref: refs/heads/main\n")
+        (projects / "objects").symlink_to(root / ".repo" / "project-objects")
+        worktree = root / "wt-admin"
+        worktree.mkdir()
+        (worktree / "HEAD").write_text("0" * 40 + "\n")
+        (worktree / "commondir").write_text("../.git\n")
+        for name, parts in {
+            "only-head": ("HEAD",),
+            "no-head": ("objects/", "refs/"),
+            "no-refs": ("HEAD", "objects/"),
+            "head-dir": ("HEAD/", "objects/", "refs/"),
+            "cased-dirs": ("Head/", "Objects/", "Refs/"),
+        }.items():
+            for part in parts:
+                target = root / "near" / name / part.rstrip("/")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if part.endswith("/"):
+                    target.mkdir()
+                else:
+                    target.write_text("ref: refs/heads/main\n")
+        # A link is followed by git, so a HEAD that is one counts, wherever it
+        # leads.
+        linked_head = root / "near" / "linked-head"
+        for part in ("objects", "refs"):
+            (linked_head / part).mkdir(parents=True)
+        (linked_head / "HEAD").symlink_to("refs")
+        check(
+            "in_repo_tree refuses a git directory kept elsewhere in the tree, by its "
+            "layout, and takes a directory with only part of one, or with a "
+            "directory for its HEAD",
+            (split / "gitdir" / "HEAD").is_file()
+            and not checks.in_repo_tree(linked_head / "x", root)
+            and not checks.in_repo_tree(split / "gitdir" / "hooks" / "x", split)
+            and not checks.in_repo_tree(split / "gitdir", split)
+            and checks.in_repo_tree(split / "src" / "a.py", split)
+            and not checks.in_repo_tree(projects / "config", root)
+            and not checks.in_repo_tree(worktree / "x", root)
+            and all(
+                checks.in_repo_tree(root / "near" / name / "x", root)
+                for name in (
+                    "only-head",
+                    "no-head",
+                    "no-refs",
+                    "head-dir",
+                    "cased-dirs",
+                )
+            ),
+        )
         joiner = root / ".g\u200dit"
         if joiner.exists():
             check(

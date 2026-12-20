@@ -1819,6 +1819,43 @@ def check_generator_bare_layout() -> None:
             )
 
 
+def check_index_untracked_git_dir() -> None:
+    """An untracked directory git would open as a git directory isn't indexed.
+
+    `git ls-files --others` lists what a git directory made in the tree holds,
+    as `git init --separate-git-dir` leaves one, and no clone brings one, so
+    the index leaves those files out, as vld8's in_repo_tree does. A tracked
+    directory laid out as one still lists as the repo's own, as
+    check_generator_bare_layout holds.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-untracked-gitdir-") as tmp:
+        base = Path(tmp)
+        holder = make_repo(
+            base,
+            "holder",
+            {
+                "main.go": "package main\n",
+                "fixture/HEAD": "ref: refs/heads/main\n",
+                "fixture/objects/info/keep": "",
+                "fixture/refs/heads/keep": "",
+                "fixture/config": "[core]\n",
+            },
+        )
+        _git(base, "init", "-q", f"--separate-git-dir={holder / 'split'}", "work")
+        (holder / "notes.txt").write_text("untracked\n")
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            listed = mod.RepoAnalyzer(str(holder)).relative_paths()
+            check(
+                f"{g}: an untracked git directory in the tree isn't indexed, while a "
+                f"tracked one and other untracked files are [{listed}]",
+                (holder / "split" / "HEAD").is_file()
+                and not [rel for rel in listed if rel.startswith("split/")]
+                and {"main.go", "notes.txt", "fixture/config", "fixture/HEAD"}
+                <= set(listed),
+            )
+
+
 def check_index_path_bytes() -> None:
     """The index is bounded by the bytes of its paths as well as by their count.
 
@@ -3239,6 +3276,26 @@ def check_output_dir_links() -> None:
         (in_repo / ".claude").symlink_to(Path("config") / "claude")
         case_git = repo("case-git")
         (case_git / ".claude").symlink_to(Path(".GIT") / "x")
+        # A git directory kept elsewhere in the repo, as `git init
+        # --separate-git-dir` leaves one, is told by its layout, as vld8's
+        # in_repo_tree tells it.
+        split_git = repo("split-git")
+        for part in ("objects", "refs", "hooks"):
+            (split_git / "gitdir" / part).mkdir(parents=True)
+        (split_git / "gitdir" / "HEAD").write_text("ref: refs/heads/main\n")
+        (split_git / ".claude").mkdir()
+        (split_git / ".claude" / "commands").symlink_to(Path("..") / "gitdir" / "hooks")
+        # Not git directories: a HEAD that is a directory, which a filesystem
+        # that ignores case also finds as Head/ beside Objects/ and Refs/.
+        for layout, names in {
+            "dirhead": ("HEAD", "objects", "refs"),
+            "cased": ("Head", "Objects", "Refs"),
+        }.items():
+            for name in names:
+                (split_git / layout / name).mkdir(parents=True)
+        (split_git / "linkhead" / "objects").mkdir(parents=True)
+        (split_git / "linkhead" / "refs").mkdir()
+        (split_git / "linkhead" / "HEAD").symlink_to("refs")
 
         def outside_state() -> tuple:
             return sorted(os.listdir(base)), [
@@ -3263,6 +3320,7 @@ def check_output_dir_links() -> None:
             two_hops: (".claude", f"out of the repository {two_hops}; {opt_in}"),
             nested: (".claude/commands", f"out of the repository {nested}; {opt_in}"),
             git_link: (".claude/commands", "into .git/"),
+            split_git: (".claude/commands", "into .git/"),
             dangling: (".claude", f"out of the repository {dangling}; {opt_in}"),
         }
         for g, path in GENERATORS.items():
@@ -3285,7 +3343,8 @@ def check_output_dir_links() -> None:
                     "refused, with --dry-run too, and nothing outside changes",
                     all(r == (1, want, "") for r in runs)
                     and outside_state() == before
-                    and not (git_link / ".git" / "vld8").exists(),
+                    and not (git_link / ".git" / "vld8").exists()
+                    and not any((split_git / "gitdir" / "hooks").iterdir()),
                 )
             try:
                 mod._output_path(".claude/x.md", case_git)
@@ -3295,6 +3354,28 @@ def check_output_dir_links() -> None:
             check(
                 f"{g}: a link into .git/ is refused whatever the case of its name",
                 case_err == "--output .claude/x.md: .claude is a symlink into .git/",
+            )
+            # The index keeps the old rule: a tracked directory laid out as a
+            # git directory lists as the repo's own, as
+            # check_generator_bare_layout holds.
+            hooks = split_git / "gitdir" / "hooks"
+            check(
+                f"{g}: only --output's check takes a directory's layout as a git "
+                "directory's",
+                not mod._in_repo_tree(hooks, split_git, layout=True)
+                and mod._in_repo_tree(hooks, split_git)
+                and mod._in_repo_tree(split_git / ".claude", split_git, layout=True),
+            )
+            layouts = ["gitdir", "dirhead", "cased", "linkhead", ".claude"]
+            check(
+                f"{g}: the layout test is vld8's, a HEAD that is a directory not "
+                "counting and one that is a link counting",
+                [mod._laid_out_as_git_dir(str(split_git / d)) for d in layouts]
+                == [checks._laid_out_as_git_dir(split_git / d) for d in layouts]
+                == [True, False, False, True, False]
+                and mod._in_repo_tree(
+                    split_git / "cased" / "Head", split_git, layout=True
+                ),
             )
             in_status, _ = run_main(mod, str(in_repo), "--no-service-map", "-f")
             check(
@@ -4780,6 +4861,7 @@ def main() -> int:
     check_generator_git_lookup()
     check_generator_lazy_fetch()
     check_generator_bare_layout()
+    check_index_untracked_git_dir()
     check_index_path_bytes()
     check_generator_path_hardening()
     check_generator_matching()

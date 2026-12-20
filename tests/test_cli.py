@@ -30,6 +30,7 @@ import tempfile
 import textwrap
 import threading
 import tomllib
+import unicodedata
 from pathlib import Path
 from unittest import mock
 
@@ -1743,106 +1744,116 @@ def main() -> int:
             return made, *calls[0]
 
         made, argv, kwargs = crawl_once()
+
+        def rules(*cmds: str) -> list[str]:
+            # A command holding a wildcard is a pattern of its own; any other
+            # rule matches the words it names, alone or followed by others.
+            return [f"Bash({c})" if "*" in c else f"Bash({c}:*)" for c in cmds]
+
+        # The table's tools by the names their packages are known to install:
+        # swift's subcommands as programs and its driver, Fedora's versioned
+        # npm and npx, pnpm's, yarn's, nx's and npm-run-all's other bins,
+        # Rush's and moon's, cargo's subcommands as programs, and rustup's
+        # proxies.
         build_tools = (
-            "swift",
-            "swift-build",
-            "swift-package",
-            "swift-run",
-            "swift-test",
-            "xcodebuild",
-            "xcrun",
-            "npm",
-            "npx",
-            "pnpm",
-            "pnpx",
-            "yarn",
-            "corepack",
-            "cargo",
-            "rustup",
+            *("swift", "swift-*", "swiftc", "xcodebuild", "xcrun", "npm"),
+            *("npm-*", "npx", "npx-*", "pnpm", "pnpx", "pn", "pnx", "yarn"),
+            *("yarnpkg", "corepack", "turbo", "nx", "nx-cloud", "lerna"),
+            "npm-run-all",
+            *("npm-run-all2", "run-s", "run-p", "rush", "rushx", "rush-pnpm"),
+            *("moon", "moonx", "cargo", "cargo-*", "rustup", "rustc", "rustdoc"),
+            *("clippy-driver", "rust-*", "rustfmt", "rls"),
         )
         # Go takes -C as --C too, and either joined to its directory with =,
-        # which `:*` doesn't match. A wrapper's rule also covers one in a
-        # subdirectory, such as android/gradlew. bun and deno run a repo's
-        # scripts, and Python's test runners and installers its code. The
+        # which `:*` doesn't match; other gos are denied whole. A wrapper's
+        # rule also covers one in a subdirectory, such as android/gradlew.
+        # bun and deno run a repo's scripts, and Python's test runners,
+        # installers and build frontends its code, each by its known names. The
         # infrastructure and hosting CLIs run the repo's code (`cdk synth`,
-        # `pulumi preview`, `terraform plan`), flag or not.
+        # `pulumi preview`, `terraform plan`), flag or not, and every next
+        # command that loads the repo's next.config.* (`next` alone is `next
+        # dev`), so next is denied whole.
         never_run = (
-            "go run",
-            "go test",
-            "go generate",
-            "go tool",
-            "go -C",
-            "go --C",
-            "make",
-            "gradle",
-            "gradlew",
-            "./gradlew",
-            "mvn",
-            "mvnw",
-            "./mvnw",
-            "bazel",
-            "bazelisk",
-            "msbuild",
-            "dotnet",
-            "bun",
-            "bunx",
-            "deno",
-            "pytest",
-            "py.test",
-            "tox",
-            "nox",
-            "pip install",
-            "pip3 install",
-            "uv run",
-            "uv tool run",
-            "uvx",
-            "poetry run",
-            "pipenv run",
-            "hatch run",
-            "pdm run",
-            "cdk",
-            "pulumi",
-            "sst",
-            "firebase",
-            "netlify",
-            "vercel",
-            "terraform",
-            "tofu",
-            "terragrunt",
-            "sam",
-            "serverless",
-            "sls",
+            *("go1*", "gotip", "make", "gmake", "gnumake", "bmake", "bsdmake"),
+            *("pmake", "make-first-existing-target", "gradle", "gradlew"),
+            *("./gradlew", "mvn", "mvnw", "./mvnw"),
+            *("mvnd", "mvnDebug", "mvnyjp", "mvnsh", "bazel", "bazel-*"),
+            *("bazelisk", "ibazel", "msbuild", "xbuild", "dotnet", "dotnet-*"),
+            *("bun", "bunx", "deno", "pytest", "py.test", "pytest-3*"),
+            *("py.test-3*", "tox", "nox"),
+            *("tox-to-nox", "pip", "pip3", "pip3.*", "pip-3*", "uv", "uvx"),
+            *("poetry", "pipenv", "pipenv-resolver", "hatch", "hatchling", "pdm"),
+            *("pipx", "pyproject-build", "cdk", "pulumi", "pulumi-*", "sst"),
+            *("firebase", "netlify", "ntl", "vercel", "vc", "terraform", "tofu"),
+            *("cdktf", "terragrunt", "sam", "samdev", "serverless", "sls", "osls"),
+            *("amplify", "ampx", "wrangler", "wrangler2", "cf-wrangler", "next"),
         )
         # A go flag that names a program to run is denied anywhere in a
         # command: after any subcommand, in GOFLAGS, or after `env`.
         never_flags = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
-        # A program that runs a command or code handed to it as text, or a
-        # file's text as commands, would carry any of those past its rule, so it
-        # is denied too. Python only as patterns: the vld8 commands run on it.
-        runners = ("env", "sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish")
+        # A program that runs a command or code handed to it, as text or as its
+        # arguments, or a file's text as commands, would carry any of those
+        # past its rule, so it is denied too, by its known names: env and its
+        # kin, the shells, the programs that run a command they're given, the
+        # version managers and secret loaders, and the interpreters. Python
+        # only as patterns: the vld8 commands run on it.
+        env_like = ("env", "genv", "cross-env", "cross-env-shell", "dotenv")
+        env_like += ("dotenv-cli", "dotenvx", "dx", "env-cmd")
+        shells = ("sh", "bash", "bash-static", "rbash", "zsh", "zsh-*", "zsh5")
+        shells += ("rzsh", "dash", "ash", "ksh", "rksh", "lksh", "rlksh", "ksh93")
+        shells += ("rksh93", "mksh", "rmksh", "mksh-*", "oksh", "loksh", "pdksh")
+        shells += ("yash", "posh", "csh", "bsd-csh", "tcsh", "fish", "rc", "es")
+        shells += ("pwsh", "nu", "elvish", "xonsh", "osh", "ysh", "oils-for-unix")
+        shell_words = ("eval", "exec", "source", ".", "builtin", "busybox", "toybox")
+        wrappers = ("caffeinate", "arch", "sandbox-exec", "taskpolicy", "script")
+        wrappers += ("scriptlive", "setsid", "setpgid", "setpriv", "setarch")
+        wrappers += ("linux32", "linux64", "uname26", "i386", "x86_64", "unshare")
+        wrappers += ("nsenter", "runuser", "su", "ionice", "taskset", "chrt")
+        wrappers += ("choom", "prlimit", "uclampset", "coresched", "enosys")
+        wrappers += ("flock", "pipesz", "stdbuf", "gstdbuf", "chroot", "gchroot")
+        wrappers += ("runcon", "gnice", "gnohup", "gtimeout", "gtime", "gxargs")
+        wrappers += ("sudo", "sudoedit", "unbuffer", "expect*", "autoexpect")
+        wrappers += ("timed-run", "dislocate", "chronic", "ifne", "lckdo")
+        wrappers += ("mispipe", "pee", "zrun")
+        managers = ("mise", "asdf", "volta", "direnv", "fnm", "nodenv", "nodenv-*")
+        managers += ("pyenv", "pyenv-*", "rbenv", "rbenv-*", "pkgx", "pixi")
+        managers += ("pixi-*", "rye", "nix", "nix-*", "op", "doppler")
+        finders = ("find *-exec", "find *-ok", "gfind *-exec", "gfind *-ok")
+        runners = ("watch", "parallel", "sem", "niceload", "concurrently", "conc")
+        runners += ("nodemon",)
+        interpreters = ("awk", "gawk", "gawk-*", "mawk", "nawk", "original-awk")
+        interpreters += ("goawk", "node", "node-*", "nodejs", "tsx", "esno")
+        interpreters += ("ts-node", "ts-node-*", "ts-script", "tsnd", "vite-node")
+        interpreters += ("perl*", "cpan*", "prove*", "xsubpp*", "ruby*", "irb*")
+        interpreters += ("erb*", "rake*", "gem*", "bundle*", "rdbg*", "rbs*")
+        interpreters += ("pypy*", "graalpy*")
+        modules = ("pytest", "py.test", "pip", "tox", "nox", "uv", "build")
+        modules += ("poetry", "hatch", "pdm", "samcli", "dotenv", "xonsh", "deno")
+        modules += ("vercel", "nodejs")
         never_rules = [
-            *(f"Bash({cmd}:*)" for cmd in never_run[:6]),
+            *rules("go run", "go test", "go generate", "go tool", "go -C", "go --C"),
             "Bash(go -C=*)",
             "Bash(go --C=*)",
-            *(f"Bash({cmd}:*)" for cmd in never_run[6:]),
+            *rules(*never_run),
             *(f"Bash(*{flag}*)" for flag in never_flags),
-            *(f"Bash({cmd}:*)" for cmd in (*runners, "eval", "exec", "source", ".")),
-            "Bash(find *-exec*)",
-            "Bash(find *-ok*)",
-            "Bash(watch:*)",
-            "Bash(parallel:*)",
-            *(f"Bash({cmd}:*)" for cmd in ("awk", "gawk", "mawk", "nawk")),
-            *(f"Bash({cmd}:*)" for cmd in ("node", "perl", "ruby")),
-            # Spellings a prefix misses: options first, any python version.
+            *rules(*env_like, *shells, *shell_words, *wrappers, *managers),
+            *(f"Bash({finder}*)" for finder in finders),
+            *rules(*runners, *interpreters),
+            # Spellings a prefix misses: options first, any python version, a
+            # module joined to -m.
             "Bash(go env *-w*)",
             "Bash(go env *-u*)",
             "Bash(python* -c*)",
             "Bash(python* -*c '*)",
             'Bash(python* -*c "*)',
-            *(f"Bash(python* -m {m}*)" for m in ("pytest", "pip", "tox", "nox", "uv")),
-            # git, whole, and its commands run as programs of their own.
+            *(f"Bash(python* -m {m}*)" for m in modules),
+            *(f"Bash(python* -m{m}*)" for m in modules),
+            # git, whole, its commands run as programs of their own, and its
+            # own programs by other names.
             "Bash(git:*)",
             "Bash(git-*)",
+            "Bash(scalar:*)",
+            "Bash(gitk:*)",
         ]
         schema_reads = [
             f"Read(/{schema})"
@@ -1892,7 +1903,7 @@ def main() -> int:
             == [
                 *isolated,
                 "--disallowedTools",
-                *(f"Bash({cmd}:*)" for cmd in build_tools),
+                *rules(*build_tools),
                 *never_rules,
             ]
             and kwargs.get("cwd") == str(repo)
@@ -1979,6 +1990,173 @@ def main() -> int:
             == expected.replace(
                 "--repo-name repo\n", "--repo-name repo --run-build-tools\n"
             ).encode("utf-8"),
+        )
+
+        # A rule matches a command by its first words, so a program that runs
+        # another hides it, and the runners are denied whole. Those that run a
+        # command handed to them stay denied with the flag, as bunx does; the
+        # npm ecosystem's package managers and script runners don't, so with
+        # the flag they hide what they start, as the README and
+        # NEVER_RUN_COMMANDS' comment say.
+        def denier(crawl_argv: list[str]):
+            rules = [
+                arg[len("Bash(") : -1]
+                for arg in crawl_argv[crawl_argv.index("--disallowedTools") + 1 :]
+            ]
+            return lambda c: any(servicemap._bash_rule_matches(r, c) for r in rules)
+
+        denied_before, tools_denied = denier(argv), denier(tools_argv)
+        either_way = [
+            *("next build", "cdktf synth", "wrangler deploy", "ampx", "amplify push"),
+            *("ntl build", "pipx run app", "pipx install .", "bunx next build"),
+            "cross-env NODE_ENV=production next build",
+            "FOO=1 cross-env CI=1 next build",
+            *("cross-env-shell 'next build'", "dotenv -- next build"),
+            *("dotenvx run -- next build", "env-cmd -f .env next build"),
+            *('concurrently "next dev"', "node_modules/.bin/concurrently 'make'"),
+            *("tsx node_modules/next/dist/bin/next build", "ts-node build.ts"),
+            *("ts-node-esm build.ts", "./node_modules/.bin/ts-node-transpile-only x"),
+            *("caffeinate -i make", "arch -arm64 make", "/usr/bin/arch -x86_64 make"),
+            *("script -q /dev/null make", "stdbuf -oL make"),
+            *("mise exec -- next build", "mise x -- make", "mise run build"),
+            *("asdf exec make", "volta run make", "direnv exec . make"),
+            *("nix-shell --run 'make'", "nix develop -c make"),
+        ]
+        npm_runners = [
+            *("npx next build", "pnpm exec next build", "yarn wrangler"),
+            *("turbo run build", "nx build web", "lerna run build", "run-s build"),
+            *("run-p dev", "npm-run-all build", "npx turbo run build"),
+        ]
+        astray = (
+            [c for c in either_way + npm_runners if not denied_before(c)],
+            [c for c in either_way if not tools_denied(c)],
+            [c for c in npm_runners if tools_denied(c)],
+        )
+        check(
+            "the runners are denied whole, those that run a command handed to them "
+            "with or without --run-build-tools, the npm ecosystem's only without it"
+            + (f": {astray}" if astray != ([], [], []) else ""),
+            astray == ([], [], []),
+        )
+        # Each tool by the names its packages are known to install: its npm
+        # package's bins, its Python package's scripts, its documented
+        # aliases, its names with a version or a distribution's suffix, and
+        # the programs it runs for its subcommands; and, as a module, each
+        # Python package that runs one of the tools. These are the names the
+        # registries and the tools' documentation gave on 2026-12-19. A name
+        # no list holds, such as `MAKE` on a case-insensitive filesystem or a
+        # renamed copy, still gets through, as the README says.
+        names_either_way = [
+            # Other gos, other makes, Maven's launchers, bazel's, MSBuild's.
+            *("go1.22.0 run .", "gotip test ./...", "gmake", "bmake all", "bsdmake"),
+            *("gnumake", "/usr/bin/gnumake -C x", "make-first-existing-target all"),
+            "/usr/bin/make-first-existing-target all",
+            *("pmake", "mvnd package", "mvnDebug test", "mvnyjp", "mvnsh"),
+            *("bazel-real build //...", "bazel-7.4.1 build", "ibazel run //app"),
+            *("xbuild x.sln", "dotnet-ef migrations add x"),
+            # Python's runners and installers, whole, by their known names, and the
+            # build frontends, as programs and as modules.
+            *("pytest-3 -q", "py.test-3", "tox-to-nox", "pip download .", "pip lock"),
+            *("pytest-3.15 -q", "py.test-3.15", "pytest-3.14"),
+            *("pip wheel .", "pip3 wheel .", "pip3.13 install .", "pip-3 install ."),
+            *("pip-3.12 install .", "uv sync", "uv pip install .", "uv build"),
+            *("uv lock", "uv tool install .", "poetry install", "poetry build"),
+            *("pipenv install", "pipenv-resolver", "hatch build", "hatchling build"),
+            *("pdm install", "pdm start", "pyproject-build", "python -m build"),
+            *("python3 -m build .", "python3 -mbuild", "python3 -mpytest"),
+            *("python -mpip install .", "python3 -m poetry install"),
+            *("python3 -m hatchling build", "python -m pdm install"),
+            *("python3 -m pipx run x", "python3 -m pipenv install"),
+            # The other Python packages that run a denied tool as a module.
+            *("python3 -m py.test -q", "python3 -mpy.test", "python3 -m samcli build"),
+            *("python -m samcli.cli.main build", "python3 -m dotenv run -- make"),
+            *("python3 -mdotenv run make", "python3 -m dotenv_cli make"),
+            *("python3 -m xonsh", "python3 -mxonsh", "python3 -m deno run x.ts"),
+            *("python3 -mdeno run x.ts", "python3 -m vercel build"),
+            *("python3 -m nodejs x.js", "python3 -m nodejs.npm run build"),
+            *("python3 -m nodejs_wheel x.js", "python3 -mnodejs x.js"),
+            # The hosting CLIs' other names.
+            *("pulumi-language-python", "samdev build", "osls deploy", "vc build"),
+            *("wrangler2 dev", "cf-wrangler deploy"),
+            # env's kin, the shells, and the programs that run a command.
+            *("genv make", "dotenv-cli -- make", "dx run -- make", "conc make"),
+            *("rbash -c make", "zsh-5.9 -c make", "ash -c make", "ksh93 -c make"),
+            *("mksh -c make", "oksh -c make", "loksh -c make", "pdksh -c make"),
+            *("yash -c make", "posh -c make", "rc -c make", "es -c make"),
+            *("pwsh -c make", "nu -c make", "elvish -c make", "xonsh -c make"),
+            *("osh -c make", "ysh -c make", "oils-for-unix osh -c make"),
+            *("bash-static -c make", "lksh -c make", "rlksh -c make"),
+            *("rmksh -c make", "mksh-static -c make", "zsh5 -c make", "rzsh -c make"),
+            *("rksh -c make", "rksh93 -c make", "bsd-csh -c make"),
+            *("builtin eval make", "busybox sh -c make", "toybox sh -c make"),
+            *("sandbox-exec -n no-network make", "taskpolicy -b make", "scriptlive x"),
+            *("setsid make", "setpriv make", "setarch x86_64 make", "linux32 make"),
+            *("linux64 make", "uname26 make", "i386 make", "x86_64 make"),
+            *("unshare -r make", "nsenter make", "runuser -u x make", "su -c make"),
+            *("ionice -c3 make", "taskset 1 make", "chrt -o 0 make", "prlimit make"),
+            *("choom -n 1 make", "uclampset make", "coresched new -- make"),
+            *("enosys make", "flock .lck make", "gstdbuf -oL make", "chroot / make"),
+            *("gchroot / make", "pipesz make", "setpgid make"),
+            *("runcon x make", "gnice make", "gnohup make", "gtimeout 9 make"),
+            *("gtime make", "gxargs make", "sudo make", "sudoedit x", "unbuffer make"),
+            *("expect -c 'spawn make'", "autoexpect make", "chronic make"),
+            *("timed-run 10 make", "dislocate make", "expect_unbuffer make"),
+            "expect_timed-run 10 make",
+            *(
+                "ifne make",
+                "lckdo l make",
+                "mispipe make true",
+                "pee make",
+                "zrun make",
+            ),
+            # Version managers, environment and secret loaders, finders.
+            *("fnm exec -- make", "nodenv exec make", "nodenv-exec make"),
+            *("pyenv exec make", "pyenv-exec make", "rbenv exec make", "rbenv-exec x"),
+            *(
+                "pkgx make",
+                "pixi run build",
+                "pixi exec make",
+                "pixi-diff",
+                "rye run x",
+            ),
+            *("nix-build", "nix-instantiate --eval", "nix-env -f . -i"),
+            *("nix-store --realise x", "op run -- make", "doppler run -- make"),
+            *("gfind . -exec make ;", "gfind . -ok make ;", "sem make", "niceload x"),
+            *("nodemon --exec make",),
+            # The interpreters, by their known names.
+            *("gawk-5.3.0 'BEGIN{system(1)}'", "original-awk x", "goawk x"),
+            *("nodejs x.js", "node-22 x.js", "node-gyp rebuild", "esno x.ts"),
+            *("ts-script x.ts", "tsnd x.ts"),
+            *("ts-node-dev x.ts", "vite-node x.ts", "perl5.34 -e 1", "cpan ."),
+            *("prove -r t", "ruby3.3 -e 1", "irb x.rb", "erb x.erb", "rake build"),
+            *("gem build x.gemspec", "bundle exec make", "bundler exec make"),
+            *("rdbg -c -- make", "pypy3 -c 1", "pypy3 -m pytest", "graalpy -c 1"),
+            *("cpan5.34 .", "cpanm .", "prove5.34 -r t", "bundle3.3 exec make"),
+            *("bundler3.3 exec make", "erb3.3 x.erb", "gem3.3 build x.gemspec"),
+            *("irb3.3 x.rb", "rake3.3 build", "rdbg3.3 -c -- make", "xsubpp x.xs"),
+            *("xsubpp5.34 x.xs", "rbs prototype runtime -R x.rb"),
+            "rbs3.3 prototype runtime -R x.rb",
+        ]
+        names_npm = [
+            *("pn exec next build", "pnx next build", "yarnpkg next build"),
+            *("npm-22 run build", "npx-22 next build"),
+            *("nx-cloud record -- make", "npm-run-all2 build", "rush build"),
+            *("rushx build", "rush-pnpm install", "moon run app:build", "moonx app:x"),
+            *("swift-sdk list", "swift-package-collection list", "swiftc x.swift"),
+            *("swift-build", "swift-frontend -interpret x.swift", "cargo-clippy"),
+            *("cargo-miri run", "rustc x.rs", "rustdoc --test x.rs", "rls"),
+            *("clippy-driver x.rs", "rust-analyzer", "rust-gdb x", "rustfmt x.rs"),
+        ]
+        astray = (
+            [c for c in names_either_way + names_npm if not denied_before(c)],
+            [c for c in names_either_way if not tools_denied(c)],
+            [c for c in names_npm if tools_denied(c)],
+        )
+        check(
+            "each denied tool is denied by the names its packages are known to "
+            "install, those the table's tools have only without --run-build-tools"
+            + (f": {astray}" if astray != ([], [], []) else ""),
+            astray == ([], [], []),
         )
         check(
             "the crawl's stdin is vld8's map skill with its arguments, not a slash command",
@@ -3080,8 +3258,26 @@ def main() -> int:
             "nox -s lint",
             "uvx ruff",
             "poetry run app",
+            "cdktf synth",
+            "terraform plan",
+            "amplify push",
+            "ampx sandbox",
+            "wrangler deploy",
+            "next",
+            "next build",
+            "next dev --turbopack",
+            "NODE_ENV=production next start",
+            "node_modules/.bin/next build",
+            "./node_modules/.bin/next typegen",
+            "npx next build",
+            "bunx next build",
             "git ls-remote --upl='touch m;' .",
             "git diff --no-index ../x /dev/null",
+            "scalar register",
+            "scalar -C /tmp run config",
+            "/usr/bin/scalar list",
+            "gitk",
+            "gitk --all",
         ]
         own = servicemap._vld8_command()
         allowed = [
@@ -3090,13 +3286,45 @@ def main() -> int:
             *servicemap._skill_commands(Path("/x/My Mac"), True),
             *servicemap._skill_commands(Path("/x/a.b -u --output"), True),
             *servicemap._skill_commands(Path("/x/it's"), True),
+            *servicemap._skill_commands(Path("/x/next"), True, "next"),
+            *servicemap._skill_commands(Path("/x/wrangler"), True),
+            *servicemap._skill_commands(Path("/x/script"), True, "script"),
+            *servicemap._skill_commands(Path("/x/ts-node-app"), True, "ts-node-app"),
+            *servicemap._skill_commands(Path("/x/turbo -x"), True, "turbo"),
             *servicemap._skill_commands(Path("/x/discord.py"), True, "discord.py"),
             *servicemap._skill_commands(Path("/x/foo--bare"), True, "foo--bare"),
+            # Repositories named for the tools denied by a pattern, by a short
+            # name or as a module, and one whose path holds `m pip` past the -m.
+            *(
+                command
+                for name in (
+                    *("uv", "pip-tools", "pip3.13", "build", "swift-app", "cargo-x"),
+                    *("rust-lib", "nix-config", "pyenv-x", "pixi-env", "pulumi-infra"),
+                    *("bazel-out", "dotnet-svc", "go1", "gawk-scripts", "zsh-config"),
+                    *("perl5-lib", "ruby-app", "pypy-port", "rake", "es", "su", "op"),
+                    *("sem", "gem", "builtin", "busybox", "x86_64", "mvnDebug"),
+                    *("node-app", "npm-tools", "npx-scripts", "cpanfile", "prove-it"),
+                    *("irb-tools", "erb-templates", "gems", "bundler", "rdbg-x"),
+                    *("mksh-x", "pytest-3-plugins", "py.test", "gnumake", "gchroot"),
+                    *("pipesz", "setpgid", "timed-run", "dislocate", "bash-static"),
+                    *("samcli", "dotenv", "xonsh-x", "deno", "vercel", "nodejs"),
+                    *("zsh5", "rksh93", "bsd-csh", "expect_x", "rbs3.3", "xsubpp"),
+                    *("make-first-existing-target", "scalar", "gitk"),
+                )
+                for command in servicemap._skill_commands(Path("/x") / name, True, name)
+            ),
+            *servicemap._skill_commands(Path("/x/team pipeline"), True),
             "ls -la",
             "find . -name '*.py'",
             "grep -rn 'import' --include=*.py .",
             "cat pyproject.toml",
             "python3 --version",
+            *("head -n 40 package.json", "cat node_modules/next/package.json"),
+            *("ls node_modules/.bin", "find . -name go.mod", "cat Cargo.toml"),
+            *("cat rust-toolchain.toml", "ls bazel-bin", "cat Rakefile", "cat Gemfile"),
+            *("cat Gemfile.lock", "ls node-gyp", "cat deno.json", "cat vercel.json"),
+            *("cat samconfig.toml", "cat .env.example"),
+            *("cat sig/app.rbs", "cat t/expected.txt", "cat typemap"),
         ]
         check(
             "the crawl's deny rules catch each spelling of what the skill never "
@@ -3546,11 +3774,16 @@ def main() -> int:
             and "They run code from the repo, so pass it only for a repo you trust."
             in help_text
             and "make, Gradle, Maven, Bazel, MSBuild, bun, deno, Python's test "
-            "runners and installers (pytest, tox, nox, pip install, uv run and the "
-            "like), the go subcommands that run code, go env -w, the go flags that "
-            "name a program to run, and the infrastructure and hosting CLIs (cdk, "
+            "runners, installers and build tools (pytest, tox, nox, pip, uv, poetry "
+            "and the like), the go subcommands that run code, go env -w, the go flags that "
+            "name a program to run, the infrastructure and hosting CLIs (cdk, cdktf, "
             "pulumi, sst, firebase, netlify, vercel, terraform, tofu, terragrunt, "
-            "sam, serverless) are denied either way."
+            "sam, serverless, amplify, wrangler) and Next.js's next are denied "
+            "either way."
+            in help_text
+            and "So are the programs that run another command, such as the shells, "
+            "env and its kin, node, perl, ruby, the version managers and the secret "
+            "loaders: the README lists them."
             in help_text
             and "The flag lifts vld8's deny but grants nothing: the crawl runs in "
             "Claude Code's dontAsk permission mode, so those tools run only if your "
@@ -4261,12 +4494,19 @@ def main() -> int:
             raised = install_crawling(repo, lambda _t: change(commands), follow)
             return repo, commands, raised
 
-        def commands_refusal(repo: Path, shown: str) -> str:
+        # Whatever changed it, the crawl or something else, which can't be
+        # told apart.
+        def commands_refusal(repo: Path, what: str) -> str:
             return (
-                f"not installing into {repo}: the crawl added, removed or changed "
-                f"{shown} in .claude/commands, so its map wasn't used; the "
-                "servicemap.json it left was removed; check what changed there, then "
-                "re-run"
+                f"not installing into {repo}: {what}, so its map wasn't used; the "
+                "servicemap.json it left was removed; check what changed there, "
+                "whether by the crawl or by something else, and re-run with nothing "
+                "else writing there"
+            )
+
+        def changed_refusal(repo: Path, shown: str) -> str:
+            return commands_refusal(
+                repo, f"{shown} in .claude changed while the crawl ran"
             )
 
         added_repo, added_dir, added = crawled_commands(
@@ -4289,14 +4529,17 @@ def main() -> int:
         check(
             "a crawl that adds, rewrites or removes a file in .claude/commands, or "
             "under a directory there, is refused before writing, naming each",
-            added == commands_refusal(added_repo, "evil.md")
+            added == changed_refusal(added_repo, "commands/evil.md")
             and not (added_dir / paths.PEER_COMMAND).exists()
-            and rewritten == commands_refusal(rewritten_repo, "mine.md")
-            and nested == commands_refusal(nested_repo, "team, team/b.md")
-            and removed == commands_refusal(removed_repo, "mine.md")
+            and rewritten == changed_refusal(rewritten_repo, "commands/mine.md")
+            and nested
+            == changed_refusal(nested_repo, "commands/team, commands/team/b.md")
+            and removed == changed_refusal(removed_repo, "commands/mine.md")
             and many
-            == commands_refusal(
-                many_repo, "a0.md, a1.md, a2.md, a3.md, a4.md and 2 more"
+            == changed_refusal(
+                many_repo,
+                "commands/a0.md, commands/a1.md, commands/a2.md, commands/a3.md, "
+                "commands/a4.md and 2 more",
             )
             and quiet == ""
             and (quiet_dir / paths.PEER_COMMAND).is_file(),
@@ -4333,12 +4576,12 @@ def main() -> int:
         check(
             "with --follow-claude-link, a crawl that writes into the linked "
             ".claude/commands is refused before writing",
-            followed == commands_refusal(followed_repo, "planted.md")
+            followed == changed_refusal(followed_repo, "commands/planted.md")
             and sorted(p.name for p in (outside_cmds / "commands").iterdir())
             == ["planted.md"],
         )
         crowded_crawls: list = []
-        with mock.patch.object(installer, "MAX_COMMANDS_ENTRIES", 2):
+        with mock.patch.object(installer, "MAX_LISTED_ENTRIES", 2):
             crowded_repo, _dir, crowded = crawled_commands(
                 "cmd-crowded", crowded_crawls.append
             )
@@ -4351,16 +4594,322 @@ def main() -> int:
                     r / ".claude" / "commands",
                 )[-1],
             )
+        # The refusal before the crawl names the remedy: an installed
+        # node_modules or .venv is what usually crowds a directory there.
+        crowded_tail = (
+            "too many to check after a crawl; remove any dependencies installed "
+            "there, such as a node_modules or .venv, or install without --crawl"
+        )
         check(
-            "a .claude/commands too big to compare is refused before the crawl, and "
-            "one the crawl makes too big is refused after it",
+            "a .claude/commands too big to compare is refused before the crawl, "
+            "naming the remedy, and one that grows too big is refused after it",
             crowded
             == f"not installing into {crowded_repo}: .claude/commands holds more "
-            "than 2 entries, too many to check after a crawl"
+            f"than 2 entries, {crowded_tail}"
             and crowded_crawls == []
-            and grown.startswith(f"not installing into {grown_repo}: ")
-            and "(too many entries to compare)" in grown,
+            and grown
+            == commands_refusal(
+                grown_repo,
+                ".claude/commands grew past 2 entries while the crawl ran, too many "
+                "to compare",
+            ),
         )
+        # .claude is listed only once a crawl is to run: with a map in place, a
+        # .claude/commands too big to compare is no reason to refuse.
+        mapped_crawls: list = []
+        with mock.patch.object(installer, "MAX_LISTED_ENTRIES", 2):
+            mapped = dir_repo("cmd-mapped")
+            (mapped / ".claude" / "commands").mkdir(parents=True)
+            for n in range(3):
+                (mapped / ".claude" / "commands" / f"c{n}.md").write_text("x\n")
+            (mapped / paths.SERVICEMAP_FILE).write_text(
+                '{"schema_version": "1.2", "components": []}'
+            )
+            mapped_raised = install_crawling(mapped, mapped_crawls.append)
+        check(
+            "install --crawl with a map in place reuses it, whatever .claude/commands "
+            "holds",
+            mapped_raised == ""
+            and mapped_crawls == []
+            and (mapped / ".claude" / "commands" / paths.PEER_COMMAND).is_file(),
+        )
+
+        # What a later session loads from .claude besides commands is compared
+        # too: the settings, hooks, skills and the rest; other entries aren't.
+        def hooks_setup(repo: Path) -> Path:
+            commands = repo / ".claude" / "commands"
+            commands.mkdir(parents=True)
+            (repo / ".claude" / "hooks").mkdir()
+            (repo / ".claude" / "hooks" / "pre.sh").write_text("old\n")
+            os.utime(repo / ".claude" / "hooks" / "pre.sh", ns=(_OLD_NS, _OLD_NS))
+            return commands
+
+        def plant_skill(commands: Path) -> None:
+            (commands.parent / "skills" / "vld8-peer").mkdir(parents=True)
+            (commands.parent / "skills" / "vld8-peer" / "SKILL.md").write_text("x\n")
+
+        settings_repo, _dir, settings = crawled_commands(
+            "claude-settings",
+            lambda c: (c.parent / "settings.local.json").write_text("{}\n"),
+        )
+        skill_repo, _dir, skill = crawled_commands("claude-skill", plant_skill)
+        hook_repo, _dir, hook = crawled_commands(
+            "claude-hook",
+            lambda c: (c.parent / "hooks" / "pre.sh").write_text("new!\n"),
+            setup=hooks_setup,
+        )
+        _repo, notes_dir, notes = crawled_commands(
+            "claude-notes", lambda c: (c.parent / "notes.txt").write_text("x\n")
+        )
+        outside_claude = base / "outside-settings-claude"
+
+        def linked_claude(repo: Path) -> Path:
+            (outside_claude / "commands").mkdir(parents=True)
+            (outside_claude / "settings.json").write_text("{}\n")
+            os.utime(outside_claude / "settings.json", ns=(_OLD_NS, _OLD_NS))
+            (repo / ".claude").symlink_to(outside_claude)
+            return outside_claude / "commands"
+
+        linked_repo, _dir, linked = crawled_commands(
+            "claude-linked",
+            lambda c: (c.parent / "settings.json").write_text('{"hooks": {}}\n'),
+            follow=True,
+            setup=linked_claude,
+        )
+        check(
+            "a crawl that changes the settings, a hook or a skill under .claude is "
+            "refused before writing, naming each, and one that writes elsewhere "
+            "there isn't",
+            settings == changed_refusal(settings_repo, "settings.local.json")
+            and skill
+            == changed_refusal(
+                skill_repo, "skills, skills/vld8-peer, skills/vld8-peer/SKILL.md"
+            )
+            and hook == changed_refusal(hook_repo, "hooks/pre.sh")
+            and linked == changed_refusal(linked_repo, "settings.json")
+            and notes == ""
+            and (notes_dir / paths.PEER_COMMAND).is_file(),
+        )
+        # Claude Code reads the settings files and CLAUDE.md through a link, so
+        # each is also compared by what a link there leads to: a write through
+        # the link is refused, and a link that leads nowhere, before and after,
+        # isn't.
+        led_to = base / "led-to-settings"
+        led_to.mkdir()
+
+        def settings_link_setup(repo: Path) -> Path:
+            (led_to / f"{repo.name}.json").write_text("{}\n")
+            os.utime(led_to / f"{repo.name}.json", ns=(_OLD_NS, _OLD_NS))
+            (repo / ".claude" / "commands").mkdir(parents=True)
+            (repo / ".claude" / "settings.local.json").symlink_to(
+                led_to / f"{repo.name}.json"
+            )
+            (repo / ".claude" / "CLAUDE.md").symlink_to(led_to / "nowhere.md")
+            return repo / ".claude" / "commands"
+
+        through_repo, _dir, through = crawled_commands(
+            "claude-through-link",
+            lambda c: (led_to / f"{c.parents[1].name}.json").write_text('{"x": 1}\n'),
+            setup=settings_link_setup,
+        )
+        made_repo, _dir, made = crawled_commands(
+            "claude-made-target",
+            lambda _c: (led_to / "nowhere.md").write_text("x\n"),
+            setup=settings_link_setup,
+        )
+        (led_to / "nowhere.md").unlink()
+        _repo, still_dir, still = crawled_commands(
+            "claude-still-link", lambda _c: None, setup=settings_link_setup
+        )
+        check(
+            "a crawl that writes a watched settings file through its link, or makes "
+            "the file a dangling link names, is refused, and one that leaves them "
+            "alone isn't",
+            through == changed_refusal(through_repo, "settings.local.json")
+            and made == changed_refusal(made_repo, "CLAUDE.md")
+            and still == ""
+            and (still_dir / paths.PEER_COMMAND).is_file(),
+        )
+        listed = installer._claude_listing(
+            led_to.parent / "claude-still-link" / ".claude",
+            still_dir,
+        )[0]
+        check(
+            "only the watched files are recorded by what a link leads to, and one "
+            "that leads nowhere as unreadable",
+            listed["CLAUDE.md"][-1] == ("unreadable",)
+            and len(listed["settings.local.json"][-1]) == 4
+            and all(len(entry) == 4 for key, entry in listed.items() if "/" in key),
+        )
+
+        # A crawl that fails, times out or leaves no map it can use had as long
+        # to change .claude as one that finished, so what changed follows the
+        # failure's own error, which still says the map it left was removed.
+        # An interrupt or SIGTERM goes on as before: .claude is listed only
+        # before the crawl.
+        listings: list[Path] = []
+        real_listing = installer._claude_listing
+
+        def counted_listing(claude: Path, commands: Path):
+            listings.append(claude)
+            return real_listing(claude, commands)
+
+        def failing_crawl(name: str, change: str, writes: str = "map", **fake):
+            repo = dir_repo(name)
+            (repo / ".claude" / "commands").mkdir(parents=True)
+            made_map = repo / paths.SERVICEMAP_FILE
+
+            def act() -> None:
+                if change == "settings":
+                    (repo / ".claude" / "settings.local.json").write_text("{}\n")
+                elif change == "link":
+                    (repo / ".claude" / "commands").rmdir()
+                    (repo / ".claude" / "commands").symlink_to(base / "elsewhere")
+                if writes == "map":
+                    made_map.write_text("{}")
+                elif writes == "link":
+                    made_map.symlink_to(base / "elsewhere.json")
+
+            listings.clear()
+            with (
+                mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+                mock.patch.object(servicemap, "_crawl_go", return_value=(None, True)),
+                mock.patch.object(
+                    servicemap.subprocess, "Popen", FakeClaude(act, **fake)
+                ),
+                mock.patch.object(installer, "_claude_listing", counted_listing),
+                contextlib.redirect_stderr(io.StringIO()),
+            ):
+                try:
+                    installer.install(repo, crawl=True, log=lambda *_: None)
+                except (
+                    RuntimeError,
+                    KeyboardInterrupt,
+                    servicemap.CrawlTerminated,
+                ) as e:
+                    raised: tuple = (type(e), str(e))
+                else:
+                    raised = (None, "")
+            return raised, len(listings), os.path.lexists(made_map), repo
+
+        settings_also = (
+            " Also, settings.local.json in .claude changed while the crawl ran; check "
+            "what changed there, whether by the crawl or by something else, and "
+            "re-run with nothing else writing there."
+        )
+        failed = "`claude -p` crawl failed (exit 1), and no map was used; the "
+        failed += "servicemap.json it left was removed."
+        timed_out = "`claude -p` crawl was stopped after 2 hours without finishing, "
+        timed_out += "and no map was used; the servicemap.json it left was removed."
+        exited = failing_crawl("fail-exit", "settings", returncode=1)
+        quiet_exit = failing_crawl("fail-exit-quiet", "", returncode=1)
+        linked_exit = failing_crawl("fail-exit-link", "link", returncode=1)
+        timeout = failing_crawl(
+            "fail-timeout", "settings", raises=subprocess.TimeoutExpired("c", 1)
+        )
+        no_map = failing_crawl("fail-no-map", "settings", writes="")
+        refused_map = failing_crawl("fail-map-link", "settings", writes="link")
+        check(
+            "a crawl that fails, times out or leaves no map it can use says what "
+            "changed in .claude while it ran after its own error, and removes the "
+            "map it left as before",
+            exited[:3] == ((RuntimeError, failed + settings_also), 2, False)
+            and quiet_exit[:3] == ((RuntimeError, failed), 2, False)
+            and linked_exit[:3]
+            == (
+                (
+                    RuntimeError,
+                    f"{failed} Also, .claude or .claude/commands changed during the "
+                    "crawl; check what changed there, then re-run.",
+                ),
+                1,
+                False,
+            )
+            and timeout[:3] == ((RuntimeError, timed_out + settings_also), 2, False)
+            and no_map[:3]
+            == (
+                (
+                    RuntimeError,
+                    f"crawl finished but {no_map[3] / paths.SERVICEMAP_FILE} was not "
+                    "produced. Run `vld8 install` without --crawl to install "
+                    "/vld8-map, run /vld8-map in Claude Code, then re-run with "
+                    "--service-map servicemap.json --force." + settings_also,
+                ),
+                2,
+                False,
+            )
+            and refused_map[0][0] is RuntimeError
+            and refused_map[0][1].startswith("crawl finished, but ")
+            and refused_map[0][1].endswith(
+                "so no map was used; the servicemap.json it left was removed."
+                + settings_also
+            )
+            and refused_map[1:3] == (2, False),
+        )
+        interrupted = failing_crawl(
+            "fail-interrupt", "settings", raises=KeyboardInterrupt()
+        )
+        terminated = failing_crawl(
+            "fail-sigterm", "settings", raises=servicemap.CrawlTerminated()
+        )
+        check(
+            "an interrupted crawl, or one stopped by SIGTERM, goes on as before, "
+            "with .claude listed only before it",
+            interrupted[:3] == ((KeyboardInterrupt, ""), 1, False)
+            and terminated[:3]
+            == (
+                (
+                    servicemap.CrawlTerminated,
+                    "`claude -p` crawl was stopped because vld8 got SIGTERM, and no "
+                    "map was used; the servicemap.json it left was removed.",
+                ),
+                1,
+                False,
+            ),
+        )
+        skills_crawls: list = []
+        with mock.patch.object(installer, "MAX_LISTED_ENTRIES", 2):
+
+            def crowded_skills(repo: Path) -> Path:
+                for n in range(3):
+                    (repo / ".claude" / "skills" / f"s{n}").mkdir(parents=True)
+                (repo / ".claude" / "commands").mkdir()
+                return repo / ".claude" / "commands"
+
+            skills_repo, _dir, skills_raised = crawled_commands(
+                "claude-skills-crowded", skills_crawls.append, setup=crowded_skills
+            )
+        check(
+            "a .claude/skills too big to compare is refused before the crawl",
+            skills_raised
+            == f"not installing into {skills_repo}: .claude/skills holds more than 2 "
+            f"entries, {crowded_tail}"
+            and skills_crawls == [],
+        )
+        listing, crowded_at = installer._claude_listing(
+            base / "no-such-claude", base / "no-such-claude" / "commands"
+        )
+        check(
+            "the .claude listing leaves out what isn't there",
+            (listing, crowded_at) == ({}, ""),
+        )
+        if os.geteuid() != 0:
+            shut_claude = base / "shut-claude"
+            (shut_claude / "commands").mkdir(parents=True)
+            shut_claude.chmod(0o600)
+            try:
+                shut, _crowded = installer._claude_listing(
+                    shut_claude, shut_claude / "commands"
+                )
+            finally:
+                shut_claude.chmod(0o700)
+            check(
+                "the .claude listing records a watched entry it can't look up",
+                shut
+                == {name: ("unreadable",) for name in installer.WATCHED_CLAUDE_ENTRIES},
+            )
+        else:
+            print("SKIP unreadable .claude entries: running as root")
 
         class GoneEntry:
             name = "vanished.md"
@@ -4379,6 +4928,41 @@ def main() -> int:
             "and an absent directory as empty",
             gone_listing == {"vanished.md": ("gone",)}
             and installer._commands_listing(base / "no-such-dir") == {},
+        )
+        # A directory is read no further than one entry past the cap, however
+        # many it holds, and one that vanishes or can't be read counts too.
+        pulled: list[str] = []
+        real_scandir = os.scandir
+
+        @contextlib.contextmanager
+        def counted_scandir(path):
+            with real_scandir(path) as scan:
+                yield (pulled.append(e.name) or e for e in scan)
+
+        wide = base / "wide-commands"
+        (wide / "sub").mkdir(parents=True)
+        for n in range(6):
+            (wide / "sub" / f"c{n}.md").write_text("x\n")
+        gone_many = [GoneEntry() for _ in range(4)]
+        for n, entry in enumerate(gone_many):
+            entry.name = f"vanished{n}.md"
+
+        @contextlib.contextmanager
+        def gone_many_scandir(_path):
+            yield iter(gone_many)
+
+        with mock.patch.object(installer, "MAX_LISTED_ENTRIES", 3):
+            with mock.patch.object(installer.os, "scandir", counted_scandir):
+                wide_listing = installer._commands_listing(wide)
+            with mock.patch.object(installer.os, "scandir", gone_many_scandir):
+                gone_capped = installer._commands_listing(base)
+        check(
+            "the .claude/commands listing reads a directory no further than the cap "
+            "allows, and counts entries that vanish against it",
+            wide_listing is None
+            and pulled[0] == "sub"
+            and len(pulled) == 1 + 3
+            and gone_capped is None,
         )
         if os.geteuid() != 0:
             shut_repo = dir_repo("cmd-shut")
@@ -4426,6 +5010,24 @@ def main() -> int:
             and f".claude/commands is a symlink to {git_hop / '.git' / 'x'}, inside .git/"
             in err
             and not (git_hop / ".git" / "x").exists(),
+        )
+        # A git directory kept elsewhere in the repo, as `git init
+        # --separate-git-dir` leaves one, is refused as .git/ is.
+        split = dir_repo("split-git")
+        for part in ("objects", "refs", "hooks"):
+            (split / "gitdir" / part).mkdir(parents=True)
+        (split / "gitdir" / "HEAD").write_text("ref: refs/heads/main\n")
+        (split / ".claude").mkdir()
+        (split / ".claude" / "commands").symlink_to(split / "gitdir" / "hooks")
+        rc, _out, err = run_cli_inproc("install", str(split))
+        check(
+            "install refuses a .claude/commands link into a git directory kept "
+            "elsewhere in the repo",
+            rc == 1
+            and f".claude/commands is a symlink to {split / 'gitdir' / 'hooks'}, "
+            "inside .git/"
+            in err
+            and not any((split / "gitdir" / "hooks").iterdir()),
         )
 
         dotfiles = base / "dotfiles" / "claude"
@@ -5137,6 +5739,52 @@ def main() -> int:
             "the error line escapes a backslash that could read as an escape",
             servicemap._shown_name("a\\u200bb\x07") == "a\\x5cu200bb\\x07"
             and servicemap._shown_name("a\\b") == "a\\b",
+        )
+        # A lookalike, which a path line keeps as it is (see forged_names), is
+        # escaped in an error: the space separators but U+0020, the Braille
+        # blank and private use, as the generators escape them.
+        lookalikes = {
+            c
+            for c in range(0x110000)
+            if unicodedata.category(chr(c)) == "Co"
+            or (unicodedata.category(chr(c)) == "Zs" and c != 0x20)
+        } | {0x2800}
+        check(
+            "the error line escapes every lookalike, and the hidden characters still",
+            {c for lo, hi in servicemap.LOOKALIKE_RANGES for c in range(lo, hi + 1)}
+            == lookalikes
+            and servicemap._shown_name("a\xa0b\u3000c\u2800d\ue000e\U000f0000f")
+            == "a\\xa0b\\u3000c\\u2800d\\ue000e\\U000f0000f"
+            and servicemap._shown_name("a\u2007\u205f\U0010fffd\u200bz")
+            == "a\\u2007\\u205f\\U0010fffd\\u200bz"
+            and servicemap._shown_name("a bé") == "a bé",
+        )
+        look = base / "lookalike"
+        look.mkdir()
+        (look / "nb\xa0sp\u202e").symlink_to(base / "outside")
+        look_rc, look_out, look_err = run_cli_inproc(
+            "map", "links", "--repo", str(look)
+        )
+        (look / "nb\xa0sp\u202e").unlink()
+        (look / "a\u3000b\u2800\ue000").symlink_to(base / "outside")
+        look_ascii = io.TextIOWrapper(io.BytesIO(), encoding="ascii", newline="\n")
+        look_ascii_err = io.StringIO()
+        with (
+            contextlib.redirect_stdout(look_ascii),
+            contextlib.redirect_stderr(look_ascii_err),
+        ):
+            look_ascii_rc = cli.main(["map", "links", "--repo", str(look)])
+            look_ascii.flush()
+        check(
+            "vld8 map links escapes a lookalike in the name its errors give",
+            (look_rc, look_out) == (1, "")
+            and look_err.startswith("ERROR: nb\\xa0sp\\u202e in ")
+            and look_ascii_rc == 1
+            and look_ascii.buffer.getvalue() == b""
+            and look_ascii_err.getvalue()
+            == "ERROR: a\\u3000b\\u2800\\ue000 can't be written in this output's "
+            "encoding, ascii, so the links can't be listed as plain text; run with "
+            "a UTF-8 locale\n",
         )
         # The walk is bounded in directories as well as in paths.
         deep = base / "deep"
