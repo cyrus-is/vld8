@@ -675,6 +675,31 @@ check(
     all(e and "\x1b" not in e and "\u202e" not in e for e in _escaped)
     and all(("\\x1b" in e or "\\u202e" in e) for e in _escaped),
 )
+# A github spec that fails to parse is repeated without its userinfo, for any
+# scheme, a password holding '@', or no scheme at all; still escaped.
+_unparsed = {
+    spec: _error_of(F.parse_github_spec, spec)
+    for spec in (
+        "https://user:ghp_tok@gitlab.com/o/r#v1",
+        "git+ssh://git:ghp_tok@github.com/",
+        "https://user:p@ss:ghp_tok@github.com/o",
+        "user:ghp_tok@github.com",
+        "https://x:ghp_tok@\x1b[2J/",
+    )
+}
+_prefix = "cannot parse owner/repo from github spec: "
+check(
+    "gh parse error leaves out the spec's userinfo",
+    list(_unparsed.values())
+    == [
+        f"{_prefix}'https://gitlab.com/o/r#v1'",
+        f"{_prefix}'git+ssh://github.com/'",
+        f"{_prefix}'https://github.com/o'",
+        f"{_prefix}'github.com'",
+        f"{_prefix}'https://\\x1b[2J/'",
+    ]
+    and not any("ghp_tok" in e for e in _unparsed.values()),
+)
 
 
 # --- network errors are escaped, clipped ValueErrors --------------------------

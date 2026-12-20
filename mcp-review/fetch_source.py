@@ -148,6 +148,21 @@ def split_pypi_spec(spec: str) -> tuple[str, str]:
     return name, ""
 
 
+def _without_userinfo(spec: str) -> str:
+    """``spec`` with any userinfo (``user:token@``) before its host left out.
+
+    For repeating a spec in a message: the host is what follows ``://``, or
+    with none the start, up to the first ``/``, and everything in it up to
+    its last ``@`` goes, however the scheme is spelled. A ``#ref`` is kept.
+    """
+    s, hash_mark, ref = spec.partition("#")
+    scheme, sep, rest = s.partition("://")
+    if not sep:
+        scheme, rest = "", s
+    host, slash, path = rest.partition("/")
+    return f"{scheme}{sep}{host.rpartition('@')[2]}{slash}{path}{hash_mark}{ref}"
+
+
 def parse_github_spec(spec: str) -> tuple[str, str, str]:
     """Parse a github/git spec into (owner, repo, ref). ref may be '' if none.
     Accepts 'github:owner/repo#ref', 'git+https://github.com/owner/repo.git#ref',
@@ -165,9 +180,8 @@ def parse_github_spec(spec: str) -> tuple[str, str, str]:
     s = re.sub(r"\.git$", "", s).strip("/")
     parts = s.split("/")
     if len(parts) < 2 or not parts[0] or not parts[1]:
-        raise ValueError(
-            f"cannot parse owner/repo from github spec: '{terminal_safe(str(spec))}'"
-        )
+        shown = terminal_safe(_without_userinfo(str(spec)))
+        raise ValueError(f"cannot parse owner/repo from github spec: '{shown}'")
     return parts[0], parts[1], ref
 
 
