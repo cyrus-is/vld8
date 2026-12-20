@@ -1404,7 +1404,7 @@ def test_docs_and_skill_alignment() -> None:
             # The walk takes an absolute path; given a relative one, its `case`
             # still ends it, where `${d%/*}` alone leaves a path with no `/`
             # unchanged and would loop for ever.
-            relative = ["vendor/vld8", "../vld8", "~/src/vld8", "bin", "bin/"]
+            relative = ["vendor/vld8", "../vld8", "~user/src/vld8", "bin", "bin/"]
             walks = [
                 run_sh(
                     shell,
