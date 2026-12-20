@@ -564,8 +564,11 @@ read the manifest as text instead.
 |---|---|---|
 | `Package.swift` | `Package.swift`: the targets (`.target`, `.executableTarget`, `.testTarget`, `.macro`, `.plugin`, `.binaryTarget`, `.systemLibrary`), each target's `dependencies:`, the `products:`, the package `dependencies:` and the `platforms:` floors | `swift package dump-package`: the same as JSON, including anything the manifest computes |
 | `*.xcodeproj` / `*.xcworkspace` | `project.pbxproj` inside each `.xcodeproj`: each `PBXNativeTarget`'s `name`, `productType` and `packageProductDependencies`; shared scheme names under `xcshareddata/xcschemes/`; a workspace's projects in its `contents.xcworkspacedata` | `xcodebuild -list -json`: scheme and target names |
-| `package.json` workspaces | the root `package.json`'s `workspaces`, or `pnpm-workspace.yaml`'s `packages`, with the globs expanded by listing directories; each member's `package.json` `name`, and its dependencies that name another member | `npm query .workspace` / `pnpm -r list --json`; where `npm query .workspace` prints `[]`, as it does with no installed `node_modules` tree, read the workspaces from `package.json` as text, as the "Read as text" column says |
+| `package.json` workspaces | the root `package.json`'s `workspaces`, or `pnpm-workspace.yaml`'s `packages`, with the globs expanded by listing directories; each member's `package.json` `name`, and its dependencies that name another member | `npm query .workspace` / `pnpm -r list --json` |
 | `Cargo.toml` workspace | the root `Cargo.toml`'s `[workspace]` `members` (globs expanded) and `exclude`; each member's `[package]` `name`, and its dependencies that have a `path`, directly or through `workspace = true` on a root `[workspace.dependencies]` entry that has one (a dependency renamed with `package` names that package) | `cargo metadata --format-version 1` |
+
+Where `npm query .workspace` prints `[]`, as it does with no installed `node_modules` tree, read
+the workspaces from `package.json` as text, as the "Read as text" column says.
 
 Expand a manifest's globs with your file tools, never by putting text from a manifest into a shell
 command. Skip a member, path or directory that is absolute or leads outside the repository,

@@ -2715,11 +2715,13 @@ def test_phase_1a_build_tools() -> None:
     )
     # `npm query .workspace` prints `[]` with no installed tree, which is no
     # workspace list; and a headless crawl refuses a compound shell command, so
-    # the skill reads files with the Read tool. Both lines reach the crawl.
+    # the skill reads files with the Read tool. Both lines reach the crawl. The
+    # npm line follows the table, whose last column names only the commands
+    # the crawl allows with --run-build-tools.
     npm_empty = (
-        "where `npm query .workspace` prints `[]`, as it does with no installed "
+        "Where `npm query .workspace` prints `[]`, as it does with no installed "
         "`node_modules` tree, read the workspaces from `package.json` as text, as the "
-        '"Read as text" column says'
+        '"Read as text" column says.'
     )
     read_tool = (
         "- Read files with your Read tool, not with a shell loop or chain of commands "
@@ -2730,7 +2732,11 @@ def test_phase_1a_build_tools() -> None:
     check(
         "Phase 1a reads npm workspaces as text when `npm query` finds none, and the "
         "skill reads files with the Read tool, in the headless crawl too",
-        rows[2][2].endswith(npm_empty)
+        rows[2][2] == "`npm query .workspace` / `pnpm -r list --json`"
+        and npm_empty in flat
+        and flat.index("| `cargo metadata --format-version 1` |")
+        < flat.index(npm_empty)
+        < flat.index("Expand a manifest's globs with your file tools")
         and read_tool in " ".join(skill_md.split())
         and all(
             npm_empty in " ".join(prompt.split())
