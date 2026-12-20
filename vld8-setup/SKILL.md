@@ -46,39 +46,53 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 - First, before this skill runs anything else, check `PATH`: run `printf '%s\n' "$PATH"`. Every
   command this skill runs by name is looked up through it, from `realpath` and `command -v` here
   to `ls`, `grep` and `go` in step 2's crawl. An empty entry, `.`, or any other relative entry is
-  looked up from the current directory, which is often the target and is the target in step 2:
-  through one, a command could run a program the target ships. If any `:`-separated entry is
-  empty or doesn't start with `/`, stop, and tell the user which entry, and that they can take it
-  out of `PATH` and restart Claude Code.
+  looked up from the current directory, which is often the target and is the target in step 2,
+  and an absolute entry inside the target, such as a project virtualenv's `bin` or one direnv
+  adds, is the target's own, as is one inside the checkout that holds it, such as a monorepo the
+  target is part of: through either, a command could run a program the target ships. The target
+  repo is the directory the next item names. If any `:`-separated entry is empty, doesn't start
+  with `/`, or is, or lies inside, the target repo or the checkout that holds it, stop, and tell
+  the user which entry, and that they can take it out of `PATH` and restart Claude Code. That
+  checkout is the nearest of the target repo, as it resolves, and its parents that holds a
+  `.git`, whether a directory, a file or a link: test each with
+  `builtin test -e '<directory>/.git' || builtin test -L '<directory>/.git'`, never with git.
+  Where none holds one, there is no such checkout. Compare each entry, and the directory it
+  resolves to, with the target repo, the directory that resolves to, and that checkout. Resolve a
+  directory with the shell's own `cd` and `pwd -P`, as
+  `(builtin cd -- '<directory>' && builtin pwd -P)`, not with `realpath`, which is looked up
+  through the `PATH` this check hasn't cleared yet; compare an entry that doesn't exist as
+  written.
 - The **target repo** is the current working directory unless the user names another path.
-  `<target>` in the steps below is that directory resolved with `realpath`. Never take it from git:
+  `<target>` in the steps below is that directory resolved with `realpath`, and **its checkout**
+  is the checkout that holds it, which the `PATH` check found. Never take either from git:
   `git rev-parse --show-toplevel` can name a repository that encloses the target, or any directory
   a `.git/config` chooses. Put each path you fill into a command in single quotes, writing a `'`
   inside it as `'\''`.
 - Find the vld8 **toolkit** (the clone holding the generators). In order:
-  1. Run `command -v vld8`. If it prints an absolute path that lies outside `<target>`, as its
-     `realpath` does, use that CLI, which embeds everything, and run it as `PYTHONPATH= '<vld8>' …`, with that
-     path, wherever this skill says `vld8`: the empty `PYTHONPATH` keeps one from leading it into
-     the target. A relative path, or one inside `<target>`, is a file the target ships, found
-     through PATH: don't run it, and go on to the next option.
+  1. Run `command -v vld8`. If it prints an absolute path that lies outside `<target>` and its
+     checkout, as its `realpath` does, use that CLI, which embeds everything, and run it as
+     `PYTHONPATH= '<vld8>' …`, with that path, wherever this skill says `vld8`: the empty
+     `PYTHONPATH` keeps one from leading it into the target. A relative path, or one inside
+     `<target>` or its checkout, is a file that came with the target, found through PATH: don't
+     run it, and go on to the next option.
   2. Else look for a local clone of the vld8 repo; if you cannot find one, ask the user for its path.
-     Use a clone only if its `realpath` lies outside `<target>`. A vld8 checkout inside the target
-     came with it, and its scripts and skill text are the target's: don't use it. Ask the user for
-     a clone outside, or to install the CLI.
+     Use a clone only if its `realpath` lies outside `<target>` and its checkout. A vld8 checkout
+     inside either came with the target, and its scripts and skill text are the target's: don't
+     use it. Ask the user for a clone outside, or to install the CLI.
 
      A clone runs as `PYTHONPATH='<toolkit>' '<python>' -P -m vld8 …`. `<python>` is Python 3.14
      or later, which vld8 needs, found now, before step 2 changes directory. Take the path
      `command -v python3.14`, or else `command -v python3`, prints, and check it before you run
-     it: it must be absolute, and it and its `realpath` must both lie outside `<target>`. A
-     version manager's shim there picks its interpreter from files in the current directory, so
-     then ask it from outside the target:
+     it: it must be absolute, and it and its `realpath` must both lie outside `<target>` and its
+     checkout. A version manager's shim there picks its interpreter from files in the current
+     directory, so then ask it from outside the target:
      `(cd / && '<that path>' -c 'import sys; print(sys.executable)')`. Use the path that prints
      only when it passes the same two checks and `'<python>' --version` says 3.14 or later. Run it
      by that path wherever this skill says `<python>`.
 - Find `<go>` now as well, since the map skill runs `go list` in every crawl. Take the path
   `command -v go` prints, if any, and check it before you run it: it must be absolute, and it and
-  its `realpath` must both lie outside `<target>`. A version manager's shim picks its Go from files
-  in the current directory, so then ask it from outside the target:
+  its `realpath` must both lie outside `<target>` and its checkout. A version manager's shim picks
+  its Go from files in the current directory, so then ask it from outside the target:
   `(cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`. `<go>` is `<GOROOT>/bin/go` from what
   that prints, used only when it passes the same two checks. If `go` isn't found, or a check
   fails, there is no `<go>`, and step 2 treats Go as not installed.

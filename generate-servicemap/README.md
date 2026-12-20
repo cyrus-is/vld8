@@ -74,6 +74,13 @@ For Go it always runs `go list`, with `GOTOOLCHAIN=local`, `GOPROXY=off`, `GONOP
 `-buildvcs=false`, so it downloads nothing and runs none of the repo's code or version-control
 configuration.
 
+Run directly, `/vld8-map` first checks `PATH`, as `/vld8-setup` does: it stops, and says which
+entry, if one is empty, relative, or inside the repo or the checkout that holds it, since a command
+looked up through it could run a program the repo ships. It runs `go` by an absolute path outside
+both, asking a version manager's shim from outside the repo where its Go is, and without one it
+reads the Go modules as text. `vld8 install --crawl` makes these checks itself instead: it takes
+those entries out of the crawl's `PATH` and finds Go before the crawl starts.
+
 ## What it produces
 
 A `servicemap.json` (schema v1.2.0) containing:
@@ -284,7 +291,7 @@ The skill writes each `evidence[]` entry without its hash, then runs
 that have no valid hash yet and prints each one's hash, computed with the validator's own code, so
 no file name passes through a shell command. An entry that already has a valid hash, and all of a
 stale component's evidence, are left alone, so `--check-evidence` still reports their drift. An
-entry left alone with no valid hash has no baseline to keep, so the skill deletes it and says so. The command reads only files relative to the repo root, follows a symlink only within the
+entry left alone with no valid hash has no baseline to keep, so the skill deletes it and says so. The command reads cited files only relative to the repo root, follows a symlink only within the
 repo and outside `.git` (as `--check-evidence` now does too), reads a file only up to the
 validator's 2 MiB cap, and never writes the map.
 
@@ -294,4 +301,4 @@ Re-running the skill with an existing `servicemap.json` at the target path trigg
 - New components are added
 - Existing components are re-crawled and updated
 - Components not found in the latest crawl are marked `stale` (not deleted)
-- Fields with `manual_override: true` are preserved
+- Fields with `manual_override: true` are preserved, except `evidence[]`, which follows the skill's evidence rules: in a component the crawl found, an entry that has moved is re-pointed and hashed again, and the others are hashed, left alone or deleted as above
