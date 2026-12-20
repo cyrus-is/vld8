@@ -914,7 +914,9 @@ class _RepoFileCache:
     cased, is refused before anything is opened. The rest is opened one name
     at a time from a descriptor on ``repo_root``, each with ``O_NOFOLLOW``,
     so no symlink is followed and the read stays under ``repo_root``; a name
-    that opens its folder's .git by another spelling is refused too. The
+    that opens its folder's .git by another spelling is refused too, and so
+    is a folder on the way that git would open as a git directory
+    (checks._laid_out_as_git_dir), as checks.in_repo_tree refuses one. The
     file opened must be a regular file within ``MAX_CITED_FILE_BYTES``.
     """
 
@@ -1035,7 +1037,11 @@ class _RepoFileCache:
                     return self._remember(
                         rel_file, "error", None, f"cannot stat {rel_file}: {detail}", 0
                     )
-                is_git = _opened_git(dir_fd, next_fd)
+                # A folder git would open as a git directory counts as .git
+                # does: one `git init --separate-git-dir` put in the tree, say.
+                is_git = _opened_git(dir_fd, next_fd) or checks._laid_out_as_git_dir(
+                    ".", dir_fd=next_fd
+                )
                 os.close(dir_fd)
                 dir_fd = next_fd
                 if is_git:
