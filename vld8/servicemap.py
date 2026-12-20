@@ -1356,7 +1356,7 @@ def _repo_link_on_way(path: Path, root: Path) -> Path | None:
     The way is walked as the system walks it: from the current directory for
     a relative path, each ``..`` from the directory reached so far, and a
     symlink outside ``root`` followed, since the root itself may be reached
-    through one (on macOS, /tmp is a link to /private/tmp). A symlink in
+    through one, as on macOS, where /tmp is a link. A symlink in
     ``root`` or below it is returned wherever it leads. The walk stops at the
     first part that isn't there. OSError when a part can't be looked up or
     followed.
