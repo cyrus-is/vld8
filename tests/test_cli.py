@@ -2092,6 +2092,15 @@ def main() -> int:
             return lambda c: any(servicemap._bash_rule_matches(r, c) for r in rules)
 
         denied_before, tools_denied = denier(argv), denier(tools_argv)
+        # A deny rule beats an allow rule, so none may match a command the flag
+        # allows; without the flag, the lists deny each of them as well.
+        allowed_by_flag = [rule[len("Bash(") : -1] for rule in build_tool_rules]
+        check(
+            "no deny rule matches a command --run-build-tools allows, and without "
+            "the flag each is denied too",
+            not any(tools_denied(c) for c in allowed_by_flag)
+            and all(denied_before(c) for c in allowed_by_flag),
+        )
         either_way = [
             *("next build", "cdktf synth", "wrangler deploy", "ampx", "amplify push"),
             *("ntl build", "pipx run app", "pipx install .", "bunx next build"),
