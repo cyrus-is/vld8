@@ -4054,8 +4054,11 @@ def main() -> int:
     # lies inside the target or the checkout that holds it, would find programs
     # the target ships. The check comes first, whatever the flags, resolves with
     # shell builtins, not `realpath`, a `cd` the user's profile defines or the
-    # chpwd hooks zsh's own `cd` runs, and tests an entry by file identity, so a
-    # spelling in another letter case still counts as the target.
+    # chpwd hooks zsh's own `cd` runs, with CDPATH empty so a relative directory
+    # is the current one's, and tests an entry by file identity, so a spelling
+    # in another letter case still counts as the target. Its walk ends on a
+    # path with no `/`, and an entry cd can't resolve is walked through its
+    # nearest parent cd can, as vld8 resolves the part of a path that exists.
     check(
         "/vld8-setup checks PATH for an empty or relative entry, or one that is or "
         "lies inside the target or its checkout, before it runs anything",
@@ -4077,9 +4080,10 @@ def main() -> int:
         "each with `builtin test -e '<directory>/.git' || builtin test -L "
         "'<directory>/.git'`, never with git."
         in step1
-        and "Resolve a directory with the shell's own `cd` and `pwd -P`, and in zsh "
-        "with `cd -q`, which runs no `chpwd` hook, as `(if builtin test -n "
-        '"${ZSH_VERSION-}"; then builtin cd -q -- '
+        and "Resolve a directory with the shell's own `cd` and `pwd -P`, with `CDPATH` "
+        "empty, so that `cd` finds a relative directory in the current one and never "
+        "in a `CDPATH` entry, and in zsh with `cd -q`, which runs no `chpwd` hook, as "
+        '`(CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- '
         "'<directory>'; else builtin cd -- '<directory>'; fi && builtin pwd -P)`, not "
         "with `realpath`"
         in step1
@@ -4089,13 +4093,23 @@ def main() -> int:
         "the target repo or that checkout, as `d='<entry>'; while builtin test -n "
         '"$d"; do if builtin test "$d" -ef '
         "'<target repo>' || builtin test \"$d\" -ef '<checkout>'; then builtin echo "
-        "inside; break; fi; d=${d%/*}; done`"
+        "inside; break; fi; case $d in */*) d=${d%/*};; *) d=;; esac; done`"
+        in step1
+        and "The walk takes an absolute path, and its `case` ends it at a path with no "
+        "`/` left."
+        in step1
+        and "Where `cd` can't resolve an entry, as when it doesn't exist, walk the "
+        "entry as written, then resolve its parents in turn, nearest first, until `cd` "
+        "resolves one, and walk the directory that prints in place of the one the "
+        "entry would resolve to: a link on the way can lead inside either."
         in step1
         and "Every check below that a path lies outside the target repo and the "
         "checkout that holds it runs this walk, with that path as `<entry>`: the path "
         "lies outside them when the walk prints nothing."
         in step1
         and "the directory that resolves to" not in step1
+        and "Test an entry that doesn't exist as written." not in step1
+        and "fi; d=${d%/*}; done" not in step1
         and step1.index("check `PATH`")
         < step1.index("The **target repo** is the current working directory")
         and "--no-servicemap` was passed, check `PATH`" not in step1,

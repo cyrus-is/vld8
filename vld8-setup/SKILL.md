@@ -57,18 +57,23 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
   `.git`, whether a directory, a file or a link: test each with
   `builtin test -e '<directory>/.git' || builtin test -L '<directory>/.git'`, never with git.
   Where none holds one, there is no such checkout. Resolve a directory with the shell's own `cd`
-  and `pwd -P`, and in zsh with `cd -q`, which runs no `chpwd` hook, as
-  `(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- '<directory>'; else builtin cd -- '<directory>'; fi && builtin pwd -P)`,
+  and `pwd -P`, with `CDPATH` empty, so that `cd` finds a relative directory in the current one
+  and never in a `CDPATH` entry, and in zsh with `cd -q`, which runs no `chpwd` hook, as
+  `(CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- '<directory>'; else builtin cd -- '<directory>'; fi && builtin pwd -P)`,
   not with `realpath`, which is looked up through the `PATH` this check hasn't cleared yet. Then
   test each entry, and the directory it resolves to, by file identity, not by how it is spelled:
   `pwd -P` can keep the letter case a name was typed in. Walk it and its parents, and stop at one
   that is the same directory as the target repo or that checkout, as
-  `d='<entry>'; while builtin test -n "$d"; do if builtin test "$d" -ef '<target repo>' || builtin test "$d" -ef '<checkout>'; then builtin echo inside; break; fi; d=${d%/*}; done`,
-  leaving out the checkout's test where there is none. It prints `inside` for an entry that is,
-  or lies inside, either of them, however the entry spells it: in another letter case or Unicode
-  form, or through a link. Test an entry that doesn't exist as written. Every check below that a
-  path lies outside the target repo and the checkout that holds it runs this walk, with that path
-  as `<entry>`: the path lies outside them when the walk prints nothing.
+  `d='<entry>'; while builtin test -n "$d"; do if builtin test "$d" -ef '<target repo>' || builtin test "$d" -ef '<checkout>'; then builtin echo inside; break; fi; case $d in */*) d=${d%/*};; *) d=;; esac; done`,
+  leaving out the checkout's test where there is none. The walk takes an absolute path, and its
+  `case` ends it at a path with no `/` left. It prints `inside` for an entry that is, or lies
+  inside, either of them, however the entry spells it: in another letter case or Unicode form, or
+  through a link. Where `cd` can't resolve an entry, as when it doesn't exist, walk the entry as
+  written, then resolve its parents in turn, nearest first, until `cd` resolves one, and walk the
+  directory that prints in place of the one the entry would resolve to: a link on the way can
+  lead inside either. Every check below that a path lies outside the target repo and the checkout
+  that holds it runs this walk, with that path as `<entry>`: the path lies outside them when the
+  walk prints nothing.
 - The **target repo** is the current working directory unless the user names another path.
   `<target>` in the steps below is that directory resolved with `realpath`, and **its checkout**
   is the checkout that holds it, which the `PATH` check found. Never take either from git:
