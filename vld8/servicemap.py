@@ -7,10 +7,14 @@ resolves a map by the best method available to the caller:
 * ``reuse``    — an existing ``servicemap.json`` at the target root is used as-is.
 * ``crawl``    — run the crawl headlessly with ``claude -p``, handing it the
                  text of vld8's own servicemap skill rather than a slash
-                 command, with the target's project settings, skills and
-                 commands turned off, and the repo's build tools denied
-                 unless --run-build-tools is passed. Requires the ``claude``
-                 CLI on PATH.
+                 command, in Claude Code's --restricted mode: no settings
+                 file is loaded, the target's or the user's, no skill or
+                 command can be invoked, and only vld8's own rules and
+                 managed settings allow a tool. The repo's build tools
+                 don't run unless --run-build-tools is passed, which allows
+                 exactly :data:`RUN_BUILD_TOOL_RULES`. Requires the
+                 ``claude`` CLI on PATH, :data:`CLAUDE_MIN_VERSION` or
+                 later.
 * ``disabled`` — ``--no-service-map`` was passed; ignore any existing map and
                  run the generators with ``--no-service-map``.
 * ``skip``     — no map found and crawl not requested; generators run with
@@ -22,6 +26,7 @@ installer via ``service_map=``.
 """
 
 import contextlib
+import errno
 import heapq
 import json
 import os
@@ -130,10 +135,11 @@ def acquire(
     ``no_service_map`` — ignore any existing map and generate map-less skills.
     ``crawl`` — when True and no map exists, run the headless ``claude -p`` crawl.
     ``run_build_tools`` — let that crawl run the repo's build tools (see
-    :data:`BUILD_TOOL_COMMANDS`); only with ``crawl``.
+    :data:`RUN_BUILD_TOOL_RULES`); only with ``crawl``.
     ``before_crawl`` — called with no arguments once the crawl is to run, just
     before it starts, and never when it doesn't; what it raises stops the
-    crawl.
+    crawl. A ``claude`` older than :data:`CLAUDE_MIN_VERSION` stops it first
+    (see :func:`_check_claude_version`).
     """
     if no_service_map and (service_map is not None or crawl):
         raise ValueError(
@@ -181,6 +187,7 @@ def acquire(
             "--crawl needs the `claude` CLI on PATH, which was not found. "
             "Install Claude Code, omit --crawl to skip the map, or pass --service-map."
         )
+    _check_claude_version(target)
 
     if before_crawl is not None:
         before_crawl()
@@ -197,23 +204,40 @@ def acquire(
 
 # How the crawl runs claude. A slash command would run whatever the target
 # repo holds under that name, as a command or as a project skill, which takes
-# precedence; and project settings can add hooks and grant tool permissions.
-# So the skill's text goes in on stdin, project and local settings aren't
-# loaded, no skill or command can be invoked, and only MCP servers named on
-# the command line (none) start. Tool permissions come from user settings,
-# and the rules :func:`_crawl_argv` adds. The permission mode is dontAsk,
-# whatever the user's settings name as their default: a tool use that no rule
-# allows is denied, never let through as bypassPermissions or acceptEdits
-# would, since nobody is there to ask.
+# precedence; and settings can add hooks and grant tool permissions. So the
+# skill's text goes in on stdin, and claude runs in its --restricted mode,
+# which loads no settings file: neither the target's project and local
+# settings nor the user's own, so the user's allow rules, hooks, plugins and
+# memory don't apply to a crawl of a repo that may be someone else's. Only
+# managed settings and the --settings :func:`_crawl_argv` passes apply.
+# --restricted also confines the file tools to the working directory and the
+# --add-dir ones, and leaves out the tools that run code unless --tools names
+# them: --tools names the six the skill uses, as one value, since from 2.1.333
+# on several values stop the launch. No skill or command can be invoked, and
+# only MCP servers named on the command line (none) start. The permission mode
+# is dontAsk: a tool use that no rule allows is denied, never let through,
+# since nobody is there to ask. So the control is --restricted, with vld8's
+# own allow rules under dontAsk. It goes in as the option, never as
+# CLAUDE_CODE_RESTRICTED, which a claude without the mode would ignore; one
+# without the option refuses it and doesn't start.
 CRAWL_OPTIONS = (
     "-p",
-    "--setting-sources",
-    "user",
+    "--restricted",
+    "--tools",
+    "Bash,Read,Edit,Write,Glob,Grep",
     "--permission-mode",
     "dontAsk",
     "--disable-slash-commands",
     "--strict-mcp-config",
 )
+# The oldest Claude Code the crawl runs on. --restricted came in 2.1.248, and
+# fixes to it came through 2.1.316, among them one for tools that register
+# after launch; 2.1.340 is the oldest the crawl's command line has been run
+# on. vld8 asks the crawl's claude its version before the crawl (see
+# _check_claude_version).
+CLAUDE_MIN_VERSION = (2, 1, 340)
+# How long `claude --version` has to answer.
+CLAUDE_VERSION_TIMEOUT_SECONDS = 60
 
 # The commands the map skill's Phase 1a names as running the repository's
 # code, and other names for them. The crawl runs with them denied, so the
@@ -236,11 +260,16 @@ CRAWL_OPTIONS = (
 # finds make and no rule matches it; that holds for every rule, git's
 # included), a binary renamed or copied under another name, a distribution's
 # name the lists missed, or a tool no list names. So the lists aren't the
-# control: the crawl's dontAsk mode (see CRAWL_OPTIONS) and the user's own
-# allow rules are, and the lists only narrow what a broad allow rule lets
-# through.
+# control: --restricted, with vld8's own allow rules under dontAsk, is (see
+# CRAWL_OPTIONS), and none of those rules allows a listed command, except
+# with --run-build-tools: then RUN_BUILD_TOOL_RULES allows five commands of
+# BUILD_TOOL_COMMANDS' tools, whose denies the flag lifts. The lists
+# are a second layer, kept as they are: they narrow what anything else that
+# still reaches the crawl would let through, such as an allow rule in managed
+# settings, or a vld8 rule that one day allows too much.
 #
-# The table's tools, which --run-build-tools lets the crawl run:
+# The table's tools, whose commands --run-build-tools lets the crawl run (see
+# RUN_BUILD_TOOL_RULES):
 # `swift package dump-package` builds and runs Package.swift, `xcodebuild
 # -list` resolves a project's Swift packages by running their manifests, and
 # npm, pnpm and cargo read configuration in the repository that can name
@@ -298,6 +327,17 @@ BUILD_TOOL_COMMANDS = (
     "rustfmt",
     "rls",
 )
+# What --run-build-tools allows the crawl, which allows no build tool without
+# it: each command in the map skill's "With --run-build-tools" column, exactly
+# as it is written there. No other build command runs, flag or not. Each of
+# these runs the repository's code.
+RUN_BUILD_TOOL_RULES = (
+    "swift package dump-package",
+    "xcodebuild -list -json",
+    "npm query .workspace",
+    "pnpm -r list --json",
+    "cargo metadata --format-version 1",
+)
 # What the skill never runs, flag or not:
 # - the go subcommands that run the repository's code, and `go -C` in each
 #   spelling go takes, which reaches them from another directory; golang.org/
@@ -342,8 +382,10 @@ BUILD_TOOL_COMMANDS = (
 # whole. Those that run a command handed to them (COMMAND_RUNNERS), and bun,
 # bunx and deno, are denied either way. The npm ecosystem's package managers
 # and script runners (BUILD_TOOL_COMMANDS) are denied without
-# --run-build-tools; with it they, and the repository's npm scripts, reach any
-# of these. A runner no list names reaches them too, flag or not.
+# --run-build-tools. With it, the crawl allows them only as
+# RUN_BUILD_TOOL_RULES, and the repository's code those run can reach any of
+# these. A runner no list names reaches them too, but only where an allow rule
+# lets it run, and vld8's rules allow none (see CRAWL_OPTIONS).
 NEVER_RUN_COMMANDS = (
     "go run",
     "go test",
@@ -444,9 +486,10 @@ NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
 #   `dotenv` and `dotenv-cli`, `dotenvx` and its `dx` (also the name deno
 #   gives `deno x`), and `env-cmd`;
 # - the shells, by the names their packages install (Debian's `bash-static`,
-#   `lksh`, `rlksh`, `rmksh` and `mksh-static` among them), and `eval`,
-#   `exec`, `source` and `.`, with `builtin`, which runs any of those; and
-#   busybox and toybox, which hold a shell and more;
+#   `lksh`, `rlksh`, `rmksh`, `mksh-static` and `bsd-csh`, and the
+#   restricted and versioned `rbash`, `rzsh`, `rksh`, `zsh5` and `rksh93`,
+#   among them), and `eval`, `exec`, `source` and `.`, with `builtin`, which
+#   runs any of those; and busybox and toybox, which hold a shell and more;
 # - the programs that run the command they are given: macOS's `caffeinate`,
 #   `arch`, `sandbox-exec` and `taskpolicy`; util-linux's `script`,
 #   `scriptlive`, `setsid`, `setpgid`, `setpriv`, `setarch` (also as
@@ -700,8 +743,8 @@ DENIED_PYTHON_MODULES = (
 # with no space, as in `-Ic"…"`, nor a module after an option cluster, as in
 # `-Im pytest`: a rule with a wildcard before the `m` would also deny the
 # skill's commands, which start `python -P -m vld8`, for a repository whose
-# path holds text such as `m pip`. The dontAsk mode (see CRAWL_OPTIONS) runs
-# no python command a rule doesn't allow.
+# path holds text such as `m pip`. No python command runs that no rule allows
+# (see CRAWL_OPTIONS), and vld8's rules allow only the skill's vld8 commands.
 DENIED_PATTERNS = (
     "go env *-w*",
     "go env *-u*",
@@ -711,25 +754,26 @@ DENIED_PATTERNS = (
     *(f"python* -m {module}*" for module in DENIED_PYTHON_MODULES),
     *(f"python* -m{module}*" for module in DENIED_PYTHON_MODULES),
 )
-# git, denied whole, so a crawl runs none by these names, whatever the user's
-# rules allow: a deny rule beats an allow rule. Like any rule, these miss a
-# spelling they don't hold (see the note above BUILD_TOOL_COMMANDS), which only
-# a broad allow rule lets through. git has too many ways to run a program, or
-# to read or write outside the repository, for rules to deny them one by one:
-# options and settings that name a program, long options taken by any prefix
-# that names only one, `-C`, `--work-tree`, `--no-index` and the user's
-# aliases. The skill needs none: the crawl names the repository for it (see
-# _crawl_repo_name). `git-*` covers git's commands run as programs of their
-# own, such as `git-upload-pack`, and `scalar` and `gitk` are git's own
+# git, denied whole, so a crawl runs none by these names, whatever an allow
+# rule that reaches the crawl, such as one in managed settings, allows: a deny
+# rule beats an allow rule, and vld8's rules allow no git. Like any rule, these
+# miss a spelling they don't hold (see the note above BUILD_TOOL_COMMANDS),
+# which only a broad allow rule lets through. git has too many ways to run a
+# program, or to read or write outside the repository, for rules to deny them
+# one by one: options and settings that name a program, long options taken by
+# any prefix that names only one, `-C`, `--work-tree`, `--no-index` and the
+# user's aliases. The skill needs none: the crawl names the repository for it
+# (see _crawl_repo_name). `git-*` covers git's commands run as programs of
+# their own, such as `git-upload-pack`, and `scalar` and `gitk` are git's own
 # programs by other names: scalar takes `-C` and `-c` as git does, its
 # commands run git, and `scalar register` schedules background maintenance
 # that outlasts the crawl; gitk runs git. The git that claude runs itself,
 # which no rule covers, runs with CRAWL_GIT_CONFIG.
 GIT_RULES = ("git:*", "git-*", "scalar:*", "gitk:*")
 # The skill's Go command, exactly as it runs it from each directory that holds
-# a go.mod. The crawl allows it when it lets go run: nothing else allows it in
-# the dontAsk mode, and the crawl's environment sets the same variables, for a
-# go run some other way (see _crawl_env).
+# a go.mod. The crawl allows it when it lets go run: no other rule of vld8's
+# allows go (see CRAWL_OPTIONS), and the crawl's environment sets the same
+# variables, for a go run some other way (see _crawl_env).
 GO_LIST_COMMAND = (
     "GOTOOLCHAIN=local GOPROXY=off GONOPROXY=none go list -buildvcs=false -e "
     "-f '{{.ImportPath}}: {{join .Imports \" \"}}' ./..."
@@ -803,17 +847,22 @@ def _crawl_argv(
 ) -> list[str]:
     """The command line for a crawl, with ``claude`` the CLI's path.
 
-    The dontAsk mode (see :data:`CRAWL_OPTIONS`) denies what no rule allows,
-    so the crawl allows what the skill needs from outside the repository, or
-    writes, and no more: its ``vld8 map`` commands, so no user rule need name
-    this vld8's path; reading vld8's schema, wherever it is; its ``go list``
-    command (:data:`GO_LIST_COMMAND`), unless ``deny_go``; and writing the
+    In the --restricted and dontAsk modes (see :data:`CRAWL_OPTIONS`), only
+    these rules and managed settings allow anything, so the crawl allows what
+    the skill needs to run or write, and no more: its ``vld8 map`` commands;
+    its ``go list`` command (:data:`GO_LIST_COMMAND`), unless ``deny_go``;
+    with ``run_build_tools``, :data:`RUN_BUILD_TOOL_RULES`; and writing the
     map, the ``target``'s ``servicemap.json`` and no other file. The rules go
     in as JSON settings: on the command line, ``--allowedTools`` ends a rule
     at its first ``)``, which a path can hold. So do the rules that deny
     writes under the ``target``'s ``.claude`` (see
-    :func:`_claude_write_denies`). ``deny_go`` denies ``go`` itself, for a
-    ``go`` on PATH that can't be trusted (see :func:`_crawl_go`).
+    :func:`_claude_write_denies`). vld8's schema is read through ``--add-dir``
+    on its directory, as it resolves and as ``vld8 map schema`` prints it,
+    since --restricted keeps the file tools in those and the working
+    directory, whatever a rule allows; in a clone and in the wheel, that
+    directory holds only the schema. ``deny_go`` denies ``go`` itself, for a
+    ``go`` on PATH that can't be trusted (see :func:`_crawl_go`). The deny
+    lists are a second layer (see the note above :data:`BUILD_TOOL_COMMANDS`).
     """
     denied = NEVER_RUN_COMMANDS + NEVER_RUN_FLAGS + COMMAND_RUNNERS
     if not run_build_tools:
@@ -822,24 +871,25 @@ def _crawl_argv(
     rules += [f"Bash({pattern})" for pattern in DENIED_PATTERNS]
     rules += [f"Bash({rule})" for rule in GIT_RULES]
     allow = [f"Bash({_vld8_command()} map:*)"]
-    # As `vld8 map schema` prints it, and as it resolves.
-    for schema in dict.fromkeys(
-        (paths.SERVICEMAP_SCHEMA, paths.SERVICEMAP_SCHEMA.resolve())
-    ):
-        allow.append(f"Read(/{_glob_escaped(str(schema))})")
     if deny_go:
         rules.append(_deny_rule("go"))
     else:
         allow.append(f"Bash({GO_LIST_COMMAND})")
+    if run_build_tools:
+        allow += [f"Bash({rule})" for rule in RUN_BUILD_TOOL_RULES]
     settings: dict = {"permissions": {"allow": allow}}
     if target is not None:
         # Where `vld8 map check-path` puts it, which the skill writes to.
         out = _glob_escaped(str(target.resolve() / SERVICEMAP_FILE))
         settings["permissions"]["allow"].append(f"Edit(/{out})")
         settings["permissions"]["deny"] = _claude_write_denies(target)
+    schema_dirs = dict.fromkeys(
+        (paths.SERVICEMAP_SCHEMA.resolve().parent, paths.SERVICEMAP_SCHEMA.parent)
+    )
     return [
         claude,
         *CRAWL_OPTIONS,
+        *(arg for directory in schema_dirs for arg in ("--add-dir", str(directory))),
         "--settings",
         json.dumps(settings),
         "--disallowedTools",
@@ -1349,15 +1399,87 @@ def resolve_repo(repo: str | Path) -> Path:
     return root
 
 
+# The most symlinks outside the repository that a walk to a map's location
+# follows. checks.resolve_links, which is os.path.realpath, refuses a loop of
+# links but sets no limit on how many it follows, so the walk caps them
+# itself: past this many it stops, and check-path refuses the path.
+MAX_FOLLOWED_LINKS = 40
+
+
+def _repo_link_on_way(path: Path, root: Path) -> tuple[Path | None, Path]:
+    """The first symlink in ``root`` on the way to ``path``, and where the way ends.
+
+    The way is walked one part at a time as checks.resolve_links walks it,
+    which is how os.path.realpath does: from the current directory for a
+    relative path; each ``..`` from the directory reached so far; a part
+    that isn't there taken as a plain name, so a later ``..`` takes it off
+    again; and a symlink outside ``root`` followed through each part of what
+    it names, since the root itself may be reached through one, as on macOS,
+    where /tmp is a link. A symlink in ``root`` or below it on the way is
+    returned wherever it leads, and so is ``path``'s last part when it is a
+    symlink anywhere: as typed, a leading part of ``path``, or where it is
+    when a link outside ``root`` names it. With none, the second value is
+    where the way ends, which is where resolve_links resolves ``path``.
+    OSError when a part can't be looked up or followed, or, as
+    resolve_links, when a part before the last is neither a directory nor a
+    link.
+    """
+    absolute = path.is_absolute()
+    here = Path("/") if absolute else checks.resolve_links(Path.cwd())
+    # The parts still to walk, the next one last, each with its name as
+    # typed, or None for a part a link names.
+    pending: list[tuple[str, Path | None]] = [
+        (path.parts[i], Path(*path.parts[: i + 1]))
+        for i in reversed(range(1 if absolute else 0, len(path.parts)))
+    ]
+    followed = 0
+    while pending:
+        name, typed = pending.pop()
+        if name == "..":
+            here = here.parent
+            continue
+        step = here / name
+        try:
+            mode = os.lstat(step).st_mode
+        except FileNotFoundError:
+            here = step  # A later ".." takes it off again, as for realpath.
+            continue
+        if not stat.S_ISLNK(mode):
+            if pending and not stat.S_ISDIR(mode):
+                raise NotADirectoryError(
+                    errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(step)
+                )
+            here = step
+            continue
+        if not pending or checks.repo_relative(here, root) is not None:
+            return (step if typed is None else typed), step
+        followed += 1
+        if followed > MAX_FOLLOWED_LINKS:
+            raise OSError(errno.ELOOP, os.strerror(errno.ELOOP), str(step))
+        target = Path(os.readlink(step))
+        if target.is_absolute():
+            here = Path("/")
+            target = target.relative_to(target.anchor)
+        pending.extend((part, None) for part in reversed(target.parts))
+    return None, here
+
+
 def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
     """Where a map at ``raw`` would be read and written; ValueError to refuse it.
 
     The rule every vld8 command holds the repo's own servicemap.json to
     (_existing_map, `review size`, `review prepare`), for a path /vld8-map is
     about to use. ``raw`` may not be a symlink, dangling or not, nor anything
-    but a regular file. A relative path, and an absolute one
-    inside ``repo``, must resolve inside ``repo`` and outside its .git/. An
-    absolute path outside ``repo`` is the user's choice.
+    but a regular file, and may not resolve to anything else, as
+    ``missing/..`` resolves to a directory. No path, relative or absolute,
+    may pass through a symlinked directory in ``repo`` on the way, wherever
+    the link leads (see :func:`_repo_link_on_way`): the location printed
+    would then hold names the link supplies. A relative path, and an
+    absolute one inside ``repo``, must resolve inside ``repo``. One that
+    resolves inside it, however it is spelled, must resolve outside its
+    .git/. The repo's own map is at its root, so no directory is on its way.
+    Any other absolute path, outside ``repo`` and through no link in it, is
+    the user's choice.
 
     Returns the resolved location, and whether it is an outside path that a
     symlink sends somewhere other than what was typed, which the skill then
@@ -1366,6 +1488,10 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
     shown = checks.safe_error_text(raw)
     root = resolve_repo(repo)
     path = Path(raw)
+    is_link = (
+        f"{shown} is a symlink, and vld8 does not read or write through one; "
+        "replace it with a regular file or pass another path"
+    )
     try:
         mode = os.lstat(path).st_mode
     except FileNotFoundError, NotADirectoryError:
@@ -1375,10 +1501,7 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
             f"cannot check {shown}: {checks.safe_error_text(exc.strerror or exc)}"
         ) from None
     if mode is not None and stat.S_ISLNK(mode):
-        raise ValueError(
-            f"{shown} is a symlink, and vld8 does not read or write through one; "
-            "replace it with a regular file or pass another path"
-        )
+        raise ValueError(is_link)
     if mode is not None and not stat.S_ISREG(mode):
         raise ValueError(f"{shown} is not a regular file")
     try:
@@ -1387,8 +1510,19 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
         raise ValueError(
             f"{shown} can't be resolved: {checks.safe_error_text(exc.strerror or exc)}"
         ) from None
+    # Past a part that isn't there, a ".." resolves where the system can't
+    # look, so what is there is checked where the path resolves too.
+    if os.path.exists(resolved) and not os.path.isfile(resolved):
+        raise ValueError(f"{shown} is not a regular file")
     typed = Path(os.path.abspath(path))
-    inside = not path.is_absolute() or _names_root(typed, root)
+    # abspath takes a ".." off as text, so a path it puts outside the repo can
+    # resolve inside, through a link before the ".." or one outside the repo:
+    # a path that resolves there is held to the rule too.
+    inside = (
+        not path.is_absolute()
+        or _names_root(typed, root)
+        or checks.repo_relative(resolved, root) is not None
+    )
     if inside and not checks.in_repo_tree(resolved, root):
         where = (
             "into .git/"
@@ -1398,6 +1532,30 @@ def check_map_path(raw: str, repo: str | Path) -> tuple[Path, bool]:
         raise ValueError(
             f"{shown} leads {where}, to {checks.safe_error_text(str(resolved))}"
         )
+    # Every path is walked, outside ones too: one typed through the repo, past
+    # a link in it and then "..", resolves outside it in a directory the link
+    # chose.
+    try:
+        link, end = _repo_link_on_way(path, root)
+    except OSError as exc:
+        raise ValueError(
+            f"cannot check {shown}: {checks.safe_error_text(exc.strerror or exc)}"
+        ) from None
+    if link == path:
+        # Its last part, reached past a part that isn't there and a "..",
+        # where the lstat above can't look.
+        raise ValueError(is_link)
+    if link is not None:
+        # Where the link leads comes from the repo, so it isn't printed.
+        raise ValueError(
+            f"{shown} passes through {checks.safe_error_text(str(link))}, a "
+            "symlinked directory in the repository, and vld8 does not read or "
+            "write through one; name the directory it leads to instead, or "
+            "pass another path"
+        )
+    if end != resolved:
+        # The location printed is the one the walk checked, or none.
+        raise ValueError(f"cannot check {shown}: it changed while it was checked")
     return resolved, not inside and resolved != typed
 
 
@@ -1497,6 +1655,15 @@ def _crawl_prompt(
 # killed. Claude Code puts each in its own process group, so they outlive a
 # kill, and nothing outside it can reach them.
 CRAWL_STOP_GRACE_SECONDS = 30
+# What a crawl's error adds when claude exits 1, as it does when it isn't
+# logged in: the crawl loads no user settings (see CRAWL_OPTIONS), so a key
+# that only they supply doesn't reach it.
+CRAWL_AUTH_HINT = (
+    "If claude said it isn't logged in: the crawl doesn't load your user "
+    "settings, so an apiKeyHelper or env block there doesn't apply; auth comes "
+    "from a Claude Code login or the shell's environment, such as "
+    "ANTHROPIC_API_KEY."
+)
 
 
 # Git config for the git claude runs itself, which no rule covers, and any
@@ -1561,6 +1728,73 @@ def _crawl_env(target: Path | None = None, go_dir: str | None = None) -> dict:
         env["GOFLAGS"] = f"{user_flags} {GO_FLAGS}" if user_flags else GO_FLAGS
     _add_git_config(env)
     return env
+
+
+# The version `claude --version` starts with, as in `2.1.353 (Claude Code)`.
+_CLAUDE_VERSION = re.compile(r"\s*([0-9]+)\.([0-9]+)\.([0-9]+)")
+
+
+def _check_claude_version(target: Path) -> None:
+    """Refuse a crawl whose ``claude`` is older than :data:`CLAUDE_MIN_VERSION`.
+
+    The ``claude`` the crawl runs (see :func:`_claude_path`) is asked
+    ``claude --version`` from ``/``, outside ``target``, in the crawl's
+    environment (see :func:`_crawl_env`), less the Go directory the crawl
+    puts first in PATH, which isn't looked up yet and holds only Go's own
+    programs. RuntimeError when the answer starts with an older version or
+    with none, or ``claude`` exits non-zero, can't be run, or doesn't answer
+    within :data:`CLAUDE_VERSION_TIMEOUT_SECONDS`. The crawl keeps
+    --restricted on its command line all the same (see
+    :data:`CRAWL_OPTIONS`), so a ``claude`` that misreports its version and
+    lacks the mode still doesn't start.
+    """
+    claude = _claude_path(target)
+    if claude is None:
+        raise RuntimeError(
+            "--crawl needs the `claude` CLI on PATH, which was not found."
+        )
+    asked = f"`{checks.safe_error_text(claude)} --version`"
+    try:
+        proc = subprocess.run(
+            [claude, "--version"],
+            cwd="/",
+            env=_crawl_env(target),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=CLAUDE_VERSION_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        problem = (
+            f"{asked} didn't answer within {CLAUDE_VERSION_TIMEOUT_SECONDS} seconds"
+        )
+    except OSError as exc:
+        problem = (
+            f"{asked} couldn't run ({checks.safe_error_text(exc.strerror or exc)})"
+        )
+    else:
+        found = _CLAUDE_VERSION.match(proc.stdout)
+        said = proc.stdout.strip().partition("\n")[0]
+        if proc.returncode != 0:
+            problem = f"{asked} failed (exit {proc.returncode})"
+        elif found is None:
+            problem = (
+                f"{asked} says {checks.safe_error_text(said, max_len=80)}, which "
+                "starts with no version"
+                if said
+                else f"{asked} printed no version"
+            )
+        elif tuple(int(part) for part in found.groups()) < CLAUDE_MIN_VERSION:
+            problem = f"{asked} says {found.group().strip()}"
+        else:
+            return
+    floor = ".".join(map(str, CLAUDE_MIN_VERSION))
+    raise RuntimeError(
+        "the headless crawl runs Claude Code in --restricted mode and needs "
+        f"version {floor} or later, but {problem}. Run `claude update`, or "
+        "install without --crawl and run /vld8-setup in Claude Code."
+    )
 
 
 # The first git that reads safe.bareRepository (see CRAWL_GIT_CONFIG). An
@@ -1899,12 +2133,16 @@ def drop_left_map(out: Path) -> str:
 def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     """Run vld8's servicemap skill headlessly with ``claude -p`` in ``target``.
 
-    No slash command is used, and the target's project settings, skills and
-    commands aren't loaded (see :data:`CRAWL_OPTIONS`). :data:`NEVER_RUN_COMMANDS`,
-    :data:`NEVER_RUN_FLAGS`, :data:`COMMAND_RUNNERS` and git (see
-    :data:`GIT_RULES`) are denied, and so are :data:`BUILD_TOOL_COMMANDS`
-    unless ``run_build_tools`` is set, and writes under ``.claude`` (see
-    :func:`_claude_write_denies`). The skill is given the repository's name
+    No slash command is used, and no settings file is loaded, the target's or
+    the user's, so only vld8's own rules and managed settings allow a tool (see
+    :data:`CRAWL_OPTIONS` and :func:`_crawl_argv`): with ``run_build_tools``,
+    :data:`RUN_BUILD_TOOL_RULES` too. As a second layer,
+    :data:`NEVER_RUN_COMMANDS`, :data:`NEVER_RUN_FLAGS`,
+    :data:`COMMAND_RUNNERS` and git (see :data:`GIT_RULES`) are denied, and so
+    are :data:`BUILD_TOOL_COMMANDS` unless ``run_build_tools`` is set, and
+    writes under ``.claude`` (see :func:`_claude_write_denies`). A ``claude``
+    that exits 1 may not be logged in, and the error says where auth comes
+    from (see :data:`CRAWL_AUTH_HINT`). The skill is given the repository's name
     (see :func:`_crawl_repo_name`), which it would otherwise take from git. ``claude``
     and the tools the crawl runs are looked up in :func:`_crawl_search_path`, with
     the real ``go`` first (see :func:`_crawl_go`), and PYTHONPATH is dropped.
@@ -1993,9 +2231,10 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     if status != 0:
         # A crawl that failed, or that something else ended, may have left a
         # map it never finished.
+        hint = f" {CRAWL_AUTH_HINT}" if status == 1 else ""
         raise RuntimeError(
             f"`claude -p` crawl failed (exit {status}), and no map was used"
-            f"{drop_left_map(out)}."
+            f"{drop_left_map(out)}.{hint}"
         )
 
     # What the crawl left is held to the rule a map the repo ships is; one

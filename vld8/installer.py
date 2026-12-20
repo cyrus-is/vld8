@@ -183,6 +183,24 @@ WATCHED_CLAUDE_ENTRIES = (
 FOLLOWED_CLAUDE_FILES = frozenset({"settings.json", "settings.local.json", "CLAUDE.md"})
 
 
+class _Unlisted(Exception):
+    """A directory the check around a crawl can't list, so can't compare.
+
+    ``where`` names it, relative to the directory listed, or as the user
+    knows it once :func:`_claude_listing` has named it; "" is the directory
+    listed itself. ``reason`` is why, escaped for a message.
+    """
+
+    def __init__(self, where: str, reason: str) -> None:
+        super().__init__(where, reason)
+        self.where = where
+        self.reason = reason
+
+    def under(self, name: str) -> _Unlisted:
+        """This one, named below ``name``."""
+        return _Unlisted(f"{name}/{self.where}" if self.where else name, self.reason)
+
+
 def _commands_listing(commands: Path) -> dict[str, tuple] | None:
     """What the directory ``commands`` holds, to tell whether a crawl changed it.
 
@@ -190,6 +208,10 @@ def _commands_listing(commands: Path) -> dict[str, tuple] | None:
     modification time and inode, as ``lstat`` gives them: links aren't
     followed. Empty when there is no such directory; None when there are more
     than :data:`MAX_LISTED_ENTRIES`, read no further than one past that.
+    :class:`_Unlisted` when it, or a directory in it, can't be read, as one
+    with search but no read permission can't: what a crawl wrote there by
+    name wouldn't show. A directory in it that is gone by the time it is
+    read is listed by its entry alone.
     """
     listing: dict[str, tuple] = {}
     pending = [""]
@@ -202,11 +224,14 @@ def _commands_listing(commands: Path) -> dict[str, tuple] | None:
                 entries = list(
                     itertools.islice(scan, MAX_LISTED_ENTRIES + 1 - len(listing))
                 )
-        except OSError:
-            # Keyed apart from the directory's own entry, which a name can't be.
-            if rel:
-                listing[f"{rel}/"] = ("unreadable",)
-            entries = []
+        except FileNotFoundError, NotADirectoryError:
+            if not rel:
+                return {}  # No such directory, so nothing is in it.
+            # Gone since its parent was read, whose entry for it is kept; the
+            # listing after the crawl tells whether that changed.
+            continue
+        except OSError as exc:
+            raise _Unlisted(rel, checks.safe_error_text(exc.strerror or exc)) from None
         for entry in entries:
             name = f"{rel}/{entry.name}" if rel else entry.name
             try:
@@ -242,7 +267,8 @@ def _claude_listing(
     the ``stat`` of what a link there leads to, its device, inode, size and
     modification time, or as "unreadable" when that can't be had. Returns the
     listing and "", or None and the directory, as the user knows it, that
-    holds more than :data:`MAX_LISTED_ENTRIES`.
+    holds more than :data:`MAX_LISTED_ENTRIES`. :class:`_Unlisted`, naming
+    the directory as the user knows it, when one listed can't be read.
     """
     listing: dict[str, tuple] = {}
     for name in WATCHED_CLAUDE_ENTRIES:
@@ -269,11 +295,17 @@ def _claude_listing(
                 followed = (led.st_dev, led.st_ino, led.st_size, led.st_mtime_ns)
             listing[name] += (followed,)
         if stat.S_ISDIR(st.st_mode):
-            below = _commands_listing(path)
+            try:
+                below = _commands_listing(path)
+            except _Unlisted as exc:
+                raise exc.under(f".claude/{name}") from None
             if below is None:
                 return None, f".claude/{name}"
             listing.update((f"{name}/{rel}", entry) for rel, entry in below.items())
-    below = _commands_listing(commands)
+    try:
+        below = _commands_listing(commands)
+    except _Unlisted as exc:
+        raise exc.under(".claude/commands") from None
     if below is None:
         return None, ".claude/commands"
     listing.update((f"commands/{rel}", entry) for rel, entry in below.items())
@@ -678,7 +710,15 @@ def install(
 
     def record_claude() -> None:
         nonlocal recorded
-        listing, crowded = _claude_listing(claude_dir, commands_dir)
+        try:
+            listing, crowded = _claude_listing(claude_dir, commands_dir)
+        except _Unlisted as exc:
+            raise ValueError(
+                f"not installing into {_shown(target)}: "
+                f"{checks.safe_error_text(exc.where)} can't be read ({exc.reason}), "
+                "so what a crawl changes there couldn't be checked; make it "
+                "readable, or install without --crawl"
+            ) from None
         if listing is None:
             raise ValueError(
                 f"not installing into {_shown(target)}: {crowded} holds more "
@@ -705,19 +745,27 @@ def install(
                 ".claude or .claude/commands changed during the crawl",
                 "check what changed there, then re-run",
             )
-        claude_after, crowded = _claude_listing(claude_dir, commands_dir)
-        if claude_after is None:
+        try:
+            claude_after, crowded = _claude_listing(claude_dir, commands_dir)
+        except _Unlisted as exc:
+            # Every directory listed could be read before the crawl.
             what = (
-                f"{crowded} grew past {MAX_LISTED_ENTRIES} entries while the crawl "
-                "ran, too many to compare"
+                f"{checks.safe_error_text(exc.where)} can't be read since the crawl "
+                f"ran ({exc.reason}), so it couldn't be compared"
             )
         else:
-            changed = _listing_changes(claude_before, claude_after)
-            if not changed:
-                return "", ""
-            shown = ", ".join(checks.safe_error_text(name) for name in changed[:5])
-            more = f" and {len(changed) - 5} more" if len(changed) > 5 else ""
-            what = f"{shown}{more} in .claude changed while the crawl ran"
+            if claude_after is None:
+                what = (
+                    f"{crowded} grew past {MAX_LISTED_ENTRIES} entries while the "
+                    "crawl ran, too many to compare"
+                )
+            else:
+                changed = _listing_changes(claude_before, claude_after)
+                if not changed:
+                    return "", ""
+                shown = ", ".join(checks.safe_error_text(name) for name in changed[:5])
+                more = f" and {len(changed) - 5} more" if len(changed) > 5 else ""
+                what = f"{shown}{more} in .claude changed while the crawl ran"
         return what, (
             "check what changed there, whether by the crawl or by something else, "
             "and re-run with nothing else writing there"

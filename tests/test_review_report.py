@@ -6170,6 +6170,47 @@ def test_disk_citations_refuse_git_dirs_and_number_lines_by_lf() -> None:
                 "cited path escapes repository root: sub/../lines.py",
             ),
         )
+        # A git directory kept elsewhere in the tree is refused by its layout,
+        # at any depth, as checks.in_repo_tree refuses one; a folder with only
+        # part of that layout, or a directory for its HEAD, is the repo's.
+        split = root / "split"
+        (split / "tools").mkdir(parents=True)
+        _git(split, "init", "-q", f"--separate-git-dir={split / 'tools' / 'gitdir'}")
+        _write_repo_file(split, "tools/gitdir/hooks/x.py", "bad = 1\n")
+        _write_repo_file(split, "admin/HEAD", "0" * 40 + "\n")
+        _write_repo_file(split, "admin/commondir", "../.git\n")
+        _write_repo_file(split, "admin/x.py", "bad = 1\n")
+        for part in ("HEAD/x", "objects/x", "refs/x", "x.py"):
+            _write_repo_file(split, f"near/head-dir/{part}", "bad = 1\n")
+        for part in ("HEAD", "objects/x", "x.py"):
+            _write_repo_file(split, f"near/no-refs/{part}", "bad = 1\n")
+        split_cache = report._RepoFileCache(split)
+        laid_out = {
+            rel: split_cache.get_lines(rel)
+            for rel in (
+                "tools/gitdir/hooks/x.py",
+                "tools/gitdir/config",
+                "admin/x.py",
+                "near/head-dir/x.py",
+                "near/no-refs/x.py",
+            )
+        }
+        check(
+            "a citation into a folder laid out as a git directory is refused as "
+            "one into .git is",
+            {rel: got[2] for rel, got in list(laid_out.items())[:3]}
+            == {
+                rel: f"cited path is inside a .git directory: {rel}"
+                for rel in (
+                    "tools/gitdir/hooks/x.py",
+                    "tools/gitdir/config",
+                    "admin/x.py",
+                )
+            }
+            and laid_out["near/head-dir/x.py"] == ("ok", ["bad = 1"], None)
+            and laid_out["near/no-refs/x.py"] == ("ok", ["bad = 1"], None),
+            json.dumps(laid_out),
+        )
         check(
             "a lone CR, a form feed and U+2028 stay inside their line",
             report._split_lines_deterministic("a\rb\nc\r\nd\x0ce\u2028f\ng")

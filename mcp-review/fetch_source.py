@@ -148,10 +148,40 @@ def split_pypi_spec(spec: str) -> tuple[str, str]:
     return name, ""
 
 
+def _without_userinfo(spec: str, *, bare_host: bool = False) -> str:
+    """``spec`` with any userinfo (``user:token@``) before its host left out.
+
+    Applied before a spec is parsed, and to one repeated in a message, so
+    no plan, request or error holds the userinfo. The host is what follows
+    the first ``://`` up to the next ``/``, and everything in it up to its
+    last ``@`` goes, however the scheme is spelled. That ``@`` is found
+    before a ``#`` or ``?`` is split off, since a password may hold either.
+    A ``/`` in a password can't be told from the start of the path, so what
+    follows one is kept. With ``bare_host``, as for a github spec, whose
+    owner can't hold an ``@``, the spec's own start is also a host, as in
+    ``user:token@host/owner/repo`` and ``user:token@host:owner/repo``;
+    without it, an ``@`` outside a URL is kept, since in an npm spec one
+    ends a scope or a name.
+    """
+
+    def host_without_userinfo(head: str, rest: str) -> str:
+        host, slash, path = rest.partition("/")
+        return f"{head}{host.rpartition('@')[2]}{slash}{path}"
+
+    if bare_host:
+        spec = host_without_userinfo("", spec)
+    head, sep, rest = spec.partition("://")
+    return host_without_userinfo(head + sep, rest) if sep else spec
+
+
+_LEADING_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+
+
 def parse_github_spec(spec: str) -> tuple[str, str, str]:
     """Parse a github/git spec into (owner, repo, ref). ref may be '' if none.
     Accepts 'github:owner/repo#ref', 'git+https://github.com/owner/repo.git#ref',
-    'https://github.com/owner/repo#ref', and bare 'owner/repo'."""
+    'https://github.com/owner/repo#ref', 'github.com/owner/repo',
+    'git@github.com:owner/repo', and bare 'owner/repo'."""
     s = (spec or "").strip()
     ref = ""
     if "#" in s:
@@ -161,13 +191,19 @@ def parse_github_spec(spec: str) -> tuple[str, str, str]:
     # Drop any userinfo (user:token@) BEFORE the host so a credential in a
     # tokenized clone URL is never carried into the constructed codeload URL.
     s = re.sub(r"^https?://[^/@]*@", "https://", s)
+    if not _LEADING_SCHEME.match(s):
+        # The same with no scheme, as in user:token@host/owner/repo, or the
+        # scp-like user:token@host:owner/repo; a "://" later in the spec is
+        # no scheme. Then github.com's own name goes, so github.com/owner/repo
+        # and git@github.com:owner/repo name owner/repo.
+        s = _without_userinfo(s, bare_host=True)
+        s = re.sub(r"^github\.com[/:]", "", s, flags=re.IGNORECASE)
     s = re.sub(r"^https?://github\.com/", "", s)
     s = re.sub(r"\.git$", "", s).strip("/")
     parts = s.split("/")
     if len(parts) < 2 or not parts[0] or not parts[1]:
-        raise ValueError(
-            f"cannot parse owner/repo from github spec: '{terminal_safe(str(spec))}'"
-        )
+        shown = terminal_safe(_without_userinfo(str(spec), bare_host=True))
+        raise ValueError(f"cannot parse owner/repo from github spec: '{shown}'")
     return parts[0], parts[1], ref
 
 
@@ -184,6 +220,9 @@ def predict_match(ecosystem: str, exact: bool) -> str:
 
 
 def plan_npm(spec: str) -> dict:
+    # A URL's userinfo goes before the spec is parsed, as for a github spec,
+    # so neither the plan nor what --fetch requests holds it.
+    spec = _without_userinfo(spec)
     name, ver = split_npm_spec(spec)
     exact = is_exact_npm_version(ver)
     plan = {
@@ -207,6 +246,7 @@ def plan_npm(spec: str) -> dict:
 
 
 def plan_pypi(spec: str) -> dict:
+    spec = _without_userinfo(spec)  # As for npm.
     name, ver = split_pypi_spec(spec)
     exact = bool(ver)
     return {
@@ -320,7 +360,11 @@ def verify_npm_integrity(data: bytes, integrity: str):
 
 
 def resolve_npm(spec: str) -> dict:
-    """Resolve an npm spec to a concrete artifact via the registry API."""
+    """Resolve an npm spec to a concrete artifact via the registry API.
+
+    A URL's userinfo goes first, as for a plan, so no request or error holds it.
+    """
+    spec = _without_userinfo(spec)
     name, ver = split_npm_spec(spec)
     meta = http_get_json(f"{NPM_REGISTRY}/{quote(name, safe='@/')}")
     versions = _shaped(meta.get("versions", {}), dict, "versions")
@@ -356,6 +400,7 @@ def resolve_npm(spec: str) -> dict:
 
 
 def resolve_pypi(spec: str) -> dict:
+    spec = _without_userinfo(spec)  # As for npm.
     name, ver = split_pypi_spec(spec)
     meta = http_get_json(f"{PYPI_JSON}/{quote(name)}/json")
     exact = bool(ver)
@@ -752,7 +797,7 @@ def from_analysis(analysis_path: Path, server_name: str) -> tuple[str, dict]:
     # remote endpoint / local binary / unknown — nothing to fetch.
     return stype or "unknown", {
         "ecosystem": stype or "unknown",
-        "requested": spec,
+        "requested": spec if spec is None else _without_userinfo(spec),
         "pin_is_exact": False,
         "predicted_match": MATCH_UNFETCHABLE,
         "would_fetch": [],

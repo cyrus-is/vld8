@@ -675,6 +675,190 @@ check(
     all(e and "\x1b" not in e and "\u202e" not in e for e in _escaped)
     and all(("\\x1b" in e or "\\u202e" in e) for e in _escaped),
 )
+# A github spec that fails to parse is repeated without its userinfo, for any
+# scheme, a password holding '@', or no scheme at all; still escaped.
+_unparsed = {
+    spec: _error_of(F.parse_github_spec, spec)
+    for spec in (
+        "https://user:ghp_tok@gitlab.com/o/r#v1",
+        "git+ssh://git:ghp_tok@github.com/",
+        "https://user:p@ss:ghp_tok@github.com/o",
+        "user:ghp_tok@github.com",
+        "https://x:ghp_tok@\x1b[2J/",
+        "https://user:pa#ghp_tok@github.com/",
+        "https://user:pa?ghp_tok@github.com/o",
+        "user:pa#ghp_tok@github.com",
+    )
+}
+_prefix = "cannot parse owner/repo from github spec: "
+check(
+    "gh parse error leaves out the spec's userinfo",
+    list(_unparsed.values())
+    == [
+        f"{_prefix}'https://gitlab.com/o/r#v1'",
+        f"{_prefix}'git+ssh://github.com/'",
+        f"{_prefix}'https://github.com/o'",
+        f"{_prefix}'github.com'",
+        f"{_prefix}'https://\\x1b[2J/'",
+        f"{_prefix}'https://github.com/'",
+        f"{_prefix}'https://github.com/o'",
+        f"{_prefix}'github.com'",
+    ]
+    and not any("ghp_tok" in e for e in _unparsed.values()),
+)
+# With no scheme, or in scp form, a github spec's userinfo is dropped before
+# it is parsed, as with one, so no plan carries it; then github.com's own
+# name, so the spec names owner/repo. A "://" later in the spec is no scheme.
+_bare = {
+    "user:ghp_tok@github.com/o/r#v1": ("o", "r", "v1"),
+    "u:ghp_tok@github.com:o/r": ("o", "r", ""),
+    "ghp_tok@github.com/o/r": ("o", "r", ""),
+    "git@github.com:o/r.git#v2": ("o", "r", "v2"),
+    "github.com/o/r": ("o", "r", ""),
+    "github.com:o/r": ("o", "r", ""),
+    "GitHub.com/o/r": ("o", "r", ""),
+}
+_bare_plans = [F.plan_github(*F.parse_github_spec(spec)) for spec in _bare]
+_late_scheme = F.parse_github_spec("u:ghp_tok@github.com/o/r?x=://")
+check(
+    "gh drops the userinfo and github.com of a spec with no scheme or in scp "
+    "form before parsing",
+    {spec: F.parse_github_spec(spec) for spec in _bare} == _bare
+    and [plan["name"] for plan in _bare_plans] == ["o/r"] * len(_bare)
+    and not any("ghp_tok" in json.dumps(plan) for plan in _bare_plans)
+    and _late_scheme[0] == "o"
+    and "ghp_tok" not in json.dumps(F.plan_github(*_late_scheme)),
+)
+# npm, PyPI and unfetchable plans show the spec without a URL's userinfo, and
+# --fetch resolves it so; an '@' outside a URL is the spec's own.
+_npm_url = "https://user:ghp_tok@registry.example/pkg.tgz"
+_pypi_url = "pkg @ https://user:ghp_tok@files.example/pkg-1.0.tar.gz"
+_shown_plans = [F.plan_npm(_npm_url), F.plan_pypi(_pypi_url)]
+
+
+def _public(plan: dict) -> dict:
+    return {k: v for k, v in plan.items() if not k.startswith("_")}
+
+
+_remote, _rd = _analysis(
+    [
+        {
+            "name": "rem",
+            "command": None,
+            "provenance": {
+                "source_type": "remote",
+                "spec": "https://user:ghp_tok@mcp.example/sse",
+            },
+        }
+    ]
+)
+try:
+    _remote_plan = F.from_analysis(_remote, "rem")[1]
+finally:
+    shutil.rmtree(_rd, ignore_errors=True)
+_got_specs: list = []
+_saved_resolvers = F.resolve_npm, F.resolve_pypi
+F.resolve_npm = F.resolve_pypi = lambda spec: _got_specs.append(spec)
+try:
+    for _plan in _shown_plans:
+        F.plan_to_resolved(_plan)
+finally:
+    F.resolve_npm, F.resolve_pypi = _saved_resolvers
+_shown_specs = [
+    "https://registry.example/pkg.tgz",
+    "pkg @ https://files.example/pkg-1.0.tar.gz",
+]
+check(
+    "npm, PyPI and unfetchable plans leave a URL's userinfo out, and --fetch "
+    "resolves the spec without it",
+    [plan["requested"] for plan in _shown_plans] == _shown_specs
+    and all(_public(plan) == plan for plan in _shown_plans)
+    and _remote_plan["requested"] == "https://mcp.example/sse"
+    and not any("ghp_tok" in json.dumps(plan) for plan in (*_shown_plans, _remote_plan))
+    and _got_specs == _shown_specs,
+)
+# Under --fetch, with the registry call stubbed where http_get makes it, no
+# URL requested holds the userinfo, and the error doesn't repeat it.
+_fetch_urls: list = []
+
+
+def _no_network(req, timeout):
+    _fetch_urls.append(req.full_url)
+    raise OSError("stubbed: no network")
+
+
+_fetch_errors = []
+_saved_urlopen = F.urlopen
+F.urlopen = _no_network
+try:
+    for _flag, _url_spec in (("--npm", _npm_url), ("--pypi", _pypi_url)):
+        _fdir = Path(tempfile.mkdtemp(prefix="fetch-userinfo-"))
+        _saved_argv = sys.argv
+        sys.argv = [
+            "fetch_source.py",
+            _flag,
+            _url_spec,
+            "--fetch",
+            "--dest",
+            str(_fdir),
+        ]
+        _ferr = io.StringIO()
+        try:
+            with (
+                contextlib.redirect_stderr(_ferr),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                F.main()
+        except SystemExit:
+            pass
+        finally:
+            sys.argv = _saved_argv
+            shutil.rmtree(_fdir, ignore_errors=True)
+        _fetch_errors.append(_ferr.getvalue())
+finally:
+    F.urlopen = _saved_urlopen
+check(
+    "--fetch requests no URL holding an npm or PyPI spec's userinfo, and its "
+    "error doesn't repeat it",
+    [url.split("/")[2] for url in _fetch_urls] == ["registry.npmjs.org", "pypi.org"]
+    and all(e.startswith("Error: cannot download https://") for e in _fetch_errors)
+    and not any("ghp_tok" in text for text in (*_fetch_urls, *_fetch_errors)),
+)
+check(
+    "a plan shows an npm or PyPI spec with no URL as it is",
+    [
+        F.plan_npm(s)["requested"]
+        for s in ("@scope/pkg@1.2.3", "pkg@1.2.3", "alias@npm:pkg@1")
+    ]
+    == ["@scope/pkg@1.2.3", "pkg@1.2.3", "alias@npm:pkg@1"]
+    and F.plan_npm("@scope/pkg@1.2.3")["name"] == "@scope/pkg"
+    and F.plan_pypi("pkg==1.2.3")["requested"] == "pkg==1.2.3",
+)
+_saved_json = F.http_get_json
+try:
+    F.http_get_json = lambda url: {
+        "versions": {},
+        "dist-tags": {},
+        "info": {"version": "1"},
+        "releases": {"1": [{"packagetype": "wheel"}]},
+    }
+    _resolve_errors = [
+        _error_of(F.resolve_npm, _npm_url),
+        _error_of(F.resolve_pypi, "https://user:ghp_tok@files.example/pkg==2.0"),
+        _error_of(F.resolve_pypi, "https://user:ghp_tok@files.example/pkg"),
+    ]
+finally:
+    F.http_get_json = _saved_json
+check(
+    "resolve errors repeat an npm or PyPI spec without its userinfo",
+    _resolve_errors
+    == [
+        "could not resolve npm version for 'https://registry.example/pkg.tgz' "
+        "(resolved=None)",
+        "version 2.0 not found on PyPI for https://files.example/pkg",
+        "no source distribution (sdist) published for https://files.example/pkg 1",
+    ],
+)
 
 
 # --- network errors are escaped, clipped ValueErrors --------------------------

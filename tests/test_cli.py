@@ -15,7 +15,9 @@ the CLI actually accepts.
 
 import contextlib
 import dataclasses
+import errno
 import io
+import itertools
 import json
 import os
 import re
@@ -44,6 +46,8 @@ _results: list[tuple[str, bool]] = []
 
 # Where tests that stub the crawl's subprocess say `claude` is.
 FAKE_CLAUDE = "/opt/fake bin/claude"
+# What it says `claude --version` gives.
+FAKE_CLAUDE_VERSION = "2.1.353 (Claude Code)"
 _REAL_POPEN = subprocess.Popen
 
 
@@ -57,6 +61,9 @@ class FakeClaude:
     ``on_wait`` when that wait begins. ``events`` lists terminate, wait and
     kill in order. The git vld8 runs before the crawl, to ask its version and
     name the repository, runs for real, and is recorded in ``git_calls``.
+    ``claude --version``, which vld8 asks before a crawl, gets
+    :data:`FAKE_CLAUDE_VERSION` from a real process that prints it, and is
+    recorded in ``version_calls``.
     """
 
     def __init__(
@@ -73,12 +80,17 @@ class FakeClaude:
         self.linger, self.on_terminate, self.on_wait = linger, on_terminate, on_wait
         self.calls: list[tuple[list[str], dict]] = []
         self.git_calls: list[tuple[list[str], dict]] = []
+        self.version_calls: list[tuple[list[str], dict]] = []
         self.events: list[str] = []
 
     def __call__(self, argv, **kwargs):
         if os.path.basename(argv[0]) == "git":
             self.git_calls.append((argv, kwargs))
             return _REAL_POPEN(argv, **kwargs)
+        if argv[1:] == ["--version"]:
+            self.version_calls.append((argv, kwargs))
+            answer = f"print({FAKE_CLAUDE_VERSION!r})"
+            return _REAL_POPEN([sys.executable, "-I", "-c", answer], **kwargs)
         self.calls.append((argv, kwargs))
         return self
 
@@ -1423,6 +1435,7 @@ def main() -> int:
         crawl_lines: list[str] = []
         with (
             mock.patch.object(servicemap, "claude_available", return_value=True),
+            mock.patch.object(servicemap, "_check_claude_version"),
             mock.patch.object(servicemap, "_crawl", side_effect=odd_crawl),
             mock.patch.object(installer.subprocess, "run", generator_ran),
         ):
@@ -1529,6 +1542,7 @@ def main() -> int:
         def acquire_crawl() -> tuple[str, bool]:
             with (
                 mock.patch.object(servicemap, "claude_available", return_value=True),
+                mock.patch.object(servicemap, "_check_claude_version"),
                 mock.patch.object(servicemap, "_crawl", return_value=sm_file) as crawl,
             ):
                 try:
@@ -1855,53 +1869,65 @@ def main() -> int:
             "Bash(scalar:*)",
             "Bash(gitk:*)",
         ]
-        schema_reads = [
-            f"Read(/{schema})"
-            for schema in dict.fromkeys(
-                (paths.SERVICEMAP_SCHEMA, paths.SERVICEMAP_SCHEMA.resolve())
-            )
+        # Exactly the commands in the map skill's "With --run-build-tools"
+        # column, as it writes them, and only with the flag.
+        build_tool_rules = [
+            "Bash(swift package dump-package)",
+            "Bash(xcodebuild -list -json)",
+            "Bash(npm query .workspace)",
+            "Bash(pnpm -r list --json)",
+            "Bash(cargo metadata --format-version 1)",
         ]
-        # The crawl runs in the dontAsk mode, whatever the user's default, so
-        # a tool use no rule allows is denied rather than let through. Allowed:
-        # the skill's vld8 commands, reading vld8's schema, its go list, and
-        # writing the map at the root, and no other file.
-        isolated = [
-            FAKE_CLAUDE,
-            "-p",
-            "--setting-sources",
-            "user",
-            "--permission-mode",
-            "dontAsk",
-            "--disable-slash-commands",
-            "--strict-mcp-config",
-            "--settings",
-            json.dumps(
-                {
-                    "permissions": {
-                        "allow": [
-                            f"Bash({servicemap._vld8_command()} map:*)",
-                            *schema_reads,
-                            f"Bash({servicemap.GO_LIST_COMMAND})",
-                            f"Edit(/{repo}/servicemap.json)",
-                        ],
-                        # The crawl's file tools may write nothing under
-                        # .claude, by its path or by where it leads.
-                        "deny": [
-                            "Edit(./.claude/**)",
-                            f"Edit(/{repo}/.claude/**)",
-                            f"Edit(/{repo}/.claude/commands/**)",
-                        ],
+
+        def isolated(*extra_allow: str) -> list[str]:
+            # --restricted loads no settings file, the repo's or the user's,
+            # and gives the crawl the six tools --tools names in one value, and
+            # no other. In the dontAsk mode a tool use no rule allows is denied
+            # rather than let through. vld8's schema is read through --add-dir
+            # on its directory, which in a checkout is the same as it resolves.
+            # Allowed: the skill's vld8 commands, its go list, extra_allow, and
+            # writing the map at the root, and no other file.
+            return [
+                FAKE_CLAUDE,
+                "-p",
+                "--restricted",
+                "--tools",
+                "Bash,Read,Edit,Write,Glob,Grep",
+                "--permission-mode",
+                "dontAsk",
+                "--disable-slash-commands",
+                "--strict-mcp-config",
+                "--add-dir",
+                str(paths.SERVICEMAP_SCHEMA.resolve().parent),
+                "--settings",
+                json.dumps(
+                    {
+                        "permissions": {
+                            "allow": [
+                                f"Bash({servicemap._vld8_command()} map:*)",
+                                f"Bash({servicemap.GO_LIST_COMMAND})",
+                                *extra_allow,
+                                f"Edit(/{repo}/servicemap.json)",
+                            ],
+                            # The crawl's file tools may write nothing under
+                            # .claude, by its path or by where it leads.
+                            "deny": [
+                                "Edit(./.claude/**)",
+                                f"Edit(/{repo}/.claude/**)",
+                                f"Edit(/{repo}/.claude/commands/**)",
+                            ],
+                        }
                     }
-                }
-            ),
-        ]
+                ),
+            ]
+
         check(
-            "the crawl runs claude -p by its path, without project settings, skills, "
-            "commands or MCP, with the skill's vld8 commands allowed and the build "
-            "tools it names denied",
+            "the crawl runs claude -p by its path in --restricted mode, with no "
+            "settings files, skills, commands or MCP, with the skill's vld8 "
+            "commands allowed and the build tools it names denied",
             argv
             == [
-                *isolated,
+                *isolated(),
                 "--disallowedTools",
                 *rules(*build_tools),
                 *never_rules,
@@ -1915,18 +1941,78 @@ def main() -> int:
             odd_argv = servicemap._crawl_argv(FAKE_CLAUDE, False)
         check(
             "the allow rule goes in as JSON settings, whole even when the vld8 "
-            "command holds parentheses",
+            "command holds parentheses, and no rule reads the schema",
             "--allowedTools" not in odd_argv
             and json.loads(odd_argv[odd_argv.index("--settings") + 1])
             == {
                 "permissions": {
                     "allow": [
                         f"Bash({odd} map:*)",
-                        *schema_reads,
                         f"Bash({servicemap.GO_LIST_COMMAND})",
                     ]
                 }
             },
+        )
+        # The schema as `vld8 map schema` prints it can lead elsewhere through
+        # a link: the crawl adds its directory as it resolves and as printed.
+        real_refs = Path(tmp).resolve() / "real" / "references"
+        real_refs.mkdir(parents=True)
+        (real_refs / "schema.md").write_text("# schema\n")
+        (Path(tmp).resolve() / "linked").symlink_to(real_refs.parent)
+        linked_schema = Path(tmp).resolve() / "linked" / "references" / "schema.md"
+        with mock.patch.object(paths, "SERVICEMAP_SCHEMA", linked_schema):
+            linked_argv = servicemap._crawl_argv(FAKE_CLAUDE, False)
+        add_at = linked_argv.index("--add-dir")
+        check(
+            "the crawl adds the schema's directory as it resolves, and as printed "
+            "when that differs, each as its own --add-dir",
+            linked_argv[add_at : linked_argv.index("--settings")]
+            == [
+                "--add-dir",
+                str(real_refs),
+                "--add-dir",
+                str(linked_schema.parent),
+            ]
+            and argv.count("--add-dir") == 1,
+        )
+        # The table names each command in backquotes in its last column.
+        skill_text = paths.SERVICEMAP_SKILL.read_text(encoding="utf-8")
+        table = skill_text.partition(
+            "| Repo shape | Read as text (default) | With `--run-build-tools` |\n"
+        )[2].partition("\n\n")[0]
+        table_commands = [
+            span
+            for row in table.splitlines()[1:]
+            for span in row.rstrip(" |").rsplit(" | ", 1)[-1].split("`")[1::2]
+        ]
+        restricted_argvs = [
+            servicemap._crawl_argv(FAKE_CLAUDE, flag, deny_go=deny_go, target=target)
+            for flag in (False, True)
+            for deny_go in (False, True)
+            for target in (None, repo)
+        ]
+        check(
+            "the crawl allows exactly the commands the map skill's table names for "
+            "--run-build-tools, only with the flag, and always runs --restricted, "
+            "never with a settings source",
+            [f"Bash({c})" for c in table_commands] == build_tool_rules
+            and all(
+                "--restricted" in a
+                and "--setting-sources" not in a
+                and a[a.index("--tools") + 1] == "Bash,Read,Edit,Write,Glob,Grep"
+                for a in restricted_argvs
+            )
+            and [
+                [
+                    rule
+                    for rule in json.loads(a[a.index("--settings") + 1])["permissions"][
+                        "allow"
+                    ]
+                    if rule in build_tool_rules
+                ]
+                for a in restricted_argvs
+            ]
+            == [[]] * 4 + [build_tool_rules] * 4,
         )
         # A .claude link, and a commands link beyond it, lead elsewhere; each
         # destination gets its own rule, with a pattern's special characters
@@ -1983,9 +2069,10 @@ def main() -> int:
         )
         _made, tools_argv, tools_kwargs = crawl_once(run_build_tools=True)
         check(
-            "with --run-build-tools the crawl denies only what the skill never runs, "
-            "and tells the skill",
-            tools_argv == [*isolated, "--disallowedTools", *never_rules]
+            "with --run-build-tools the crawl allows the table's commands, denies "
+            "only what the skill never runs, and tells the skill",
+            tools_argv
+            == [*isolated(*build_tool_rules), "--disallowedTools", *never_rules]
             and tools_kwargs.get("input")
             == expected.replace(
                 "--repo-name repo\n", "--repo-name repo --run-build-tools\n"
@@ -2006,6 +2093,15 @@ def main() -> int:
             return lambda c: any(servicemap._bash_rule_matches(r, c) for r in rules)
 
         denied_before, tools_denied = denier(argv), denier(tools_argv)
+        # A deny rule beats an allow rule, so none may match a command the flag
+        # allows; without the flag, the lists deny each of them as well.
+        allowed_by_flag = [rule[len("Bash(") : -1] for rule in build_tool_rules]
+        check(
+            "no deny rule matches a command --run-build-tools allows, and without "
+            "the flag each is denied too",
+            not any(tools_denied(c) for c in allowed_by_flag)
+            and all(denied_before(c) for c in allowed_by_flag),
+        )
         either_way = [
             *("next build", "cdktf synth", "wrangler deploy", "ampx", "amplify push"),
             *("ntl build", "pipx run app", "pipx install .", "bunx next build"),
@@ -2163,7 +2259,12 @@ def main() -> int:
             kwargs.get("input") == expected.encode("utf-8")
             and not expected.lstrip().startswith("/")
             and "name: vld8-map" not in expected
-            and not any(arg.startswith("/") for arg in argv[1:]),
+            # --add-dir names vld8's schema directory, by its absolute path.
+            and not any(
+                arg.startswith("/")
+                for before, arg in itertools.pairwise(argv)
+                if before != "--add-dir"
+            ),
         )
         skill_dir = repo / ".claude" / "skills" / "vld8-map"
         skill_dir.mkdir(parents=True)
@@ -2409,8 +2510,9 @@ def main() -> int:
             == {"GOTOOLCHAIN": "local", "GOPROXY": "off", "GONOPROXY": "none"}
             and not set(servicemap.GO_ENV) & set(denied_kwargs["env"]),
         )
-        # A go the user's settings allow stamps no version-control information,
-        # which would run git; the user's own GOFLAGS stay, ahead of it.
+        # A go run some other way than the skill's go list, as a rule in managed
+        # settings could allow, stamps no version-control information, which
+        # would run git; the user's own GOFLAGS stay, ahead of it.
         check(
             "the crawl puts -buildvcs=false after the user's GOFLAGS when it lets go "
             "run, and only then",
@@ -3509,6 +3611,21 @@ def main() -> int:
             "servicemap.json it left was removed."
             and not os.path.lexists(made_map),
         )
+        # claude exits 1 when it isn't logged in, which a key that only the
+        # user's settings supply no longer prevents.
+        logged_out = crawl_stopped(
+            FakeClaude(lambda: made_map.write_text("{}"), returncode=1)
+        )
+        check(
+            "a crawl whose claude exits 1 says where the crawl's auth comes from",
+            logged_out
+            == "`claude -p` crawl failed (exit 1), and no map was used; the "
+            "servicemap.json it left was removed. If claude said it isn't logged "
+            "in: the crawl doesn't load your user settings, so an apiKeyHelper or "
+            "env block there doesn't apply; auth comes from a Claude Code login or "
+            "the shell's environment, such as ANTHROPIC_API_KEY."
+            and not os.path.lexists(made_map),
+        )
         with mock.patch.object(servicemap, "_claude_path", return_value=None):
             try:
                 servicemap._crawl(repo, log=lambda *_: None)
@@ -3635,6 +3752,9 @@ def main() -> int:
             textwrap.dedent(
                 f"""\
                 import os, pathlib, signal, sys
+                if sys.argv[1:] == ["--version"]:
+                    print({FAKE_CLAUDE_VERSION!r})
+                    sys.exit(0)
                 pathlib.Path({str(fake_pid)!r}).write_text(str(os.getpid()))
                 sys.stdin.buffer.read()
                 pathlib.Path("servicemap.json").write_text("{{}}")
@@ -3650,7 +3770,7 @@ def main() -> int:
         )
         (bin_dir / "claude").write_text(
             f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -I "
-            f"{shlex.quote(str(fake_py))}\n"
+            f'{shlex.quote(str(fake_py))} "$@"\n'
         )
         (bin_dir / "claude").chmod(0o755)
         vld8_proc = subprocess.Popen(
@@ -3730,6 +3850,7 @@ def main() -> int:
         crawled = []
         with (
             mock.patch.object(servicemap, "claude_available", return_value=True),
+            mock.patch.object(servicemap, "_check_claude_version"),
             mock.patch.object(
                 servicemap,
                 "_crawl",
@@ -3766,34 +3887,216 @@ def main() -> int:
             and "ERROR: --run-build-tools only applies with --crawl" in proc.stderr
             and {p: p.stat().st_mtime_ns for p in cmd_dir.iterdir()} == written,
         )
-        help_text = " ".join(run_cli("install", "--help").stdout.split())
+        # Wide, so argparse breaks no hyphenated word, such as
+        # --format-version, across lines.
+        help_text = " ".join(
+            subprocess.run(
+                [sys.executable, "-m", "vld8", "install", "--help"],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "COLUMNS": "10000"},
+            ).stdout.split()
+        )
         check(
-            "vld8 install --help says --run-build-tools runs the repo's code",
-            "--run-build-tools With --crawl, let the crawl run the repo's build tools"
+            "vld8 install --help says --run-build-tools runs exactly the table's "
+            "commands, which run the repo's code, and no other build command",
+            "--run-build-tools With --crawl, let the crawl run these build-tool "
+            "commands, and only these, to read the repo's module graph exactly: "
+            "swift package dump-package, xcodebuild -list -json, npm query "
+            ".workspace, pnpm -r list --json and cargo metadata --format-version 1."
             in help_text
             and "They run code from the repo, so pass it only for a repo you trust."
             in help_text
-            and "make, Gradle, Maven, Bazel, MSBuild, bun, deno, Python's test "
-            "runners, installers and build tools (pytest, tox, nox, pip, uv, poetry "
-            "and the like), the go subcommands that run code, go env -w, the go flags that "
-            "name a program to run, the infrastructure and hosting CLIs (cdk, cdktf, "
-            "pulumi, sst, firebase, netlify, vercel, terraform, tofu, terragrunt, "
-            "sam, serverless, amplify, wrangler) and Next.js's next are denied "
-            "either way."
+            and "Without it the crawl reads the build manifests as text and runs "
+            "none of them. No other build command runs, with the flag or without "
+            "it, unless managed settings allow it: the crawl doesn't load your "
+            "user settings, so only vld8's own rules and managed settings allow a "
+            "command."
             in help_text
-            and "So are the programs that run another command, such as the shells, "
-            "env and its kin, node, perl, ruby, the version managers and the secret "
-            "loaders: the README lists them."
+            and "As a second layer, vld8 also denies the commands the map skill "
+            "never runs, such as make, Gradle and the programs that run a command "
+            "or code handed to them (vld8/servicemap.py lists them)."
             in help_text
-            and "The flag lifts vld8's deny but grants nothing: the crawl runs in "
-            "Claude Code's dontAsk permission mode, so those tools run only if your "
-            "user settings allow them."
-            in help_text,
+            and "grants nothing" not in help_text,
+        )
+        check(
+            "vld8 install --help says the crawl loads no settings files, where "
+            "auth comes from, and which Claude Code it needs",
+            "--crawl If no servicemap.json exists, create one with a headless "
+            "`claude -p` crawl that runs vld8's own map skill in Claude Code's "
+            "--restricted mode. It loads no settings files, the repo's or yours, "
+            "so the repo's project settings, skills and commands, and your own "
+            "allow rules, hooks, plugins and memory, are off, and only vld8's own "
+            "rules and managed settings allow a tool. Auth comes from a Claude Code login or the "
+            "shell's environment (ANTHROPIC_API_KEY), not from your settings. "
+            "Needs Claude Code 2.1.340 or later." in help_text,
         )
         check(
             "vld8 install --help says when a crawl is stopped",
             "A crawl still running after 2 hours, or one under a vld8 that gets "
             "SIGTERM, is stopped, and no map is used." in help_text,
+        )
+
+    # Before the crawl, vld8 asks the crawl's claude its version, and refuses
+    # one older than 2.1.340, the oldest the crawl's --restricted command line
+    # has run on. subprocess.run is stubbed: no claude runs.
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-claudever-") as tmp:
+        repo = Path(tmp).resolve() / "repo"
+        repo.mkdir()
+        asked: list[tuple[list[str], dict]] = []
+        events: list[str] = []
+
+        def answers(outcome):
+            # A stand-in for subprocess.run: (exit code, stdout), or what it
+            # raises.
+            def run(argv, **kwargs):
+                asked.append((argv, kwargs))
+                events.append("version")
+                if isinstance(outcome, BaseException):
+                    raise outcome
+                code, out = outcome
+                return subprocess.CompletedProcess(argv, code, out, "")
+
+            return run
+
+        def refusal(outcome) -> str:
+            asked.clear()
+            with (
+                mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+                mock.patch.object(servicemap.subprocess, "run", answers(outcome)),
+            ):
+                try:
+                    servicemap._check_claude_version(repo)
+                except RuntimeError as exc:
+                    return str(exc)
+            return ""
+
+        floor_text = (
+            "the headless crawl runs Claude Code in --restricted mode and needs "
+            "version 2.1.340 or later, but "
+        )
+        advice = (
+            ". Run `claude update`, or install without --crawl and run /vld8-setup "
+            "in Claude Code."
+        )
+        asked_text = f"`{FAKE_CLAUDE} --version`"
+        accepted = [
+            refusal((0, said))
+            for said in (
+                "2.1.340 (Claude Code)\n",
+                "2.1.353 (Claude Code)\n",
+                "2.1.1000 (Claude Code)\n",
+                "2.2.0\n",
+                "3.0.0 (Claude Code)",
+            )
+        ]
+        check(
+            "the crawl's claude is asked its version from /, in the crawl's "
+            "environment, with nothing on stdin and a time limit, and 2.1.340 or "
+            "later passes",
+            accepted == [""] * 5
+            and servicemap.CLAUDE_MIN_VERSION == (2, 1, 340)
+            and asked[0][0] == [FAKE_CLAUDE, "--version"]
+            and asked[0][1].get("cwd") == "/"
+            and asked[0][1].get("env") == servicemap._crawl_env(repo)
+            and asked[0][1].get("stdin") == subprocess.DEVNULL
+            and asked[0][1].get("capture_output") is True
+            and asked[0][1].get("timeout") == 60
+            and servicemap.CLAUDE_VERSION_TIMEOUT_SECONDS == 60,
+        )
+        # Compared as numbers: 2.1.99 is older than 2.1.340.
+        check(
+            "an older claude is refused, with the version it says and the floor",
+            refusal((0, "2.1.339 (Claude Code)\n"))
+            == f"{floor_text}{asked_text} says 2.1.339{advice}"
+            and refusal((0, "2.1.99 (Claude Code)\n"))
+            == f"{floor_text}{asked_text} says 2.1.99{advice}"
+            and refusal((0, "1.9.999\n"))
+            == f"{floor_text}{asked_text} says 1.9.999{advice}",
+        )
+        check(
+            "a claude whose answer starts with no version is refused, its answer "
+            "escaped",
+            refusal((0, "Claude Code\n"))
+            == f"{floor_text}{asked_text} says Claude Code, which starts with no "
+            f"version{advice}"
+            and refusal((0, "v2.1.353\n"))
+            == f"{floor_text}{asked_text} says v2.1.353, which starts with no "
+            f"version{advice}"
+            and refusal((0, "\x07Claude\u200bCode\x1b[2Jx\n2.1.353\n"))
+            == f"{floor_text}{asked_text} says \\x07Claude\\u200bCode x, which "
+            f"starts with no version{advice}"
+            and refusal((0, ""))
+            == f"{floor_text}{asked_text} printed no version{advice}",
+        )
+        check(
+            "a claude that fails, can't be run, or doesn't answer in time is refused",
+            refusal((1, "2.1.353 (Claude Code)\n"))
+            == f"{floor_text}{asked_text} failed (exit 1){advice}"
+            and refusal(FileNotFoundError(2, "No such file or directory"))
+            == f"{floor_text}{asked_text} couldn't run (No such file or "
+            f"directory){advice}"
+            and refusal(subprocess.TimeoutExpired([FAKE_CLAUDE, "--version"], 60))
+            == f"{floor_text}{asked_text} didn't answer within 60 seconds{advice}",
+        )
+        with mock.patch.object(servicemap, "_claude_path", return_value=None):
+            try:
+                servicemap._check_claude_version(repo)
+                vanished = ""
+            except RuntimeError as exc:
+                vanished = str(exc)
+        check(
+            "the version check refuses when claude is gone from PATH",
+            vanished.startswith("--crawl needs the `claude` CLI on PATH"),
+        )
+
+        # acquire asks before anything else the crawl runs, before_crawl
+        # included, so a refused claude leaves the repo as it was.
+        def acquired(said: str) -> str:
+            events.clear()
+            with (
+                mock.patch.object(servicemap, "claude_available", return_value=True),
+                mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+                mock.patch.object(servicemap.subprocess, "run", answers((0, said))),
+                mock.patch.object(
+                    servicemap,
+                    "_crawl",
+                    side_effect=lambda t, **_kw: events.append("crawl") or t / "m.json",
+                ),
+            ):
+                try:
+                    servicemap.acquire(
+                        repo, crawl=True, before_crawl=lambda: events.append("before")
+                    )
+                except RuntimeError as exc:
+                    return str(exc)
+            return ""
+
+        too_old = acquired("2.1.300 (Claude Code)\n")
+        old_events = list(events)
+        new_enough = acquired("2.1.353 (Claude Code)\n")
+        check(
+            "acquire checks claude's version before before_crawl and the crawl, and "
+            "a refused claude runs neither",
+            too_old == f"{floor_text}{asked_text} says 2.1.300{advice}"
+            and old_events == ["version"]
+            and new_enough == ""
+            and events == ["version", "before", "crawl"],
+        )
+        with (
+            mock.patch.object(servicemap, "claude_available", return_value=True),
+            mock.patch.object(servicemap, "_claude_path", return_value=FAKE_CLAUDE),
+            mock.patch.object(servicemap.subprocess, "run", answers((0, "2.1.0\n"))),
+            mock.patch.object(servicemap, "_crawl") as never_crawled,
+        ):
+            rc, _out, err = run_cli_inproc("install", str(repo), "--crawl")
+        check(
+            "vld8 install --crawl with an older claude says so and writes nothing",
+            rc == 1
+            and f"ERROR: {floor_text}{asked_text} says 2.1.0{advice}" in err
+            and not never_crawled.called
+            and not (repo / ".claude").exists(),
         )
 
     # The crawl's `vld8 map` commands name the vld8 running it by its Python's
@@ -4467,6 +4770,7 @@ def main() -> int:
 
             with (
                 mock.patch.object(servicemap, "claude_available", return_value=True),
+                mock.patch.object(servicemap, "_check_claude_version"),
                 mock.patch.object(servicemap, "_crawl", side_effect=crawl),
             ):
                 try:
@@ -4859,6 +5163,8 @@ def main() -> int:
         )
         failed = "`claude -p` crawl failed (exit 1), and no map was used; the "
         failed += "servicemap.json it left was removed."
+        # Exit 1 also says where the crawl's auth comes from.
+        failed += f" {servicemap.CRAWL_AUTH_HINT}"
         timed_out = "`claude -p` crawl was stopped after 2 hours without finishing, "
         timed_out += "and no map was used; the servicemap.json it left was removed."
         exited = failing_crawl("fail-exit", "settings", returncode=1)
@@ -4946,6 +5252,68 @@ def main() -> int:
             f"entries, {crowded_tail}"
             and skills_crawls == [],
         )
+        # A directory listed that can't be read is refused as one over the cap
+        # is: with search but no read permission, a crawl could write a name
+        # there that no listing shows.
+        if os.geteuid() != 0:
+            shut_dirs: list[Path] = []
+
+            def shut(path: Path) -> Path:
+                path.mkdir(parents=True, exist_ok=True)
+                path.chmod(0o300)
+                shut_dirs.append(path)
+                return path
+
+            def shut_setup(rel: str):
+                def setup(repo: Path) -> Path:
+                    shut(repo / rel)
+                    (repo / ".claude" / "commands").mkdir(exist_ok=True)
+                    return repo / ".claude" / "commands"
+
+                return setup
+
+            unread_crawls: list = []
+            try:
+                unread = {
+                    rel: crawled_commands(
+                        f"claude-unread-{n}",
+                        unread_crawls.append,
+                        setup=shut_setup(rel),
+                    )
+                    for n, rel in enumerate(
+                        (".claude/commands", ".claude/hooks", ".claude/skills/s1")
+                    )
+                }
+                locked_repo, _dir, locked = crawled_commands(
+                    "claude-locked-after", lambda c: shut(c / "team")
+                )
+            finally:
+                for path in shut_dirs:
+                    path.chmod(0o755)
+            check(
+                "install --crawl refuses, before the crawl, a .claude directory it "
+                "can't read, or one in it, naming it",
+                {rel: raised for rel, (_r, _d, raised) in unread.items()}
+                == {
+                    rel: f"not installing into {repo}: {rel} can't be read "
+                    "(Permission denied), so what a crawl changes there couldn't be "
+                    "checked; make it readable, or install without --crawl"
+                    for rel, (repo, _d, _raised) in unread.items()
+                }
+                and unread_crawls == [],
+            )
+            check(
+                "install --crawl refuses a crawl after which a directory it listed "
+                "can't be read",
+                locked
+                == commands_refusal(
+                    locked_repo,
+                    ".claude/commands/team can't be read since the crawl ran "
+                    "(Permission denied), so it couldn't be compared",
+                ),
+            )
+        else:
+            print("SKIP unreadable .claude directories around a crawl: running as root")
         listing, crowded_at = installer._claude_listing(
             base / "no-such-claude", base / "no-such-claude" / "commands"
         )
@@ -4959,14 +5327,21 @@ def main() -> int:
             shut_claude.chmod(0o600)
             try:
                 shut, _crowded = installer._claude_listing(
-                    shut_claude, shut_claude / "commands"
+                    shut_claude, base / "no-such-claude" / "commands"
                 )
+                try:
+                    installer._claude_listing(shut_claude, shut_claude / "commands")
+                    shut_commands = None
+                except installer._Unlisted as exc:
+                    shut_commands = (exc.where, exc.reason)
             finally:
                 shut_claude.chmod(0o700)
             check(
-                "the .claude listing records a watched entry it can't look up",
+                "the .claude listing records a watched entry it can't look up, and "
+                "refuses a .claude/commands it can't read",
                 shut
-                == {name: ("unreadable",) for name in installer.WATCHED_CLAUDE_ENTRIES},
+                == {name: ("unreadable",) for name in installer.WATCHED_CLAUDE_ENTRIES}
+                and shut_commands == (".claude/commands", "Permission denied"),
             )
         else:
             print("SKIP unreadable .claude entries: running as root")
@@ -5024,21 +5399,86 @@ def main() -> int:
             and len(pulled) == 1 + 3
             and gone_capped is None,
         )
-        if os.geteuid() != 0:
-            shut_repo = dir_repo("cmd-shut")
-            (shut_repo / ".claude" / "commands" / "locked").mkdir(parents=True)
-            (shut_repo / ".claude" / "commands" / "locked").chmod(0)
+
+        def unlisted(directory: Path) -> tuple[str, str] | None:
             try:
-                shut_listing = installer._commands_listing(
-                    shut_repo / ".claude" / "commands"
-                )
+                installer._commands_listing(directory)
+            except installer._Unlisted as exc:
+                return exc.where, exc.reason
+            return None
+
+        @contextlib.contextmanager
+        def failing_scandir(_path):
+            raise OSError(5, "Input/output error")
+            yield  # A generator, so the error comes from entering it.
+
+        (base / "plain-file").write_text("")
+        with mock.patch.object(installer.os, "scandir", failing_scandir):
+            failed_read = unlisted(base)
+        check(
+            "the .claude/commands listing refuses a directory any OSError keeps it "
+            "from reading, and lists one that is a file as empty",
+            failed_read == ("", "Input/output error")
+            and installer._commands_listing(base / "plain-file") == {}
+            and installer._commands_listing(base / "plain-file" / "x") == {},
+        )
+        # A directory in it gone by the time it is read, removed or put back as
+        # a file, keeps its entry from its parent's read and is no refusal;
+        # any other error reading one still is.
+        racing = base / "racing-commands"
+        for name in ("gone", "filed", "broken"):
+            (racing / name).mkdir(parents=True)
+            (racing / name / "c.md").write_text("x\n")
+        (racing / "kept.md").write_text("x\n")
+        vanished = {
+            "gone": FileNotFoundError(2, "No such file or directory"),
+            "filed": NotADirectoryError(20, "Not a directory"),
+        }
+
+        def racing_scandir(errors: dict):
+            @contextlib.contextmanager
+            def scandir(path):
+                error = errors.get(Path(path).name)
+                if error is not None:
+                    raise error
+                with real_scandir(path) as scan:
+                    yield scan
+
+            return scandir
+
+        with mock.patch.object(installer.os, "scandir", racing_scandir(vanished)):
+            raced = installer._commands_listing(racing)
+        with mock.patch.object(
+            installer.os,
+            "scandir",
+            racing_scandir({"broken": OSError(5, "Input/output error")}),
+        ):
+            raced_broken = unlisted(racing)
+        check(
+            "the .claude/commands listing keeps the entry of a directory in it that "
+            "is gone when read, and refuses one any other error keeps from it",
+            sorted(raced) == ["broken", "broken/c.md", "filed", "gone", "kept.md"]
+            and raced["gone"][0] == raced["filed"][0] == stat.S_IFDIR
+            and raced_broken == ("broken", "Input/output error"),
+        )
+        if os.geteuid() != 0:
+            # Search without read lets a name be written there, but not listed.
+            shut_repo = dir_repo("cmd-shut")
+            shut_commands = shut_repo / ".claude" / "commands"
+            (shut_commands / "team" / "locked").mkdir(parents=True)
+            (shut_commands / "team" / "locked").chmod(0o300)
+            try:
+                nested_shut = unlisted(shut_commands)
+                shut_commands.chmod(0o300)
+                top_shut = unlisted(shut_commands)
             finally:
-                (shut_repo / ".claude" / "commands" / "locked").chmod(0o755)
+                shut_commands.chmod(0o755)
+                (shut_commands / "team" / "locked").chmod(0o755)
             check(
-                "a directory in .claude/commands that can't be read is recorded apart "
-                "from its own entry",
-                shut_listing["locked/"] == ("unreadable",)
-                and shut_listing["locked"][0] == stat.S_IFDIR,
+                "the .claude/commands listing refuses it, or a directory in it, when "
+                "it has search but no read permission, naming which",
+                nested_shut == ("team/locked", "Permission denied")
+                and top_shut == ("", "Permission denied"),
             )
         else:
             print("SKIP unreadable .claude/commands directory: running as root")
@@ -5308,6 +5748,260 @@ def main() -> int:
             and sent_out.splitlines()[1].startswith("note: this path is outside")
             and (plain_rc, plain_out.strip()) == (0, str(base / "outside" / "m.json"))
             and servicemap.check_map_path(str(repo / "map.json"), repo)[1] is False,
+        )
+        # A symlinked directory in the repo on the way is refused wherever it
+        # leads, since the location printed would hold the names it supplies.
+        # The root may still be reached through a link outside it.
+        (repo / "docs" / "deep").mkdir()
+        (repo / "docs-link").symlink_to("docs")
+        (repo / "docs" / "up").symlink_to("..")
+        os.chdir(repo)
+        try:
+            through = {
+                raw: where(raw)
+                for raw in (
+                    "docs-link/servicemap.json",
+                    "docs/up/docs/servicemap.json",
+                    "docs/../docs-link/deep/servicemap.json",
+                    "docs-link/../map.json",
+                    str(repo / "docs-link" / "servicemap.json"),
+                    str(base / "alias" / "docs-link" / "servicemap.json"),
+                )
+            }
+            nested = where("docs/deep/servicemap.json")
+            via_alias = where("../alias/docs/deep/servicemap.json")
+            alias_repo = where("docs/deep/servicemap.json", base / "alias")
+            link_rc, link_out, link_err = run_cli_inproc(
+                "map", "check-path", "docs-link/x.json"
+            )
+        finally:
+            os.chdir(cwd)
+        tail = (
+            ", a symlinked directory in the repository, and vld8 does not read or "
+            "write through one; name the directory it leads to instead, or pass "
+            "another path"
+        )
+        check(
+            "check-path refuses a path through a symlinked directory in the repo, "
+            "naming the link as typed",
+            through
+            == {
+                "docs-link/servicemap.json": "refused: docs-link/servicemap.json "
+                f"passes through docs-link{tail}",
+                "docs/up/docs/servicemap.json": "refused: docs/up/docs/servicemap.json "
+                f"passes through docs/up{tail}",
+                "docs/../docs-link/deep/servicemap.json": "refused: "
+                "docs/../docs-link/deep/servicemap.json passes through "
+                f"docs/../docs-link{tail}",
+                "docs-link/../map.json": "refused: docs-link/../map.json passes "
+                f"through docs-link{tail}",
+                str(repo / "docs-link" / "servicemap.json"): f"refused: {repo}/"
+                f"docs-link/servicemap.json passes through {repo}/docs-link{tail}",
+                str(base / "alias" / "docs-link" / "servicemap.json"): f"refused: "
+                f"{base}/alias/docs-link/servicemap.json passes through "
+                f"{base}/alias/docs-link{tail}",
+            }
+            and (link_rc, link_out) == (1, "")
+            and link_err == f"ERROR: docs-link/x.json passes through docs-link{tail}\n",
+        )
+        deep_map = str(repo / "docs" / "deep" / "servicemap.json")
+        check(
+            "check-path takes a nested path of plain directories, and a root reached "
+            "through a link outside it, as --repo or on the way",
+            nested == via_alias == alias_repo == deep_map
+            and where(str(base / "alias" / "docs" / "deep" / "servicemap.json"))
+            == deep_map
+            and servicemap.check_map_path(
+                str(base / "alias" / "docs" / "deep" / "servicemap.json"), repo
+            )[1]
+            is False,
+        )
+        # An absolute path that resolves outside the repo is held to the link
+        # rule too; one through no link in the repo is still the user's, even
+        # when it passes through the repo.
+        check(
+            "check-path refuses an absolute path outside the repo through a link "
+            "in it, and leaves one through none to the user",
+            where(str(repo / "docs-link" / ".." / ".." / "outside" / "m.json"))
+            == f"refused: {repo}/docs-link/../../outside/m.json passes through "
+            f"{repo}/docs-link{tail}"
+            and servicemap.check_map_path(str(repo / ".." / "outside" / "m.json"), repo)
+            == (base / "outside" / "m.json", False),
+        )
+        with mock.patch.object(
+            servicemap,
+            "_repo_link_on_way",
+            side_effect=PermissionError(13, "Permission denied"),
+        ):
+            unchecked = where(str(repo / "docs" / "deep" / "m.json"))
+        check(
+            "check-path refuses a path whose way it can't look up, saying why",
+            unchecked
+            == f"refused: cannot check {repo}/docs/deep/m.json: Permission denied",
+        )
+        # The walk follows the path as resolve_links does: past a part that
+        # isn't there, which a later ".." takes off again, and through each
+        # part a link outside the repo names. A path abspath puts outside the
+        # repo is held to the rule when it resolves inside.
+        (repo / "a" / "b" / "c").mkdir(parents=True)
+        (repo / "deep-link").symlink_to("a/b/c")
+        (repo / "docs" / "flink").symlink_to("../map.json")
+        (base / "into-docs").symlink_to(repo / "docs")
+        (base / "via-link").symlink_to(repo / "docs-link")
+        (base / "loop-a").symlink_to("loop-b")
+        (base / "loop-b").symlink_to("loop-a")
+        os.chdir(repo)
+        try:
+            past_missing = {
+                raw: where(raw)
+                for raw in (
+                    "nosuch/../docs-link/servicemap.json",
+                    "nosuch/deeper/../../docs-link/m.json",
+                    str(repo / "nosuch" / ".." / "docs-link" / "servicemap.json"),
+                    "nosuch/../docs/flink",
+                    "missing/..",
+                )
+            }
+            agreed = [
+                raw
+                for raw in (
+                    "docs/deep/x.json",
+                    "nosuch/../docs/deep/x.json",
+                    "nosuch/deeper/../../map.json",
+                    "docs/deep/../../a/b/c/x.json",
+                    "../alias/docs/x.json",
+                    str(base / "into-docs" / "deep" / ".." / "x.json"),
+                )
+                if servicemap._repo_link_on_way(Path(raw), repo)
+                != (None, checks.resolve_links(Path(raw)))
+            ]
+            try:
+                servicemap._repo_link_on_way(Path("map.json/../x.json"), repo)
+                file_on_way = None
+            except NotADirectoryError as exc:
+                file_on_way = exc.errno
+            file_refused = where("map.json/../x.json")
+        finally:
+            os.chdir(cwd)
+        check(
+            "check-path follows a path past a part that isn't there and a '..', as "
+            "resolve_links does, refusing a link, or a directory, it reaches",
+            past_missing
+            == {
+                "nosuch/../docs-link/servicemap.json": "refused: "
+                "nosuch/../docs-link/servicemap.json passes through "
+                f"nosuch/../docs-link{tail}",
+                "nosuch/deeper/../../docs-link/m.json": "refused: "
+                "nosuch/deeper/../../docs-link/m.json passes through "
+                f"nosuch/deeper/../../docs-link{tail}",
+                str(repo / "nosuch" / ".." / "docs-link" / "servicemap.json"): (
+                    f"refused: {repo}/nosuch/../docs-link/servicemap.json passes "
+                    f"through {repo}/nosuch/../docs-link{tail}"
+                ),
+                "nosuch/../docs/flink": "refused: nosuch/../docs/flink is a symlink, "
+                "and vld8 does not read or write through one; replace it with a "
+                "regular file or pass another path",
+                "missing/..": "refused: missing/.. is not a regular file",
+            },
+        )
+        check(
+            "the check-path walk ends where resolve_links resolves the path, and "
+            "refuses as it does a part on the way that is a file",
+            agreed == []
+            and file_on_way == errno.ENOTDIR
+            and file_refused
+            == "refused: map.json/../x.json can't be resolved: Not a directory",
+        )
+        typed_out = {
+            raw: where(raw)
+            for raw in (
+                f"{repo}/deep-link/../../m.json",
+                f"{repo}/deep-link/../../../.git/m.json",
+                f"{base}/via-link/servicemap.json",
+            )
+        }
+        check(
+            "check-path holds a path typed outside the repo that resolves inside to "
+            "the rule: a link on the way, and .git/",
+            typed_out
+            == {
+                f"{repo}/deep-link/../../m.json": f"refused: {repo}/deep-link/../../"
+                f"m.json passes through {repo}/deep-link{tail}",
+                f"{repo}/deep-link/../../../.git/m.json": f"refused: {repo}/deep-link/"
+                f"../../../.git/m.json leads into .git/, to {repo}/.git/m.json",
+                f"{base}/via-link/servicemap.json": f"refused: {base}/via-link/"
+                f"servicemap.json passes through {repo}/docs-link{tail}",
+            },
+        )
+        # A link in the repo to an absolute place outside it, then "..", resolves
+        # outside the repo in a directory the link chose: refused when typed
+        # through the repo, or through a link outside it to the root.
+        (base / "far" / "a" / "b").mkdir(parents=True)
+        (repo / "far-link").symlink_to(base / "far" / "a" / "b")
+        (base / "to-root").symlink_to(repo)
+        far = {
+            raw: where(raw)
+            for raw in (
+                f"{repo}/far-link/../../m.json",
+                f"{base}/to-root/far-link/../../m.json",
+            )
+        }
+        far_rc, far_out, far_err = run_cli_inproc(
+            "map", "check-path", "--repo", str(repo), f"{repo}/far-link/../../m.json"
+        )
+        check(
+            "check-path refuses a path typed through a link in the repo to a place "
+            "outside it and then '..', with no outside note",
+            far
+            == {
+                f"{repo}/far-link/../../m.json": f"refused: {repo}/far-link/../../"
+                f"m.json passes through {repo}/far-link{tail}",
+                f"{base}/to-root/far-link/../../m.json": f"refused: {base}/to-root/"
+                f"far-link/../../m.json passes through {base}/to-root/far-link{tail}",
+            }
+            and (far_rc, far_out) == (1, "")
+            and "note:" not in far_err,
+        )
+        # Outside the repo too, a last part that is a link is refused when it is
+        # reached past a part that isn't there and a "..", as when typed plainly.
+        (base / "outside" / "flink.json").symlink_to("m.json")
+        check(
+            "check-path refuses an outside path whose last part is a link past a "
+            "part that isn't there",
+            where(f"{base}/outside/nosuch/../flink.json")
+            == f"refused: {base}/outside/nosuch/../flink.json is a symlink, and vld8 "
+            "does not read or write through one; replace it with a regular file or "
+            "pass another path"
+            and where(f"{base}/outside/flink.json").endswith(
+                "is a symlink, and vld8 "
+                "does not read or write through one; replace it with a regular file or "
+                "pass another path"
+            ),
+        )
+        check(
+            "check-path takes, without the outside note, a path a link outside the "
+            "repo sends into it with no link in it on the way",
+            servicemap.check_map_path(
+                str(base / "into-docs" / "deep" / "servicemap.json"), repo
+            )
+            == (Path(deep_map), False),
+        )
+        try:
+            servicemap._repo_link_on_way(base / "loop-a" / "x", repo)
+            looped = None
+        except OSError as exc:
+            looped = exc.errno
+        with mock.patch.object(
+            servicemap, "_repo_link_on_way", return_value=(None, base / "elsewhere")
+        ):
+            moved = where(str(repo / "docs" / "deep" / "m.json"))
+        check(
+            "the check-path walk gives up on a loop of links, and check-path "
+            "refuses a location the walk didn't end at",
+            looped == errno.ELOOP
+            and moved
+            == f"refused: cannot check {repo}/docs/deep/m.json: it "
+            "changed while it was checked",
         )
         # The skill reads and writes the map where check-path prints, so the
         # path is printed exactly or not at all: escaped, it names another file.
