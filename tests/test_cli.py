@@ -1750,14 +1750,16 @@ def main() -> int:
             # rule matches the words it names, alone or followed by others.
             return [f"Bash({c})" if "*" in c else f"Bash({c}:*)" for c in cmds]
 
-        # The table's tools by every name they're installed under: swift's
-        # subcommands as programs and its driver, pnpm's, yarn's, nx's and
-        # npm-run-all's other bins, Rush's and moon's, cargo's subcommands as
-        # programs, and rustup's proxies.
+        # The table's tools by the names their packages are known to install:
+        # swift's subcommands as programs and its driver, Fedora's versioned
+        # npm and npx, pnpm's, yarn's, nx's and npm-run-all's other bins,
+        # Rush's and moon's, cargo's subcommands as programs, and rustup's
+        # proxies.
         build_tools = (
-            *("swift", "swift-*", "swiftc", "xcodebuild", "xcrun"),
-            *("npm", "npx", "pnpm", "pnpx", "pn", "pnx", "yarn", "yarnpkg"),
-            *("corepack", "turbo", "nx", "nx-cloud", "lerna", "npm-run-all"),
+            *("swift", "swift-*", "swiftc", "xcodebuild", "xcrun", "npm"),
+            *("npm-*", "npx", "npx-*", "pnpm", "pnpx", "pn", "pnx", "yarn"),
+            *("yarnpkg", "corepack", "turbo", "nx", "nx-cloud", "lerna"),
+            "npm-run-all",
             *("npm-run-all2", "run-s", "run-p", "rush", "rushx", "rush-pnpm"),
             *("moon", "moonx", "cargo", "cargo-*", "rustup", "rustc", "rustdoc"),
             *("clippy-driver", "rust-*", "rustfmt", "rls"),
@@ -1766,17 +1768,18 @@ def main() -> int:
         # which `:*` doesn't match; other gos are denied whole. A wrapper's
         # rule also covers one in a subdirectory, such as android/gradlew.
         # bun and deno run a repo's scripts, and Python's test runners,
-        # installers and build frontends its code, each by every name. The
+        # installers and build frontends its code, each by its known names. The
         # infrastructure and hosting CLIs run the repo's code (`cdk synth`,
         # `pulumi preview`, `terraform plan`), flag or not, and every next
         # command that loads the repo's next.config.* (`next` alone is `next
         # dev`), so next is denied whole.
         never_run = (
-            *("go1*", "gotip", "make", "gmake", "bmake", "bsdmake", "pmake"),
-            *("gradle", "gradlew", "./gradlew", "mvn", "mvnw", "./mvnw", "mvnd"),
-            *("mvnDebug", "mvnyjp", "mvnsh", "bazel", "bazel-*", "bazelisk"),
-            *("ibazel", "msbuild", "xbuild", "dotnet", "dotnet-*", "bun", "bunx"),
-            *("deno", "pytest", "py.test", "pytest-3", "py.test-3", "tox", "nox"),
+            *("go1*", "gotip", "make", "gmake", "gnumake", "bmake", "bsdmake"),
+            *("pmake", "gradle", "gradlew", "./gradlew", "mvn", "mvnw", "./mvnw"),
+            *("mvnd", "mvnDebug", "mvnyjp", "mvnsh", "bazel", "bazel-*"),
+            *("bazelisk", "ibazel", "msbuild", "xbuild", "dotnet", "dotnet-*"),
+            *("bun", "bunx", "deno", "pytest", "py.test", "pytest-3*"),
+            *("py.test-3*", "tox", "nox"),
             *("tox-to-nox", "pip", "pip3", "pip3.*", "pip-3*", "uv", "uvx"),
             *("poetry", "pipenv", "pipenv-resolver", "hatch", "hatchling", "pdm"),
             *("pipx", "pyproject-build", "cdk", "pulumi", "pulumi-*", "sst"),
@@ -1789,25 +1792,27 @@ def main() -> int:
         never_flags = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
         # A program that runs a command or code handed to it, as text or as its
         # arguments, or a file's text as commands, would carry any of those
-        # past its rule, so it is denied too, by each of its names: env and its
+        # past its rule, so it is denied too, by its known names: env and its
         # kin, the shells, the programs that run a command they're given, the
         # version managers and secret loaders, and the interpreters. Python
         # only as patterns: the vld8 commands run on it.
         env_like = ("env", "genv", "cross-env", "cross-env-shell", "dotenv")
         env_like += ("dotenv-cli", "dotenvx", "dx", "env-cmd")
-        shells = ("sh", "bash", "rbash", "zsh", "zsh-*", "dash", "ash", "ksh")
-        shells += ("ksh93", "mksh", "oksh", "loksh", "pdksh", "yash", "posh")
+        shells = ("sh", "bash", "bash-static", "rbash", "zsh", "zsh-*", "dash")
+        shells += ("ash", "ksh", "lksh", "rlksh", "ksh93", "mksh", "rmksh")
+        shells += ("mksh-*", "oksh", "loksh", "pdksh", "yash", "posh")
         shells += ("csh", "tcsh", "fish", "rc", "es", "pwsh", "nu", "elvish")
         shells += ("xonsh", "osh", "ysh", "oils-for-unix")
         shell_words = ("eval", "exec", "source", ".", "builtin", "busybox", "toybox")
         wrappers = ("caffeinate", "arch", "sandbox-exec", "taskpolicy", "script")
-        wrappers += ("scriptlive", "setsid", "setpriv", "setarch", "linux32")
-        wrappers += ("linux64", "uname26", "i386", "x86_64", "unshare", "nsenter")
-        wrappers += ("runuser", "su", "ionice", "taskset", "chrt", "choom")
-        wrappers += ("prlimit", "uclampset", "coresched", "enosys", "flock")
-        wrappers += ("stdbuf", "gstdbuf", "chroot", "runcon", "gnice", "gnohup")
-        wrappers += ("gtimeout", "gtime", "gxargs", "sudo", "sudoedit", "unbuffer")
-        wrappers += ("expect", "autoexpect", "chronic", "ifne", "lckdo")
+        wrappers += ("scriptlive", "setsid", "setpgid", "setpriv", "setarch")
+        wrappers += ("linux32", "linux64", "uname26", "i386", "x86_64", "unshare")
+        wrappers += ("nsenter", "runuser", "su", "ionice", "taskset", "chrt")
+        wrappers += ("choom", "prlimit", "uclampset", "coresched", "enosys")
+        wrappers += ("flock", "pipesz", "stdbuf", "gstdbuf", "chroot", "gchroot")
+        wrappers += ("runcon", "gnice", "gnohup", "gtimeout", "gtime", "gxargs")
+        wrappers += ("sudo", "sudoedit", "unbuffer", "expect", "autoexpect")
+        wrappers += ("timed-run", "dislocate", "chronic", "ifne", "lckdo")
         wrappers += ("mispipe", "pee", "zrun")
         managers = ("mise", "asdf", "volta", "direnv", "fnm", "nodenv", "nodenv-*")
         managers += ("pyenv", "pyenv-*", "rbenv", "rbenv-*", "pkgx", "pixi")
@@ -1816,12 +1821,13 @@ def main() -> int:
         runners = ("watch", "parallel", "sem", "niceload", "concurrently", "conc")
         runners += ("nodemon",)
         interpreters = ("awk", "gawk", "gawk-*", "mawk", "nawk", "original-awk")
-        interpreters += ("goawk", "node", "nodejs", "tsx", "esno", "ts-node")
-        interpreters += ("ts-node-*", "ts-script", "tsnd", "vite-node", "perl*")
-        interpreters += ("cpan", "prove", "ruby*", "irb", "erb", "rake", "gem")
-        interpreters += ("bundle", "bundler", "rdbg", "pypy*", "graalpy*")
-        modules = ("pytest", "pip", "tox", "nox", "uv", "build", "poetry", "hatch")
-        modules += ("pdm",)
+        interpreters += ("goawk", "node", "node-*", "nodejs", "tsx", "esno")
+        interpreters += ("ts-node", "ts-node-*", "ts-script", "tsnd", "vite-node")
+        interpreters += ("perl*", "cpan*", "prove*", "ruby*", "irb*", "erb*")
+        interpreters += ("rake*", "gem*", "bundle*", "rdbg*", "pypy*", "graalpy*")
+        modules = ("pytest", "py.test", "pip", "tox", "nox", "uv", "build")
+        modules += ("poetry", "hatch", "pdm", "samcli", "dotenv", "xonsh", "deno")
+        modules += ("vercel", "nodejs")
         never_rules = [
             *rules("go run", "go test", "go generate", "go tool", "go -C", "go --C"),
             "Bash(go -C=*)",
@@ -2027,20 +2033,25 @@ def main() -> int:
             + (f": {astray}" if astray != ([], [], []) else ""),
             astray == ([], [], []),
         )
-        # Each tool by every name it's installed under: its npm package's bins,
-        # its Python package's scripts, its documented aliases, its names with
-        # a version or a distribution's suffix, and the programs it runs for
-        # its subcommands. These are the names the registries and the tools'
-        # documentation gave on 2026-12-19.
+        # Each tool by the names its packages are known to install: its npm
+        # package's bins, its Python package's scripts, its documented
+        # aliases, its names with a version or a distribution's suffix, and
+        # the programs it runs for its subcommands; and, as a module, each
+        # Python package that runs one of the tools. These are the names the
+        # registries and the tools' documentation gave on 2026-12-19. A name
+        # no list holds, such as `MAKE` on a case-insensitive filesystem or a
+        # renamed copy, still gets through, as the README says.
         names_either_way = [
             # Other gos, other makes, Maven's launchers, bazel's, MSBuild's.
             *("go1.22.0 run .", "gotip test ./...", "gmake", "bmake all", "bsdmake"),
+            *("gnumake", "/usr/bin/gnumake -C x"),
             *("pmake", "mvnd package", "mvnDebug test", "mvnyjp", "mvnsh"),
             *("bazel-real build //...", "bazel-7.4.1 build", "ibazel run //app"),
             *("xbuild x.sln", "dotnet-ef migrations add x"),
-            # Python's runners and installers, whole, by each name, and the
+            # Python's runners and installers, whole, by their known names, and the
             # build frontends, as programs and as modules.
             *("pytest-3 -q", "py.test-3", "tox-to-nox", "pip download .", "pip lock"),
+            *("pytest-3.15 -q", "py.test-3.15", "pytest-3.14"),
             *("pip wheel .", "pip3 wheel .", "pip3.13 install .", "pip-3 install ."),
             *("pip-3.12 install .", "uv sync", "uv pip install .", "uv build"),
             *("uv lock", "uv tool install .", "poetry install", "poetry build"),
@@ -2050,6 +2061,14 @@ def main() -> int:
             *("python -mpip install .", "python3 -m poetry install"),
             *("python3 -m hatchling build", "python -m pdm install"),
             *("python3 -m pipx run x", "python3 -m pipenv install"),
+            # The other Python packages that run a denied tool as a module.
+            *("python3 -m py.test -q", "python3 -mpy.test", "python3 -m samcli build"),
+            *("python -m samcli.cli.main build", "python3 -m dotenv run -- make"),
+            *("python3 -mdotenv run make", "python3 -m dotenv_cli make"),
+            *("python3 -m xonsh", "python3 -mxonsh", "python3 -m deno run x.ts"),
+            *("python3 -mdeno run x.ts", "python3 -m vercel build"),
+            *("python3 -m nodejs x.js", "python3 -m nodejs.npm run build"),
+            *("python3 -m nodejs_wheel x.js", "python3 -mnodejs x.js"),
             # The hosting CLIs' other names.
             *("pulumi-language-python", "samdev build", "osls deploy", "vc build"),
             *("wrangler2 dev", "cf-wrangler deploy"),
@@ -2060,6 +2079,8 @@ def main() -> int:
             *("yash -c make", "posh -c make", "rc -c make", "es -c make"),
             *("pwsh -c make", "nu -c make", "elvish -c make", "xonsh -c make"),
             *("osh -c make", "ysh -c make", "oils-for-unix osh -c make"),
+            *("bash-static -c make", "lksh -c make", "rlksh -c make"),
+            *("rmksh -c make", "mksh-static -c make"),
             *("builtin eval make", "busybox sh -c make", "toybox sh -c make"),
             *("sandbox-exec -n no-network make", "taskpolicy -b make", "scriptlive x"),
             *("setsid make", "setpriv make", "setarch x86_64 make", "linux32 make"),
@@ -2068,9 +2089,11 @@ def main() -> int:
             *("ionice -c3 make", "taskset 1 make", "chrt -o 0 make", "prlimit make"),
             *("choom -n 1 make", "uclampset make", "coresched new -- make"),
             *("enosys make", "flock .lck make", "gstdbuf -oL make", "chroot / make"),
+            *("gchroot / make", "pipesz make", "setpgid make"),
             *("runcon x make", "gnice make", "gnohup make", "gtimeout 9 make"),
             *("gtime make", "gxargs make", "sudo make", "sudoedit x", "unbuffer make"),
             *("expect -c 'spawn make'", "autoexpect make", "chronic make"),
+            *("timed-run 10 make", "dislocate make"),
             *(
                 "ifne make",
                 "lckdo l make",
@@ -2092,16 +2115,21 @@ def main() -> int:
             *("nix-store --realise x", "op run -- make", "doppler run -- make"),
             *("gfind . -exec make ;", "gfind . -ok make ;", "sem make", "niceload x"),
             *("nodemon --exec make",),
-            # The interpreters, by each name.
+            # The interpreters, by their known names.
             *("gawk-5.3.0 'BEGIN{system(1)}'", "original-awk x", "goawk x"),
-            *("nodejs x.js", "esno x.ts", "ts-script x.ts", "tsnd x.ts"),
+            *("nodejs x.js", "node-22 x.js", "node-gyp rebuild", "esno x.ts"),
+            *("ts-script x.ts", "tsnd x.ts"),
             *("ts-node-dev x.ts", "vite-node x.ts", "perl5.34 -e 1", "cpan ."),
             *("prove -r t", "ruby3.3 -e 1", "irb x.rb", "erb x.erb", "rake build"),
             *("gem build x.gemspec", "bundle exec make", "bundler exec make"),
             *("rdbg -c -- make", "pypy3 -c 1", "pypy3 -m pytest", "graalpy -c 1"),
+            *("cpan5.34 .", "cpanm .", "prove5.34 -r t", "bundle3.3 exec make"),
+            *("bundler3.3 exec make", "erb3.3 x.erb", "gem3.3 build x.gemspec"),
+            *("irb3.3 x.rb", "rake3.3 build", "rdbg3.3 -c -- make"),
         ]
         names_npm = [
             *("pn exec next build", "pnx next build", "yarnpkg next build"),
+            *("npm-22 run build", "npx-22 next build"),
             *("nx-cloud record -- make", "npm-run-all2 build", "rush build"),
             *("rushx build", "rush-pnpm install", "moon run app:build", "moonx app:x"),
             *("swift-sdk list", "swift-package-collection list", "swiftc x.swift"),
@@ -2115,8 +2143,8 @@ def main() -> int:
             [c for c in names_npm if tools_denied(c)],
         )
         check(
-            "each denied tool is denied by every name it's installed under, those "
-            "the table's tools have only without --run-build-tools"
+            "each denied tool is denied by the names its packages are known to "
+            "install, those the table's tools have only without --run-build-tools"
             + (f": {astray}" if astray != ([], [], []) else ""),
             astray == ([], [], []),
         )
@@ -3250,8 +3278,8 @@ def main() -> int:
             *servicemap._skill_commands(Path("/x/turbo -x"), True, "turbo"),
             *servicemap._skill_commands(Path("/x/discord.py"), True, "discord.py"),
             *servicemap._skill_commands(Path("/x/foo--bare"), True, "foo--bare"),
-            # Repositories named for the tools denied by a pattern or by a
-            # short name, and one whose path holds `m pip` past the -m.
+            # Repositories named for the tools denied by a pattern, by a short
+            # name or as a module, and one whose path holds `m pip` past the -m.
             *(
                 command
                 for name in (
@@ -3260,6 +3288,11 @@ def main() -> int:
                     *("bazel-out", "dotnet-svc", "go1", "gawk-scripts", "zsh-config"),
                     *("perl5-lib", "ruby-app", "pypy-port", "rake", "es", "su", "op"),
                     *("sem", "gem", "builtin", "busybox", "x86_64", "mvnDebug"),
+                    *("node-app", "npm-tools", "npx-scripts", "cpanfile", "prove-it"),
+                    *("irb-tools", "erb-templates", "gems", "bundler", "rdbg-x"),
+                    *("mksh-x", "pytest-3-plugins", "py.test", "gnumake", "gchroot"),
+                    *("pipesz", "setpgid", "timed-run", "dislocate", "bash-static"),
+                    *("samcli", "dotenv", "xonsh-x", "deno", "vercel", "nodejs"),
                 )
                 for command in servicemap._skill_commands(Path("/x") / name, True, name)
             ),
@@ -3272,6 +3305,8 @@ def main() -> int:
             *("head -n 40 package.json", "cat node_modules/next/package.json"),
             *("ls node_modules/.bin", "find . -name go.mod", "cat Cargo.toml"),
             *("cat rust-toolchain.toml", "ls bazel-bin", "cat Rakefile", "cat Gemfile"),
+            *("cat Gemfile.lock", "ls node-gyp", "cat deno.json", "cat vercel.json"),
+            *("cat samconfig.toml", "cat .env.example"),
         ]
         check(
             "the crawl's deny rules catch each spelling of what the skill never "

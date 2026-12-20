@@ -222,13 +222,23 @@ CRAWL_OPTIONS = (
 # tool. `go list` stays allowed: the skill runs it in a form that runs none of
 # the repository's code.
 #
-# Each tool is denied by every name it is installed under: the bins its npm
-# package's `bin` map names, the scripts its Python package installs, its
-# documented aliases, its names with a version or a distribution's suffix,
-# and, written `<tool>-*`, the programs it runs for its subcommands, as git
-# runs `git-*` (see GIT_RULES). A rule for a program also matches a path that
-# ends in it, so `gradlew` covers a wrapper in a subdirectory, such as
-# `android/gradlew`, and `next` covers `node_modules/.bin/next`.
+# Each listed tool is denied by the names and aliases its packages are known
+# to install: the bins its npm package's `bin` map names, the scripts its
+# Python package installs, its documented aliases, the names distributions
+# give it with a version or a suffix, and, written `<tool>-*`, the programs it
+# runs for its subcommands, as git runs `git-*` (see GIT_RULES). A rule for a
+# program also matches a path that ends in it, so `gradlew` covers a wrapper
+# in a subdirectory, such as `android/gradlew`, and `next` covers
+# `node_modules/.bin/next`.
+#
+# A name the lists don't hold still gets through: a name in another letter
+# case on a case-insensitive filesystem (on macOS's default APFS, `MAKE`
+# finds make and no rule matches it; that holds for every rule, git's
+# included), a binary renamed or copied under another name, a distribution's
+# name the lists missed, or a tool no list names. So the lists aren't the
+# control: the crawl's dontAsk mode (see CRAWL_OPTIONS) and the user's own
+# allow rules are, and the lists only narrow what a broad allow rule lets
+# through.
 #
 # The table's tools, which --run-build-tools lets the crawl run:
 # `swift package dump-package` builds and runs Package.swift, `xcodebuild
@@ -237,16 +247,17 @@ CRAWL_OPTIONS = (
 # programs to run. Other names for them: `swift-*` are the programs swift
 # runs for its subcommands (`swift-build` for `swift build`), and `swiftc` is
 # swift's driver by another name; `xcrun` reaches swift and xcodebuild; `npx`,
-# pnpm's `pnpx`, `pn` and `pnx`, `yarn` and `yarnpkg`, and `corepack` reach
-# the npm ecosystem, and yarn runs a repository's `yarnPath`; `turbo`, `nx`
-# (with its `nx-cloud`), `lerna`, `npm-run-all` and `npm-run-all2` (with their
-# `run-s` and `run-p`), Rush's `rush`, `rushx` and `rush-pnpm`, and moon's
-# `moon` and `moonx` run a repository's package scripts or tasks, as `npm run`
-# does; `cargo-*` are cargo's subcommands as programs, such as `cargo-clippy`,
-# which builds; and rustup installs the rest as proxies: `rustc`, `rustdoc`
-# and `clippy-driver`, which run a crate's procedural macros, `rust-*` (such
-# as `rust-analyzer`, which runs build scripts), `rustfmt` and `rls`, and
-# `rustup run` reaches any of them.
+# Fedora's versioned `npm-*` and `npx-*` (`npm-22`), pnpm's `pnpx`, `pn` and
+# `pnx`, `yarn` and `yarnpkg`, and `corepack` reach the npm ecosystem, and yarn
+# runs a repository's `yarnPath`; `turbo`, `nx` (with its `nx-cloud`), `lerna`,
+# `npm-run-all` and `npm-run-all2` (with their `run-s` and `run-p`), Rush's
+# `rush`, `rushx` and `rush-pnpm`, and moon's `moon` and `moonx` run a
+# repository's package scripts or tasks, as `npm run` does; `cargo-*` are
+# cargo's subcommands as programs, such as `cargo-clippy`, which builds; and
+# rustup installs the rest as proxies: `rustc`, `rustdoc` and `clippy-driver`,
+# which run a crate's procedural macros, `rust-*` (such as `rust-analyzer`,
+# which runs build scripts), `rustfmt` and `rls`, and `rustup run` reaches any
+# of them.
 BUILD_TOOL_COMMANDS = (
     "swift",
     "swift-*",
@@ -254,7 +265,9 @@ BUILD_TOOL_COMMANDS = (
     "xcodebuild",
     "xcrun",
     "npm",
+    "npm-*",
     "npx",
+    "npx-*",
     "pnpm",
     "pnpx",
     "pn",
@@ -290,22 +303,22 @@ BUILD_TOOL_COMMANDS = (
 #   spelling go takes, which reaches them from another directory; golang.org/
 #   dl's `go1.N.M` and `gotip`, other gos, are denied whole;
 # - the other build tools it names, with the wrappers a repository ships, and
-#   their other names: `gmake`, `bmake`, `bsdmake` and `pmake` are make;
-#   `mvnd`, `mvnDebug`, `mvnyjp` and `mvnsh` run Maven; `bazelisk`, `bazel-*`
-#   (`bazel-real` and a version's `bazel-<version>`) and `ibazel` run bazel;
-#   `xbuild` is Mono's MSBuild, `dotnet` runs MSBuild, and `dotnet-*` are its
-#   tools as programs;
+#   their other names: `gmake`, macOS's `gnumake`, `bmake`, `bsdmake` and
+#   `pmake` are make; `mvnd`, `mvnDebug`, `mvnyjp` and `mvnsh` run Maven;
+#   `bazelisk`, `bazel-*` (`bazel-real` and a version's `bazel-<version>`) and
+#   `ibazel` run bazel; `xbuild` is Mono's MSBuild, `dotnet` runs MSBuild, and
+#   `dotnet-*` are its tools as programs;
 # - the JavaScript runtimes `bun`, `bunx` and `deno`, which run a repository's
 #   scripts as npm does;
-# - Python's test and task runners, installers and build frontends, which run
-#   a repository's code (`conftest.py`, `noxfile.py`, `setup.py`, a build
+# - Python's test and task runners, installers and build frontends, which run a
+#   repository's code (`conftest.py`, `noxfile.py`, `setup.py`, a build
 #   backend's hooks) or its project's scripts. Each is denied whole: each has
-#   more commands that build the project than a rule could name one by one,
-#   and pdm runs a project's scripts as commands of its own. They are pytest
-#   (and Debian's `pytest-3`), tox, nox (and its `tox-to-nox`), pip by each
-#   version's name (`pip3.13`, and Fedora's `pip-3`), uv, poetry, pipenv (and
-#   its `pipenv-resolver`), hatch and its backend's `hatchling`, pdm, pipx,
-#   and build's `pyproject-build`;
+#   more commands that build the project than a rule could name one by one, and
+#   pdm runs a project's scripts as commands of its own. They are pytest and
+#   py.test (with Debian's `pytest-3` and Fedora's `pytest-3.14`), tox, nox
+#   (and its `tox-to-nox`), pip by each version's name (`pip3.13`, and Fedora's
+#   `pip-3`), uv, poetry, pipenv (and its `pipenv-resolver`), hatch and its
+#   backend's `hatchling`, pdm, pipx, and build's `pyproject-build`;
 # - and the infrastructure and hosting CLIs, whose commands run the
 #   repository's code: those its service-signal scan names (`cdk synth`,
 #   `pulumi preview`, `sst dev`, `firebase deploy`, `netlify build`, `vercel
@@ -343,6 +356,7 @@ NEVER_RUN_COMMANDS = (
     "gotip",
     "make",
     "gmake",
+    "gnumake",
     "bmake",
     "bsdmake",
     "pmake",
@@ -369,8 +383,8 @@ NEVER_RUN_COMMANDS = (
     "deno",
     "pytest",
     "py.test",
-    "pytest-3",
-    "py.test-3",
+    "pytest-3*",
+    "py.test-3*",
     "tox",
     "nox",
     "tox-to-nox",
@@ -421,24 +435,27 @@ NEVER_RUN_COMMANDS = (
 NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
 # Programs that run a command or code handed to them, as text or as their own
 # arguments, or a file's text as commands, which would carry any command above
-# past its rule, so each is denied whole, by each of its names:
+# past its rule, so each is denied whole, by the names its packages are known
+# to install (see the note above BUILD_TOOL_COMMANDS on what that leaves out):
 # - `env` (and GNU's `genv`), and the wrappers that set variables for the
 #   command after them: `cross-env` and its `cross-env-shell`, dotenv-cli's
 #   `dotenv` and `dotenv-cli`, `dotenvx` and its `dx` (also the name deno
 #   gives `deno x`), and `env-cmd`;
-# - the shells, by each name they are installed under, and `eval`, `exec`,
-#   `source` and `.`, with `builtin`, which runs any of those; and busybox
-#   and toybox, which hold a shell and more;
+# - the shells, by the names their packages install (Debian's `bash-static`,
+#   `lksh`, `rlksh`, `rmksh` and `mksh-static` among them), and `eval`,
+#   `exec`, `source` and `.`, with `builtin`, which runs any of those; and
+#   busybox and toybox, which hold a shell and more;
 # - the programs that run the command they are given: macOS's `caffeinate`,
 #   `arch`, `sandbox-exec` and `taskpolicy`; util-linux's `script`,
-#   `scriptlive`, `setsid`, `setpriv`, `setarch` (also as `linux32`,
-#   `linux64`, `uname26`, `i386` and `x86_64`), `unshare`, `nsenter`,
-#   `runuser`, `su`, `ionice`, `taskset`, `chrt`, `choom`, `prlimit`,
-#   `uclampset`, `coresched`, `enosys` and `flock`; coreutils' `stdbuf`,
-#   `chroot` and `runcon`, with GNU's `gstdbuf`, and its names for the ones
-#   Claude Code looks past (below), `gnice`, `gnohup`, `gtimeout`, `gtime` and
-#   `gxargs`; `sudo` and `sudoedit`; expect's `unbuffer`, `expect` and
-#   `autoexpect`; and moreutils' `chronic`, `ifne`, `lckdo`, `mispipe`, `pee`
+#   `scriptlive`, `setsid`, `setpgid`, `setpriv`, `setarch` (also as
+#   `linux32`, `linux64`, `uname26`, `i386` and `x86_64`), `unshare`,
+#   `nsenter`, `runuser`, `su`, `ionice`, `taskset`, `chrt`, `choom`,
+#   `prlimit`, `uclampset`, `coresched`, `enosys`, `flock` and `pipesz`;
+#   coreutils' `stdbuf`, `chroot` and `runcon`, with GNU's `gstdbuf` and
+#   `gchroot`, and its names for the ones Claude Code looks past (below),
+#   `gnice`, `gnohup`, `gtimeout`, `gtime` and `gxargs`; `sudo` and
+#   `sudoedit`; expect's `unbuffer`, `expect`, `autoexpect`, `timed-run` and
+#   `dislocate`; and moreutils' `chronic`, `ifne`, `lckdo`, `mispipe`, `pee`
 #   and `zrun`;
 # - the version managers and environment loaders, whose `exec`, `x`, `run` or
 #   `-c` runs a command with their tools or environment: `mise`, `asdf`,
@@ -452,13 +469,15 @@ NEVER_RUN_FLAGS = ("-toolexec", "-vettool", "-fixtool", "-extld", "-extar")
 #   `watch`, `parallel` (with its `sem` and `niceload`), `concurrently` (with
 #   its `conc`), and `nodemon`, whose `--exec` runs any command;
 # - and the interpreters: awk, whose programs can run commands, in each
-#   implementation and by gawk's versioned name; node (`nodejs` on Debian),
-#   with the TypeScript runners `tsx` (and the alias package `esno`),
-#   `ts-node` (with its `ts-node-*` and `ts-script`), ts-node-dev's `tsnd` and
-#   `vite-node`; perl and ruby by any name that starts so, such as macOS's
-#   `perl5.34` or Debian's `ruby3.3`, with perl's `cpan` and `prove`, and
-#   ruby's `irb`, `erb`, `rake`, `gem`, `bundle`, `bundler` and `rdbg`; and
-#   the other Pythons, `pypy*` and `graalpy*`, which vld8 doesn't run on.
+#   implementation and by gawk's versioned name; node (`nodejs` on Debian,
+#   and Fedora's versioned `node-*`, such as `node-22`), with the TypeScript
+#   runners `tsx` (and the alias package `esno`), `ts-node` (with its
+#   `ts-node-*` and `ts-script`), ts-node-dev's `tsnd` and `vite-node`; and
+#   perl and ruby, with perl's `cpan` and `prove`, and ruby's `irb`, `erb`,
+#   `rake`, `gem`, `bundle` (and `bundler`) and `rdbg`, each by any name that
+#   starts so, such as macOS's `perl5.34` and `cpan5.34` or Debian's
+#   `ruby3.3` and `gem3.3`; and the other Pythons, `pypy*` and `graalpy*`,
+#   which vld8 doesn't run on.
 # git is denied whole: see GIT_RULES. Python itself stays allowed, since the
 # skill's vld8 commands run on it (see DENIED_PATTERNS). Claude Code already
 # looks past `env`, `command`, `nice`, `nohup`, `timeout`, `time` and `xargs`
@@ -476,14 +495,19 @@ COMMAND_RUNNERS = (
     "env-cmd",
     "sh",
     "bash",
+    "bash-static",
     "rbash",
     "zsh",
     "zsh-*",
     "dash",
     "ash",
     "ksh",
+    "lksh",
+    "rlksh",
     "ksh93",
     "mksh",
+    "rmksh",
+    "mksh-*",
     "oksh",
     "loksh",
     "pdksh",
@@ -515,6 +539,7 @@ COMMAND_RUNNERS = (
     "script",
     "scriptlive",
     "setsid",
+    "setpgid",
     "setpriv",
     "setarch",
     "linux32",
@@ -535,9 +560,11 @@ COMMAND_RUNNERS = (
     "coresched",
     "enosys",
     "flock",
+    "pipesz",
     "stdbuf",
     "gstdbuf",
     "chroot",
+    "gchroot",
     "runcon",
     "gnice",
     "gnohup",
@@ -549,6 +576,8 @@ COMMAND_RUNNERS = (
     "unbuffer",
     "expect",
     "autoexpect",
+    "timed-run",
+    "dislocate",
     "chronic",
     "ifne",
     "lckdo",
@@ -593,6 +622,7 @@ COMMAND_RUNNERS = (
     "original-awk",
     "goawk",
     "node",
+    "node-*",
     "nodejs",
     "tsx",
     "esno",
@@ -602,24 +632,32 @@ COMMAND_RUNNERS = (
     "tsnd",
     "vite-node",
     "perl*",
-    "cpan",
-    "prove",
+    "cpan*",
+    "prove*",
     "ruby*",
-    "irb",
-    "erb",
-    "rake",
-    "gem",
-    "bundle",
-    "bundler",
-    "rdbg",
+    "irb*",
+    "erb*",
+    "rake*",
+    "gem*",
+    "bundle*",
+    "rdbg*",
     "pypy*",
     "graalpy*",
 )
 # The modules DENIED_PATTERNS denies python running, after `-m` or joined to
-# it: the test and task runners and installers above, and the build frontend
-# `build`. `pip` also covers pipx and pipenv, and `hatch` hatchling.
+# it: the module of each tool above that ships as a Python package and runs
+# as that tool with `python -m`. They are the test and task runners and
+# installers, `py.test` (the legacy py package's, which runs pytest), the
+# build frontend `build`, AWS SAM's `samcli`, python-dotenv's `dotenv`, and
+# the shell `xonsh`; and the PyPI packages of tools written in other
+# languages, whose module runs the tool: Deno's own `deno`, the Vercel SDK's
+# `vercel`, which runs `npx vercel`, and nodejs-bin's `nodejs`, which runs
+# node. Each rule matches any module whose name starts with one of these, so
+# `pip` also covers pipx and pipenv, `hatch` hatchling, `dotenv` dotenv-cli's
+# `dotenv_cli`, and `nodejs` nodejs-wheel's `nodejs_wheel`.
 DENIED_PYTHON_MODULES = (
     "pytest",
+    "py.test",
     "pip",
     "tox",
     "nox",
@@ -628,6 +666,12 @@ DENIED_PYTHON_MODULES = (
     "poetry",
     "hatch",
     "pdm",
+    "samcli",
+    "dotenv",
+    "xonsh",
+    "deno",
+    "vercel",
+    "nodejs",
 )
 # Rules a prefix can't write, as Claude Code matches them: `*` matches any
 # text, spaces included, or none, and nothing else is special; a rule that
@@ -657,9 +701,11 @@ DENIED_PATTERNS = (
     *(f"python* -m {module}*" for module in DENIED_PYTHON_MODULES),
     *(f"python* -m{module}*" for module in DENIED_PYTHON_MODULES),
 )
-# git, denied whole, so a crawl runs none, whatever the user's rules allow: a
-# deny rule beats an allow rule. git has too many ways to run a program, or to
-# read or write outside the repository, for rules to deny them one by one:
+# git, denied whole, so a crawl runs none by these names, whatever the user's
+# rules allow: a deny rule beats an allow rule. Like any rule, these miss a
+# spelling they don't hold (see the note above BUILD_TOOL_COMMANDS), which only
+# a broad allow rule lets through. git has too many ways to run a program, or
+# to read or write outside the repository, for rules to deny them one by one:
 # options and settings that name a program, long options taken by any prefix
 # that names only one, `-C`, `--work-tree`, `--no-index` and the user's
 # aliases. The skill needs none: the crawl names the repository for it (see
