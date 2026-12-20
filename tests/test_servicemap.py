@@ -2025,20 +2025,26 @@ def test_phase_1_service_signals() -> None:
         and "sets the same command that component runs as" not in flat
         and "Judge by the whole command" not in flat,
     )
-    # A build arg the Dockerfile picks its program or role by, and a role
-    # variable, set in `environment:` or an `env_file:` in the repository, pick
-    # a role as a subcommand does, so two services from one Dockerfile or image
-    # that differ only there stay apart. Any other build arg is like an option.
+    # A build arg the Dockerfile picks its program by, and a role variable, set
+    # in `environment:` or an `env_file:` in the repository, pick a role as a
+    # subcommand does, so two services from one Dockerfile or image that differ
+    # only there stay apart. A build arg that only changes how the same program
+    # is built or installed, a dependency set among them, is like an option.
     check(
-        "Phase 1 takes a compose service built with a role-picking build arg, or "
-        "started with a role variable, set otherwise, for another role, and other "
-        "build args for options",
+        "Phase 1 takes a compose service built with a program-picking build arg, or "
+        "started with a role variable, set otherwise, for another role, and build "
+        "args for how the same program is built for options",
         "A build arg or a variable in the environment can pick a role too, as a "
         "subcommand does. A build arg picks one when the Dockerfile uses it to choose "
-        "what it copies, builds or runs, such as an `ARG APP`, `SERVICE` or `ROLE` "
-        "that feeds a `COPY`, `RUN` or `CMD` line (`COPY services/${APP} /app`). Any "
-        "other build arg, such as `NODE_VERSION`, `NODE_ENV`, `GIT_SHA` or `UID`, is "
-        "like an option, and keeps the role. A variable picks one when it sets the "
+        "which program the image runs: the code it copies in or builds as that "
+        "program, or what its `CMD` or `ENTRYPOINT` starts, such as an `ARG APP`, "
+        "`SERVICE` or `ROLE` in `COPY services/${APP} /app` or `RUN go build -o /app "
+        "./cmd/${SERVICE}`, or one an `ENV` hands to the `CMD`. A build arg that only "
+        "changes how the same program is built or installed is like an option, and "
+        "keeps the role: a version (`NODE_VERSION`), a build mode (`NODE_ENV`), a "
+        "dependency set (`INSTALL_DEV`, which picks whether a `RUN` line installs the "
+        "dev dependencies, or `REQUIREMENTS` in `COPY ${REQUIREMENTS} .`), a stamp "
+        "(`GIT_SHA`) or a user (`UID`). A variable picks one when it sets the "
         "role the program runs in, such as `ROLE=worker` or `MODE=api`, in the "
         "service's `environment:`, or in an `env_file:` it names that is in this "
         "repository. So a compose service whose build sets such an arg to another "
@@ -2050,6 +2056,8 @@ def test_phase_1_service_signals() -> None:
         and "whatever their commands" not in flat
         and "the same build `args:`" not in flat
         and "from other build `args:`" not in flat
+        and "to choose what it copies, builds or runs" not in flat
+        and "Any other build arg" not in flat
         # It follows the three cases it overrides, and comes before the rule
         # for a component whose command nothing shows.
         and rule_text.get("1", "").index("another server for the same app object")
@@ -2161,9 +2169,9 @@ def test_phase_1_service_signals() -> None:
         "copies in with `COPY --from` is a build output, under the `path` rules below."
         in rule_text.get("2", "")
         and "Where the Dockerfile and the compose file don't show which file it is, as "
-        "when the image's own command serves a mounted directory, or a build argument "
-        "or a variable sets a `COPY` source, the `WORKDIR`, the `working_dir:` or a "
-        "mount's host directory, don't guess: record the service "
+        "when a published image's own server runs the app a mount maps in, or a build "
+        "argument or a variable sets a `COPY` source, the `WORKDIR`, the "
+        "`working_dir:` or a mount's host directory, don't guess: record the service "
         "at the compose file, as the last `path` case does for a path not in the "
         "checkout, give it a confidence of 0.5–0.7 in place of its tier's, and say so "
         "in `discovery_method`."
@@ -2234,32 +2242,52 @@ def test_phase_1_service_signals() -> None:
     )
     check(
         "Phase 1 records a compose service on a published image as a data store, "
-        "unless it runs this repository's code from a bind mount",
+        "unless the image runs this repository's code from a bind mount as its "
+        "program",
         "A compose service that only runs a published image not built from this "
         "repository, such as `postgres`, is no component of this scan: record it as a "
         "data store or external dependency"
         in rule_text.get("2", "")
-        # A published image that runs this repository's code from a bind mount,
-        # by a file, module or package script under it or by the image's own
-        # command serving it, is a run signal, recorded at the file it runs, its
-        # image its runtime. Where the file can't be told, it folds into the
-        # service or app the mount maps, or else sits at the compose file. With
-        # no such mount, or a mount of configuration alone, it stays external.
+        # A published image that runs this repository's code from a bind mount
+        # as its program, a runtime or app server running a file, module,
+        # package script or served app in its language under the mount, is a
+        # run signal, recorded at the file it runs, its image its runtime. A
+        # product image that only serves or loads the files it mounts, such as
+        # nginx serving static files, a docs or notebook server, or a data
+        # store's init scripts, stays a data store or external dependency, as a
+        # mount of configuration alone does, with the mount as evidence.
         and "A docker-compose service on a published `image:`, with no `build:`, is "
-        "one too when it runs code from a directory of this repository that a bind "
-        "mount in its `volumes:` maps in: a file, module or package script under the "
-        "mount, read from its `working_dir:` when the command names it by a relative "
-        "path (`image: node:22` with `working_dir: /app`, `- .:/app` and `command: "
-        "npm run dev`, or `command: uvicorn app.main:app --reload`), or the image's "
-        "own command serving the mounted directory (`image: php:8-apache` with `- "
-        "./src:/var/www/html`). A mount of configuration alone, such as an "
-        "`nginx.conf` or dashboards, is no such signal."
+        "one too when the image runs code of this repository, which a bind mount in "
+        "its `volumes:` maps in, as its program: a language runtime or app server "
+        "image, such as `node:22`, `python:3.12`, `php:8-apache`, `php:8-fpm` or a "
+        "servlet container serving its `webapps`, running a file, module, package "
+        "script or served app in its language under the mount, read from its "
+        "`working_dir:` when the command names it by a relative path (`image: node:22` "
+        "with `working_dir: "
+        "/app`, `- .:/app` and `command: npm run dev`; `command: uvicorn app.main:app "
+        "--reload`; or `image: php:8-apache` with `- ./src:/var/www/html`, which runs "
+        "the PHP app in `src`). A product image that only serves or loads the files it "
+        "mounts is no such signal: nginx, httpd or Caddy serving static files, a docs "
+        "or notebook server (`squidfunk/mkdocs-material`, Jupyter), or a data store "
+        "that loads init or seed scripts from `/docker-entrypoint-initdb.d`, as "
+        "`mongo:7` loads a mounted `mongo-init.js`. Nor is a mount of configuration "
+        "alone, such as an `nginx.conf` or dashboards. Each of these stays a data "
+        "store or external dependency, with the mount as evidence."
         in groups.get("Process-manager files", "")
-        and "So does a service on a published image that runs code from a bind mount "
-        "where nothing shows which file it runs, as `image: php:8-apache` with `- "
-        "./src:/var/www/html` serves what it mounts: it runs the program of the "
-        "service or app recorded at the mount's host directory, or of the innermost "
-        "one that holds it, in that component's role."
+        # Where the file can't be told, it folds only into a service or app
+        # whose program the image runs, in that component's language and app,
+        # and otherwise sits at the compose file.
+        and "So does a service on a published image that runs code from a bind "
+        "mount, as the scan above tells it, where nothing shows which file it runs, "
+        "but only where its image runs the program of the service or app recorded "
+        "at the mount's host directory, or of the innermost one that holds it: where "
+        "the image is a runtime or server for that component's language and runs "
+        "that component's app, as `image: php:8-apache` with `- ./src:/var/www/html` "
+        "runs a PHP app recorded at `src`. It runs that program in that component's "
+        "role. Where the image runs another language or app than that component, as "
+        "the same `php:8-apache` does beside a Go service recorded at `.` and nothing "
+        "recorded at `src`, it runs no recorded component's program, under rule 2, "
+        "which records it at the compose file."
         in rule_text.get("1", "")
         and "One on a published image, with no `build:`, that runs this repository's "
         "code from a bind mount, as the scan above tells it, is no external "
@@ -2267,11 +2295,19 @@ def test_phase_1_service_signals() -> None:
         "repository, and its image is its `runtime`. Record it at the file it runs "
         "under the mount's host directory, which the `path` rules below find through "
         "the mount, or, where they can't tell which file that is, at the compose "
-        "file, as those rules say. A published image with no mount of this "
-        "repository, or whose mounts hold only configuration, such as an "
-        "`nginx.conf` or dashboards, stays a data store or external dependency."
+        "file, at a confidence of 0.5–0.7, as those rules say. A published image with "
+        "no mount of this repository, one that only serves or loads the files it "
+        "mounts, as nginx serving static files, a docs server or a data store's init "
+        "scripts do, or one whose mounts hold only configuration, such as an "
+        "`nginx.conf` or dashboards, stays a data store or external dependency, with "
+        "the mount as evidence, as the scan above says."
         in rule_text.get("2", "")
-        and "runs a file that a bind mount" not in flat,
+        and "runs a file that a bind mount" not in flat
+        # Round 1's broader trigger and unchecked fold.
+        and "own command serving the mounted directory" not in flat
+        and "serves a mounted directory" not in flat
+        and "runs code from a directory of this repository" not in flat
+        and "serves what it mounts" not in flat,
     )
     check(
         "Phase 1's infrastructure heuristic covers CDK and SST apps",

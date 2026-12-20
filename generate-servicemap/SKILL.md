@@ -288,13 +288,19 @@ the manifests:
   runs a program from this repository, its image built from a `build:` in this repository
   (`command: node worker.js`, `dockerfile: Dockerfile.worker` or `target: worker`), with or
   without `ports:`. A docker-compose service on a published `image:`, with no `build:`, is one
-  too when it runs code from a directory of this repository that a bind mount in its `volumes:`
-  maps in: a file, module or package script under the mount, read from its `working_dir:` when
-  the command names it by a relative path (`image: node:22` with `working_dir: /app`,
-  `- .:/app` and `command: npm run dev`, or `command: uvicorn app.main:app --reload`), or the
-  image's own command serving the mounted directory (`image: php:8-apache` with
-  `- ./src:/var/www/html`). A mount of configuration alone, such as an `nginx.conf` or
-  dashboards, is no such signal.
+  too when the image runs code of this repository, which a bind mount in its `volumes:` maps in,
+  as its program: a language runtime or app server image, such as `node:22`, `python:3.12`,
+  `php:8-apache`, `php:8-fpm` or a servlet container serving its `webapps`, running a file,
+  module, package script or served app in its language under the mount, read from its
+  `working_dir:` when the command names it by a relative path (`image: node:22` with
+  `working_dir: /app`, `- .:/app` and `command: npm run dev`;
+  `command: uvicorn app.main:app --reload`; or `image: php:8-apache` with
+  `- ./src:/var/www/html`, which runs the PHP app in `src`). A product image that only
+  serves or loads the files it mounts is no such signal: nginx, httpd or Caddy serving static
+  files, a docs or notebook server (`squidfunk/mkdocs-material`, Jupyter), or a data store that
+  loads init or seed scripts from `/docker-entrypoint-initdb.d`, as `mongo:7` loads a mounted
+  `mongo-init.js`. Nor is a mount of configuration alone, such as an `nginx.conf` or dashboards.
+  Each of these stays a data store or external dependency, with the mount as evidence.
 - **Infrastructure defined in code:** CDK, Pulumi or SST code, in a language such as TypeScript,
   Python, Go, Java or C# rather than YAML, that defines a function, a container service, a queue
   consumer or a scheduled job (`cdk.json`, `Pulumi.yaml` and `sst.config.ts` lead to it). Each
@@ -380,11 +386,15 @@ serves it: one that runs the server or app object the route is registered on.
      `python manage.py runserver` for a Django service that `gunicorn` runs.
 
    A build arg or a variable in the environment can pick a role too, as a subcommand does. A
-   build arg picks one when the Dockerfile uses it to choose what it copies, builds or runs, such
-   as an `ARG APP`, `SERVICE` or `ROLE` that feeds a `COPY`, `RUN` or `CMD` line
-   (`COPY services/${APP} /app`). Any other build arg, such as `NODE_VERSION`, `NODE_ENV`,
-   `GIT_SHA` or `UID`, is like an option, and keeps the role. A variable picks one when it sets
-   the role the program runs in, such as `ROLE=worker` or `MODE=api`, in the service's
+   build arg picks one when the Dockerfile uses it to choose which program the image runs: the
+   code it copies in or builds as that program, or what its `CMD` or `ENTRYPOINT` starts, such as
+   an `ARG APP`, `SERVICE` or `ROLE` in `COPY services/${APP} /app` or
+   `RUN go build -o /app ./cmd/${SERVICE}`, or one an `ENV` hands to the `CMD`. A build arg that
+   only changes how the same program is built or installed is like an option, and keeps the
+   role: a version (`NODE_VERSION`), a build mode (`NODE_ENV`), a dependency set (`INSTALL_DEV`,
+   which picks whether a `RUN` line installs the dev dependencies, or `REQUIREMENTS` in
+   `COPY ${REQUIREMENTS} .`), a stamp (`GIT_SHA`) or a user (`UID`). A variable picks one when it
+   sets the role the program runs in, such as `ROLE=worker` or `MODE=api`, in the service's
    `environment:`, or in an `env_file:` it names that is in this repository. So a compose
    service whose build sets such an arg to another value than the component's image is built
    with, or that sets such a variable to another role than the component runs in, doesn't run
@@ -394,11 +404,16 @@ serves it: one that runs the server or app object the route is registered on.
    Where nothing shows the command a component runs as, as for a Django service whose Dockerfile
    has no `CMD`, its role is the one it was recorded in, so a compose service that serves its app
    (`command: python manage.py runserver 0.0.0.0:8000`) runs it in that role. So does a service
-   on a published image that runs code from a bind mount where nothing shows which file it runs,
-   as `image: php:8-apache` with `- ./src:/var/www/html` serves what it mounts: it runs the
-   program of the service or app recorded at the mount's host directory, or of the innermost one
-   that holds it, in that component's role. Judge by role, as for a `Procfile` line: the same
-   entry point started with another subcommand or in another role, such as
+   on a published image that runs code from a bind mount, as the scan above tells it, where
+   nothing shows which file it runs, but only where its image runs the program of the service or
+   app recorded at the mount's host directory, or of the innermost one that holds it: where the
+   image is a runtime or server for that component's language and runs that component's app, as
+   `image: php:8-apache` with `- ./src:/var/www/html` runs a PHP app recorded at `src`. It runs
+   that program in that component's role. Where the image runs another language or app than that
+   component, as the same `php:8-apache` does beside a Go service recorded at `.` and nothing
+   recorded at `src`, it runs no recorded component's program, under rule 2, which records it at
+   the compose file. Judge by role, as for a `Procfile` line: the same entry point started with
+   another subcommand or in another role, such as
    `command: bin/rails solid_queue:start` where the recorded service runs `bin/rails server`,
    `command: python manage.py process_tasks` beside a Django service, or
    `command: ["/app", "worker"]` where it runs `/app serve`, is another process type, under
@@ -443,9 +458,11 @@ serves it: one that runs the server or app object the route is registered on.
    where rule 1 doesn't place it, it is a component of this repository, and its image is its
    `runtime`. Record it at the file it runs under the mount's host directory, which the `path`
    rules below find through the mount, or, where they can't tell which file that is, at the
-   compose file, as those rules say. A published image with no mount of this repository, or whose
-   mounts hold only configuration, such as an `nginx.conf` or dashboards, stays a data store or
-   external dependency.
+   compose file, at a confidence of 0.5–0.7, as those rules say. A published image with no mount
+   of this repository, one that only serves or loads the files it mounts, as nginx serving static
+   files, a docs server or a data store's init scripts do, or one whose mounts hold only
+   configuration, such as an `nginx.conf` or dashboards, stays a data store or external
+   dependency, with the mount as evidence, as the scan above says.
 
    For a compose service this rule makes a component, the `path` rules below read the command it
    runs, put together as rule 1 says, not its `build:`. A path in that command is a path in the
@@ -463,11 +480,11 @@ serves it: one that runs the server or app object the route is registered on.
    file in the `build:` context it was copied from, never to one beside the compose file: with
    `WORKDIR /app` and `COPY src/ /app`, `node worker.js` is `<context>/src/worker.js`, and a file
    another stage builds and copies in with `COPY --from` is a build output, under the `path`
-   rules below. Where the Dockerfile and the compose file don't show which file it is, as when
-   the image's own command serves a mounted directory, or a build argument or a variable sets a
-   `COPY` source, the `WORKDIR`, the `working_dir:` or a mount's host directory, don't guess:
-   record the service at the compose file, as the last `path` case does for a path not in the
-   checkout, give it a confidence of 0.5–0.7 in place of its tier's, and say so in
+   rules below. Where the Dockerfile and the compose file don't show which file it is, as when a
+   published image's own server runs the app a mount maps in, or a build argument or a variable
+   sets a `COPY` source, the `WORKDIR`, the `working_dir:` or a mount's host directory, don't
+   guess: record the service at the compose file, as the last `path` case does for a path not in
+   the checkout, give it a confidence of 0.5–0.7 in place of its tier's, and say so in
    `discovery_method`.
 3. **It sits inside a recorded component,** the innermost one where components nest. A component
    recorded at the file that holds its signal, under the last `path` case below, holds none of
