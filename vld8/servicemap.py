@@ -9,11 +9,12 @@ resolves a map by the best method available to the caller:
                  text of vld8's own servicemap skill rather than a slash
                  command, in Claude Code's --restricted mode: no settings
                  file is loaded, the target's or the user's, no skill or
-                 command can be invoked, and only vld8's own rules allow a
-                 tool. The repo's build tools don't run unless
-                 --run-build-tools is passed, which allows exactly
-                 :data:`RUN_BUILD_TOOL_RULES`. Requires the ``claude`` CLI
-                 on PATH, :data:`CLAUDE_MIN_VERSION` or later.
+                 command can be invoked, and only vld8's own rules and
+                 managed settings allow a tool. The repo's build tools
+                 don't run unless --run-build-tools is passed, which allows
+                 exactly :data:`RUN_BUILD_TOOL_RULES`. Requires the
+                 ``claude`` CLI on PATH, :data:`CLAUDE_MIN_VERSION` or
+                 later.
 * ``disabled`` — ``--no-service-map`` was passed; ignore any existing map and
                  run the generators with ``--no-service-map``.
 * ``skip``     — no map found and crawl not requested; generators run with
@@ -1681,8 +1682,8 @@ def _check_claude_version(target: Path) -> None:
             return
     floor = ".".join(map(str, CLAUDE_MIN_VERSION))
     raise RuntimeError(
-        "the headless crawl runs Claude Code in --restricted mode, which needs "
-        f"version {floor} or later, and {problem}. Run `claude update`, or "
+        "the headless crawl runs Claude Code in --restricted mode and needs "
+        f"version {floor} or later, but {problem}. Run `claude update`, or "
         "install without --crawl and run /vld8-setup in Claude Code."
     )
 
@@ -2024,7 +2025,7 @@ def _crawl(target: Path, *, run_build_tools: bool = False, log=print) -> Path:
     """Run vld8's servicemap skill headlessly with ``claude -p`` in ``target``.
 
     No slash command is used, and no settings file is loaded, the target's or
-    the user's, so only vld8's own rules allow a tool (see
+    the user's, so only vld8's own rules and managed settings allow a tool (see
     :data:`CRAWL_OPTIONS` and :func:`_crawl_argv`): with ``run_build_tools``,
     :data:`RUN_BUILD_TOOL_RULES` too. As a second layer,
     :data:`NEVER_RUN_COMMANDS`, :data:`NEVER_RUN_FLAGS`,

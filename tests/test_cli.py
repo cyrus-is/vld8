@@ -2509,8 +2509,9 @@ def main() -> int:
             == {"GOTOOLCHAIN": "local", "GOPROXY": "off", "GONOPROXY": "none"}
             and not set(servicemap.GO_ENV) & set(denied_kwargs["env"]),
         )
-        # A go the user's settings allow stamps no version-control information,
-        # which would run git; the user's own GOFLAGS stay, ahead of it.
+        # A go run some other way than the skill's go list, as a rule in managed
+        # settings could allow, stamps no version-control information, which
+        # would run git; the user's own GOFLAGS stay, ahead of it.
         check(
             "the crawl puts -buildvcs=false after the user's GOFLAGS when it lets go "
             "run, and only then",
@@ -3908,8 +3909,9 @@ def main() -> int:
             in help_text
             and "Without it the crawl reads the build manifests as text and runs "
             "none of them. No other build command runs, with the flag or without "
-            "it: the crawl doesn't load your user settings, so only vld8's own "
-            "rules allow a command."
+            "it, unless managed settings allow it: the crawl doesn't load your "
+            "user settings, so only vld8's own rules and managed settings allow a "
+            "command."
             in help_text
             and "As a second layer, vld8 also denies the commands the map skill "
             "never runs, such as make, Gradle and the programs that run a command "
@@ -3925,7 +3927,7 @@ def main() -> int:
             "--restricted mode. It loads no settings files, the repo's or yours, "
             "so the repo's project settings, skills and commands, and your own "
             "allow rules, hooks, plugins and memory, are off, and only vld8's own "
-            "rules allow a tool. Auth comes from a Claude Code login or the "
+            "rules and managed settings allow a tool. Auth comes from a Claude Code login or the "
             "shell's environment (ANTHROPIC_API_KEY), not from your settings. "
             "Needs Claude Code 2.1.340 or later." in help_text,
         )
@@ -3970,8 +3972,8 @@ def main() -> int:
             return ""
 
         floor_text = (
-            "the headless crawl runs Claude Code in --restricted mode, which needs "
-            "version 2.1.340 or later, and "
+            "the headless crawl runs Claude Code in --restricted mode and needs "
+            "version 2.1.340 or later, but "
         )
         advice = (
             ". Run `claude update`, or install without --crawl and run /vld8-setup "
