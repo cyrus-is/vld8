@@ -685,6 +685,9 @@ _unparsed = {
         "https://user:p@ss:ghp_tok@github.com/o",
         "user:ghp_tok@github.com",
         "https://x:ghp_tok@\x1b[2J/",
+        "https://user:pa#ghp_tok@github.com/",
+        "https://user:pa?ghp_tok@github.com/o",
+        "user:pa#ghp_tok@github.com",
     )
 }
 _prefix = "cannot parse owner/repo from github spec: "
@@ -697,8 +700,109 @@ check(
         f"{_prefix}'https://github.com/o'",
         f"{_prefix}'github.com'",
         f"{_prefix}'https://\\x1b[2J/'",
+        f"{_prefix}'https://github.com/'",
+        f"{_prefix}'https://github.com/o'",
+        f"{_prefix}'github.com'",
     ]
     and not any("ghp_tok" in e for e in _unparsed.values()),
+)
+# With no scheme, or in scp form, a github spec's userinfo is dropped before
+# it is parsed, as with one, so no plan carries it; the rest parses as it did.
+_bare = {
+    "user:ghp_tok@github.com/o/r#v1": "github.com/o/r#v1",
+    "u:ghp_tok@github.com:o/r": "github.com:o/r",
+    "ghp_tok@github.com/o/r": "github.com/o/r",
+}
+_bare_plans = [F.plan_github(*F.parse_github_spec(spec)) for spec in _bare]
+check(
+    "gh drops the userinfo of a spec with no scheme or in scp form before parsing",
+    [F.parse_github_spec(spec) for spec in _bare]
+    == [F.parse_github_spec(plain) for plain in _bare.values()]
+    and not any("ghp_tok" in json.dumps(plan) for plan in _bare_plans),
+)
+# npm, PyPI and unfetchable plans show the spec without a URL's userinfo, and
+# keep the spec as given for --fetch; an '@' outside a URL is the spec's own.
+_npm_url = "https://user:ghp_tok@registry.example/pkg.tgz"
+_pypi_url = "pkg @ https://user:ghp_tok@files.example/pkg-1.0.tar.gz"
+_shown_plans = [F.plan_npm(_npm_url), F.plan_pypi(_pypi_url)]
+
+
+def _public(plan: dict) -> dict:
+    return {k: v for k, v in plan.items() if not k.startswith("_")}
+
+
+_remote, _rd = _analysis(
+    [
+        {
+            "name": "rem",
+            "command": None,
+            "provenance": {
+                "source_type": "remote",
+                "spec": "https://user:ghp_tok@mcp.example/sse",
+            },
+        }
+    ]
+)
+try:
+    _remote_plan = F.from_analysis(_remote, "rem")[1]
+finally:
+    shutil.rmtree(_rd, ignore_errors=True)
+_got_specs: list = []
+_saved_resolvers = F.resolve_npm, F.resolve_pypi
+F.resolve_npm = F.resolve_pypi = lambda spec: _got_specs.append(spec)
+try:
+    for _plan in _shown_plans:
+        F.plan_to_resolved(_plan)
+finally:
+    F.resolve_npm, F.resolve_pypi = _saved_resolvers
+check(
+    "npm, PyPI and unfetchable plans leave a URL's userinfo out, and --fetch "
+    "resolves the spec as given",
+    [_public(plan)["requested"] for plan in _shown_plans]
+    == [
+        "https://registry.example/pkg.tgz",
+        "pkg @ https://files.example/pkg-1.0.tar.gz",
+    ]
+    and _remote_plan["requested"] == "https://mcp.example/sse"
+    and not any(
+        "ghp_tok" in json.dumps(_public(plan)) for plan in (*_shown_plans, _remote_plan)
+    )
+    and _got_specs == [_npm_url, _pypi_url],
+)
+check(
+    "a plan shows an npm or PyPI spec with no URL as it is",
+    [
+        F.plan_npm(s)["requested"]
+        for s in ("@scope/pkg@1.2.3", "pkg@1.2.3", "alias@npm:pkg@1")
+    ]
+    == ["@scope/pkg@1.2.3", "pkg@1.2.3", "alias@npm:pkg@1"]
+    and F.plan_npm("@scope/pkg@1.2.3")["name"] == "@scope/pkg"
+    and F.plan_pypi("pkg==1.2.3")["requested"] == "pkg==1.2.3",
+)
+_saved_json = F.http_get_json
+try:
+    F.http_get_json = lambda url: {
+        "versions": {},
+        "dist-tags": {},
+        "info": {"version": "1"},
+        "releases": {"1": [{"packagetype": "wheel"}]},
+    }
+    _resolve_errors = [
+        _error_of(F.resolve_npm, _npm_url),
+        _error_of(F.resolve_pypi, "https://user:ghp_tok@files.example/pkg==2.0"),
+        _error_of(F.resolve_pypi, "https://user:ghp_tok@files.example/pkg"),
+    ]
+finally:
+    F.http_get_json = _saved_json
+check(
+    "resolve errors repeat an npm or PyPI spec without its userinfo",
+    _resolve_errors
+    == [
+        "could not resolve npm version for 'https://registry.example/pkg.tgz' "
+        "(resolved=None)",
+        "version 2.0 not found on PyPI for https://files.example/pkg",
+        "no source distribution (sdist) published for https://files.example/pkg 1",
+    ],
 )
 
 
