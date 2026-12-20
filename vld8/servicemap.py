@@ -259,7 +259,9 @@ CLAUDE_VERSION_TIMEOUT_SECONDS = 60
 # included), a binary renamed or copied under another name, a distribution's
 # name the lists missed, or a tool no list names. So the lists aren't the
 # control: --restricted, with vld8's own allow rules under dontAsk, is (see
-# CRAWL_OPTIONS), and none of those rules allows a listed command. The lists
+# CRAWL_OPTIONS), and none of those rules allows a listed command, except
+# with --run-build-tools: then RUN_BUILD_TOOL_RULES allows five commands of
+# BUILD_TOOL_COMMANDS' tools, whose denies the flag lifts. The lists
 # are a second layer, kept as they are: they narrow what anything else that
 # still reaches the crawl would let through, such as an allow rule in managed
 # settings, or a vld8 rule that one day allows too much.
