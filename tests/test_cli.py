@@ -2067,7 +2067,7 @@ def main() -> int:
             *("unshare -r make", "nsenter make", "runuser -u x make", "su -c make"),
             *("ionice -c3 make", "taskset 1 make", "chrt -o 0 make", "prlimit make"),
             *("choom -n 1 make", "uclampset make", "coresched new -- make"),
-            *("enosys make", "flock /tmp/l make", "gstdbuf -oL make", "chroot / make"),
+            *("enosys make", "flock .lck make", "gstdbuf -oL make", "chroot / make"),
             *("runcon x make", "gnice make", "gnohup make", "gtimeout 9 make"),
             *("gtime make", "gxargs make", "sudo make", "sudoedit x", "unbuffer make"),
             *("expect -c 'spawn make'", "autoexpect make", "chronic make"),
