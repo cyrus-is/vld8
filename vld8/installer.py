@@ -177,6 +177,10 @@ WATCHED_CLAUDE_ENTRIES = (
     "rules",
     "output-styles",
 )
+# The watched files Claude Code reads through a link, so each is also recorded
+# by what a link there leads to: one bounded stat each. A directory's link
+# isn't followed, as _commands_listing follows none.
+FOLLOWED_CLAUDE_FILES = frozenset({"settings.json", "settings.local.json", "CLAUDE.md"})
 
 
 def _commands_listing(commands: Path) -> dict[str, tuple] | None:
@@ -234,8 +238,11 @@ def _claude_listing(
     :data:`WATCHED_CLAUDE_ENTRIES` in ``claude``, the resolved ``.claude``, is
     recorded by its name and its own ``lstat``, a link not followed, and a
     directory's entries as ``commands``' are, keyed below its name; a missing
-    one is left out. Returns the listing and "", or None and the directory, as
-    the user knows it, that holds more than :data:`MAX_LISTED_ENTRIES`.
+    one is left out. Each of :data:`FOLLOWED_CLAUDE_FILES` is also recorded by
+    the ``stat`` of what a link there leads to, its device, inode, size and
+    modification time, or as "unreadable" when that can't be had. Returns the
+    listing and "", or None and the directory, as the user knows it, that
+    holds more than :data:`MAX_LISTED_ENTRIES`.
     """
     listing: dict[str, tuple] = {}
     for name in WATCHED_CLAUDE_ENTRIES:
@@ -253,6 +260,14 @@ def _claude_listing(
             st.st_mtime_ns,
             st.st_ino,
         )
+        if name in FOLLOWED_CLAUDE_FILES:
+            try:
+                led = os.stat(path)
+            except OSError:
+                followed: tuple = ("unreadable",)
+            else:
+                followed = (led.st_dev, led.st_ino, led.st_size, led.st_mtime_ns)
+            listing[name] += (followed,)
         if stat.S_ISDIR(st.st_mode):
             below = _commands_listing(path)
             if below is None:
@@ -659,8 +674,10 @@ def install(
         _commands_dir(target),
     )
     claude_before: dict[str, tuple] = {}
+    recorded = False
 
     def record_claude() -> None:
+        nonlocal recorded
         listing, crowded = _claude_listing(claude_dir, commands_dir)
         if listing is None:
             raise ValueError(
@@ -670,44 +687,24 @@ def install(
                 "node_modules or .venv, or install without --crawl"
             )
         claude_before.update(listing)
+        recorded = True
 
-    result = InstallResult(target=target, previews=sorted(set(previews)))
-    cmd_dir = _commands_dir(target)
+    def claude_change() -> tuple[str, str]:
+        """What changed under .claude while the crawl ran, and what to do.
 
-    # 1. Resolve a service map (existing / crawl / disabled / skip) before any
-    #    write, so a map it refuses leaves the repo untouched. The crawl runs
-    #    vld8's bundled map skill, not the copy step 2 installs.
-    log("Resolving service map…")
-    sm = servicemap.acquire(
-        target,
-        crawl=crawl,
-        service_map=Path(service_map) if service_map is not None else None,
-        no_service_map=no_service_map,
-        run_build_tools=run_build_tools,
-        before_crawl=record_claude,
-        log=log,
-    )
-    result.service_map_note = sm.note
-    result.skipped_crawl = sm.method == "skip"
-    # The note's paths are escaped already; this catches anything else.
-    log(f"  {checks.safe_error_text(sm.note, max_len=1 << 16, escape_backslash=False)}")
-    # A crawl refused below leaves no map: the re-run would reuse it.
-    crawled_map = target / paths.SERVICEMAP_FILE
-    if sm.method == "crawl" and _claude_dir_dests(target) != claude_dests:
-        # The crawl ran in the repo and could have changed .claude/ since the
-        # check above. Any change is refused, --follow-claude-link or not: the
-        # user approved the link they made, not one the crawl made.
-        raise ValueError(
-            f"not installing into {_shown(target)}: .claude or .claude/commands "
-            "changed during the crawl, so its map wasn't used"
-            f"{servicemap.drop_left_map(crawled_map)}; check what changed there, "
-            "then re-run"
-        )
-    if sm.method == "crawl":
-        # A change can come from the crawl or from anything else that writes
-        # there while it runs, such as another session, and nothing tells
-        # them apart. Either way the map goes too: one left in place is what
-        # the re-run would use, with no crawl and so no comparison.
+        ("", "") when nothing did. A change can come from the crawl or from
+        anything else that writes there while it runs, such as another
+        session, and nothing tells them apart.
+        """
+        if _claude_dir_dests(target) != claude_dests:
+            # The crawl ran in the repo and could have changed .claude/ since
+            # the check above. Any change is refused, --follow-claude-link or
+            # not: the user approved the link they made, not one the crawl
+            # made.
+            return (
+                ".claude or .claude/commands changed during the crawl",
+                "check what changed there, then re-run",
+            )
         claude_after, crowded = _claude_listing(claude_dir, commands_dir)
         if claude_after is None:
             what = (
@@ -716,19 +713,57 @@ def install(
             )
         else:
             changed = _listing_changes(claude_before, claude_after)
+            if not changed:
+                return "", ""
             shown = ", ".join(checks.safe_error_text(name) for name in changed[:5])
             more = f" and {len(changed) - 5} more" if len(changed) > 5 else ""
-            what = (
-                f"{shown}{more} in .claude changed while the crawl ran"
-                if changed
-                else ""
-            )
+            what = f"{shown}{more} in .claude changed while the crawl ran"
+        return what, (
+            "check what changed there, whether by the crawl or by something else, "
+            "and re-run with nothing else writing there"
+        )
+
+    result = InstallResult(target=target, previews=sorted(set(previews)))
+    cmd_dir = _commands_dir(target)
+
+    # 1. Resolve a service map (existing / crawl / disabled / skip) before any
+    #    write, so a map it refuses leaves the repo untouched. The crawl runs
+    #    vld8's bundled map skill, not the copy step 2 installs.
+    log("Resolving service map…")
+    try:
+        sm = servicemap.acquire(
+            target,
+            crawl=crawl,
+            service_map=Path(service_map) if service_map is not None else None,
+            no_service_map=no_service_map,
+            run_build_tools=run_build_tools,
+            before_crawl=record_claude,
+            log=log,
+        )
+    except RuntimeError as exc:
+        # A crawl that failed, timed out or left no map it could use had as
+        # long to change .claude as one that finished, so what changed goes
+        # with the failure. It has already removed any map it left. An
+        # interrupt or SIGTERM isn't a RuntimeError, and goes on unchecked.
+        what, advice = claude_change() if recorded else ("", "")
+        if not what:
+            raise
+        failed = str(exc)
+        stop = " " if failed.endswith(".") else ". "
+        raise RuntimeError(f"{failed}{stop}Also, {what}; {advice}.") from None
+    result.service_map_note = sm.note
+    result.skipped_crawl = sm.method == "skip"
+    # The note's paths are escaped already; this catches anything else.
+    log(f"  {checks.safe_error_text(sm.note, max_len=1 << 16, escape_backslash=False)}")
+    if sm.method == "crawl":
+        # A refused crawl's map goes too: one left in place is what the
+        # re-run would use, with no crawl and so no comparison.
+        what, advice = claude_change()
         if what:
+            crawled_map = target / paths.SERVICEMAP_FILE
             raise ValueError(
                 f"not installing into {_shown(target)}: {what}, so its map wasn't "
-                f"used{servicemap.drop_left_map(crawled_map)}; check what changed "
-                "there, whether by the crawl or by something else, and re-run with "
-                "nothing else writing there"
+                f"used{servicemap.drop_left_map(crawled_map)}; {advice}"
             )
 
     # 2. Copy the static skills.

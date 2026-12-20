@@ -1544,11 +1544,15 @@ def _names_git(parent: Path, name: str) -> bool:
 def _laid_out_as_git_dir(path: Path) -> bool:
     """True if git would open the directory ``path`` as a git directory.
 
-    It holds a ``HEAD``, and ``objects`` and ``refs`` or a ``commondir``, each
-    asked for by name and of any type. A copy of
+    It holds a ``HEAD`` that isn't a directory, and ``objects`` and ``refs``
+    or a ``commondir``, each asked for by name and of any type. A copy of
     vld8.checks._laid_out_as_git_dir (see _repo_relative).
     """
-    if not os.path.lexists(path / "HEAD"):
+    try:
+        head = os.lstat(path / "HEAD")
+    except OSError, ValueError:
+        return False
+    if stat.S_ISDIR(head.st_mode):
         return False
     return os.path.lexists(path / "commondir") or (
         os.path.lexists(path / "objects") and os.path.lexists(path / "refs")

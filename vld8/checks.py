@@ -2023,9 +2023,16 @@ def _laid_out_as_git_dir(path: Path) -> bool:
     As git's is_git_directory tells one: it holds a ``HEAD``, and ``objects``
     and ``refs``, or a ``commondir`` naming where those are. Each is asked for
     by name, as git asks for it, and counts whatever it is, a link included,
-    since git follows links: this errs toward yes.
+    since git follows links: this errs toward yes. Only a ``HEAD`` that is a
+    directory doesn't count, since git reads HEAD as a file: on a filesystem
+    that ignores case, a ``Head/`` beside ``Objects/`` and ``Refs/`` is found
+    by those names, and is an ordinary directory.
     """
-    if not os.path.lexists(path / "HEAD"):
+    try:
+        head = os.lstat(path / "HEAD")
+    except OSError, ValueError:
+        return False
+    if stat.S_ISDIR(head.st_mode):
         return False
     return os.path.lexists(path / "commondir") or (
         os.path.lexists(path / "objects") and os.path.lexists(path / "refs")

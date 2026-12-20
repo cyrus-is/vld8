@@ -1575,10 +1575,12 @@ def test_phase_1_service_signals() -> None:
     )
     # The scan's never-run line names every command a headless crawl denies,
     # with or without --run-build-tools, that Phase 1a doesn't name: so a
-    # command added to the deny list fails here until the skill names it too.
-    # The spellings are other names for a tool Phase 1a names: go's -C, which
-    # reaches its subcommands, and the build wrappers and launchers, which a
-    # rule also matches by path.
+    # command added to the deny list fails here until the skill names it too,
+    # or this test names it as another name for a tool the skill names: go's
+    # -C, which reaches its subcommands, and other gos; the build wrappers and
+    # launchers, which a rule also matches by path; and the names a tool is
+    # also installed under, with a version or a distribution's suffix, by a
+    # sibling script, or as the programs it runs for its subcommands.
     from vld8 import servicemap
 
     never_scan = between(
@@ -1590,8 +1592,26 @@ def test_phase_1_service_signals() -> None:
     phase_1a = re.findall(
         r"`([^`]+)`", between(manifests, "nor any other build tool, such as ", ". ")
     ) + re.findall(r"`([^`]+)`", between(manifests, "Never run ", " in a crawl"))
-    spellings = {"go -C", "go --C", "go -C=", "go --C=", "gradlew", "mvnw", "bazelisk"}
-    unnamed = set(servicemap.NEVER_RUN_COMMANDS) - set(phase_1a) - spellings
+    aliases = {
+        **dict.fromkeys(("go -C", "go --C", "go -C=", "go --C="), "go run"),
+        **dict.fromkeys(("go1*", "gotip"), "go run"),
+        **dict.fromkeys(("gmake", "bmake", "bsdmake", "pmake"), "make"),
+        "gradlew": "./gradlew",
+        **dict.fromkeys(("mvnw", "mvnd", "mvnDebug", "mvnyjp", "mvnsh"), "mvn"),
+        **dict.fromkeys(("bazelisk", "bazel-*", "ibazel"), "bazel"),
+        "xbuild": "msbuild",
+        "dotnet-*": "dotnet",
+        **dict.fromkeys(("pytest-3", "py.test-3"), "pytest"),
+        "tox-to-nox": "nox",
+        **dict.fromkeys(("pip3.*", "pip-3*"), "pip3"),
+        "pipenv-resolver": "pipenv",
+        "pulumi-*": "pulumi",
+        "samdev": "sam",
+        "osls": "serverless",
+        **dict.fromkeys(("wrangler2", "cf-wrangler"), "wrangler"),
+    }
+    named = set(phase_1a) | set(scan_tools)
+    unnamed = set(servicemap.NEVER_RUN_COMMANDS) - set(phase_1a) - set(aliases)
     drift = (sorted(unnamed - set(scan_tools)), sorted(set(scan_tools) - unnamed))
     shown = f": missing {drift[0]}, extra {drift[1]}" if drift != ([], []) else ""
     check(
@@ -1600,7 +1620,9 @@ def test_phase_1_service_signals() -> None:
         sorted(scan_tools) == sorted(unnamed)
         and "make" in phase_1a
         and "go run" in phase_1a
-        and spellings <= set(servicemap.NEVER_RUN_COMMANDS)
+        and set(aliases) <= set(servicemap.NEVER_RUN_COMMANDS)
+        and set(aliases.values()) <= named
+        and not set(aliases) & named
         and not set(scan_tools) & set(servicemap.BUILD_TOOL_COMMANDS),
     )
     guide = flatten(between(skill_md, "\n## Confidence Scoring Guide\n", "\n### "))
@@ -6041,6 +6063,15 @@ def test_evidence_paths_and_reads() -> None:
         (repo / "admin" / "HEAD").write_text("ref: refs/heads/x\n")
         (repo / "admin" / "commondir").write_text("../split\n")
         (repo / "src" / "HEAD").write_text("not git\n")
+        # A directory whose HEAD is a directory isn't one git opens: so a
+        # Head/ beside Objects/ and Refs/, which a filesystem that ignores
+        # case finds by git's names, is the repo's.
+        for name in ("HEAD", "objects", "refs"):
+            (repo / "dirhead" / name).mkdir(parents=True)
+        for name in ("Head", "Objects", "Refs"):
+            (repo / "cased" / name).mkdir(parents=True)
+        for rel in ("dirhead/x.py", "cased/Head/x.py"):
+            (repo / rel).write_text("x\n", encoding="utf-8")
 
         # A lone surrogate or NUL reaching the reader is refused, not raised.
         surrogate = json.loads('"src/a\\ud800.py"')
@@ -6091,6 +6122,8 @@ def test_evidence_paths_and_reads() -> None:
             "split",
             "admin/HEAD",
             "src/HEAD",
+            "dirhead/x.py",
+            "cased/Head/x.py",
             "src/up/src/a.py",
             "src/up/.git/x",
             "src",
@@ -6110,7 +6143,10 @@ def test_evidence_paths_and_reads() -> None:
                 mismatched.append(f"{rel}: {ours} vs {theirs}")
         check(
             f"the evidence reader follows links as vld8's helpers do {mismatched}",
-            not mismatched,
+            not mismatched
+            and SM._evidence_target(repo, "dirhead/x.py")[0] == "ok"
+            and SM._evidence_target(repo, "cased/Head/x.py")[0] == "ok"
+            and SM._evidence_target(repo, "split/config")[0] == "gitdir",
         )
         check(
             "the evidence reader's .git test is vld8's, by name and by identity",
