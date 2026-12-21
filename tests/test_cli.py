@@ -13,6 +13,7 @@ into a throwaway repo and assert that every command an installed skill names is 
 the CLI actually accepts.
 """
 
+import argparse
 import contextlib
 import dataclasses
 import errno
@@ -243,6 +244,215 @@ def legacy_repo(target: Path) -> tuple[Path, Path]:
     for new_name, _marker in paths.LEGACY_COMMANDS.values():
         (cmd / new_name).write_text("new\n")
     return target, cmd
+
+
+# Options README.md's Command reference leaves out on purpose, each with its
+# reason, keyed by the entry's heading key and the option, such as
+# ("`vld8 install`", "--example"): "why it isn't documented".
+README_UNDOCUMENTED: dict[tuple[str, str], str] = {}
+
+
+def parser_options(parser: argparse.ArgumentParser) -> set[str]:
+    """A parser's own option strings, long and short, -h and --help aside."""
+    return {
+        option
+        for action in parser._actions
+        for option in action.option_strings
+        if option not in ("-h", "--help")
+    }
+
+
+def cli_commands(
+    parser: argparse.ArgumentParser, words: tuple[str, ...] = ()
+) -> dict[str, set[str]]:
+    """Each command under ``parser``, by its words, with its option strings."""
+    subs = [a for a in parser._actions if isinstance(a, argparse._SubParsersAction)]
+    if not subs:
+        return {" ".join(words): parser_options(parser)}
+    found: dict[str, set[str]] = {}
+    for action in subs:
+        for name, child in action.choices.items():
+            found.update(cli_commands(child, (*words, name)))
+    return found
+
+
+# Run as `python -E -P -c OPTIONS_PROBE SCRIPT`: it runs SCRIPT as `python
+# SCRIPT --help` would, except that its parser, when asked to parse, prints
+# every option string it defines and exits. Were that hook missed, --help would
+# print help, not the OPTIONS line, and script_options would find no options.
+OPTIONS_PROBE = r"""
+import argparse, json, os, runpy, sys
+def report(self, *args, **kwargs):
+    options = sorted({o for a in self._actions for o in a.option_strings})
+    print("OPTIONS " + json.dumps(options))
+    raise SystemExit(0)
+argparse.ArgumentParser.parse_known_args = report
+argparse.ArgumentParser.parse_known_intermixed_args = report
+script = sys.argv[1]
+sys.argv = [script, "--help"]
+sys.path.insert(0, os.path.dirname(script))
+runpy.run_path(script, run_name="__main__")
+"""
+
+
+def script_options(script: Path) -> tuple[int, set[str]]:
+    """A bundled script's exit code under OPTIONS_PROBE, and its option strings.
+
+    They come from the script's own parser, short forms included, so an option
+    its usage line leaves out, such as an action's second option string, is
+    still found. `-E`, `-P` and a working directory of its own keep the probe
+    from loading anything from the environment's Python settings or from the
+    directory the suite runs in, as `vld8` runs these scripts with `-E`.
+    """
+    with tempfile.TemporaryDirectory() as cwd:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-E", "-P", "-c", OPTIONS_PROBE, str(script)],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired:
+            return -1, set()
+    for line in proc.stdout.splitlines():
+        if line.startswith("OPTIONS "):
+            found = set(json.loads(line.removeprefix("OPTIONS ")))
+            return proc.returncode, found - {"-h", "--help"}
+    return proc.returncode, set()
+
+
+def readme_reference() -> tuple[str, list[tuple[str, str]]]:
+    """README.md's Command reference, whole and as its entries, in order.
+
+    An entry is a #### heading and what follows it up to the next heading; a
+    line in fenced code is never a heading. Each entry is its heading and its
+    text, so a heading given twice is two entries.
+    """
+    section: list[str] = []
+    entries: list[tuple[str, list[str]]] = []
+    entry: list[str] | None = None
+    inside = fenced = False
+    for line in (ROOT / "README.md").read_text(encoding="utf-8").splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        heading = not fenced and line.startswith("#")
+        if heading and line.startswith("## "):
+            inside = line == "## Command reference"
+        if not inside:
+            continue
+        section.append(line)
+        if heading:
+            entry = None
+            if line.startswith("#### "):
+                entry = []
+                entries.append((line, entry))
+        if entry is not None:
+            entry.append(line)
+    return "\n".join(section), [(head, "\n".join(body)) for head, body in entries]
+
+
+def bullet_options(entry: str) -> set[str]:
+    """The option strings an entry's bullets name.
+
+    A bullet opens with the code spans that name its parameter, comma
+    separated, before its colon, such as "- `--force`, `-f`: …"; each span
+    that starts with "-" names an option by its first word. Options the
+    bullet's own text mentions, such as another one it needs, aren't counted.
+    """
+    found: set[str] = set()
+    for line in entry.splitlines():
+        lead = re.match(r"- ((?:`[^`]+`(?:, )?)+)", line)
+        if lead:
+            for span in re.findall(r"`([^`]+)`", lead.group(1)):
+                word = span.split()[0]
+                if word.startswith("-"):
+                    found.add(word)
+    return found
+
+
+def check_readme_reference() -> None:
+    """README.md's Command reference documents every command and option.
+
+    Each command has exactly one entry, and each of its option strings, long
+    and short, opens a bullet there, so a new command or option can't go
+    undocumented. Each option a bullet names is one the command takes, so none
+    stays documented after it goes. `vld8 mcp …` and `vld8 map validate` pass
+    their arguments to a script, whose options come from its own parser, and
+    the two review generators, which share one entry, must take the same ones.
+    """
+    root = cli.build_parser()
+    reference, entries = readme_reference()
+    headings = [head for head, _ in entries]
+    repeated = sorted({head for head in headings if headings.count(head) > 1})
+    check(
+        "README's Command reference has each entry heading once"
+        + (f"; repeated: {', '.join(repeated)}" if repeated else ""),
+        not repeated,
+    )
+    commands = cli_commands(root)
+    # `vld8 mcp` takes its script as an argument, not as a subcommand.
+    mcp_own = commands.pop("mcp")
+    scripts = {f"mcp {name}": script for name, script in paths.MCP_SCRIPTS.items()}
+    scripts["map validate"] = paths.SERVICEMAP_VALIDATOR
+    for words, script in scripts.items():
+        rc, options = script_options(script)
+        check(
+            f"`vld8 {words}`'s script, {script.name}, runs and has options",
+            rc == 0 and options,
+        )
+        commands[words] = commands.get(words, mcp_own) | options
+    documented = {f"`vld8 {words}`": options for words, options in commands.items()}
+    generators: dict[str, set[str]] = {}
+    for generator in (paths.PEER_GENERATOR, paths.SECURITY_GENERATOR):
+        rc, options = script_options(generator)
+        name = f"{generator.parent.name}/{generator.name}"
+        check(f"{name} runs and has options", rc == 0 and options)
+        generators[name] = options
+    only = [
+        f"only {name} takes {', '.join(sorted(options - other))}"
+        for name, options in generators.items()
+        for other_name, other in generators.items()
+        if other_name != name and options - other
+    ]
+    check(
+        "the review generators take the same options, as their shared entry says"
+        + (f"; {'; '.join(only)}" if only else ""),
+        not only,
+    )
+    documented["`generate.py`"] = set().union(*generators.values())
+    check(
+        "the parser walk reaches vld8's nested commands",
+        {"install", "checks", "review report", "map hash", "mcp capture"}
+        <= set(commands),
+    )
+    for key, options in sorted(documented.items()):
+        bodies = [body for head, body in entries if key in head]
+        listed = bullet_options(bodies[0]) if len(bodies) == 1 else set()
+        missing = sorted(
+            option
+            for option in options - listed
+            if (key, option) not in README_UNDOCUMENTED
+        )
+        stale = sorted(listed - options)
+        check(
+            f"README's Command reference has one entry for {key}, with a bullet "
+            "for each option"
+            + ("" if len(bodies) == 1 else f"; it has {len(bodies)}")
+            + (f"; no bullet for {', '.join(missing)}" if missing else "")
+            + (f"; not an option: {', '.join(stale)}" if stale else ""),
+            len(bodies) == 1 and not missing and not stale,
+        )
+    root_missing = sorted(
+        option
+        for option in parser_options(root)
+        if not re.search(rf"`(vld8 )?{re.escape(option)}[` ]", reference)
+    )
+    check(
+        "README's Command reference names vld8's own options"
+        + (f"; missing {', '.join(root_missing)}" if root_missing else ""),
+        not root_missing,
+    )
 
 
 def main() -> int:
@@ -6750,6 +6960,8 @@ def main() -> int:
         "`vld8 review prepare --help` exits 0",
         run_cli("review", "prepare", "--help").returncode == 0,
     )
+
+    check_readme_reference()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)

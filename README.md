@@ -14,6 +14,8 @@ pip install vld8
 vld8 install .    # adds /vld8-map, /vld8-review, /vld8-security, /vld8-mcp and /vld8-setup to .claude/commands/
 ```
 
+Every command and its parameters are listed in the [Command reference](#command-reference).
+
 > **Upgrading from Scrutineer?** vld8 is the same toolkit under a new name, and the `scrutineer` package is no longer maintained.
 >
 > 1. Install vld8 the way you installed scrutineer: `pip install vld8`, `pipx install vld8` or `uv tool install vld8`.
@@ -34,7 +36,7 @@ The crawl has four phases:
 3. **Trace connections:** how the components talk to each other (HTTP, gRPC, queues, databases, plus `process`, `ipc`, and `file` boundaries, CLI-mediated `http` calls with `via`, and container `mounts`), with `evidence[]` line hashes.
 4. **Assemble:** validate and write `servicemap.json` (schema 1.2.0), with a confidence score on each entry. Findings and security observations are reported separately and never written into the map.
 
-Re-running it updates the map in place. Fields marked `"manual_override": true` are kept, and connections that belong to other repos are preserved, but the crawl's evidence rules still apply to their `evidence[]`. In a component the crawl found, an entry that has moved is re-pointed and hashed again. An entry with no valid hash gets the one `vld8 map hash` supplies, or, where it can't supply one, as for an entry citing another repo or in a stale component, is deleted, and the crawl's report lists it. The connection or field itself stays. The schema is in [`references/schema.md`](references/schema.md), and `vld8 map validate servicemap.json` checks a map against it (`--check-evidence [--repo PATH] [--strict]` recomputes `evidence[]` SHA-256 line hashes offline to detect moved or drifted citations).
+Re-running it updates the map in place. Fields marked `"manual_override": true` are kept, and connections that belong to other repos are preserved, but the crawl's evidence rules still apply to their `evidence[]`. In a component the crawl found, an entry that has moved is re-pointed and hashed again. An entry with no valid hash gets the one `vld8 map hash` supplies, or, where it can't supply one, as for an entry citing another repo or in a stale component, is deleted, and the crawl's report lists it. The connection or field itself stays. The schema is in [`references/schema.md`](references/schema.md), and `vld8 map validate servicemap.json` checks a map against it (`--check-evidence [--repo PATH] [--repo-name NAME] [--strict]` recomputes `evidence[]` SHA-256 line hashes offline to detect moved or drifted citations).
 
 The map is useful on its own as architecture documentation, and it feeds the reviews:
 - the code review uses its components to scope component reviews and to split large diffs;
@@ -44,13 +46,14 @@ The map is useful on its own as architecture documentation, and it feeds the rev
 
 `vld8 install` generates both commands from your repo. Detection decides which platform guidance each command carries, and it looks only at files git would commit, so build output and gitignored files don't count. After your stack changes, or once you have a service map, regenerate with `vld8 install --force`.
 
-Both commands take the same four modes:
+Both commands take the same four modes, and `--help`:
 
 ```
 /vld8-review                     # the current branch's diff against main
 /vld8-review 123                 # pull request #123
 /vld8-review <component-name>    # a whole service or app (from the service map, or a directory you name)
 /vld8-review --deep              # repo-wide, tracing flows across services
+/vld8-review --help              # list the modes and stop
 ```
 
 `/vld8-security` takes the same arguments.
@@ -118,7 +121,7 @@ It reports **two independent ratings**, because a server can be perfectly secure
    - schema-intent signals expose a tool with a benign name but a powerful schema;
    - a **tool-poisoning scan** looks for hidden instructions in tool descriptions.
 3. **Source review:** handler injection, secret handling, exfiltration paths and obfuscation. Source is fetched safely by `vld8 mcp fetch`: it resolves through registry APIs, verifies integrity and extracts with sanitized paths. It never runs a package manager or executes fetched code.
-4. **Finding self-review:** an optional false-positive sweep (`vld8 mcp validate`) re-examines each candidate against its own evidence. It can only suppress, and every suppression records its reason.
+4. **Finding self-review:** an optional false-positive sweep (`vld8 mcp validate`) re-examines each candidate against its own evidence. It can only suppress a finding or downgrade it, never escalate one, and every suppression records its reason.
 
 **Behavioral pass.** This one is opt-in, and it *does* run the server:
 
@@ -146,7 +149,7 @@ See [`mcp-review/README.md`](mcp-review/README.md) for the full design.
 /vld8-setup  crawls the map, then runs the installer from inside Claude Code
 ```
 
-The service map is optional. Without it, both reviews still work, but they can't do component reviews or trace flows across services.
+The service map is optional. Without it, both reviews still work, but component reviews take a directory you name, and they can't trace flows across services.
 
 ## Install
 
@@ -156,14 +159,14 @@ The service map is optional. Without it, both reviews still work, but they can't
 pip install vld8                                      # or pipx install vld8 / uv tool install vld8
 vld8 install /path/to/your-repo                       # reuse servicemap.json if present, else skip it
 vld8 install /path/to/your-repo --no-service-map      # ignore any existing servicemap.json (map-less)
-vld8 install /path/to/your-repo --crawl               # also crawl a service map with a headless `claude -p`
+vld8 install /path/to/your-repo --crawl               # with no servicemap.json, crawl one with a headless `claude -p`
 vld8 install /path/to/your-repo --crawl --run-build-tools  # let that crawl run the repo's build tools
 vld8 install /path/to/your-repo --service-map m.json  # use an existing map
 vld8 install /path/to/your-repo --force               # overwrite existing commands (e.g. to regenerate)
 vld8 install /path/to/your-repo --follow-claude-link  # write through your own .claude link out of the repo
 ```
 
-`vld8 install` uses `servicemap.json` at the repo root if there is one; pass `--no-service-map` to generate map-less skills anyway.
+`vld8 install` uses `servicemap.json` at the repo root if there is one; pass `--no-service-map` to generate map-less skills anyway. A relative `--service-map` path is taken from the repo, not the current directory. [`vld8 install`](#vld8-install) in the reference lists every option.
 
 A repo you install into may come from someone else, and `git clone` recreates the symlinks it tracks, so `vld8 install` won't write through one the repo could have brought:
 
@@ -185,7 +188,7 @@ The regenerated commands end with a comment naming the `vld8` version and previe
 
 ### From Claude Code
 
-`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it with `--force` whenever you want a fresh map and regenerated reviews: without it, it reuses an existing `servicemap.json` and skips command files that exist. It takes `--no-servicemap`, `--force`, `--run-build-tools` and `--preview MILESTONE` too.
+`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it with `--force` whenever you want a fresh map and regenerated reviews: without it, it reuses an existing `servicemap.json` and skips command files that exist. It also takes `--no-servicemap`, `--run-build-tools` and `--preview MILESTONE` (see [`/vld8-setup`](#vld8-setup) in the reference).
 
 ### Commands the skills use
 
@@ -193,13 +196,15 @@ The installed skills reach vld8's bundled scripts through the CLI, so they work 
 
 ```bash
 vld8 mcp analyze|fetch|validate|capture [args]             # the MCP review scripts
-vld8 map validate servicemap.json [--check-evidence]       # check a map (and optional evidence hashes)
+vld8 map validate servicemap.json [--check-evidence [--repo PATH] [--repo-name NAME] [--strict]]  # check a map (and optional evidence hashes)
 vld8 map hash --repo DIR --map PATH [--repo-name NAME]     # print hashes for this repo's evidence[] with no valid sha256, outside stale components, as --check-evidence computes them
 vld8 map schema                                            # print the schema's path
 vld8 map skill                                             # print the path of vld8's own /vld8-map skill
 vld8 map check-path PATH [--repo DIR]                      # check where a map path leads, as /vld8-map does, and print it exactly; exits 1 on a location it can't print exactly
 vld8 map links --repo DIR                                  # list a repo's symlinks, each after `path: `, which /vld8-map leaves unread; a dir/ (every node_modules, an unreadable dir, or dirs listed whole to fit) stands for all beneath it; exits 1 on an unprintable name or INCOMPLETE
 ```
+
+The [Command reference](#the-vld8-cli) lists each command's options, the MCP scripts' included.
 
 ### CLI helpers
 
@@ -211,6 +216,8 @@ vld8 review prepare (--diff RANGE | --pr NUMBER | --component NAME | --deep) [--
 vld8 review size (--diff RANGE | --pr NUMBER) [--repo PATH] [--service-map PATH]          # size a diff or PR
 vld8 review report --findings m.json [--prepare p.json] [--prior old.json] [--repo PATH] [--format md|json|sarif] [--out FILE]  # verify, merge, and render findings
 ```
+
+Their defaults and short forms are in the [Command reference](#vld8-checks).
 
 `vld8 checks --diff` and `vld8 review size` take any directory in the working tree as `--repo` and use its top level, which also names the `repo` in `vld8 checks`' output; a directory in no working tree, such as a bare repository, is used as given. `vld8 checks --changed` paths are relative to `--repo` as given. `vld8 checks` reads the changed files a guidance block's `detect_content` patterns apply to, each once, to match them, and lists those it doesn't scan in `oversizedPaths` and `contentCapPaths` (see **Files not scanned for content** below).
 
@@ -281,7 +288,7 @@ cp generate-servicemap/SKILL.md /path/to/your-repo/.claude/commands/vld8-map.md
 cp mcp-review/SKILL.md /path/to/your-repo/.claude/commands/vld8-mcp.md
 ```
 
-Both generators use `servicemap.json` at the repo root when it's present and a regular file; one that is a symlink, wherever it leads, even nowhere, is refused, as `vld8 install` refuses it (see **Service maps** above). Pass `--service-map PATH` for a map stored somewhere else, which is read wherever it points, or `--no-service-map` to skip it. Both also take `--preview MILESTONE`.
+Both generators use `servicemap.json` at the repo root when it's present and a regular file; one that is a symlink, wherever it leads, even nowhere, is refused, as `vld8 install` refuses it (see **Service maps** above). Pass `--service-map PATH` for a map stored somewhere else, which is read wherever it points (a relative PATH is taken from the repo), or `--no-service-map` to skip it. Both also take `--force`, `--dry-run`, `--guidance FILE` and `--preview MILESTONE` (see [`generate.py`](#generatepy-the-review-generators) in the reference).
 
 A relative `--output` follows a symlinked directory on the way only to somewhere else in the repo outside `.git/`, and outside any other directory git would open as a git directory (such as one `git init --separate-git-dir` put there), since `git clone` recreates the symlinks a repo tracks; one that leads out of the repo or into a git directory stops the generator before it writes anything. To write through a link you made yourself, pass an absolute `--output`.
 
@@ -309,6 +316,237 @@ To check generated skills against the checked-in golden snapshots (or intentiona
 python tests/test_snapshots.py           # verify generated skills match tests/snapshots/golden/
 python tests/test_snapshots.py --update  # regenerate checked-in golden files
 ```
+
+## Command reference
+
+Every command and parameter, in brief. The sections above explain the behaviour behind them, `--help` on any `vld8` command or bundled script prints its own list, and [Exit codes](#exit-codes) gives what each command exits with.
+
+### In Claude Code
+
+#### `/vld8-review` and `/vld8-security`
+
+One argument picks the mode (see [Review](#review-vld8-review-and-vld8-security)):
+
+- *(none)*: the current branch's diff against `main`.
+- `NUMBER`: pull request NUMBER. `/vld8-review` posts its findings as one PR comment; `/vld8-security` keeps them in your terminal.
+- `NAME`: a whole service or app, by its name in the service map, or a directory you name.
+- `--deep`: the whole repo, tracing flows across services.
+- `--help`: list the modes and stop.
+
+#### `/vld8-map`
+
+Crawls the repo into a service map (see [Map](#map-vld8-map)).
+
+- `--path PATH`: where to write the map (default: `servicemap.json` in the current directory). `vld8 map check-path` checks it first.
+- `--repo DIR`: the root of the repo to map (default: the current directory).
+- `--repo-name NAME`: this repo's name in the map (default: from its git remote, else its directory's name). `vld8 install --crawl` passes it, since its crawl runs no git.
+- `--run-build-tools`: let the crawl run the repo's build tools to read its module graph exactly. They run the repo's code, so pass it only for a repo you trust.
+
+#### `/vld8-mcp`
+
+Reviews an MCP server before you trust it (see [MCP review](#mcp-review-vld8-mcp)).
+
+- `SERVER`: review only the server of that name (default: every server in the config).
+- `--config PATH`: the MCP client config to review (default: it looks for `.mcp.json`, `.claude/settings.json` and Claude Desktop's config, and asks which when it finds several).
+- `--tools PATH`: a captured `tools/list` response, for the tool-surface pass.
+- `--allowlist PATH`: a `settings.json` or `.mcp.json` whose permission rules are checked for approval drift.
+- `--cleanup`: after the source review, delete the fetched source without asking.
+- `--behavioral`: opt in to the behavioral pass, which launches the server and calls its tools. It says what will run before it runs it.
+- `--help`: print the usage and stop.
+
+#### `/vld8-setup`
+
+Crawls a service map, then runs `vld8 install` (see [From Claude Code](#from-claude-code)).
+
+- `PATH`: the repo to set up, when you name one (default: the current directory).
+- `--no-servicemap`: skip the crawl, ignore any `servicemap.json`, and generate map-less reviews.
+- `--force`: crawl a fresh map and overwrite the command files (default: reuse an existing map, and skip command files that exist).
+- `--run-build-tools`: as for `/vld8-map`. It applies to the crawl only.
+- `--preview MILESTONE`: passed on to `vld8 install`; repeatable.
+
+### The `vld8` CLI
+
+`vld8 --version` prints vld8's version, and `-h` or `--help` after any command prints its help.
+
+#### `vld8 install`
+
+`vld8 install [TARGET] [options]` copies the map, MCP and setup commands into TARGET's `.claude/commands/` and generates the two reviews (see [From the shell](#from-the-shell)).
+
+- `TARGET`: the repo to install into (default: the current directory).
+- `--crawl`: when the repo has no `servicemap.json`, crawl one with a headless `claude -p`.
+- `--service-map PATH`, `-s PATH`: use the map at PATH. A relative PATH is taken from TARGET.
+- `--no-service-map`: generate map-less reviews, even when `servicemap.json` exists.
+- `--force`, `-f`: overwrite existing command files, to regenerate them.
+- `--run-build-tools`: with `--crawl`, let the crawl run five build-tool commands; refused without `--crawl`.
+- `--follow-claude-link`: write through a `.claude` or `.claude/commands` link of your own that leads out of the repo.
+- `--preview MILESTONE`: include review output behind that milestone's preview flag (see [Preview output](#preview-output)); repeatable. It takes only a milestone that `vld8 install --help` lists as having a preview.
+
+`--crawl`, `--service-map` and `--no-service-map` exclude each other.
+
+#### `vld8 map validate`
+
+`vld8 map validate PATH [options]` checks a service map against the schema.
+
+- `PATH`: the map.
+- `--check-evidence`: recompute the `evidence[]` SHA-256 line hashes offline.
+- `--repo PATH`: the checkout to check evidence against (default: the map's directory).
+- `--repo-name NAME`: this repo's name in `evidence[].repo` (default: the one its `origin` remote or its directory names, or the map's only repository).
+- `--strict`: make a changed or missing citation an error rather than a warning, except in a stale component.
+
+`--repo`, `--repo-name` and `--strict` need `--check-evidence`.
+
+#### `vld8 map hash`
+
+`vld8 map hash --repo DIR --map PATH [--repo-name NAME]` prints the hash for each of this repo's `evidence[]` entries that has no valid `sha256`, outside stale components. It doesn't write the map.
+
+- `--repo DIR` (required): the repo the map cites.
+- `--map PATH` (required): the map, held to the rule `vld8 map check-path` applies.
+- `--repo-name NAME`: this repo's name in the map, when the checkout can't tell it (as for `vld8 map validate`).
+
+#### `vld8 map check-path`
+
+`vld8 map check-path PATH [--repo DIR]` checks where a map path leads, as `/vld8-map` does, and prints it exactly.
+
+- `PATH`: the map path, relative to the current directory.
+- `--repo DIR`: the repo being mapped (default: the current directory).
+
+#### `vld8 map links`
+
+`vld8 map links --repo DIR` lists the repo's symlinks, each after `path: `, for `/vld8-map` to leave unread.
+
+- `--repo DIR` (required): the repo being mapped.
+
+#### `vld8 map schema` and `vld8 map skill`
+
+Each prints a path, and takes no parameters: `schema` the service-map schema's, `skill` that of vld8's own `/vld8-map` skill.
+
+#### `vld8 mcp analyze`
+
+Runs the MCP analyzer, `mcp-review/analyze_mcp.py`, which reads files and runs nothing. It needs `--config`, `--tools-list` or both, and each JSON input may be at most 10 MiB.
+
+- `--config PATH`: a (redacted) MCP client config.
+- `--tools-list PATH`: a `tools/list` response.
+- `--server NAME`: limit the config to one server, and label the tools-list with it.
+- `--suppressions PATH`: a suppressions file, such as `.claude/vld8-mcp-suppressions.json`.
+- `--allowlist PATH`: a `settings.json` or `.mcp.json` whose permission rules are checked for approval drift.
+- `--behavioral PATH`: a record from `vld8 mcp capture`, read as observed evidence.
+- `--guidance PATH`: use another `mcp_risk_guidance.yaml`.
+- `--indent N`: the JSON output's indent (default: 2).
+
+#### `vld8 mcp fetch`
+
+Fetches an MCP server's source for the source review, with `mcp-review/fetch_source.py`, which never runs a package manager or the fetched code. Name the source with one of `--npm`, `--pypi`, `--github` or `--analysis`, or pass `--cleanup` alone.
+
+- `--npm SPEC`: an npm package, such as `@scope/pkg@1.2.3`.
+- `--pypi SPEC`: a PyPI package, such as `pkg==1.2.3`.
+- `--github REPO`: a GitHub `owner/repo`, with the commit in `--ref`.
+- `--analysis PATH`: take the package from `vld8 mcp analyze` output; needs `--server`.
+- `--server NAME`: the server to take from `--analysis`.
+- `--ref REF`: the commit, tag or branch for `--github`.
+- `--fetch`: download and extract it (default: print an offline plan only).
+- `--dest DIR`: extract into DIR (default: a new temporary directory).
+- `--cleanup DIR`: remove a temporary directory a fetch made (its name starts with `mcp-review-src-`), and exit.
+- `--indent N`: the JSON output's indent (default: 2).
+
+#### `vld8 mcp validate`
+
+The optional false-positive sweep, `mcp-review/validate_findings.py`, which can only suppress or downgrade a finding. Give one of `--emit-prompt`, `--triage` or `--run`.
+
+- `--analysis PATH` (required): `vld8 mcp analyze` output.
+- `--emit-prompt`: print the sweep's prompt, for your own agent, and exit.
+- `--triage PATH`: apply a triage made elsewhere.
+- `--run`: run the sweep with `claude -p`, with no tools, no MCP servers and no settings files.
+- `--model MODEL`: the model for `--run` (default: `haiku`).
+- `--out PATH`: write the validated analysis here (default: standard output).
+
+#### `vld8 mcp capture`
+
+The behavioral pass, `mcp-review/capture_runtime.py`: it launches the server behind a recording harness, with a scrubbed environment and a throwaway `HOME`. Without `--run`, it prints its plan and runs nothing.
+
+- `--config PATH` (required): the MCP client config.
+- `--server NAME` (required): the server in it to launch.
+- `--run`: launch the server.
+- `--probe`: also call every tool, with canary credentials, decoy files, and a sink that records network traffic.
+- `--relaunch`: launch twice and compare the two tool surfaces, when there is no baseline.
+- `--baseline PATH`: a `vld8 mcp analyze` record to compare the served tool surface with.
+- `--out PATH`: write the record here (default: standard output). With `--run`, a file already there is removed first; [`mcp-review/README.md`](mcp-review/README.md) says which paths it refuses.
+- `--timeout SECONDS`: for the `initialize` handshake, and for the whole `tools/list` (default: 30).
+- `--call-timeout SECONDS`: for each tool call (default: 15).
+- `--keep-home`: keep the throwaway `HOME` to inspect.
+- `--guidance PATH`: use another `mcp_risk_guidance.yaml`.
+- `--indent N`: the JSON output's indent (default: 2).
+
+#### `vld8 checks`
+
+`vld8 checks (--changed PATH... | --diff RANGE) [options]` prints, as JSON, the guidance checks that apply to a change (see [CLI helpers](#cli-helpers)).
+
+- `--changed PATH...`: repo-relative paths, relative to `--repo` as given.
+- `--diff RANGE`: a git range, such as `main...HEAD`.
+- `--lens code|security|both`: which guidance to select (default: `both`).
+- `--repo PATH`: the repo (default: the current directory); with `--diff`, any directory in its working tree.
+
+#### `vld8 review prepare`
+
+`vld8 review prepare (--diff RANGE | --pr NUMBER | --component NAME | --deep) [options]` writes `prepare.json`, and `prompt.md` for `--tier deep`, to a new run directory (see [CLI helpers](#cli-helpers)).
+
+- `--diff RANGE`: a git range; a single ref compares it with the working tree.
+- `--pr NUMBER`: a GitHub pull request.
+- `--component NAME`: a service-map component, or a repo-relative directory.
+- `--deep`: every tracked file.
+- `--lens code|security`: the review's lens (default: `code`).
+- `--tier fast|deep`: `fast` writes no `prompt.md` and exits by its code findings (default: `deep`).
+- `--repo PATH`: any directory in the working tree (default: the current directory).
+- `--state-dir PATH`: where runs go, outside the working tree or in its git common dir (default: `<git-common-dir>/vld8`).
+- `--run-id ID`: the run directory's name, which must not exist yet (default: a random one).
+- `--base-ref REF`: the trusted ref to read rules and `.vld8.toml` from (default: the PR's base for `--pr`, the left side of the range for `--diff`, and `HEAD` for `--component` and `--deep`; with `--untrusted`, those two read no rules or config unless you give one). It doesn't change the diff.
+- `--config PATH`: a `.vld8.toml` outside the repo, read instead of the base ref's.
+- `--service-map PATH`, `-s PATH`: a service map to read instead of the repo's own; a relative PATH is taken from the current directory. Outside the repo for an untrusted tree.
+- `--spec PATH`: a specification document; outside the repo for an untrusted tree.
+- `--evidence PATH`: a vld8 JSON or SARIF evidence file for the reviewed tree; repeatable, up to 16.
+- `--fetch-issues`: with `--pr` and `--tier deep`, fetch the issues the PR body links, as `[prepare].fetch_linked_issues` in `.vld8.toml` does.
+- `--budget CHARS`: the context packet's size, from 1,024 to 512,000 characters (default: `[prepare].budget_chars` in `.vld8.toml`, else 64,000).
+- `--untrusted`: treat the tree as untrusted, so nothing from it is run or read as config.
+
+#### `vld8 review size`
+
+`vld8 review size (--diff RANGE | --pr NUMBER) [options]` prints, as JSON, a change's size and suggested partitions.
+
+- `--diff RANGE`: a git range.
+- `--pr NUMBER`: a GitHub pull request.
+- `--repo PATH`: any directory in the working tree (default: the current directory).
+- `--service-map PATH`, `-s PATH`: a service map to partition by; a relative PATH is taken from the current directory (default: the repo's own, read at the review's base).
+
+#### `vld8 review report`
+
+`vld8 review report --findings PATH [options]` checks a review's findings against the code, merges them with the code findings from `--prepare`, and renders the report. Its exit code is the verdict.
+
+- `--findings PATH`: the review's findings, in [Findings Contract v1](vld8/schemas/findings-v1.json). Without it, the report is `INCOMPLETE`.
+- `--prepare PATH`: the run's `prepare.json`, to check citations against the reviewed tree.
+- `--prior PATH`: the previous round's findings, or its JSON report, which this round must rule on.
+- `--repo PATH`: the repo to check citations in (default: the current directory).
+- `--format md|json|sarif`: the output format (default: `md`).
+- `--out FILE`: write the report to FILE, atomically, instead of standard output.
+
+### Scripts in a clone
+
+#### `generate.py` (the review generators)
+
+`python generate-peer-review/generate.py REPO [options]` writes `/vld8-review`, and `generate-security-review/generate.py` writes `/vld8-security`, with the same options (see [From a clone](#from-a-clone)).
+
+- `REPO`: the repo to generate for.
+- `--output PATH`, `-o PATH`: where to write; a relative PATH is taken from REPO (default: `.claude/commands/vld8-review.md` or `vld8-security.md`).
+- `--service-map PATH`, `-s PATH`: a service map, read wherever it points; a relative PATH is taken from REPO (default: REPO's `servicemap.json`, refused if it is a symlink).
+- `--no-service-map`: use no map, even when REPO has one.
+- `--guidance PATH`, `-g PATH`: another guidance YAML (default: the bundled one).
+- `--dry-run`, `-n`: print the command instead of writing it.
+- `--force`, `-f`: overwrite an existing file. Without it, a generator asks on a terminal, and exits 1 elsewhere.
+- `--preview MILESTONE`: include output behind that milestone's preview flag, and end the file with a comment saying so; repeatable. It takes any milestone written as `N.N`, such as `2.1`, where `vld8 install` takes only one its `--help` lists.
+
+A generator exits 0 when done, 1 on an error, and 2 on a usage error.
+
+#### The other scripts
+
+From a clone, `mcp-review/analyze_mcp.py`, `fetch_source.py`, `validate_findings.py` and `capture_runtime.py` take the options of `vld8 mcp analyze`, `fetch`, `validate` and `capture`, and `generate-servicemap/validate_servicemap.py` takes those of `vld8 map validate`. `python tests/test_snapshots.py [--update]` checks the generated commands against their golden copies (see [Customizing](#customizing)).
 
 ## Agent support
 

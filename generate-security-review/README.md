@@ -29,11 +29,12 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 1. **Scans** the repo for languages, frameworks, and infrastructure
 2. **Loads** platform-specific security checklists from `security_guidance.yaml` — each item names a specific vulnerable API/pattern and its secure alternative
 3. **Optionally reads** `servicemap.json` to discover reviewable components, unauthenticated endpoints, and shared datastores
-4. **Generates** a `/vld8-security` skill with four invocation modes:
+4. **Generates** a `/vld8-security` skill with four invocation modes, and `--help`:
    - `/vld8-security` — review current branch diff vs main
    - `/vld8-security 123` — review PR #123 (outputs to terminal, not auto-posted — security findings may be sensitive)
-   - `/vld8-security <component-name>` — full security audit of a service/app directory (requires service map)
+   - `/vld8-security <component-name>` — full security audit of a service/app, from the service map or a directory you name
    - `/vld8-security --deep` — deep repo-wide audit tracing cross-service flows and attack chains
+   - `/vld8-security --help` — list the modes and stop
 5. **Embeds self-healing** — flags unknown platforms and offers to enrich itself
 
 ## Service Map Integration
@@ -91,6 +92,8 @@ Edit `security_guidance.yaml` to add new platforms or checklist items. Each entr
 --service-map, -s   Path to servicemap.json for richer context, read wherever it points
                     Without it, <repo>/servicemap.json is used if it is a regular file; a
                     symlink there is refused, wherever it leads, as `vld8 install` refuses it
+                    A relative path is taken from the repo
+--no-service-map    Run without a service map, even when the repo has one
 --guidance, -g      Custom guidance YAML path
 --dry-run, -n       Preview without writing
 --force, -f         Overwrite without prompting
