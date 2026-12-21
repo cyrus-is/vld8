@@ -194,5 +194,5 @@ Guidance entries can be gated on a milestone: `preview: "2.1"` keeps an entry on
 | **Question** | "Can this be exploited?" | "Will this break? Is this right?" |
 | **Findings** | Vulnerability + OWASP category | Bug/risk + failure mode + lens |
 | **Severity** | CRITICAL/HIGH/MEDIUM/LOW | ISSUE/CONCERN/PASS per lens |
-| **Verdict** | PASS/BLOCK | APPROVE/REQUEST CHANGES/DISCUSS |
+| **Verdict** | PASS/BLOCK/INCOMPLETE (diff, PR); CLEAR/AT RISK/INCOMPLETE (component, `--deep`) | APPROVE/REQUEST CHANGES/DISCUSS |
 | **Invocation** | Diff, PR, component, or `--deep` (PR findings to terminal) | Diff, PR, component, or `--deep` (PR findings posted) |

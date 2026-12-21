@@ -83,7 +83,7 @@ Both commands take the same four modes:
 3. **Platform checklists:** each item comes with a secure alternative and an OWASP reference. Mobile items use the Mobile Top 10 (2024) and MASVS.
 4. **Agentic analysis:** tracing input from entry to storage, auditing auth boundaries, and reasoning about attack chains.
 
-Findings are rated CRITICAL, HIGH, MEDIUM or LOW. Security findings always stay in your terminal, PR mode included, because they may be sensitive.
+Findings are rated CRITICAL, HIGH, MEDIUM or LOW. A finding that rests on something the review couldn't check, such as a live cloud policy, is reported as UNVERIFIED, with the check that would settle it. The diff and PR modes end in PASS, BLOCK or INCOMPLETE; the component and `--deep` audits end in CLEAR, AT RISK or INCOMPLETE. INCOMPLETE means nothing CRITICAL or HIGH is confirmed, but an UNVERIFIED finding could be. Security findings always stay in your terminal, PR mode included, because they may be sensitive.
 
 **Platform coverage.** The two reviews share most of their platform guidance. The security review carries more blocks.
 
