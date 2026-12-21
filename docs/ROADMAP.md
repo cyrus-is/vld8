@@ -15,7 +15,7 @@
   - 2.0.3 (2026-12-20) gave the security review an UNVERIFIED state, audit verdicts and checks that read only committed files (#296), ran the map crawl in Claude Code's `--restricted` mode with none of the user's settings (#289), and hardened the map skills and crawl (#284, #285, #287, #288).
 - **Next, 2.0.4:**
   - the security review fitted to its repository (#298): investigations from the detected platforms, a short architecture brief from the map, tighter detection evidence, sizing by code rather than by component count, and the map read when the audit runs, all found by running vld8 on real repositories. #298 also carries #296's review follow-ups. Applying the repository's own review rules stays with #52, in 2.1 behind `--preview 2.1`;
-  - settle what an endpoint's `public` flag means (#244). Running the crawl on real repositories showed endpoints that listen only on loopback marked public. The interim fix is a map skill rule: `public` means reachable from outside the host, every hostname a deploy serves is an entry point, and the generator names the stubs it leaves out of the unauthenticated list. #231's run check and #141's listeners (2.4) are the lasting ones.
+  - settle what an endpoint's `public` flag means (#244). Running the crawl on real repositories showed endpoints that listen only on loopback marked public. The interim fix is a map skill rule: `public` means reachable from outside the host, every hostname a deploy serves is an entry point, and the stubs left out of `unauthenticated_public_endpoints` are named, not dropped silently. #231's run check and #141's listeners (2.4) are the lasting ones.
 - **Built, not yet in use:** 2.1's verbs are on `staging`:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
@@ -158,7 +158,7 @@ Every item below traces to one of these:
 - **`vld8 review report`:** a citation into a directory laid out as a git directory is refused (#287, for #286).
 - **Dependencies:** the standalone tools' PyYAML floor is 6.0.4, and seven CI pins moved up (#283).
 - **Release:** the 2.0.3 version bump; the crawl's and the sweep's auth hints name a locked login keychain over SSH on macOS (#295).
-- **Docs, on `staging` for the next release:** the README's command reference covers every slash command, `vld8` command and generator option, and a test keeps the `vld8` and generator entries in step with their parsers (#300).
+- **Docs, on `staging` for the next release:** the README's command reference covers every slash command, `vld8` command and generator option, and a test fails when a `vld8` command or option, or a generator option, is undocumented, or when a documented option no longer exists (#300).
 
 **Open:**
 
