@@ -303,7 +303,9 @@ contain only placeholders — no live-looking secrets are committed.
   `--permission-mode dontAsk`, `--disable-slash-commands` and `--strict-mcp-config`, in a PATH directory
   outside the checkout you run it from, even when that checkout is your home directory. It loads none of
   your user settings, so it authenticates with your Claude Code login or the shell's environment
-  (`ANTHROPIC_API_KEY`)
+  (`ANTHROPIC_API_KEY`). Over SSH on macOS, the login keychain, where Claude Code keeps its login, can be
+  locked, and the sweep then fails with "Not logged in": in the shell, set `CLAUDE_CODE_OAUTH_TOKEN` to a
+  token from `claude setup-token`, or set `ANTHROPIC_API_KEY`; or use a local login session
 
 ## Status
 

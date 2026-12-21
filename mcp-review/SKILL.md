@@ -385,7 +385,10 @@ directory is your home directory or holds it, and the current directory itself i
 runs from an empty directory in its `--restricted` mode, which loads no settings file: none of the
 repository's project settings, hooks, `CLAUDE.md` or commands apply, and nor do your user settings, so
 your own hooks, plugins and memory are off, and auth comes from your Claude Code login or the shell's
-environment (`ANTHROPIC_API_KEY`), not an `apiKeyHelper` or `env` block in your user settings. It needs
+environment (`ANTHROPIC_API_KEY`), not an `apiKeyHelper` or `env` block in your user settings. Over SSH
+on macOS, the login keychain, where Claude Code keeps its login, can be locked, and the sweep then fails
+with "Not logged in": in the shell, set `CLAUDE_CODE_OAUTH_TOKEN` to a token from `claude setup-token`, or
+set `ANTHROPIC_API_KEY`; or use a local login session. It needs
 a `claude` CLI that has `--tools`, `--restricted`, `--permission-mode dontAsk`, `--disable-slash-commands`
 and `--strict-mcp-config`; an older one refuses the option, and the sweep fails. In an interactive review,
 do the same reasoning inline.
