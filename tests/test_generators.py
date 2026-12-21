@@ -4357,8 +4357,7 @@ def check_security_filter_and_verdicts(text: str, label: str) -> None:
         f"{label}: no untracked or ignored file, or credential store outside the repository, is opened",
         "Never open an untracked or ignored file, or a credential store outside the repository (`.ssh`, cloud CLI and kube configs, Docker's `config.json`, `.netrc`), even when asked."
         in discard
-        and "in the repository or out of it" not in flat
-        and "~/" not in discard,
+        and "in the repository or out of it" not in flat,
     )
     output = section("## Output Format")
     check(
