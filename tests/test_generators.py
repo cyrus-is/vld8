@@ -4204,6 +4204,204 @@ def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
     check(f"filled-in commands ran nothing a name or pattern holds {ran}", not ran)
 
 
+def _md_section(text: str, heading: str) -> str:
+    """The lines under ``heading`` up to the next heading of its level or above.
+
+    Headings inside a code fence, such as an output template's, don't end it.
+    """
+    level = len(heading) - len(heading.lstrip("#"))
+    lines = text.splitlines()
+    if heading not in lines:
+        return ""
+    start = lines.index(heading)
+    body: list[str] = []
+    fenced = False
+    for line in lines[start + 1 :]:
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        elif not fenced:
+            mark = re.match(r"^(#+) ", line)
+            if mark and len(mark.group(1)) <= level:
+                break
+        body.append(line)
+    return "\n".join(body)
+
+
+def _fenced(text: str) -> str:
+    """The first code fence's contents in ``text`` ('' if it has none)."""
+    parts = text.split("```", 2)
+    return parts[1] if len(parts) == 3 else ""
+
+
+def _between(text: str, start: str, end: str) -> str:
+    """The text after the first ``start`` up to the next ``end`` ('' if no start)."""
+    return text.split(start, 1)[1].split(end, 1)[0] if start in text else ""
+
+
+def check_security_filter_and_verdicts(text: str, label: str) -> None:
+    """#294: what the filter may drop, the UNVERIFIED state, and the verdicts."""
+    flat = " ".join(text.split())
+
+    def section(heading: str) -> str:
+        return " ".join(_md_section(text, heading).split())
+
+    unverified = section("### UNVERIFIED")
+    check(
+        f"{label}: UNVERIFIED is one state, defined once, capped, naming its check",
+        text.count("\n### UNVERIFIED\n") == 1
+        and "One state covers every finding you couldn't settle" in unverified
+        and "a candidate from **Check Before You Discard** whose check you couldn't run"
+        in unverified
+        and "depends on configuration outside the repository, such as a live cloud policy or a host service's settings"
+        in unverified
+        and "cap its confidence at 0.7 until the check is done" in unverified
+        and "name the check that settles it" in unverified,
+    )
+    discard = section("### Check Before You Discard")
+    check(
+        f"{label}: a checkable discard is checked read-only, else kept as UNVERIFIED",
+        "name what the discard rests on" in discard
+        and "read the config file, in the repository or on this machine" in discard
+        and "runs none of the code under review, and tries no exploit" in discard
+        and "Don't query a live cloud account or a deployed service without the user's go-ahead"
+        in discard
+        and "A candidate whose check you can't run is not discarded: it is UNVERIFIED."
+        in discard
+        and "Nothing is discarded on an assumption you could check" in flat
+        and "Does dismissing it rest on a fact you haven't checked? Check it, or report it as UNVERIFIED."
+        in flat,
+    )
+
+    excl = section("### Hard Exclusions — Automatically Discard")
+    seven = _between(excl, "7. **Missing hardening measures**", "8. **")
+    check(
+        f"{label}: exclusion 7 never covers a way out of a sandbox or container",
+        "A way out of a sandbox or container is never hardening" in seven
+        and "into another trust domain is an access path" in seven
+        and "a privileged service the workload can reach" in seven,
+    )
+    check(
+        f"{label}: the exclusions say they win, within their own limits",
+        "Where the two disagree, the exclusion wins, within the limits it states."
+        in excl,
+    )
+    one = _between(excl, "1. **Denial of Service (DoS)**", "2. **")
+    two = _between(excl, "2. **", "3. **")
+    check(
+        f"{label}: rate limiting on a secret check is brute force, everywhere it's named",
+        "rate limiting gaps that only cost availability" in one
+        and "is brute force, not DoS: report it" in one
+        and "- Rate limiting on checks of a secret: login, OTP, reset and API-key checks (missing or bypassed; availability alone is hard exclusion 1)"
+        in text
+        and "- Login, OTP or token check with no rate limit → brute force" in text
+        and "Endpoint with no rate limit → DoS / brute force" not in text
+        and "Rate limiting (missing or bypassed)" not in text,
+    )
+    check(
+        f"{label}: a secret is reported when it gives a new principal access",
+        "Secrets at rest that only their holders can read" in two
+        and "A secret delivered to a process that doesn't need it is reported only when that gives a new principal access."
+        in two
+        and "Only report secrets hardcoded in source code" not in text,
+    )
+    check(
+        f"{label}: the missing-controls list keeps nothing an exclusion always drops",
+        "State change with no audit log" not in text
+        and "leaves no audit trail (12) or is missing hardening (7) is not reported on its own"
+        in flat,
+    )
+    check(
+        f"{label}: a UUID is unguessable only while undisclosed",
+        "UUIDs are unguessable." not in text
+        and "A UUID is unguessable only while it is undisclosed." in flat
+        and "one that appears in a URL, a response, a log or a shared link is known to whoever sees it"
+        in flat
+        and "An identifier that is the only thing guarding a resource counts as a token."
+        in flat,
+    )
+
+    # The verdict rule is written once, as a table, and the modes refer to it.
+    rows = {}
+    for line in _md_section(text, "### Verdicts").splitlines():
+        cells = [c.strip().strip("*") for c in line.strip().strip("|").split("|")]
+        if len(cells) == 3 and not set(cells[0]) <= {"-"}:
+            rows[cells[0]] = (cells[1], cells[2])
+    check(
+        f"{label}: merge and audit verdicts differ, and open UNVERIFIED rules out a pass {rows}",
+        rows.get("A confirmed CRITICAL or HIGH finding") == ("BLOCK", "AT RISK")
+        and rows.get(
+            "None confirmed, but an UNVERIFIED item that could be CRITICAL or HIGH"
+        )
+        == ("INCOMPLETE", "INCOMPLETE")
+        and rows.get("Neither") == ("PASS", "CLEAR")
+        and text.count("| What the review found |") == 1
+        and "Never give PASS or CLEAR while an UNVERIFIED item that could be CRITICAL or HIGH is open"
+        in flat,
+    )
+    clean = "### When nothing survives filtering and nothing is UNVERIFIED:"
+    merge_tpl = _fenced(_md_section(text, "### Otherwise:"))
+    check(
+        f"{label}: the Mode 1-3 templates carry both verdict sets and UNVERIFIED items",
+        clean in text
+        and "### When no findings survive filtering:" not in text
+        and "**Verdict: PASS** (Mode 3: **CLEAR**)" in _md_section(text, clean)
+        and "**Verdict:** PASS / BLOCK / INCOMPLETE (Mode 3: CLEAR / AT RISK / INCOMPLETE)"
+        in merge_tpl
+        and "### Unverified 1:" in merge_tpl
+        and "* **Check that settles it:**" in merge_tpl
+        and "**Verdict:** PASS / BLOCK\n" not in text,
+    )
+    mode4 = _md_section(text, "### Output for Mode 4")
+    mode4_tpl = _fenced(mode4)
+    headings = [line for line in mode4_tpl.splitlines() if line.startswith("### ")]
+    check(
+        f"{label}: Mode 4 gives an audit verdict and two more sections {headings}",
+        "**Verdict:** CLEAR / AT RISK / INCOMPLETE (see Verdicts)" in mode4_tpl
+        and "PASS" not in mode4_tpl
+        and "BLOCK" not in mode4_tpl
+        and headings[-4:]
+        == [
+            "### Unverified",
+            "### Checked and cleared",
+            "### Below threshold",
+            "### Severity Summary",
+        ]
+        and "except **Checked and cleared**, which every audit has"
+        in " ".join(mode4.split()),
+    )
+    below = _between(mode4_tpl, "### Below threshold", "### ")
+    check(
+        f"{label}: Mode 4's Below threshold lists what missed 0.8, outside the verdict",
+        "scored under 0.8, other than UNVERIFIED items" in " ".join(below.split())
+        and "don't count toward the verdict" in " ".join(below.split()),
+    )
+    help_text = _fenced(_md_section(text, "## Help (--help)"))
+    groups = _between(help_text, "Modes 1-2 (merge review):", "UNVERIFIED —")
+    merge_help, _, audit_help = groups.partition("Modes 3-4 (audit):")
+    check(
+        f"{label}: help lists the merge and the audit verdicts apart",
+        all(f"\n    {word}" in merge_help for word in ("PASS", "BLOCK", "INCOMPLETE"))
+        and all(
+            f"\n    {word}" in audit_help for word in ("CLEAR", "AT RISK", "INCOMPLETE")
+        )
+        and "merge" not in audit_help
+        and help_text.count("safe to merge") == 1
+        and "safe to merge" in merge_help,
+    )
+    investigations = section("### What the Investigations Report")
+    check(
+        f"{label}: Mode 4 says which rule wins where an investigation meets an exclusion",
+        0
+        <= text.find("### What the Investigations Report")
+        < text.find("### Investigation 1:")
+        and "the exclusion wins within the limits it states" in investigations
+        and "Investigation 6 is mostly hardening" in investigations
+        and "(hard exclusion 7," in investigations
+        and "Investigation 3 traces every secret, but reports one only when it gives a principal access it shouldn't have** (hard exclusion 2)"
+        in investigations,
+    )
+
+
 def main() -> int:
     # In-process RepoAnalyzer calls run git with this process's environment.
     env = isolated_env()
@@ -4698,6 +4896,11 @@ def main() -> int:
         "the description is the author's claim, not evidence"
         in " ".join(outputs[("peer", "empty")].split()),
     )
+    # #294: the filter's UNVERIFIED state and the merge and audit verdicts.
+    for (g, name), text in outputs.items():
+        if g == "security":
+            check_security_filter_and_verdicts(text, f"security/{name}")
+    check_security_filter_and_verdicts(sec_on, "security/preview-on")
 
     # Unit checks on the helpers both generators share.
     for g, path in GENERATORS.items():

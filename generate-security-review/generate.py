@@ -624,7 +624,8 @@ UNIVERSAL_AREAS = [
     "Network calls (SSRF, unvalidated URLs, missing TLS)",
     "Cryptography (weak algorithms, hardcoded keys, missing encryption)",
     "Access control (missing ownership checks, privilege escalation, IDOR)",
-    "Rate limiting (missing or bypassed)",
+    "Rate limiting on checks of a secret: login, OTP, reset and API-key checks "
+    "(missing or bypassed; availability alone is hard exclusion 1)",
     "Dependencies (new deps with known CVEs)",
     "Error messages leaking internals (stack traces, SQL errors, internal URLs)",
 ]
@@ -1585,7 +1586,7 @@ class SkillGenerator:
             2. Read all source files in that directory.
             3. Map the component's endpoints, auth mechanisms, and data flows.
             4. Apply universal and platform-specific checklists against all code.
-            5. Report findings with the same severity classification.
+            5. Report findings with the same severity classification, under an audit verdict (see **Verdicts**).
 
             ### Mode 4: Deep Repo Security Audit (--deep flag)
             ```
@@ -1655,7 +1656,7 @@ class SkillGenerator:
             6. **Run platform-specific checklists** — each match is a starting point; trace it
             7. **Agentic security analysis** — trace data flows, audit auth boundaries, chain findings, detect absences (see below)
             8. **Classify findings** by severity, considering blast radius from your threat model
-            9. **False positive filtering** — apply hard exclusions and precedent rules, assign confidence scores, discard findings below threshold (see below)
+            9. **False positive filtering** — apply hard exclusions and precedent rules, check what a discard rests on, assign confidence scores, discard findings below threshold, and report what you couldn't check as UNVERIFIED (see below)
             10. **Self-heal check** — if the code touches platforms not covered by any checklist, flag them
 
         """,
@@ -1719,7 +1720,7 @@ class SkillGenerator:
                 )
                 lines.append(
                     "These endpoints are intentionally public — verify any new unauthenticated "
-                    "endpoints are intentional and rate-limited:\n"
+                    "endpoints are intentional, and rate-limited where they check a secret:\n"
                 )
                 for ep in unauth:
                     if isinstance(ep, dict):
@@ -1835,14 +1836,15 @@ class SkillGenerator:
             ### What's NOT There
 
             Security bugs are often about missing code:
-            - Endpoint with no rate limit → DoS / brute force
-            - State change with no audit log → undetectable abuse
+            - Login, OTP or token check with no rate limit → brute force
             - API key with no rotation mechanism → permanent compromise on leak
             - Error path with no cleanup → resource in inconsistent state
             - New endpoint with no auth middleware → unauthenticated access
 
             For each missing control, assess: what's the worst case if an attacker
-            notices this gap?
+            notices this gap? Report it when the answer is an attack path with the gap as
+            one step. A gap that only costs availability (hard exclusion 1), leaves no audit
+            trail (12) or is missing hardening (7) is not reported on its own.
 
         """)
 
@@ -1910,17 +1912,28 @@ class SkillGenerator:
             A security review that floods the report with noise is worse than no review.
             Every finding must clear two gates: (1) it is not excluded by the rules below,
             and (2) it has a concrete, exploitable attack path with confidence ≥ 0.8.
+            Nothing is discarded on an assumption you could check: see **Check Before You
+            Discard**.
 
             ### Hard Exclusions — Automatically Discard
 
-            Do NOT report findings that match any of these patterns, regardless of severity:
+            Do NOT report findings that match any of these patterns, regardless of severity.
+            The checklists and investigations say where to look; these exclusions say what to
+            report. Where the two disagree, the exclusion wins, within the limits it states.
 
             1. **Denial of Service (DoS)** — resource exhaustion, memory consumption, CPU
-               exhaustion, regex DoS, rate limiting gaps. These are operational concerns,
-               not security vulnerabilities in this context.
-            2. **Secrets stored on disk** — credentials in config files or env-file templates
-               are handled by other processes (secret scanning, pre-commit hooks). Only
-               report secrets hardcoded in source code that bypass these controls.
+               exhaustion, regex DoS, rate limiting gaps that only cost availability. These
+               are operational concerns, not security vulnerabilities in this context. A
+               missing or bypassable rate limit on a check of a secret (login, OTP, reset or
+               invite token, API key) is brute force, not DoS: report it.
+            2. **Secrets at rest that only their holders can read** — a credential in a
+               local, uncommitted file (such as a gitignored `.env`), or a placeholder in an
+               env-file template. Secret scanning and pre-commit hooks handle these. Report a
+               secret when it gives a principal access it shouldn't have, as when it is
+               committed to the repository (source, config, CI workflow, Dockerfile, IaC) or
+               lands in logs, an API response, a client bundle or an image layer. A secret
+               delivered to a process that doesn't need it is reported only when that gives a
+               new principal access.
             3. **Outdated dependencies** — vulnerable transitive deps are managed by
                dependency scanning tools (Dependabot, Grype, OSV). Do not duplicate.
             4. **Test-only code** — files that are exclusively unit tests, test fixtures,
@@ -1930,7 +1943,12 @@ class SkillGenerator:
             6. **Log spoofing** — outputting unsanitized user input to logs is not a
                vulnerability unless it logs secrets or PII.
             7. **Missing hardening measures** — the absence of a security best practice
-               is not a vulnerability. Only report concrete, exploitable weaknesses.
+               is not a vulnerability. Only report concrete, exploitable weaknesses; a
+               missing control that is one step in a concrete access path is reported as
+               that path. A way out of a sandbox or container is never hardening: a path
+               from the workload to the host or into another trust domain is an access
+               path, and so is a privileged service the workload can reach (a container
+               runtime socket, a metadata endpoint, an admin API).
             8. **Theoretical race conditions** — only report race conditions with a
                concrete exploitation path and real impact, not theoretical timing windows.
             9. **SSRF with path-only control** — SSRF is only reportable if the attacker
@@ -1957,8 +1975,12 @@ class SkillGenerator:
               closer look, not less.
             - **Environment variables and CLI flags are trusted values.** Attacks that
               require controlling an env var or CLI arg are invalid in a secure environment.
-            - **UUIDs are unguessable.** Do not flag missing UUID validation as an IDOR risk.
+            - **A UUID is unguessable only while it is undisclosed.** Do not flag missing UUID
+              validation as an IDOR risk. But one that appears in a URL, a response, a log or a
+              shared link is known to whoever sees it: judge the resource by its authorization
+              check alone.
             - **Logging URLs is safe.** Only flag logging of secrets, passwords, tokens, or PII.
+              An identifier that is the only thing guarding a resource counts as a token.
             - **GitHub Actions workflow vulns require concrete untrusted input paths.** Most
               workflow injection scenarios are not exploitable in practice — only report with
               a specific, demonstrated attack path.
@@ -1982,12 +2004,43 @@ class SkillGenerator:
             - **0.9–1.0**: Certain exploit path — you can describe exact steps to exploit
             - **0.8–0.9**: Clear vulnerability pattern with known exploitation methods
             - **0.7–0.8**: Suspicious pattern requiring specific conditions to exploit
-            - **Below 0.7**: Do not report — too speculative
+            - **Below 0.7**: Not a finding — too speculative
 
-            **Discard all findings with confidence below 0.8.**
+            **Discard all findings with confidence below 0.8.** UNVERIFIED items (below) are
+            capped, not discarded. Mode 4 lists what it discards on score under **Below
+            threshold**, which holds no findings.
 
             Only report HIGH and MEDIUM severity findings. A focused report with 3 real
             findings is infinitely more valuable than a report with 20 speculative ones.
+
+            ### Check Before You Discard
+
+            Before you discard a candidate under an exclusion, a precedent rule or its score,
+            name what the discard rests on. When that is a fact you can check, such as what a
+            config sets, whether the workload can reach a service, or who can read a secret,
+            check it, read-only:
+            - read the config file, in the repository or on this machine; or
+            - run a read-only command: one that changes nothing, runs none of the code under
+              review, and tries no exploit.
+
+            Don't query a live cloud account or a deployed service without the user's go-ahead,
+            and never copy a secret a check shows you into the report. Keep or discard the
+            candidate on what the check shows. A candidate whose check you can't run is not
+            discarded: it is UNVERIFIED.
+
+            ### UNVERIFIED
+
+            One state covers every finding you couldn't settle:
+            - a candidate from **Check Before You Discard** whose check you couldn't run;
+            - a finding that depends on configuration outside the repository, such as a live
+              cloud policy or a host service's settings, until you check it.
+
+            List one when, if the check confirmed it, it would be MEDIUM or above with
+            confidence ≥ 0.8. Give its severity if confirmed, cap its confidence at 0.7 until
+            the check is done, and name the check that settles it: the file to read or the
+            command to run, and the result that would confirm or clear it. An UNVERIFIED item
+            is not a confirmed finding, but one that could be CRITICAL or HIGH rules out PASS
+            and CLEAR (see **Verdicts**).
 
             ### Multi-Pass Verification (Mode 1 and 2 only)
 
@@ -1998,11 +2051,12 @@ class SkillGenerator:
             2. **Pass 2 — Verification**: For each candidate, independently verify:
                - Is it excluded by the hard exclusions above?
                - Does dismissing it rest only on the PR description? Then it is not dismissed.
+               - Does dismissing it rest on a fact you haven't checked? Check it, or report it as UNVERIFIED.
                - Does it have a concrete, step-by-step exploit path?
                - What is the confidence score after applying precedent rules?
                - Would a security engineer confidently raise this in a PR review?
             3. **Threshold**: Only findings that survive Pass 2 with confidence ≥ 0.8
-               appear in the final report.
+               appear in the final report as findings; UNVERIFIED items get their own section.
 
         """,
             client_side_note=client_side_note,
@@ -2019,25 +2073,41 @@ class SkillGenerator:
             **Only report HIGH and MEDIUM findings.** LOW and INFO are excluded by the false
             positive filtering rules. If no findings survive filtering, say so cleanly.
 
-            ### When no findings survive filtering:
+            ### Verdicts
+
+            Modes 1 and 2 are merge reviews. Modes 3 and 4 are audits of a repository, and
+            their verdict says what the audit found, not whether to merge.
+
+            | What the review found | Modes 1–2 (merge) | Modes 3–4 (audit) |
+            |---|---|---|
+            | A confirmed CRITICAL or HIGH finding | **BLOCK** | **AT RISK** |
+            | None confirmed, but an UNVERIFIED item that could be CRITICAL or HIGH | **INCOMPLETE** | **INCOMPLETE** |
+            | Neither | **PASS** | **CLEAR** |
+
+            Never give PASS or CLEAR while an UNVERIFIED item that could be CRITICAL or HIGH
+            is open: a review can't pass what it couldn't check. A confirmed finding still
+            decides the verdict; list the UNVERIFIED items after it. CLEAR covers only what
+            the audit examined.
+
+            ### When nothing survives filtering and nothing is UNVERIFIED:
 
             ```
             ## Security Review — `<branch-name or component-name>`
 
             **PR:** <url> — #<number> <title>  (Mode 2 only)
-            **Verdict: PASS** — no security-relevant findings.
+            **Verdict: PASS** (Mode 3: **CLEAR**) — no security-relevant findings.
             ```
 
             That's it. Do not produce empty sections or filler.
 
-            ### When findings exist:
+            ### Otherwise:
 
             ```
             ## Security Review — `<branch-name or component-name>`
 
             **PR:** <url> — #<number> <title>  (Mode 2 only)
-            **Verdict:** PASS / BLOCK
-            **Findings:** N total (X CRITICAL, Y HIGH, Z MEDIUM)
+            **Verdict:** PASS / BLOCK / INCOMPLETE (Mode 3: CLEAR / AT RISK / INCOMPLETE)
+            **Findings:** N total (X CRITICAL, Y HIGH, Z MEDIUM); U UNVERIFIED
 
             ### Summary
 
@@ -2053,6 +2123,13 @@ class SkillGenerator:
             ### Vuln 2: <category_slug> — `path/to/file:87`
 
             ...
+
+            ### Unverified 1: <category_slug> — `path/to/file:42`
+
+            * **Severity if confirmed:** HIGH (0.7, UNVERIFIED)
+            * **Description:** <one sentence — what the vulnerability would be>
+            * **Rests on:** <the fact you couldn't check>
+            * **Check that settles it:** <the file to read or the read-only command to run, and the result that confirms or clears it>
 
             ### Severity Summary
 
@@ -2104,8 +2181,16 @@ class SkillGenerator:
               INFO     — observation, no action needed
 
             VERDICTS:
-              PASS  — safe to merge (no CRITICAL/HIGH findings)
-              BLOCK — must fix CRITICAL/HIGH findings first
+              Modes 1-2 (merge review):
+                PASS       — safe to merge (no CRITICAL/HIGH findings, none unverified)
+                BLOCK      — must fix CRITICAL/HIGH findings first
+                INCOMPLETE — none confirmed, but an UNVERIFIED one could be CRITICAL/HIGH
+              Modes 3-4 (audit):
+                CLEAR      — no CRITICAL/HIGH findings, none unverified, in what was examined
+                AT RISK    — CRITICAL/HIGH findings to fix
+                INCOMPLETE — as for Modes 1-2
+              UNVERIFIED — a finding that rests on something the review couldn't check;
+                           listed with the check that settles it
 
             OUTPUT:
               All modes output to terminal (security findings may be sensitive —
@@ -2165,6 +2250,19 @@ class SkillGenerator:
             {components_line}
 
             {scale_note}
+
+            ### What the Investigations Report
+
+            The investigations say where to look. False Positive Filtering still says what to
+            report, and where an investigation and an exclusion disagree, the exclusion wins
+            within the limits it states:
+            - **Investigation 6 is mostly hardening, and so are Investigation 3's questions on
+              action pinning, IAM scope and MFA.** Report such a gap only as a step in an access
+              path you can name (hard exclusion 7, under which a way out of a sandbox or
+              container always is one). Reliability gaps, such as single points of failure,
+              backups or rollback, are not security findings.
+            - **Investigation 3 traces every secret, but reports one only when it gives a
+              principal access it shouldn't have** (hard exclusion 2).
 
             ### Investigation 1: Trust Boundary Mapping
 
@@ -2239,13 +2337,14 @@ class SkillGenerator:
 
             ### Output for Mode 4
 
-            Verdict first, then details. Omit sections with no findings.
+            Verdict first, then details. Omit sections with no findings, except **Checked and
+            cleared**, which every audit has.
 
             ```
             ## Deep Repository Security Audit
 
-            **Verdict:** PASS / BLOCK
-            **Findings:** N total (X CRITICAL, Y HIGH, Z MEDIUM)
+            **Verdict:** CLEAR / AT RISK / INCOMPLETE (see Verdicts)
+            **Findings:** N total (X CRITICAL, Y HIGH, Z MEDIUM); U UNVERIFIED
 
             ### Threat Landscape
             <High-level security posture — 2-3 sentences>
@@ -2271,6 +2370,19 @@ class SkillGenerator:
 
             ### Cross-Service Findings
             <Issues that span multiple components>
+
+            ### Unverified
+            <Each UNVERIFIED item, as in the Mode 1–3 format: severity if confirmed, what it
+            rests on, and the check that settles it>
+
+            ### Checked and cleared
+            <What you examined and found clean, and why: each boundary, component or flow,
+            with the evidence that clears it (the code, the config, the check you ran)>
+
+            ### Below threshold
+            <Candidates you saw that scored under 0.8, other than UNVERIFIED items: one line
+            each, with the score and what kept it down. These are not findings and don't
+            count toward the verdict>
 
             ### Severity Summary
             | Severity | Count |
