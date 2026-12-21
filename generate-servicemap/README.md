@@ -28,6 +28,13 @@ From Claude Code in your repo:
 /vld8-map --path tools/servicemap.json
 ```
 
+Its arguments, all optional:
+- `--path PATH`: where to write the map (default: `./servicemap.json`).
+- `--repo DIR`: the root of the repo to map (default: the directory you start in).
+- `--repo-name NAME`: the repo's name in the map (default: from its git remote, else its
+  directory's name). `vld8 install --crawl` passes it, since its crawl runs no git.
+- `--run-build-tools`: let the crawl run the repo's build tools (see below).
+
 The skill checks `--path` with `vld8 map check-path --repo <repo root>`, run from where you started
 `/vld8-map`, before it reads or writes the map, and then uses only the location that prints. The repo
 root is `--repo` when you pass it, and otherwise the directory you started in; `vld8 install --crawl`

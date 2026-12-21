@@ -30,11 +30,12 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 1. **Scans** the repo for languages, frameworks, and infrastructure
 2. **Loads** platform-specific pre-flight checks and focus areas from `peer_review_guidance.yaml`
 3. **Optionally reads** `servicemap.json` to discover reviewable components (services + apps)
-4. **Generates** a `/vld8-review` skill with four invocation modes:
+4. **Generates** a `/vld8-review` skill with four invocation modes, and `--help`:
    - `/vld8-review` — review current branch diff vs main
    - `/vld8-review 123` — review PR #123 (fetches, diffs, posts findings as comment)
-   - `/vld8-review <component-name>` — full review of a service/app directory (requires service map)
+   - `/vld8-review <component-name>` — full review of a service/app, from the service map or a directory you name
    - `/vld8-review --deep` — deep repo-wide review tracing cross-service flows and systemic issues
+   - `/vld8-review --help` — list the modes and stop
 5. **Embeds a verification ladder** (`verification:` in the guidance YAML) — a Phase 0 that runs
    the repo's own gate or the platform's cheap subset *before* judging anything
 6. **Embeds self-healing** — flags unknown platforms and offers to enrich itself
@@ -163,6 +164,8 @@ Generate a service map first: see `../generate-servicemap/`.
 --service-map, -s   Path to servicemap.json for richer context, read wherever it points
                     Without it, <repo>/servicemap.json is used if it is a regular file; a
                     symlink there is refused, wherever it leads, as `vld8 install` refuses it
+                    A relative path is taken from the repo
+--no-service-map    Run without a service map, even when the repo has one
 --guidance, -g      Custom guidance YAML path
 --dry-run, -n       Preview without writing
 --force, -f         Overwrite without prompting

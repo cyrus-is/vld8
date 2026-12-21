@@ -62,10 +62,10 @@ in a clone:
 .venv/bin/python analyze_mcp.py --config claude_desktop_config.json
 
 # Config + tool surface (Pass 1 + 2)
-.venv/bin/python analyze_mcp.py --config .mcp.json --server github --tools tools.json
+.venv/bin/python analyze_mcp.py --config .mcp.json --server github --tools-list tools.json
 
 # With suppressions reconciled
-.venv/bin/python analyze_mcp.py --config .mcp.json --tools tools.json \
+.venv/bin/python analyze_mcp.py --config .mcp.json --tools-list tools.json \
   --suppressions .claude/vld8-mcp-suppressions.json
 ```
 
@@ -91,6 +91,20 @@ Safely fetch a server's source for Pass 3 (never runs npm/pip/git, never execute
 # Actually download + extract into a throwaway dir (gated behind --fetch)
 .venv/bin/python fetch_source.py --analysis analysis.json --server github --fetch
 .venv/bin/python fetch_source.py --github owner/repo --ref <40-hex-sha> --fetch
+
+# Remove a fetch's throwaway dir once the review is done
+.venv/bin/python fetch_source.py --cleanup <dir>
+```
+
+Sweep the analyzer's candidates for false positives (Pass 4; it can only suppress or downgrade):
+
+```bash
+# Print the triage prompt, for your own agent
+.venv/bin/python validate_findings.py --analysis analysis.json --emit-prompt
+
+# Run the sweep with `claude -p` (--model defaults to haiku), or apply a triage made elsewhere
+.venv/bin/python validate_findings.py --analysis analysis.json --run --out validated.json
+.venv/bin/python validate_findings.py --analysis analysis.json --triage triage.json --out validated.json
 ```
 
 Observe what a server actually *does* (Pass 5 — **this runs the server**, gated behind `--run`):
@@ -107,6 +121,9 @@ Observe what a server actually *does* (Pass 5 — **this runs the server**, gate
 .venv/bin/python capture_runtime.py --config .mcp.json --server weather --run --probe --out behavioral.json
 .venv/bin/python analyze_mcp.py --config .mcp.json --server weather --behavioral behavioral.json
 ```
+
+Every option of the four scripts is listed in the main README's [Command reference](../README.md#the-vld8-cli),
+under `vld8 mcp analyze`, `fetch`, `validate` and `capture`.
 
 ## The passes (static-first)
 
@@ -279,9 +296,13 @@ tool-poisoning detection, confidence-gated toxic combinations, approval drift, a
 validator's extract/apply scaffolding):
 
 ```bash
-.venv/bin/python tests/test_analyze_mcp.py    # 90 checks
-.venv/bin/python tests/test_fetch_source.py   # 67 checks — extractor safety: zip-slip, symlink, bombs, no-exec
+.venv/bin/python tests/test_analyze_mcp.py      # the analyzer, and the Pass-4 validator's scaffolding
+.venv/bin/python tests/test_fetch_source.py     # extractor safety: zip-slip, symlink, bombs, no-exec
+.venv/bin/python tests/test_capture_runtime.py  # the behavioral capture, against local fixture servers
+.venv/bin/python tests/test_corpus_scripts.py   # the eval corpus's analysis scripts
 ```
+
+Each prints its checks and how many passed.
 
 There is also an empirical eval corpus under `tests/corpus/` — 22 top MCP servers (live-captured tool
 surfaces) plus reconstructed, **defanged** known-bad cases — used to dogfood calibration. It is repo-only
@@ -297,7 +318,7 @@ contain only placeholders — no live-looking secrets are committed.
 ## Requirements
 
 - Python 3.14+
-- `pyyaml>=6.0`
+- `pyyaml>=6.0.4`
 - [Claude Code](https://claude.ai/code) to run the `/vld8-mcp` skill
 - For `validate_findings.py --run`: a `claude` CLI that supports `--tools`, `--restricted`,
   `--permission-mode dontAsk`, `--disable-slash-commands` and `--strict-mcp-config`, in a PATH directory
@@ -309,7 +330,7 @@ contain only placeholders — no live-looking secrets are committed.
 
 ## Status
 
-Built and tested (`tests/test_analyze_mcp.py`, 90 checks; `tests/test_fetch_source.py`, 67 checks):
+Built and tested (`tests/test_analyze_mcp.py` and `tests/test_fetch_source.py`):
 `analyze_mcp.py`, `fetch_source.py`, `validate_findings.py`, `mcp_risk_guidance.yaml`, `SKILL.md`. Originated
 from issue #2, shaped by the two-pass / static-first / digest-bound-suppression design discussion there and
 external review rounds that added the provenance, containment, toxic-combination, schema-intent,
