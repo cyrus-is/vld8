@@ -1664,9 +1664,9 @@ CRAWL_AUTH_HINT = (
     "settings, so an apiKeyHelper or env block there doesn't apply; auth comes "
     "from a Claude Code login or the shell's environment, such as "
     "ANTHROPIC_API_KEY. Over SSH on macOS, the login keychain, where Claude "
-    "Code keeps its login, can be locked: set CLAUDE_CODE_OAUTH_TOKEN, a token "
-    "from claude setup-token, or ANTHROPIC_API_KEY in the shell, or use a local "
-    "login session."
+    "Code keeps its login, can be locked: in the shell, set "
+    "CLAUDE_CODE_OAUTH_TOKEN to a token from `claude setup-token`, or set "
+    "ANTHROPIC_API_KEY; or use a local login session."
 )
 
 
