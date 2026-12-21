@@ -149,7 +149,7 @@ See [`mcp-review/README.md`](mcp-review/README.md) for the full design.
 /vld8-setup  crawls the map, then runs the installer from inside Claude Code
 ```
 
-The service map is optional. Without it, both reviews still work, but component reviews take a directory you name, and they can't trace flows across services.
+The service map is optional. Without it, both reviews still work, but component reviews take a directory you name, and neither review can trace flows across services.
 
 ## Install
 
