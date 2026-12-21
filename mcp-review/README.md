@@ -330,8 +330,8 @@ contain only placeholders — no live-looking secrets are committed.
 
 ## Status
 
-Built and tested (`tests/test_analyze_mcp.py` and `tests/test_fetch_source.py`):
-`analyze_mcp.py`, `fetch_source.py`, `validate_findings.py`, `mcp_risk_guidance.yaml`, `SKILL.md`. Originated
+Built and tested (the four suites under [Tests](#tests)): `analyze_mcp.py`, `fetch_source.py`,
+`validate_findings.py`, `capture_runtime.py`, `mcp_risk_guidance.yaml`, `SKILL.md`. Originated
 from issue #2, shaped by the two-pass / static-first / digest-bound-suppression design discussion there and
 external review rounds that added the provenance, containment, toxic-combination, schema-intent,
 explicit-rubric, and approval-drift layers, plus a security review that closed secret-leak / digest-stability

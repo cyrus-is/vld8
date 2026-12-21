@@ -121,7 +121,7 @@ It reports **two independent ratings**, because a server can be perfectly secure
    - schema-intent signals expose a tool with a benign name but a powerful schema;
    - a **tool-poisoning scan** looks for hidden instructions in tool descriptions.
 3. **Source review:** handler injection, secret handling, exfiltration paths and obfuscation. Source is fetched safely by `vld8 mcp fetch`: it resolves through registry APIs, verifies integrity and extracts with sanitized paths. It never runs a package manager or executes fetched code.
-4. **Finding self-review:** an optional false-positive sweep (`vld8 mcp validate`) re-examines each candidate against its own evidence. It can only suppress, and every suppression records its reason.
+4. **Finding self-review:** an optional false-positive sweep (`vld8 mcp validate`) re-examines each candidate against its own evidence. It can only suppress a finding or downgrade it, never escalate one, and every suppression records its reason.
 
 **Behavioral pass.** This one is opt-in, and it *does* run the server:
 
@@ -149,7 +149,7 @@ See [`mcp-review/README.md`](mcp-review/README.md) for the full design.
 /vld8-setup  crawls the map, then runs the installer from inside Claude Code
 ```
 
-The service map is optional. Without it, both reviews still work, but they can't do component reviews or trace flows across services.
+The service map is optional. Without it, both reviews still work, but component reviews take a directory you name, and they can't trace flows across services.
 
 ## Install
 
@@ -358,6 +358,7 @@ Reviews an MCP server before you trust it (see [MCP review](#mcp-review-vld8-mcp
 
 Crawls a service map, then runs `vld8 install` (see [From Claude Code](#from-claude-code)).
 
+- `PATH`: the repo to set up, when you name one (default: the current directory).
 - `--no-servicemap`: skip the crawl, ignore any `servicemap.json`, and generate map-less reviews.
 - `--force`: crawl a fresh map and overwrite the command files (default: reuse an existing map, and skip command files that exist).
 - `--run-build-tools`: as for `/vld8-map`. It applies to the crawl only.
@@ -378,7 +379,7 @@ Crawls a service map, then runs `vld8 install` (see [From Claude Code](#from-cla
 - `--force`, `-f`: overwrite existing command files, to regenerate them.
 - `--run-build-tools`: with `--crawl`, let the crawl run five build-tool commands; refused without `--crawl`.
 - `--follow-claude-link`: write through a `.claude` or `.claude/commands` link of your own that leads out of the repo.
-- `--preview MILESTONE`: include review output behind that milestone's preview flag (see [Preview output](#preview-output)); repeatable.
+- `--preview MILESTONE`: include review output behind that milestone's preview flag (see [Preview output](#preview-output)); repeatable. It takes only a milestone that `vld8 install --help` lists as having a preview.
 
 `--crawl`, `--service-map` and `--no-service-map` exclude each other.
 
@@ -497,9 +498,9 @@ The behavioral pass, `mcp-review/capture_runtime.py`: it launches the server beh
 - `--repo PATH`: any directory in the working tree (default: the current directory).
 - `--state-dir PATH`: where runs go, outside the working tree or in its git common dir (default: `<git-common-dir>/vld8`).
 - `--run-id ID`: the run directory's name, which must not exist yet (default: a random one).
-- `--base-ref REF`: the trusted ref to read rules and `.vld8.toml` from. It doesn't change the diff.
+- `--base-ref REF`: the trusted ref to read rules and `.vld8.toml` from (default: the PR's base for `--pr`, the left side of the range for `--diff`, and `HEAD` for `--component` and `--deep`; with `--untrusted`, those two read no rules or config unless you give one). It doesn't change the diff.
 - `--config PATH`: a `.vld8.toml` outside the repo, read instead of the base ref's.
-- `--service-map PATH`, `-s PATH`: a service map to read instead of the repo's own.
+- `--service-map PATH`, `-s PATH`: a service map to read instead of the repo's own; a relative PATH is taken from the current directory. Outside the repo for an untrusted tree.
 - `--spec PATH`: a specification document; outside the repo for an untrusted tree.
 - `--evidence PATH`: a vld8 JSON or SARIF evidence file for the reviewed tree; repeatable, up to 16.
 - `--fetch-issues`: with `--pr` and `--tier deep`, fetch the issues the PR body links, as `[prepare].fetch_linked_issues` in `.vld8.toml` does.
@@ -513,7 +514,7 @@ The behavioral pass, `mcp-review/capture_runtime.py`: it launches the server beh
 - `--diff RANGE`: a git range.
 - `--pr NUMBER`: a GitHub pull request.
 - `--repo PATH`: any directory in the working tree (default: the current directory).
-- `--service-map PATH`, `-s PATH`: a service map to partition by (default: the repo's own, read at the review's base).
+- `--service-map PATH`, `-s PATH`: a service map to partition by; a relative PATH is taken from the current directory (default: the repo's own, read at the review's base).
 
 #### `vld8 review report`
 
@@ -539,7 +540,7 @@ The behavioral pass, `mcp-review/capture_runtime.py`: it launches the server beh
 - `--guidance PATH`, `-g PATH`: another guidance YAML (default: the bundled one).
 - `--dry-run`, `-n`: print the command instead of writing it.
 - `--force`, `-f`: overwrite an existing file. Without it, a generator asks on a terminal, and exits 1 elsewhere.
-- `--preview MILESTONE`: as for `vld8 install`; repeatable.
+- `--preview MILESTONE`: include output behind that milestone's preview flag, and end the file with a comment saying so; repeatable. It takes any milestone written as `N.N`, such as `2.1`, where `vld8 install` takes only one its `--help` lists.
 
 A generator exits 0 when done, 1 on an error, and 2 on a usage error.
 
