@@ -3612,7 +3612,8 @@ def main() -> int:
             and not os.path.lexists(made_map),
         )
         # claude exits 1 when it isn't logged in, which a key that only the
-        # user's settings supply no longer prevents.
+        # user's settings supply no longer prevents, nor a login in a
+        # keychain that an SSH session finds locked.
         logged_out = crawl_stopped(
             FakeClaude(lambda: made_map.write_text("{}"), returncode=1)
         )
@@ -3623,7 +3624,11 @@ def main() -> int:
             "servicemap.json it left was removed. If claude said it isn't logged "
             "in: the crawl doesn't load your user settings, so an apiKeyHelper or "
             "env block there doesn't apply; auth comes from a Claude Code login or "
-            "the shell's environment, such as ANTHROPIC_API_KEY."
+            "the shell's environment, such as ANTHROPIC_API_KEY. Over SSH on "
+            "macOS, the login keychain, where Claude Code keeps its login, can be "
+            "locked: set CLAUDE_CODE_OAUTH_TOKEN, a token from claude "
+            "setup-token, or ANTHROPIC_API_KEY in the shell, or use a local "
+            "login session."
             and not os.path.lexists(made_map),
         )
         with mock.patch.object(servicemap, "_claude_path", return_value=None):

@@ -1,24 +1,24 @@
 # vld8 roadmap: from 2.0 to the original pipeline
 
-**Status:** approved 2026-11-23; revised 2026-11-24 for the code-first conversion (`docs/plans/2026-11-24-code-first-engine.md`), approved when #122 merged on 2026-11-25; that approval was the design review, per `ENGINEERING.md`. Progress updated 2026-12-09.
+**Status:** approved 2026-11-23; revised 2026-11-24 for the code-first conversion (`docs/plans/2026-11-24-code-first-engine.md`), approved when #122 merged on 2026-11-25; that approval was the design review, per `ENGINEERING.md`. Progress updated 2026-12-20.
 
 **Design:**
 - The restructure plan, `docs/plans/2026-11-23-restructure.md` (landed in PR #45), holds the reasoning, the alternatives and the risks.
 - The code-first engine design, `docs/plans/2026-11-24-code-first-engine.md`, reshapes releases 2.1–2.4.
 - This roadmap puts both in order and says what each release has to prove.
 
-**Where we are (2026-12-09):**
+**Where we are (2026-12-20):**
 - **Released:**
   - vld8 2.0.0 shipped the rename, the generator fixes and the install fixes.
   - 2.0.1 fixed three review-guidance defects found by validation (#92–#94) and added `vld8 install --preview` (#81).
-- **Ready to release:** 2.0.2 is on `staging`, with its version bump (#268):
-  - map schema 1.2, with the maps 2.0.1 accepted still validating (#271);
-  - the Python 3.14 floor;
-  - the 2.0.x fixes to detection, the generated skills, install and the publish workflow, and hardening of the generators, the installer, the map crawl, mcp-review and vld8's git calls (see 2.0.x below);
-  - four new `vld8 map` verbs, which the map and setup skills call: `hash`, `skill`, `check-path` and `links`;
-  - 2.1's CLI helpers (`vld8 checks`, `vld8 review size|prepare|report`), which no skill calls yet.
+  - 2.0.2 (2026-12-09) shipped map schema 1.2, the Python 3.14 floor, the 2.0.x fixes and hardening, four new `vld8 map` verbs (`hash`, `skill`, `check-path` and `links`), and 2.1's CLI helpers, which no skill calls yet.
+- **Ready to release:** 2.0.3 is on `staging`, with its version bump (#295):
+  - the map crawl runs Claude Code in `--restricted` mode, which loads none of the user's settings, and needs Claude Code 2.1.340 or later (#289);
+  - the map and setup skills: compose workers judged by the role they run, one component when Phase 1's heuristics overlap, process managers, and a `PATH` check by file identity (#284, #288);
+  - crawl hardening: more never-run CLIs, git directories and escaped `vld8 map links` output (#285); in-repo symlinked map paths refused, and listings and walks bounded (#287);
+  - the Python dependency group (#283).
 
-  It waits only on Cyrus's go-ahead. D12 (a self-contained map) and D16 (the dependency policy) are decided (Cyrus, 2026-12-09), and D12, D15 and D16 are recorded in `decisions/` (#174). The helpers' trust and file-safety follow-ups don't block it (Cyrus, 2026-12-09); #248, #249 and #250 have since addressed all five (#161, #164, #167, #170, #172). The 2.1 follow-ups still open are listed under 2.1.
+  It waits on Cyrus's go-ahead.
 - **Built, not yet in use:** 2.1's verbs are on `staging`:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
@@ -57,7 +57,7 @@ Every item below traces to one of these:
 
 | Release | Theme | Pipeline stage | Ships when |
 |---|---|---|---|
-| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 ships schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers |
+| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 shipped schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers; 2.0.3 ships the `--restricted` crawl and the map skill and crawl follow-ups |
 | **2.1** | The verbs (`prepare`, the lens prompt, `report`) and precision without a spec | Scan: structured, accounted findings | The held-out test passes its pre-registered rule |
 | **2.2** | Code analysis and the fast tier: facts, code findings, repo rule packs | Scan: code and model together | No regression on the 2.1 eval; fast-tier precision and wall time |
 | **2.3** | Validation and re-review | Triage and validation | A paired run on fresh seeds: precision rises, and recall stays within 2 of the unvalidated arm |
@@ -152,6 +152,13 @@ Every item below traces to one of these:
   - the 2.0.2 version bump, and a publish workflow whose build job can't reach the PyPI token (#268).
 - **Decisions:** D12 and D16 decided (Cyrus, 2026-12-09); D12, D15 and D16 recorded in `decisions/` (#174).
 
+**Done (2026-12-09 to 2026-12-20):**
+- 2.0.2 released (2026-12-09).
+- **The map crawl:** Claude Code's `--restricted` mode with none of the user's settings, exact rules for `--run-build-tools`' five commands, and a Claude Code version floor (#289); more never-run CLIs, git directories and escaped `vld8 map links` output (#285, for #259); in-repo symlinked map paths refused, and listings and walks bounded (#287, for #257 and #286).
+- **The map and setup skills:** compose workers and roles, heuristic precedence, process managers, and a `PATH` check by file identity (#284, #288, for #259 and #286).
+- **Dependencies:** the Python dependency group (#283).
+- **Release:** the 2.0.3 version bump, and the crawl's auth hint names a locked login keychain over SSH on macOS (#295).
+
 **Open:**
 
 | Item | Owner | Source |
@@ -161,10 +168,10 @@ Every item below traces to one of these:
 | Archive `scrutineer` on PyPI | Cyrus | Rename |
 | Update the GitHub repo description, which still describes Scrutineer | Cyrus | Rename |
 | Point vld8.ai at cyrus.is/building/vld8 | Cyrus | Plan D8 |
-| **Release 2.0.2:** schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers (no skill calls them yet) are on `staging`, with the version bump (#268). D12 and D16 are decided and recorded, and the helpers' follow-ups don't block it (Cyrus, 2026-12-09). It waits on Cyrus's go-ahead. The notes must name 2.0.1 as the last release for Python 3.10–3.13 first; correct 2.0.0's claim that content scans reach C sources (#98, fixed in #177); and call out what changes for an existing setup: a `.claude/` linked out of the repo needs `--follow-claude-link`, `--crawl` ignores the repo's project settings (#192), and a symlinked root `servicemap.json` is refused (#277) | Cyrus | Release train |
+| **Release 2.0.3:** the `--restricted` crawl and the map skill and crawl follow-ups are on `staging`, with the version bump (#295). It waits on Cyrus's go-ahead. The notes must call out what changes for an existing setup: `--crawl` and `vld8 mcp validate --run` load none of the user's settings, so the user's allow rules, hooks, plugins, memory and an `apiKeyHelper` or `env` key don't apply to them; `--run-build-tools` runs five exact commands; the crawl needs Claude Code 2.1.340 or later; and `--crawl` keeps an existing `servicemap.json`, so a fresh crawl needs the map moved aside, or `/vld8-setup` (#289) | Cyrus | Release train |
 | **The replay** (#125), on consumer loops' recorded history (private):<br>• the candidate lister is frozen before the test changes are chosen, and no change that informed the design is eligible;<br>• three arms: the old prompt, today's thorough prompt, and that prompt plus vld8's code findings and candidates;<br>• win, partial, tie and loss outcomes are fixed before any run.<br>The result decides how much of 2.2's candidate machinery gets built | vld8 | Design §15 |
 | Write `decisions/` records (#49) for: the MCP auditor built instead of the triage layer (April, written up after the fact); the rename (D7); dev-tooling positioning (D3). Also the design's decisions D9–D11, D13, D14 and D17, design §17 (#174); D12, D15 and D16 are recorded | vld8 | STD, CR-8 |
-| **Follow-ups from the 2.0.x fixes and hardening:** <br>• addressed by merged PRs, and closing as each is triaged: #216, #217, #224, #226, #227, #233, #235, #241 and #242 (see Done), a root component by name (#228, by #262), and the map validator's origin lookup (#243, by #272); <br>• open: crawling a symlink-free copy of the tree (#230); checking that declared services exist and run (#231); what an endpoint's `public` flag means (#244); and the follow-ups from the reviews of #245, #251–#255, #258 and #252 (#246, #257, #259, #261) | vld8 | Reviews |
+| **Follow-ups from the 2.0.x fixes and hardening:** <br>• addressed by merged PRs, and closing as each is triaged: #216, #217, #224, #226, #227, #233, #235, #241 and #242 (see Done), a root component by name (#228, by #262), the map validator's origin lookup (#243, by #272), and #257 and #259 (by #284, #285 and #287); <br>• open: crawling a symlink-free copy of the tree (#230); checking that declared services exist and run (#231); what an endpoint's `public` flag means (#244); an fd-based walk for map reads (#290); schema 1.3's validator checks (#291); the security skill's filter and verdict (#294); and the follow-ups from the reviews of #245, #252 and #284–#289 (#246, #261, #286, #292, #293) | vld8 | Reviews |
 
 ## 2.1: the verbs, and precision without a spec
 

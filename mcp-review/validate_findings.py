@@ -384,7 +384,10 @@ CLAUDE_AUTH_HINT = (
     "If claude said it isn't logged in: the sweep doesn't load your user "
     "settings, so an apiKeyHelper or env block there doesn't apply; auth comes "
     "from a Claude Code login or the shell's environment, such as "
-    "ANTHROPIC_API_KEY."
+    "ANTHROPIC_API_KEY. Over SSH on macOS, the login keychain, where Claude "
+    "Code keeps its login, can be locked: set CLAUDE_CODE_OAUTH_TOKEN, a token "
+    "from claude setup-token, or ANTHROPIC_API_KEY in the shell, or use a local "
+    "login session."
 )
 
 

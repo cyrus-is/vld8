@@ -1657,12 +1657,16 @@ def _crawl_prompt(
 CRAWL_STOP_GRACE_SECONDS = 30
 # What a crawl's error adds when claude exits 1, as it does when it isn't
 # logged in: the crawl loads no user settings (see CRAWL_OPTIONS), so a key
-# that only they supply doesn't reach it.
+# that only they supply doesn't reach it. Over SSH on macOS, a Claude Code
+# login kept in a locked login keychain fails the same way.
 CRAWL_AUTH_HINT = (
     "If claude said it isn't logged in: the crawl doesn't load your user "
     "settings, so an apiKeyHelper or env block there doesn't apply; auth comes "
     "from a Claude Code login or the shell's environment, such as "
-    "ANTHROPIC_API_KEY."
+    "ANTHROPIC_API_KEY. Over SSH on macOS, the login keychain, where Claude "
+    "Code keeps its login, can be locked: set CLAUDE_CODE_OAUTH_TOKEN, a token "
+    "from claude setup-token, or ANTHROPIC_API_KEY in the shell, or use a local "
+    "login session."
 )
 
 
