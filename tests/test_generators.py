@@ -5139,6 +5139,7 @@ def check_security_audit_areas() -> None:
             and "ub-agent" not in one
             and "**Areas.**" not in one,
         )
+        single = make_repo(base, "single", {"s0/a.py": "x\n" * 6})
         # Few lines, but more boundaries than one agent traces.
         ends = [("c0", f"x{i}") for i in range(most)] + [("c1", "c2")]
         links = [{"source": a, "target": b, "type": "http"} for a, b in ends]
@@ -5153,6 +5154,34 @@ def check_security_audit_areas() -> None:
             == [["s0"], ["s1", "s2", "s3", ""]]
             and fewer.boundaries == most
             and len(fewer.areas) == 1,
+        )
+        # One component past the limit alone can't be split by its lines.
+        busy = [{"source": "c0", "target": f"x{i}"} for i in range(2 * most + 1)]
+        elsewhere = [_component("away", "nowhere")]
+        gone = [{"source": "away", "target": f"x{i}"} for i in range(most + 1)]
+        crowded = {}
+        for label, parts, links in (
+            ("alone", components[:1], busy),
+            ("at the limit", components[:1], busy[:most]),
+            ("no code here", elsewhere, gone),
+        ):
+            loader, size, _ = _audit(mod, single, parts, links)
+            text = _deep_section(mod, loader, size)
+            crowded[label] = (
+                size.boundaries,
+                len(size.areas),
+                "**One agent.**" in text,
+                "1. `s0`: 6 lines, with more boundaries than one agent can trace: use 3 sub-agents, each reading all of it and tracing its share\n"
+                in text + "\n",
+            )
+        check(
+            f"security: a component with too many boundaries gets several agents {crowded}",
+            crowded
+            == {
+                "alone": (2 * most + 1, 1, False, True),
+                "at the limit": (most, 1, True, False),
+                "no code here": (0, 1, True, False),
+            },
         )
 
 

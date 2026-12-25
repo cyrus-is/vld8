@@ -714,7 +714,7 @@ This is the service map's claim, copied in when this command was generated. Chec
 
 ### Adaptive Execution Strategy
 
-**The code, when this command was generated:** 9 lines in 3 tracked source files, 3 of them under no component on the map (`db`); connections on the map that cross a trust boundary: 2. Not counted: data, docs, generated files and test files (0).
+**The code, when this command was generated:** 9 lines in 3 tracked source files, 3 of them under no component on the map (`db`); connections on the map that cross a trust boundary at this code: 2. Not counted: data, docs, generated files and test files (0).
 
 **One agent.** This repository is within what one can read (about 10,000 lines) and trace (about 25 boundaries), so read all of its source yourself. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows.
 

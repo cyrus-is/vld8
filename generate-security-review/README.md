@@ -76,7 +76,8 @@ and tells the auditor to add it back if the code shows otherwise.
 
 **Size.** One agent does the audit when it can read all of the code: up to 10,000 lines of tracked
 source outside tests, and up to 25 connections on the map that cross a trust boundary. Past either,
-the skill lists areas, each within those limits, for one sub-agent each, at most 4 at once. Code
+the skill lists areas within those limits, for one sub-agent each, at most 4 at once. A single
+component with more connections than that gets several sub-agents, which share them out. Code
 under no component on the map goes in areas too, so they add up to the whole. The authorization
 matrix, the attack chains and the verdict stay with the main agent.
 

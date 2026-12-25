@@ -26,6 +26,7 @@ import hashlib
 import importlib.metadata
 import itertools
 import json
+import math
 import os
 import re
 import selectors
@@ -1807,7 +1808,7 @@ class CodeSize:
     tests: int  # test files, left out of the count
     uncounted: int  # source files too large, unreadable or past MAX_COUNTED_BYTES
     unmapped: Part | None  # what lies under no component, as one part
-    boundaries: int  # connections that cross a trust boundary, on the map
+    boundaries: int  # the map's trust boundaries at components with code counted
     by_path: dict[tuple[str, ...], int]  # each component path's lines
     areas: list[list[Part]]
 
@@ -1866,7 +1867,11 @@ def _split(files: list[tuple[tuple[str, ...], int]], depth: int) -> list[Part]:
 
 
 def _group(parts: list[Part]) -> list[list[Part]]:
-    """Parts gathered, in order, into areas within one agent's limits."""
+    """Parts gathered, in order, into areas within one agent's limits.
+
+    A part's boundaries can't be split, so one with more than
+    MAX_AGENT_BOUNDARIES is past the limit: see _agents.
+    """
     areas: list[list[Part]] = []
     lines, boundaries = 0, frozenset()
     for part in parts:
@@ -1883,6 +1888,12 @@ def _group(parts: list[Part]) -> list[list[Part]]:
             areas.append([part])
             lines, boundaries = part.lines, part.boundaries
     return areas
+
+
+def _agents(area: list[Part]) -> int:
+    """How many agents an area takes: more than one only for its boundaries."""
+    boundaries = len(frozenset().union(*(part.boundaries for part in area)))
+    return max(1, math.ceil(boundaries / MAX_AGENT_BOUNDARIES))
 
 
 def _count_lines(analyzer: RepoAnalyzer) -> tuple[dict, int, int]:
@@ -1968,7 +1979,7 @@ def measure_code(
         tests=tests,
         uncounted=uncounted,
         unmapped=_whole(rest, 0) if rest else None,
-        boundaries=len(set().union(*crossing.values())),
+        boundaries=len(set().union(*(b for _, files, b in groups if files))),
         by_path={parts: sum(n for _, n in files) for parts, files, _ in groups},
         areas=_group(planned),
     )
@@ -2936,7 +2947,7 @@ class SkillGenerator:
                 "before tracing flows: entry points, manifests, pipelines. `/vld8-map` and a "
                 "reinstall with `--force` add one.",
             )
-        if len(size.areas) <= 1:
+        if sum(map(_agents, size.areas)) <= 1:
             strategy.append(
                 f"**One agent.** This repository is within what one can read (about "
                 f"{MAX_AGENT_LINES:,} lines) and trace (about {MAX_AGENT_BOUNDARIES} boundaries), "
@@ -3417,7 +3428,7 @@ class SkillGenerator:
                     f"({format_paths(list(size.unmapped.names))})"
                 )
             text += (
-                f"; connections on the map that cross a trust boundary: "
+                f"; connections on the map that cross a trust boundary at this code: "
                 f"{size.boundaries:,}"
             )
         text += f". Not counted: data, docs, generated files and test files ({size.tests:,})."
@@ -3437,9 +3448,13 @@ class SkillGenerator:
         ]
         for n, area in enumerate(size.areas[:MAX_AREAS], 1):
             total = sum(part.lines for part in area)
-            lines.append(
-                f"{n}. {', '.join(part.shown() for part in area)}: {total:,} lines"
-            )
+            line = f"{n}. {', '.join(part.shown() for part in area)}: {total:,} lines"
+            if (agents := _agents(area)) > 1:
+                line += (
+                    f", with more boundaries than one agent can trace: use {agents:,} "
+                    "sub-agents, each reading all of it and tracing its share"
+                )
+            lines.append(line)
         if rest := size.areas[MAX_AREAS:]:
             total = sum(part.lines for area in rest for part in area)
             lines.append(
