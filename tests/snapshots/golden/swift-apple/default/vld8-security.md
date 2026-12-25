@@ -652,9 +652,11 @@ multiple low-severity issues into real exploit paths.
 
 ### Adaptive Execution Strategy
 
-**No service map was available when this skill was generated.** Before tracing flows, inventory the deployable components yourself (entry points, manifests, IaC, CI pipelines), or run `/vld8-map` and reinstall with `--force`.
+**No service map was available when this skill was generated.** Before tracing flows, inventory the components yourself (entry points, manifests, pipelines), or run `/vld8-map` and reinstall with `--force`.
 
-Size the work from that inventory: one agent for a handful of components; for a large repo, dispatch sub-agents, one per investigation area. Give each sub-agent, word for word, this skill's opening paragraphs (above **Help**), **False Positive Filtering** and the **Output Format**'s rule on secret values. A sub-agent runs no check beyond the limits in **Check Before You Discard**, whatever its prompt asks. It applies Check Before You Discard but drops nothing: it returns every candidate, with its severity, its score and the reason it would be dropped. Filter after chaining, and fill **Below threshold** from what the sub-agents return.
+**The code, when this command was generated:** 23 lines in 4 tracked source files. Data, docs and generated files aren't counted, nor are 1 test files.
+
+**One agent.** One can read about 10,000 lines and trace about 25 boundaries, and this repository is within that. Read all of its source yourself. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows.
 
 ### What the Investigations Report
 

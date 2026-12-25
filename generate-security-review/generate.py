@@ -19,6 +19,7 @@ Usage:
 """
 
 import argparse
+import dataclasses
 import fnmatch
 import functools
 import importlib.metadata
@@ -685,6 +686,8 @@ class RepoAnalyzer:
         self._file_index: list[Path] | None = None
         # str(path) -> path with symlinks resolved, for each file the index kept.
         self._real: dict[str, Path] = {}
+        # The repo-relative paths the index kept that git doesn't track.
+        self.untracked: set[str] = set()
         # path -> (text or None, bytes read); oldest entries go first when full.
         self._text_cache: dict[str, tuple[str | None, int]] = {}
         self._text_cache_bytes = 0
@@ -824,6 +827,7 @@ class RepoAnalyzer:
         except OSError, subprocess.SubprocessError:
             return None
 
+        self.untracked = untracked
         files = []
         for rel in sorted(kept):
             f = self.repo_path / rel
@@ -1407,12 +1411,60 @@ class ServiceMapLoader:
             )
 
     def get_reviewable_components(self) -> list[dict]:
-        """Components that can be targeted for full review (services + apps)."""
-        return [
+        """Components whose code an audit can read: those of CODE_TYPES with a path.
+
+        In CODE_TYPES' order, and the map's own within a type, so that a list
+        cut short keeps the services.
+        """
+        found = [
             c
             for c in self.data.get("components", [])
-            if c["type"] in ("service", "app") and c.get("path") and not c.get("stub")
+            if c["type"] in CODE_TYPES and c.get("path") and not c.get("stub")
         ]
+        return sorted(found, key=lambda c: CODE_TYPES.index(c["type"]))
+
+    def count_others(self) -> str:
+        """How many components get_reviewable_components leaves out, by why; "" for none."""
+        kept = {id(c) for c in self.get_reviewable_components()}
+        why: dict[str, int] = {}
+        for c in self.data.get("components", []):
+            if id(c) in kept:
+                continue
+            if c.get("stub"):
+                kind = "stub"
+            elif c["type"] in CODE_TYPES:
+                kind = "with no path"
+            elif c["type"] in ("datastore", "external"):
+                kind = c["type"]
+            else:
+                kind = "of an unknown type"
+            why[kind] = why.get(kind, 0) + 1
+        return ", ".join(f"{n:,} {kind}" for kind, n in why.items())
+
+    def _connections(self) -> list[dict]:
+        """The map's connections that name both ends; the validator holds them to it."""
+        found = self.data.get("connections")
+        return [
+            c
+            for c in (found if isinstance(found, list) else [])
+            if isinstance(c, dict)
+            and _id_key(c.get("source", [])) is not None
+            and _id_key(c.get("target", [])) is not None
+        ]
+
+    def boundaries(self) -> dict[tuple[type, object], set[int]]:
+        """The trust boundaries at each component with code here, by its id.
+
+        A connection counts unless one side only builds or includes the other.
+        Each is a number, the same at both its ends.
+        """
+        here = {_id_key(c["id"]) for c in self.get_reviewable_components()}
+        found: dict[tuple[type, object], set[int]] = {}
+        for i, c in enumerate(self._connections()):
+            if c.get("type") not in _BUILD_CONNECTIONS:
+                for end in {_id_key(c["source"]), _id_key(c["target"])} & here:
+                    found.setdefault(end, set()).add(i)
+        return found
 
     def get_unauthenticated_endpoints(self) -> list:
         """Endpoints flagged as public with no auth — useful for the universal checklist.
@@ -1427,6 +1479,297 @@ class ServiceMapLoader:
         """Datastore IDs flagged as shared — multi-tenant risk signal; [] unless a list."""
         found = self.data.get("metadata", {}).get("shared_datastores")
         return found if isinstance(found, list) else []
+
+
+# ---------------------------------------------------------------------------
+# Audit size
+# ---------------------------------------------------------------------------
+
+# What one agent takes on in Mode 4. Source runs at about 12 tokens a line: 31
+# to 39 bytes in Go's and Python's standard libraries and in vld8 itself, at
+# about 3.5 bytes a token, plus the line number a read adds. So 10,000 lines
+# are about 120,000 tokens, which leaves a 200,000-token context about 80,000
+# for this skill (15,000), the tracing and the report.
+MAX_AGENT_LINES = 10_000
+# Tracing a boundary reads both its sides again, about 2,000 tokens with the
+# reasoning, so 25 of them take 50,000 of those 80,000.
+MAX_AGENT_BOUNDARIES = 25
+# Sub-agents running at once, so a large audit doesn't start dozens together.
+MAX_PARALLEL_AGENTS = 4
+# How much of the plan the skill holds: areas, and paths in one area. The rest
+# is counted, never dropped silently.
+MAX_AREAS = 24
+MAX_AREA_PATHS = 12
+MAX_TABLE_ROWS = 100
+# Bytes read to count lines. A hostile repo can hold MAX_INDEXED_FILES files of
+# MAX_TEXT_BYTES each; a file past this total is reported as not counted.
+MAX_COUNTED_BYTES = 1024 * 1024 * 1024
+
+# Files whose lines are counted: what an auditor reads as code, infrastructure
+# as code and pipelines among it. Data, docs and other configuration are left
+# out of the count only: an area's paths cover every file under them.
+SOURCE_EXTS = frozenset(
+    """
+    .bash .bicep .c .cc .cjs .cpp .cs .cshtml .cts .cxx .dart .erb .ex .exs .go
+    .gql .gradle .graphql .groovy .h .hcl .hh .hpp .hxx .java .js .jsp .jsx .kt
+    .kts .lua .m .mjs .mm .mts .php .pl .proto .ps1 .py .rb .rs .scala .sh .sql
+    .svelte .swift .tf .ts .tsx .vue .yaml .yml .zsh
+    """.split()
+)
+SOURCE_NAMES = frozenset({"containerfile", "dockerfile", "jenkinsfile", "makefile"})
+# Machine-written files with a source extension.
+GENERATED_NAMES = ("pnpm-lock.yaml", ".terraform.lock.hcl")
+GENERATED_ENDINGS = (".min.js", ".min.mjs", ".pb.go", "_pb2.py", "_pb2_grpc.py")
+
+# Test code, by a whole directory name in any case, or by a file name in the
+# forms the common test runners look for.
+TEST_DIRS = frozenset(
+    """
+    __fixtures__ __mocks__ __tests__ e2e fixtures mocks spec specs test testdata
+    tests
+    """.split()
+)
+_TEST_FILE_RE = re.compile(
+    r"\Atest_|\Aconftest\.py\Z|[._-](?:test|tests|spec)\.\w+\Z"
+    r"|(?:Test|Tests|Spec)\.(?:cs|java|kt|m|mm|php|scala|swift)\Z"
+)
+
+# The component types that hold code in the repo, the most exposed first.
+CODE_TYPES = ("service", "app", "library", "pipeline", "infrastructure")
+# Connections that cross no trust boundary: one side builds or includes the other.
+_BUILD_CONNECTIONS = ("library", "infrastructure")
+
+_LEADING_DOT_SLASH_RE = re.compile(r"\A(?:\./)+(?=[^/])")
+
+
+def _is_test_code(parts: tuple[str, ...]) -> bool:
+    return any(p.casefold() in TEST_DIRS for p in parts[:-1]) or bool(
+        _TEST_FILE_RE.search(parts[-1])
+    )
+
+
+def _is_source(name: str) -> bool:
+    lower = name.casefold()
+    if lower in GENERATED_NAMES or lower.endswith(GENERATED_ENDINGS):
+        return False
+    return (
+        os.path.splitext(lower)[1] in SOURCE_EXTS
+        or lower.split(".", 1)[0] in SOURCE_NAMES
+    )
+
+
+def _path_parts(path) -> tuple[str, ...] | None:
+    """A component path's segments, () for the root; None if it names nothing here.
+
+    Read as vld8's checks._clean_component_path reads it. A path that leaves
+    the repo, or isn't a string, matches no file.
+    """
+    if not isinstance(path, str):
+        return None
+    cleaned = _LEADING_DOT_SLASH_RE.sub("", path.strip().rstrip("/"))
+    if cleaned == ".":
+        return ()
+    parts = tuple(cleaned.split("/"))
+    return None if any(p in ("", ".", "..") for p in parts) else parts
+
+
+def _id_key(value) -> tuple[type, object] | None:
+    """A map id as a dict key that keeps 1, 1.0 and true apart; None if unusable."""
+    return None if isinstance(value, (list, dict)) else (type(value), value)
+
+
+@dataclasses.dataclass(frozen=True)
+class Part:
+    """Code one agent reads whole: everything under a path, or some of it.
+
+    `only` is "" for everything under `path`, "direct" for the files directly
+    in it, and otherwise the range of a long file's lines. The path "" is the
+    repo's root, whose `names` are the top-level entries the part covers.
+    """
+
+    path: str
+    lines: int
+    only: str = ""
+    names: tuple[str, ...] = ()
+    boundaries: frozenset[int] = frozenset()
+
+    def shown(self) -> str:
+        if self.only == "direct":
+            where = _md_code(self.path) if self.path else "the top level"
+            return f"files directly in {where}"
+        if self.only:
+            return f"{_md_code(self.path)} lines {self.only}"
+        if self.path:
+            return _md_code(self.path)
+        return f"everything no other path covers ({format_paths(list(self.names))})"
+
+
+@dataclasses.dataclass(frozen=True)
+class CodeSize:
+    """The repo's source, measured for Mode 4, and the areas it splits into."""
+
+    lines: int
+    files: int
+    tests: int  # test files, left out of the count
+    uncounted: int  # source files too large, unreadable or past MAX_COUNTED_BYTES
+    unmapped: int  # lines under no component
+    boundaries: int  # connections that cross a trust boundary, on the map
+    by_path: dict[tuple[str, ...], int]  # each component path's lines
+    areas: list[list[Part]]
+
+    def component_lines(self, component: dict) -> int:
+        return self.by_path.get(_path_parts(component.get("path")), 0)
+
+
+def _split(files: list[tuple[tuple[str, ...], int]], depth: int) -> list[Part]:
+    """The files under one path as parts of at most MAX_AGENT_LINES lines each.
+
+    Each file is its path's segments and its lines, and the first `depth`
+    segments are the path all of them share. A directory over the limit is
+    split into its subdirectories and the files directly in it, and a file
+    over it into ranges of lines. An explicit stack, since a repo can nest
+    directories deeper than Python recurses.
+    """
+    parts = []
+    stack = [(files, depth)]
+    while stack:
+        here, depth = stack.pop()
+        path = "/".join(here[0][0][:depth])
+        lines = sum(n for _, n in here)
+        if lines <= MAX_AGENT_LINES:
+            tops: dict[str, int] = {}
+            if not depth:
+                for segments, n in here:
+                    tops[segments[0]] = tops.get(segments[0], 0) + n
+            names = tuple(sorted(tops, key=lambda top: (-tops[top], top)))
+            parts.append(Part(path, lines, names=names))
+            continue
+        if len(here[0][0]) == depth:
+            for start in range(0, lines, MAX_AGENT_LINES):
+                end = min(start + MAX_AGENT_LINES, lines)
+                parts.append(Part(path, end - start, f"{start + 1}–{end}"))
+            continue
+        direct = [f for f in here if len(f[0]) == depth + 1]
+        below: dict[str, list] = {}
+        for f in here:
+            if len(f[0]) > depth + 1:
+                below.setdefault(f[0][depth], []).append(f)
+        in_direct = sum(n for _, n in direct)
+        if direct and in_direct <= MAX_AGENT_LINES:
+            parts.append(Part(path, in_direct, "direct"))
+        else:
+            stack.extend(([f], depth + 1) for f in reversed(direct))
+        stack.extend((below[name], depth + 1) for name in sorted(below, reverse=True))
+    return parts
+
+
+def _group(parts: list[Part]) -> list[list[Part]]:
+    """Parts gathered, in order, into areas within one agent's limits."""
+    areas: list[list[Part]] = []
+    lines, boundaries = 0, frozenset()
+    for part in parts:
+        if (
+            areas
+            and len(areas[-1]) < MAX_AREA_PATHS
+            and lines + part.lines <= MAX_AGENT_LINES
+            and len(boundaries | part.boundaries) <= MAX_AGENT_BOUNDARIES
+        ):
+            areas[-1].append(part)
+            lines += part.lines
+            boundaries |= part.boundaries
+        else:
+            areas.append([part])
+            lines, boundaries = part.lines, part.boundaries
+    return areas
+
+
+def _count_lines(analyzer: RepoAnalyzer) -> tuple[dict, int, int]:
+    """Each source file's lines by its path's segments; test files; files not counted.
+
+    Only tracked files count, since those are what an audit covers. A symlink
+    is passed over: the file it names is counted where it is.
+    """
+    counts: dict[tuple[str, ...], int] = {}
+    tests = uncounted = read = 0
+    for f in analyzer.file_index:
+        if not _is_source(f.name):
+            continue
+        rel = f.relative_to(analyzer.repo_path)
+        if str(rel) in analyzer.untracked or analyzer._real.get(str(f)) != f:
+            continue
+        if _is_test_code(rel.parts):
+            tests += 1
+            continue
+        try:
+            if read >= MAX_COUNTED_BYTES:
+                raise ValueError("past the total")
+            data = _read_capped(f, MAX_TEXT_BYTES, follow_symlinks=False)
+        except OSError, ValueError:
+            uncounted += 1
+            continue
+        read += len(data)
+        # git's own test for a binary file, such as a .ts video.
+        if b"\0" not in data[:8000]:
+            unended = bool(data) and not data.endswith(b"\n")
+            counts[rel.parts] = data.count(b"\n") + unended
+    return counts, tests, uncounted
+
+
+def measure_code(
+    analyzer: RepoAnalyzer, service_map: ServiceMapLoader | None
+) -> CodeSize:
+    """Count the repo's source by component, and plan Mode 4's areas from it.
+
+    A file belongs to the component with the longest path that holds it. What
+    belongs to none is one more group, so the areas add up to the whole.
+    """
+    counts, tests, uncounted = _count_lines(analyzer)
+    components = service_map.get_reviewable_components() if service_map else []
+    crossing = service_map.boundaries() if service_map else {}
+
+    # A tree of the component paths' segments. The key None holds a path's
+    # place in `groups`; the first component to name a path has its boundaries.
+    tree: dict = {}
+    groups: list[tuple[tuple[str, ...], list, set[int]]] = []
+    for component in components:
+        parts = _path_parts(component["path"])
+        if parts is None:
+            continue
+        node = tree
+        for segment in parts:
+            node = node.setdefault(segment, {})
+        if None not in node:
+            node[None] = len(groups)
+            groups.append((parts, [], set()))
+        groups[node[None]][2].update(crossing.get(_id_key(component["id"]), ()))
+    rest: list = []
+    for segments, n in counts.items():
+        node, owner = tree, tree.get(None)
+        for segment in segments:
+            node = node.get(segment)
+            if node is None:
+                break
+            owner = node.get(None, owner)
+        (rest if owner is None else groups[owner][1]).append((segments, n))
+
+    planned: list[Part] = []
+    for parts, files, boundaries in groups:
+        if files:
+            first, *others = _split(files, len(parts))
+            planned.append(dataclasses.replace(first, boundaries=frozenset(boundaries)))
+            planned += others
+    if rest:
+        planned += _split(rest, 0)
+    return CodeSize(
+        lines=sum(counts.values()),
+        files=len(counts),
+        tests=tests,
+        uncounted=uncounted,
+        unmapped=sum(n for _, n in rest),
+        boundaries=len(set().union(*crossing.values())),
+        by_path={parts: sum(n for _, n in files) for parts, files, _ in groups},
+        areas=_group(planned),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1449,12 +1792,13 @@ class SkillGenerator:
         detected: dict[str, dict],
         component_paths: dict[str, list[str]],
         all_known_platforms: list[str],
-        service_map: ServiceMapLoader | None = None,
+        service_map: ServiceMapLoader | None,
+        size: CodeSize,
     ) -> str:
         sections = [
             self._header(),
             self._help_section(),
-            self._invocation_section(service_map),
+            self._invocation_section(service_map, size),
             self._process_section(detected, component_paths),
             self._threat_model_section(),
             self._severity_section(),
@@ -1479,7 +1823,7 @@ class SkillGenerator:
         sections.append(self._agentic_security_analysis())
         sections.append(self._false_positive_filtering(detected))
         sections.append(self._output_format())
-        sections.append(self._deep_review_section(service_map))
+        sections.append(self._deep_review_section(service_map, size))
         sections.append(self._self_heal_section(all_known_platforms))
 
         return "\n".join(sections) + self._preview_marker()
@@ -1544,7 +1888,9 @@ class SkillGenerator:
             f"without --preview for the default output. -->\n"
         )
 
-    def _invocation_section(self, service_map: ServiceMapLoader | None) -> str:
+    def _invocation_section(
+        self, service_map: ServiceMapLoader | None, size: CodeSize
+    ) -> str:
         lines = [
             textwrap.dedent("""\
             ## Invocation Modes
@@ -1601,20 +1947,7 @@ class SkillGenerator:
         ]
 
         if service_map:
-            reviewable = service_map.get_reviewable_components()
-            if reviewable:
-                lines.append("\n**Available components for full security audit:**\n")
-                lines.append("| Name | Type | Path | Language |")
-                lines.append("|------|------|------|----------|")
-                for c in reviewable:
-                    # The type is "service" or "app": get_reviewable_components
-                    # keeps no other.
-                    lines.append(
-                        f"| {_md_code(c['name'], in_table=True)} | {c['type']} "
-                        f"| {_md_code(c['path'], in_table=True)} "
-                        f"| {_md_code(c.get('language', ''), in_table=True)} |"
-                    )
-                lines.append("")
+            lines.append(self._component_table(service_map, size))
 
         lines.append(
             textwrap.dedent("""\
@@ -1630,6 +1963,42 @@ class SkillGenerator:
         """)
         )
         return "\n".join(lines)
+
+    def _component_table(self, service_map: ServiceMapLoader, size: CodeSize) -> str:
+        """The components Mode 3 can audit, and a count of the map's others."""
+        reviewable = service_map.get_reviewable_components()
+        lines = []
+        if reviewable:
+            lines += [
+                "\n**Available components for full security audit:**\n",
+                "| Name | Type | Path | Language | Lines |",
+                "|------|------|------|----------|-------|",
+            ]
+            for c in reviewable[:MAX_TABLE_ROWS]:
+                # The type is one of CODE_TYPES: get_reviewable_components
+                # keeps no other.
+                lines.append(
+                    f"| {_md_code(c['name'], in_table=True)} | {c['type']} "
+                    f"| {_md_code(c['path'], in_table=True)} "
+                    f"| {_md_code(c.get('language', ''), in_table=True)} "
+                    f"| {size.component_lines(c):,} |"
+                )
+            lines.append("")
+            if (extra := len(reviewable) - MAX_TABLE_ROWS) > 0:
+                lines.append(
+                    f"The map has {extra:,} more of these: look them up there."
+                )
+            if not all(map(size.component_lines, reviewable)):
+                lines.append(
+                    "At a path with 0 lines, no tracked source file was found: the map may be "
+                    "wrong, or the code in another repository."
+                )
+        if others := service_map.count_others():
+            lines.append(
+                f"Not in the table: {others}. If the code shows that one of them has code here, "
+                "audit it by naming its directory."
+            )
+        return "\n".join(lines) + "\n" if lines else ""
 
     def _process_section(self, detected: dict, component_paths: dict) -> str:
         detection_rules = []
@@ -2229,14 +2598,12 @@ class SkillGenerator:
 
         """)
 
-    def _deep_review_section(self, service_map: ServiceMapLoader | None) -> str:
-        component_count = 0
-        if service_map:
-            component_count = len(service_map.get_reviewable_components())
-
+    def _deep_review_section(
+        self, service_map: ServiceMapLoader | None, size: CodeSize
+    ) -> str:
         # A sub-agent's prompt is written by the dispatcher, so it gets the rules
         # verbatim, not a paraphrase, and its own limits on checks. It drops
-        # nothing: the main agent filters after chaining, as Investigation 5
+        # nothing: the main agent filters after chaining, as Attack Chain Analysis
         # needs the LOW pieces and Below threshold lists what was dropped.
         subagent_filter = (
             " Give each sub-agent, word for word, this skill's opening paragraphs (above "
@@ -2247,31 +2614,34 @@ class SkillGenerator:
             "reason it would be dropped. Filter after chaining, and fill **Below threshold** "
             "from what the sub-agents return."
         )
+        strategy = [self._measured(service_map, size)]
         if service_map is None:
-            components_line = (
+            strategy.insert(
+                0,
                 "**No service map was available when this skill was generated.** Before tracing "
-                "flows, inventory the deployable components yourself (entry points, manifests, "
-                "IaC, CI pipelines), or run `/vld8-map` and reinstall with `--force`."
+                "flows, inventory the components yourself (entry points, manifests, pipelines), "
+                "or run `/vld8-map` and reinstall with `--force`.",
             )
-            scale_note = (
-                "Size the work from that inventory: one agent for a handful of components; for a "
-                "large repo, dispatch sub-agents, one per investigation area."
-                + subagent_filter
-            )
-        elif component_count <= 20:
-            components_line = f"**Repo has {component_count} reviewable components.**"
-            scale_note = (
-                "**Small repo (≤20 components): Single-agent deep audit.** Read the service map, "
-                "then read source files as needed. Prioritize depth on auth boundaries, secret "
-                "handling, and the highest-risk data flows."
+        if len(size.areas) <= 1:
+            strategy.append(
+                f"**One agent.** One can read about {MAX_AGENT_LINES:,} lines and trace about "
+                f"{MAX_AGENT_BOUNDARIES} boundaries, and this repository is within that. Read all "
+                "of its source yourself. Prioritize depth on auth boundaries, secret handling, "
+                "and the highest-risk data flows."
             )
         else:
-            components_line = f"**Repo has {component_count} reviewable components.**"
-            scale_note = (
-                "**Large repo (>20 components): Use sub-agents.** Dispatch sub-agents using the "
-                "Agent tool — one per investigation area. Each sub-agent gets a fresh context. "
-                "Collect findings, then synthesize and chain." + subagent_filter
+            strategy.append(
+                f"**Sub-agents, one per area.** One agent can read about {MAX_AGENT_LINES:,} lines "
+                f"and trace about {MAX_AGENT_BOUNDARIES} boundaries, and this repository is past "
+                "that. Dispatch a sub-agent for each area below with the Agent tool, at most "
+                f"{MAX_PARALLEL_AGENTS} at once, starting the next as one finishes. Each gets a "
+                "fresh context, so give it its area's paths and the investigations below. It reads "
+                "its area in full, runs them there, and also returns the ways in it found with the "
+                "check on each, and whatever it left unread. The cross-cutting work stays with you: "
+                "the authorization matrix over all areas, chaining, and the verdict."
+                + subagent_filter
             )
+            strategy.append(self._areas(size))
         return _render(
             """\
             ## Mode 4: Deep Repo Security Audit
@@ -2291,9 +2661,7 @@ class SkillGenerator:
 
             ### Adaptive Execution Strategy
 
-            {components_line}
-
-            {scale_note}
+            {strategy}
 
             ### What the Investigations Report
 
@@ -2437,10 +2805,49 @@ class SkillGenerator:
             ```
 
         """,
-            component_count=component_count,
-            components_line=components_line,
-            scale_note=scale_note,
+            strategy="\n\n".join(strategy),
         )
+
+    def _measured(self, service_map: ServiceMapLoader | None, size: CodeSize) -> str:
+        """What was counted when the skill was generated, and what wasn't."""
+        text = (
+            f"**The code, when this command was generated:** {size.lines:,} lines in "
+            f"{size.files:,} tracked source files"
+        )
+        if service_map:
+            text += (
+                f", {size.unmapped:,} of them under no component on the map, and "
+                f"{size.boundaries:,} connections on it that cross a trust boundary"
+            )
+        text += ". Data, docs and generated files aren't counted"
+        if size.tests:
+            text += f", nor are {size.tests:,} test files"
+        if size.uncounted:
+            text += (
+                f". {size.uncounted:,} source files were too large or unreadable to count, "
+                "so read those too"
+            )
+        return text + "."
+
+    def _areas(self, size: CodeSize) -> str:
+        lines = [
+            "**Areas.** A path covers everything under it, except paths listed on their own. Put "
+            "code added since in the area it belongs to. Files that no area covers are yours: "
+            "list them with `git ls-files`, and read any that can hold a secret or change "
+            "behaviour.\n"
+        ]
+        for n, area in enumerate(size.areas[:MAX_AREAS], 1):
+            total = sum(part.lines for part in area)
+            lines.append(
+                f"{n}. {', '.join(part.shown() for part in area)}: {total:,} lines"
+            )
+        if rest := size.areas[MAX_AREAS:]:
+            total = sum(part.lines for area in rest for part in area)
+            lines.append(
+                f"\nAnd {len(rest):,} more areas, {total:,} lines: split what is left the same "
+                "way, and name in the report any part you leave unread."
+            )
+        return "\n".join(lines)
 
     def _self_heal_section(self, all_known_platforms: list[str]) -> str:
         known_list = ", ".join(sorted(all_known_platforms))
@@ -2819,6 +3226,11 @@ def main():
 
     detected = analyzer.detect_platforms(guidance)
     component_paths = analyzer.map_component_paths(detected)
+    size = measure_code(analyzer, service_map)
+    print(
+        f"Counted {size.lines} source lines in {size.files} files: "
+        f"{len(size.areas) or 1} audit area(s) for --deep"
+    )
     if not detected:
         print(
             "\nNo known platforms detected. The generated skill will only "
@@ -2835,7 +3247,7 @@ def main():
     # Generate
     generator = SkillGenerator(previews=previews)
     skill_content = generator.generate(
-        detected, component_paths, all_known, service_map
+        detected, component_paths, all_known, service_map, size
     )
 
     if args.dry_run:

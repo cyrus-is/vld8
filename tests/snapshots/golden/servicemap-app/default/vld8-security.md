@@ -128,10 +128,12 @@ layers, and attack chains that per-component reviews miss.
 
 **Available components for full security audit:**
 
-| Name | Type | Path | Language |
-|------|------|------|----------|
-| `gateway` | service | `services/gateway` | `go` |
-| `portal` | app | `apps/portal` | `typescript` |
+| Name | Type | Path | Language | Lines |
+|------|------|------|----------|-------|
+| `gateway` | service | `services/gateway` | `go` | 3 |
+| `portal` | app | `apps/portal` | `typescript` | 3 |
+
+Not in the table: 1 datastore. If the code shows that one of them has code here, audit it by naming its directory.
 
 ### How to detect the mode
 
@@ -682,9 +684,9 @@ multiple low-severity issues into real exploit paths.
 
 ### Adaptive Execution Strategy
 
-**Repo has 2 reviewable components.**
+**The code, when this command was generated:** 9 lines in 3 tracked source files, 3 of them under no component on the map, and 2 connections on it that cross a trust boundary. Data, docs and generated files aren't counted.
 
-**Small repo (≤20 components): Single-agent deep audit.** Read the service map, then read source files as needed. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows.
+**One agent.** One can read about 10,000 lines and trace about 25 boundaries, and this repository is within that. Read all of its source yourself. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows.
 
 ### What the Investigations Report
 
