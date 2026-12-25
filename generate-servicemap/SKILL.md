@@ -636,9 +636,51 @@ Work through components one at a time (or in small batches if they're lightweigh
     APIs and `UseEndpoints` / `MapControllers` in `Program.cs`/`Startup.cs`.
   - Phoenix: `scope "/api"`, `get "/path"`, `resources "/path"`
   - For each endpoint: method, path (exactly as defined in code — include route constraints like
-    `{id:int}` and path parameters like `{organizationId}`), whether it's public or private
-    (behind auth middleware), authentication mechanism (JWT, API key, OAuth, session, mTLS, none),
-    authorization requirements (roles, scopes, policies).
+    `{id:int}` and path parameters like `{organizationId}`), whether it is `public`, as below,
+    authentication mechanism (JWT, API key, OAuth, session, mTLS, none), authorization requirements
+    (roles, scopes, policies).
+- **Each endpoint's `public`**: `true` when the endpoint can be reached from outside the host its
+  server runs on. The server's bind address, and whether anything deploys or runs the server, decide
+  it; the route and its auth never do. A route behind a JWT on a deployed server is `public: true`
+  with mechanism `jwt`, and an admin route with no auth on a loopback-only server is `public: false`
+  with mechanism `none`. A private network is outside the host too, so `true` doesn't mean the
+  internet. Take the bind address from what starts the server (a flag, a variable it sets, a config
+  file it names), else from the code, the default it gives a setting included, else from the
+  framework's default. Then take the first of these that fits the server, and where the repository
+  starts it in more than one way, `true` if any way gives `true`:
+  1. **Something forwards requests from outside the host to it**, and the repository deploys or
+     configures that: a reverse proxy, an ingress, a load balancer, a tunnel, or the hosting platform
+     itself (an API gateway route, a function URL, a Vercel or Cloudflare deployment). `true` for
+     each endpoint it forwards to, even where the server listens only on loopback or a Unix socket.
+     The endpoints it doesn't forward to go by the rules below.
+  2. **It listens only on a Unix socket or on loopback** (`127.0.0.1`, `::1`, `localhost`, or a
+     container port published only there, as in `ports: "127.0.0.1:8000:8000"`): `false`.
+  3. **Nothing can start it**, as no program's entry point or command reaches the listen call: `false`.
+  4. **It listens on a wildcard** (`0.0.0.0`, `::`, `*`, or a port with no address where the
+     framework then listens on every interface) **or on any other address that isn't loopback, and
+     something in the repository deploys, runs or ships it** (an image, a unit, a `Procfile` line, a
+     compose service, a pipeline, an app): `true`. A container port that nothing publishes is `true`
+     as well: the repository can't show how else the image is run.
+  5. **You can't tell**: the address is a setting with no default whose value the repository doesn't
+     show, or the server has an entry point but nothing in the repository runs or deploys it, so
+     something elsewhere may. Don't guess `false`. Record `true`, give the endpoint a `confidence` of
+     at most 0.6, and name it in your final report. A wrong `false` hides the endpoint from the
+     security review; a wrong `true` costs one check.
+- **Hostnames**: every hostname a deploy serves the component at is an entry point, not only its main
+  one. Read them from ingress rules, DNS records, gateway, CDN and platform configuration. Include the
+  default hostname the platform gives a deploy (`*.vercel.app`, `*.workers.dev`, `*.run.app`, an API
+  Gateway `execute-api` host), which can go on serving beside a custom domain unless the configuration
+  turns it off (`workers_dev = false`, `disable_execute_api_endpoint = true`). Schema 1.2 has no field
+  that holds them all, so don't add one:
+  - End the component's `description` with every one of them, in one sentence:
+    `Served at: api.example.com, my-api.<account>.workers.dev (platform default).` Write a part the
+    repository doesn't show as `<account>` is here, and `(platform default, not confirmed)` where it
+    doesn't show whether the default hostname is on.
+  - Record a hostname in its usual field too, where it has one: `kubernetes.ingress.host` for the
+    first host of an ingress, and `key_attributes` on the infrastructure resource that declares it,
+    such as a DNS record or a custom domain.
+  - Cite the lines that set each hostname in the component's `evidence[]`.
+  - A `manual_override` component keeps its `description`, so name its hostnames in your final report.
 - **Dependencies — other services**: Trace HTTP client calls, gRPC stubs, SDK imports that point to
   other internal services. Look for base URLs, service names in env vars, Kubernetes service DNS names,
   `HttpClient` / `IHttpClientFactory` registrations (.NET), `Refit` interface definitions (.NET).
@@ -792,6 +834,15 @@ establish a connection.
    refuses now, or prints another location, don't write: stop and tell the user, as in Before You
    Start.
 
+**Leave nothing out of `metadata.unauthenticated_public_endpoints` without saying so.** Build it once
+the merge is done and before you write the map, from every component in it, those of other
+repositories and stale ones included. It holds every endpoint with `public: true` and mechanism
+`none`, whatever its confidence or its component's, and health checks and login routes too: whether
+one is meant to be open isn't the map's to say. Write each entry as
+`{"component": "<the component's id>", "endpoint": "<method> <path>"}`. A stub, or a service or app the
+crawl hardly saw, can have endpoints the map doesn't hold: don't make one up, and name the component
+in your final report.
+
 ## Multi-Repo and Incremental Update Strategy
 
 The servicemap supports multiple repositories in a single map. Each component tracks which repo
@@ -878,7 +929,8 @@ Components are never removed from the map automatically. They can only be:
      crawled.
 6. Update `last_crawled` on all components from this repo.
 7. Update the repo's entry in `repositories[]` (add it if this is the first crawl for this repo).
-8. Recompute `metadata.repo_staleness` for all repos.
+8. Recompute `metadata.repo_staleness` for all repos. Rebuild
+   `metadata.unauthenticated_public_endpoints` from the merged map too, as Phase 4 says.
 9. If no break of a 1.2 rule is left in the map, set `schema_version` to `"1.2.0"`, unless the map
    already declared a later version: keep that one, since a crawl never lowers a map's version. A
    break can be left only where step 2 allows mechanical fixes alone: in another repository's
@@ -933,7 +985,8 @@ Every discovery should include a confidence score. Use this calibration:
 
 - **1.0**: Definitive evidence. For a component, a Dockerfile with an ENTRYPOINT or a Kubernetes
   Deployment manifest; for an endpoint, an explicit route definition. A component that only Phase
-  1's service-signal scan found stays below 1.0, whatever its endpoints' confidence.
+  1's service-signal scan found stays below 1.0, whatever its endpoints' confidence. An endpoint
+  whose `public` value you couldn't tell gets at most 0.6, as Phase 2 says.
 - **0.8–0.9**: Strong evidence. A database connection string in config pointing to a named resource,
   an import of another internal package.
 - **0.5–0.7**: Inferential. An env var that looks like a service URL but isn't confirmed, a comment
@@ -995,6 +1048,12 @@ After writing the file, report to the user:
 - Number of stubs remaining (unresolved cross-repo references)
 - Stubs resolved in this crawl (if merging into existing map)
 - Any components with confidence below 0.5 (these need human review)
+- **Endpoints recorded `public: true` because the crawl couldn't tell**: each one, by server, with
+  what the repository doesn't show: the bind address, or what runs the server (see Phase 2).
+- **Not in `unauthenticated_public_endpoints`**: each `service` or `app` that is a stub or has a
+  confidence below 0.5 and has no entry there, and each `public: true` endpoint whose mechanism is
+  `unknown` or missing, with the reason it has no entry.
+- **Hostnames the map doesn't hold**: those of a `manual_override` component (see Phase 2).
 - If incremental: what changed since last crawl of this repo
 - **Repo staleness table**: for every repo in the map, show name, last crawled date, component
   count, and age in days. Flag any repo > 30 days stale.

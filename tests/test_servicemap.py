@@ -1682,6 +1682,116 @@ def test_docs_and_skill_alignment() -> None:
     )
 
 
+def test_endpoint_public_meaning() -> None:
+    """#244: `public` means reachable from outside the host, in every description.
+
+    These keep the rule from being dropped; they can't test what a model does.
+    """
+
+    def between(text: str, start: str, stop: str) -> str:
+        return " ".join(text.partition(start)[2].partition(stop)[0].split())
+
+    schema_md = (ROOT / "references" / "schema.md").read_text(encoding="utf-8")
+    skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
+
+    row = between(schema_md, "\n| `public` | boolean | yes |", "|\n")
+    meaning = between(schema_md, "\n**What `public` means:**", "\n#### env_vars[]")
+    check(
+        "schema.md defines `public` as reachable from outside the host, not as "
+        "unauthenticated",
+        row.startswith(
+            "Whether this endpoint can be reached from outside the host its server "
+            "runs on, with or without authentication."
+        )
+        and meaning.startswith("reachable from outside the host.")
+        and "the route and its authentication never do" in meaning
+        and "exposed without authentication" not in schema_md,
+    )
+    check(
+        "schema.md says older maps may use the older reading, and changes no version",
+        "A map crawled before vld8 2.0.4 may use an older reading" in meaning
+        and "A re-crawl settles it." in meaning
+        and "the schema version and what the validator accepts stay as they were."
+        in meaning,
+    )
+    summary = between(schema_md, "\n| `unauthenticated_public_endpoints` |", "|\n")
+    check(
+        "schema.md's unauthenticated list holds every endpoint both conditions fit",
+        '`public: true` and `authentication.mechanism: "none"`, whatever its '
+        "confidence or its component's."
+        in summary
+        and "`component` is the component's `id`" in summary,
+    )
+
+    phase_2 = "\n## Phase 2: Deep Dive"
+    services = skill_md.partition(phase_2)[2].partition("\n### Infrastructure\n")[0]
+    public = between(services, "\n- **Each endpoint's `public`**:", "\n- **Hostnames**")
+    cases = re.split(r" (?=[1-5]\. \*\*)", public)
+    check(
+        "SKILL.md decides `public` by the bind address and what runs the server",
+        "The server's bind address, and whether anything deploys or runs the server, "
+        "decide it; the route and its auth never do."
+        in public
+        and "private (behind auth middleware)" not in " ".join(skill_md.split())
+        and len(cases) == 6,
+    )
+    cases += [""] * 6
+    expected = {
+        "a deployed proxy, ingress or platform": (
+            1,
+            ("a reverse proxy, an ingress,", "even where the server listens only on"),
+        ),
+        "a Unix socket or loopback": (2, ("Unix socket", "`127.0.0.1`", ": `false`.")),
+        "a server nothing can start": (3, ("listen call: `false`.",)),
+        "a wildcard bind that something runs": (4, ("`0.0.0.0`", "an app): `true`.")),
+        "a server or address it can't tell": (
+            5,
+            (
+                "nothing in the repository runs or deploys it",
+                "Don't guess `false`. Record `true`, give the endpoint a `confidence` "
+                "of at most 0.6, and name it in your final report.",
+            ),
+        ),
+    }
+    for case, (n, tokens) in expected.items():
+        check(
+            f"SKILL.md's `public` rule covers {case}",
+            all(token in cases[n] for token in tokens),
+        )
+
+    hostnames = between(services, "\n- **Hostnames**:", "\n- **Dependencies")
+    check(
+        "SKILL.md records every hostname a deploy serves, a platform's default "
+        "included, in fields the schema has",
+        "every hostname a deploy serves the component at is an entry point" in hostnames
+        and "default hostname the platform gives a deploy" in hostnames
+        and "End the component's `description` with every one of them" in hostnames
+        and "`kubernetes.ingress.host`" in hostnames
+        and "`key_attributes`" in hostnames
+        and "Served at: api.example.com, my-api.vercel.app (platform default)."
+        in schema_md,
+    )
+
+    assemble = between(skill_md, "\n## Phase 4: ", "\n## ")
+    output = between(skill_md, "\n## Output\n", "\n## ")
+    check(
+        "SKILL.md builds the unauthenticated list from every component, and reports "
+        "what it leaves out",
+        "**Leave nothing out of `metadata.unauthenticated_public_endpoints` without "
+        "saying so.**"
+        in assemble
+        and "`public: true` and mechanism `none`, whatever its confidence or its "
+        "component's"
+        in assemble
+        and "`metadata.unauthenticated_public_endpoints` from the merged map"
+        in " ".join(skill_md.split())
+        and "**Endpoints recorded `public: true` because the crawl couldn't tell**"
+        in output
+        and "**Not in `unauthenticated_public_endpoints`**" in output
+        and "**Hostnames the map doesn't hold**" in output,
+    )
+
+
 def test_phase_1_service_signals() -> None:
     """Phase 1 looks for services nothing declares in every crawl.
 
@@ -7668,6 +7778,7 @@ def main() -> int:
     test_map_rules_match_vld8_readers()
     test_offline_drift_and_security()
     test_docs_and_skill_alignment()
+    test_endpoint_public_meaning()
     test_phase_1_service_signals()
     test_phase_1a_build_tools()
     test_api_and_cli_edge_cases()
