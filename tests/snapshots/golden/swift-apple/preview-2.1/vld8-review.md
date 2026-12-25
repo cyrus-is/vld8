@@ -138,7 +138,7 @@ Parse `$ARGUMENTS`:
 2. **Get the code** — Mode 1: `git diff main...HEAD`, Mode 2: `gh pr diff <number>`, Mode 3: read all files in component directory
    - **Size the diff before reading it** — see Diff Triage below. A review unit you cannot hold is a review you cannot trust.
 3. **Detect platforms** — scan file paths to determine which platform checklists apply:
-   - `Sources/SampleApp`, `Package.swift`, `Tests/SampleAppTests`, `macOS/AppDelegate.swift` → **Swift (language & concurrency)**
+   - `Sources/SampleApp`, `Package.swift`, `macOS/AppDelegate.swift`, `Tests/SampleAppTests` → **Swift (language & concurrency)**
    - `Sources/SampleApp` → **SwiftUI**
    - `Package.swift` → **Swift Package Manager**
    - `macOS/AppDelegate.swift` → **macOS app**
@@ -385,7 +385,7 @@ instances of the same pattern?
 
 ### Swift (language & concurrency)
 
-When reviewing `Sources/SampleApp`, `Package.swift`, `Tests/SampleAppTests`, `macOS/AppDelegate.swift`:
+When reviewing `Sources/SampleApp`, `Package.swift`, `macOS/AppDelegate.swift`, `Tests/SampleAppTests`:
 
 - **`@unchecked Sendable` with no visible synchronization**: A type conforms with `@unchecked Sendable` but has `var` stored properties (or a `let` holding a reference type) and no lock, serial queue, or actor visible in the same file. Also: `@unchecked Sendable` added in the same commit that introduced the concurrency error it silences.
   - *Failure mode*: The compiler stopped checking this type. Concurrent mutation is now a genuine data race — torn reads, lost writes, or a crash in a Dictionary/Array resize under load. It will not reproduce in tests and will not be caught by `swift build`.

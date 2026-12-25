@@ -44,7 +44,7 @@ The map is useful on its own as architecture documentation, and it feeds the rev
 
 ### Review: `/vld8-review` and `/vld8-security`
 
-`vld8 install` generates both commands from your repo. Detection decides which platform guidance each command carries, and it looks only at files git would commit, so build output and gitignored files don't count. After your stack changes, or once you have a service map, regenerate with `vld8 install --force`.
+`vld8 install` generates both commands from your repo. Detection decides which platform guidance each command carries, and it looks only at files git would commit, so build output and gitignored files don't count. Neither do files in test, fixture, example and archive directories, unless the repo has no code anywhere else. A programming language other than PHP, seen in only 1 file of a repo with more than 1,000 files, 2 of more than 2,000, and so on up to 5 of more than 5,000, is left out too, unless the repo has a manifest or entry point for it, such as `package.json` or `manage.py`. A platform seen only on evidence that weak gets no checklist, and the install output and the command both name it and say why. After your stack changes, or once you have a service map, regenerate with `vld8 install --force`.
 
 Both commands take the same four modes, and `--help`:
 

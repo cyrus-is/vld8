@@ -94,7 +94,8 @@ The skill renders them as a table and tells the reviewer to exclude only the rul
 
 `files` is the default deliberately. Under the previous implementation `detect_content` could never
 be reached for a block that declared `detect_files` — which is every block in both guidance files —
-so those patterns have never been evaluated and several are wrong: `go`'s `^module\s+` and `java`'s
+so those patterns have never been evaluated, except on `detect_weak_files` (below), and several are
+wrong: `go`'s `^module\s+` and `java`'s
 `^package\s+[a-z]` both match modern Swift (`package` is a Swift 5.9 access modifier), and
 promoting them to a fallback detects Go and Java in a pure Swift repo.
 
@@ -109,6 +110,64 @@ Two matching gotchas worth knowing before adding a block:
 - **`component_globs`** (optional) sets which paths get named in the generated skill, for blocks
   whose `detect_files` include single manifest files rather than review surfaces. Paths are ranked
   by how much code each contributes, so the ones the skill names are the ones that matter.
+
+### What counts as evidence
+
+Both generators judge what they find before they load a checklist:
+
+- **Test directories don't count.** A file under one of these directories doesn't detect a platform:
+  `test`, `tests`, `e2e`, `testdata`, `test-data`, `test_data`, `test-fixtures`, `test_fixtures`,
+  `fixture`, `fixtures`, `mock`, `mocks`, `mockup`, `mockups`, `examples`, `example-data`,
+  `example_data`, `sample`, `samples`, `archive`, `archives` and `archived`. Whole directory names
+  are matched, in any case, and underscores around a name are ignored, so `__tests__/` matches and
+  `contest/` doesn't. There are three exceptions:
+  - **A service, package or environment with such a name.** Directly under `services`, `apps`,
+    `packages`, `crates`, `cmd`, `libs`, `modules`, `plugins`, `functions`, `lambdas`, `infra`,
+    `infrastructure`, `terraform`, `deploy`, `overlays`, `environments` or `envs`, the name isn't a
+    test directory's: `services/archive/` and `infra/test/` count. `tests/fixtures/services/archive/`
+    doesn't, because of `tests`.
+  - **A repo with no source code anywhere else,** such as a collection of examples or a test suite.
+    There, every file counts. Shell scripts, configuration, and tooling files at the root aren't
+    taken for source code. Tooling files are hidden files, `*.config.js` and the like,
+    `gulpfile.js`, `Gruntfile.js`, Danger's files, `conftest.py`, `noxfile.py`, `toxfile.py`,
+    `setup.py`, `tasks.py`, `fabfile.py`, `dodo.py`, `conanfile.py`, `flake.nix`, `shell.nix`,
+    `default.nix`, `devenv.nix`, `Package.swift`, Tuist's `Project.swift` and `Workspace.swift`,
+    `Jenkinsfile.groovy`, `mix.exs`, `project.clj`, and `build.rs`, `build.zig`, `build.clj` and
+    `build.fsx`.
+  - **A block that names the directory.** In custom guidance, `tests/**/*.py` or
+    `e2e/**/*.spec.ts` in `detect_files` finds its files there; `**/*.py` doesn't.
+- **Binary files don't count as text.** A file with a NUL byte in its first 8,000 bytes, git's own
+  rule, is never searched for `detect_content`.
+- **Some files need a second look.** `detect_weak_files` (optional) lists globs for files that other
+  tools use too, such as `.dockerignore`, or a `Gemfile` that only runs fastlane. One counts only
+  when its text matches one of the block's `detect_content` patterns, so a block with the key and no
+  such patterns is an error. A glob that is also in `detect_files` is weak itself: a file counts if
+  any other `detect_files` glob matches it, as `**/kustomization.yaml` does for
+  `deploy/prod/kustomization.yaml`. A glob only in `detect_weak_files` is an exception to all of
+  `detect_files`, as `**/fastlane/**` is to `**/*.rb`.
+- **A few stray files in a large repo aren't a platform.** A block with `detect_manifests` (optional)
+  is left out when it is seen in only 1 file in a repo of more than 1,000 files, 2 files in one of
+  more than 2,000, and so on up to 5 files in one of more than 5,000. Files in test directories
+  aren't counted, and 6 files are enough in a repo of any size. `detect_manifests` lists globs for
+  the platform's manifests and entry points, such as `go.mod`, `manage.py` or a Unity project's
+  `ProjectVersion.txt`. With one of those anywhere outside test directories, a single file is
+  enough in a repo of any size. It always is for a block without the key, such as PHP's, since a
+  web server runs any `.php` file under its root, and the infrastructure, API and database blocks.
+- **Blocks about tests opt in.** `detect_content_in_tests: true` searches test directories for
+  `detect_content` as well. `detect_files` still has to match outside them.
+
+A platform seen only on evidence that doesn't count is never dropped silently. The generator prints
+it with the reason, and the skill says that no checklist is loaded for it. The same goes for one
+whose `detect_content` wasn't found before the search stopped, at 5,000 files. Test directories that
+a block names are searched apart from the other files, with a limit of their own.
+
+In the skill's path lists, paths that hold only test files come last. Besides the files in test
+directories, those are the files under `spec/` or a directory whose name ends in `Tests`, and files
+named like tests: `*_spec.rb`, `*_test.go`, `test_*.py`, `*_test.py`, `*.test.*`, `*.spec.*`,
+`*Tests.swift`, `*Test.java` and `*Test.kt`. They still count as evidence.
+
+`vld8 checks` and `vld8 review prepare` choose blocks for the files a change touches, so these rules
+don't apply there.
 
 ## The 8 Evaluation Lenses
 

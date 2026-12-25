@@ -15,6 +15,7 @@ repos, built to trigger those conditions, and assert properties of the output th
 must hold for every repo.
 """
 
+import ast
 import contextlib
 import copy
 import importlib.util
@@ -935,8 +936,9 @@ def check_detection_coverage_regressions() -> None:
             upper_an = mod.RepoAnalyzer(str(upper_c_jwt))
             rx_sign = [re.compile(r"jwt\.sign", re.MULTILINE)]
             check(
-                f"{g}: file_contains_any and _file_matches_any match extensions case-insensitively",
-                upper_an.file_contains_any([r"jwt\.sign"], extensions=[".C"])
+                f"{g}: files_containing and _file_matches_any match extensions case-insensitively",
+                upper_an.files_containing([r"jwt\.sign"], extensions=[".C"])
+                == (["src/legacy.C"], False)
                 and upper_an._file_matches_any("src/legacy.C", rx_sign, exts=[".C"])
                 and upper_an._file_matches_any(
                     "src/legacy.C", rx_sign, exts=frozenset({".C"})
@@ -2376,10 +2378,10 @@ def check_generator_matching() -> None:
 
             an = mod.RepoAnalyzer(str(jwt_repo))
             check(
-                f"{g}: file_contains_any with an explicit empty extension set matches nothing",
-                an.file_contains_any([r"jwt"], extensions=[]) is False
-                and an.file_contains_any([r"jwt"], extensions=set()) is False
-                and an.file_contains_any([r"jwt"]) is True,
+                f"{g}: files_containing with an explicit empty extension set matches nothing",
+                an.files_containing([r"jwt"], extensions=[]) == ([], False)
+                and an.files_containing([r"jwt"], extensions=set()) == ([], False)
+                and an.files_containing([r"jwt"]) == (all_dirs[:1], False),
             )
             check(
                 f"{g}: map_component_paths reads at most max_files files' content per block",
@@ -3421,7 +3423,7 @@ def check_generator_read_text() -> None:
             an = mod.RepoAnalyzer(str(repo))
             _ = an.file_index
             with mock.patch.object(an, "_repo_file", wraps=an._repo_file) as resolve:
-                found = an.file_contains_any([r"^x = 1"], extensions=[".py"])
+                found, _cut = an.files_containing([r"^x = 1"], extensions=[".py"])
             check(
                 f"{g}: reading indexed files reuses the paths indexing resolved",
                 found and resolve.call_count == 0,
@@ -4713,6 +4715,937 @@ def check_security_check_reads_git(text: str, base: Path) -> None:
     )
 
 
+# Where the two generators' shared detection starts. A standalone generator can't
+# import the other, so each holds a copy of these and of all they use.
+SHARED_DETECTION = ("RepoAnalyzer", "GLOB_FIELDS", "format_paths", "weak_rules")
+EVIDENCE_KEYS = ("detect_weak_files", "detect_manifests", "detect_content_in_tests")
+
+
+def _shared_source(text: str, roots: tuple[str, ...]) -> dict[str, str]:
+    """name → source of each root and of every module-level name it uses.
+
+    Followed through those names in turn. A function's source includes its
+    decorators, which ast.get_source_segment leaves out.
+    """
+    lines, nodes = text.splitlines(), {}
+    for node in ast.parse(text).body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef)):
+            nodes[node.name] = node
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            if isinstance(target, ast.Name):
+                nodes[target.id] = node
+    found, todo = {}, list(roots)
+    while todo:
+        name = todo.pop()
+        if name in found or name not in nodes:
+            continue
+        node = nodes[name]
+        marks = getattr(node, "decorator_list", [])
+        first = min([node.lineno, *(mark.lineno for mark in marks)])
+        found[name] = "\n".join(lines[first - 1 : node.end_lineno])
+        todo += [n.id for n in ast.walk(node) if isinstance(n, ast.Name)]
+    return found
+
+
+def _bundled_guidance() -> dict[str, dict]:
+    """Each generator's bundled guidance, with only the platform categories."""
+    import yaml
+
+    found = {}
+    for g, path in GENERATORS.items():
+        name = next(path.parent.glob("*_guidance.yaml"))
+        tree = yaml.safe_load(name.read_text(encoding="utf-8"))
+        for section in ("cross_cutting", "verification"):
+            tree.pop(section, None)
+        found[g] = tree
+    return found
+
+
+def _on_index(mod, root: Path, rels: list[str]):
+    """An analyzer whose index is ``rels``, which needn't exist on disk."""
+    an = mod.RepoAnalyzer(str(root))
+    an._file_index = [an.repo_path / rel for rel in rels]
+    return an
+
+
+def check_detection_copies() -> None:
+    """The two generators detect platforms with the same code and the same rules."""
+    texts = {g: path.read_text(encoding="utf-8") for g, path in GENERATORS.items()}
+
+    def differing(peer: str, security: str) -> list[str]:
+        copies = [_shared_source(text, SHARED_DETECTION) for text in (peer, security)]
+        names = copies[0].keys() | copies[1].keys()
+        return sorted(n for n in names if copies[0].get(n) != copies[1].get(n))
+
+    differ = differing(texts["peer"], texts["security"])
+    check(
+        f"the generators' copies of the detection code are equal {differ}",
+        not differ
+        and set(SHARED_DETECTION)
+        <= _shared_source(texts["peer"], SHARED_DETECTION).keys(),
+    )
+    # One drift of each kind: a decorator, two caps, a helper only a method calls.
+    for name, old, new in (
+        ("_glob_regex", "@functools.cache\ndef _glob_regex(", "def _glob_regex("),
+        ("MAX_TEXT_BYTES", "\nMAX_TEXT_BYTES = 2_", "\nMAX_TEXT_BYTES = 3_"),
+        ("MAX_SHOWN_CHARS", "\nMAX_SHOWN_CHARS = 2", "\nMAX_SHOWN_CHARS = 9"),
+        ("_in_repo_tree", "    parent = str(root)\n", "    parent = root\n"),
+    ):
+        drifted = texts["security"].replace(old, new)
+        check(
+            f"a drift in one copy of {name} is noticed",
+            drifted != texts["security"]
+            and differing(texts["peer"], drifted) == [name],
+        )
+    blocks = {
+        g: {key: data for platforms in tree.values() for key, data in platforms.items()}
+        for g, tree in _bundled_guidance().items()
+    }
+    unequal = [
+        (key, field)
+        for key in blocks["peer"].keys() & blocks["security"].keys()
+        # A weak file's text is matched against detect_content.
+        for field in (
+            *EVIDENCE_KEYS,
+            *(["detect_content"] if blocks["peer"][key].get(EVIDENCE_KEYS[0]) else []),
+        )
+        if blocks["peer"][key].get(field) != blocks["security"][key].get(field)
+    ]
+    check(
+        f"a platform in both guidance files weighs evidence the same way {unequal}",
+        not unequal,
+    )
+
+
+def check_evidence_text_and_dirs() -> None:
+    """#298 item 3: binary files and test directories don't detect a platform."""
+    bundled = _bundled_guidance()
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-evid-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(base, "binary", {"app.py": "x = 1\n"}, git=False)
+        token = b"jsonwebtoken\n"
+        (repo / "image.c").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00" + token)
+        (repo / "last.c").write_bytes(b"x" * 7999 + b"\x00" + token)
+        (repo / "past.c").write_bytes(b"x" * 8000 + b"\x00" + token)
+        any_ext = {"auth": {"jwt": {"name": "JWT", "detect_content": ["jsonwebtoken"]}}}
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            an = mod.RepoAnalyzer(str(repo))
+            check(
+                f"{g}: a NUL in the first 8000 bytes makes a file binary, and one after doesn't",
+                an.files_containing(["jsonwebtoken"], limit=9)[0] == ["past.c"]
+                and an._read_text(repo / "image.c") is None
+                and an._read_text(repo / "last.c") is None,
+            )
+            (repo / "past.c").rename(base / "past.c")
+            an = mod.RepoAnalyzer(str(repo))
+            check(
+                f"{g}: a token inside a binary file detects nothing",
+                an.judge_platforms(any_ext) == ({}, {}),
+            )
+            (base / "past.c").rename(repo / "past.c")
+
+            named = ["test", "Tests", "__tests__", "_examples", "E2E", "testdata"]
+            named += ["test-data", "FIXTURES", "__mocks__", "mockups", "samples"]
+            named += ["archive", "_Archived", "example_data", "mockup", "Sample"]
+            named += ["test-fixtures", "test_fixtures"]
+            near = ["contest", "latest", "testing", "spec", "specs", "mocking"]
+            near += ["archiver", "my-tests", "test.d", "example"]
+            check(
+                f"{g}: test directories match by whole name, in any case",
+                [d for d in named if not an._in_test_dir(f"a/{d}/b/x.py")] == []
+                and [d for d in near if an._in_test_dir(f"a/{d}/b/x.py")] == [],
+            )
+            check(
+                f"{g}: a file's own name doesn't put it in a test directory",
+                not an._in_test_dir("tests") and not an._in_test_dir("src/fixtures"),
+            )
+            named = ["services/archive/a.go", "crates/e2e/src/a.rs", "infra/test/a.tf"]
+            named += ["x/Packages/samples/a.ts", "envs/test/a.tf"]
+            tested = ["tests/fixtures/services/archive/a.go", "services/a/test/b.go"]
+            tested += ["services/archive/tests/a.go", "services/e2e/fixtures/a.go"]
+            tested += ["src/test/a.java", "test/a.go", "myservices/test/a.go"]
+            check(
+                f"{g}: a service, package or environment named like a test directory isn't one",
+                [r for r in named if an._in_test_dir(r)] == []
+                and [r for r in tested if not an._in_test_dir(r)] == [],
+            )
+
+            go = ["go.mod", "main.go"]
+            mixed = _on_index(
+                mod,
+                base,
+                [*go, "tests/run.py", "design/mocks/Home.tsx", "archive/2019/App.vue"],
+            )
+            detected, weak = mixed.judge_platforms(bundled[g])
+            check(
+                f"{g}: files under test, mock and archive directories detect nothing and are named",
+                set(detected) == {"go"}
+                and set(weak) == {"python", "react", "vue"}
+                and weak["python"]["name"] == "Python"
+                and "`tests/run.py`" in weak["python"]["why"]
+                and "`archive/2019/App.vue`" in weak["vue"]["why"],
+            )
+            # Java and Kotlin packages often start com.example.
+            java = _on_index(mod, base, ["src/main/java/com/example/App.java"])
+            check(
+                f"{g}: a com/example package is code",
+                "java" in java.detect_platforms(bundled[g]),
+            )
+
+            shows = [".github/workflows/ci.yml", "examples/go/main.go", "run.sh"]
+            shows += ["package.json", "Tests/check.py"]
+            only = _on_index(mod, base, shows).judge_platforms(bundled[g])
+            plus = _on_index(mod, base, [*shows, "lib.rs"]).judge_platforms(bundled[g])
+            check(
+                f"{g}: in a repo with no code outside test directories, they count",
+                set(only[0]) == {"go", "python", "node", "github_actions"}
+                and only[1] == {}
+                and set(plus[0]) == {"rust", "node", "github_actions"}
+                and set(plus[1]) == {"go", "python"},
+            )
+
+            root = ["eslint.config.mjs", ".eslintrc.cjs", "conftest.py", "setup.py"]
+            root += ["noxfile.py", "gulpfile.js", "Gruntfile.js", "vite.config.ts"]
+            root += [".pnp.cjs", "karma.conf.js", "jest.setup.ts", "dangerfile.ts"]
+            root += ["vitest.workspace.ts", "webpack.config.dev.js"]
+            root += ["gulpfile.babel.js"]
+            root += ["tasks.py", "fabfile.py", "dodo.py", "toxfile.py", "conanfile.py"]
+            root += ["flake.nix", "shell.nix", "default.nix", "devenv.nix", "mix.exs"]
+            root += ["Package.swift", "Package@swift-5.10.swift", "Dangerfile.swift"]
+            root += ["Project.swift", "Workspace.swift", "Jenkinsfile.groovy"]
+            root += ["project.clj", "build.clj", "build.fsx", "build.rs", "build.zig"]
+            plain = ["app.py", "config.ts", "setup.js", "home.nix", "App.swift"]
+            plain += ["a.exs", "mybuild.rs", "core.clj", *(f"x/{rel}" for rel in root)]
+            # These have no source extension, so they never were code.
+            root += ["Rakefile", "justfile", "build.sh", "build.gradle.kts"]
+
+            def shows_code(rel: str, mod=mod, guidance=bundled[g]) -> bool:
+                an = _on_index(mod, base, [rel, "examples/go/main.go"])
+                return "go" not in an.detect_platforms(guidance)
+
+            wrong = [r for r in root if shows_code(r)]
+            wrong += [r for r in plain if not shows_code(r)]
+            check(
+                f"{g}: tooling at the root isn't code outside test directories, and elsewhere it is {wrong}",
+                not wrong,
+            )
+            mains = ["a.lua", "a.zig", "a.hs", "models/a.sql", "a.jl", "a.ex", "a.R"]
+            others = ["a.md", "a.json", "a.sh", "build.gradle.kts", "a.html", "a.proto"]
+            fixtures = ["tests/fixtures/app.py", "tests/fixtures/main.go"]
+            check(
+                f"{g}: fixtures stay fixtures beside code no block covers",
+                [
+                    rel
+                    for rel in [*mains, *others]
+                    if (
+                        "python"
+                        in _on_index(mod, base, [rel, *fixtures]).detect_platforms(
+                            bundled[g]
+                        )
+                    )
+                    == (rel in mains)
+                ]
+                == [],
+            )
+
+        # A content-only block seen only in tests, through a whole run.
+        jwt = make_repo(
+            base,
+            "jwt-tests",
+            {"main.go": "package main\n", "tests/a.py": "import jwt\n"},
+            git=False,
+        )
+        out = generate(GENERATORS["security"], jwt, None)
+        check(
+            "security: JWT code only in tests loads no checklist, and the skill says so",
+            "## JWT Authentication Checklist" not in out
+            and "   - **JWT Authentication**: no checklist loaded, seen only under "
+            "test, fixture, mock, example or archive directories, such as "
+            "`tests/a.py`\n"
+            in out,
+        )
+
+
+def check_evidence_in_tests_opt_in() -> None:
+    """#298 item 3: a block about tests finds its patterns in test directories."""
+    swift_testing = _bundled_guidance()["peer"]["apple"]["swift_testing"]
+    without = {k: v for k, v in swift_testing.items() if k != EVIDENCE_KEYS[2]}
+    content_only = {"detect_content": ["^import Testing"]}
+    either = {
+        "detect_mode": "any",
+        "detect_files": ["**/Testing/*.swift"],
+        **content_only,
+    }
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-optin-") as tmp:
+        base = Path(tmp)
+        app = make_repo(
+            base,
+            "app",
+            {
+                "Package.swift": "// swift-tools-version:6.0\n",
+                "Sources/App.swift": "import Foundation\n",
+                "Tests/AppTests/A.swift": "import Testing\n",
+                "Tests/AppTests/B.swift": "import Testing\n",
+            },
+            git=False,
+        )
+        fixture = make_repo(
+            base,
+            "fixture",
+            {"main.go": "package main\n", "tests/T.swift": "import Testing\n"},
+            git=False,
+        )
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            an = mod.RepoAnalyzer(str(app))
+            hit, _why = an._judge(swift_testing)
+            missed, why = an._judge(without)
+            check(
+                f"{g}: detect_content_in_tests finds Swift Testing in Tests/, and nothing else does",
+                hit and not missed and "`Tests/AppTests/A.swift`" in why,
+            )
+            opted = {"detect_content_in_tests": True}
+            check(
+                f"{g}: detect_content_in_tests works for content-only and 'any' blocks",
+                an._judge(content_only | opted) == (True, "")
+                and an._judge(either | opted) == (True, "")
+                and not an._judge(content_only)[0]
+                and "`Tests/AppTests/A.swift`" in an._judge(either)[1],
+            )
+            check(
+                f"{g}: a block about tests keeps its test paths first",
+                an.map_component_paths({"t": swift_testing})["t"] == ["Tests/AppTests"],
+            )
+            hit, why = mod.RepoAnalyzer(str(fixture))._judge(swift_testing)
+            check(
+                f"{g}: a Swift fixture in another repo isn't Swift Testing",
+                not hit and "`tests/T.swift`" in why,
+            )
+            # Both signals of an "all" block must be somewhere before it's named.
+            two = {
+                "detect_mode": "all",
+                "detect_files": ["Package.swift"],
+                "detect_content": ["^import Testing"],
+            }
+            check(
+                f"{g}: an 'all' block is named only when both its signals were seen",
+                an._judge(two)[1].endswith("`Tests/AppTests/A.swift`")
+                and an._judge(two | {"detect_content": ["^import Nope"]}) == (False, "")
+                and an._judge(two | {"detect_files": ["Nope"]}) == (False, "")
+                and an._judge(two | {"detect_files": []}) == (False, ""),
+            )
+
+
+# (block, a file that isn't enough and its text, one that is and its text).
+WEAK_FILES = (
+    ("docker", ".dockerignore", ".git\n", "Dockerfile", ""),
+    ("docker", "Dockerfile.dockerignore", ".git\n", "a/compose.yaml", ""),
+    ("ruby", "Gemfile", 'gem "fastlane"\n', "Gemfile", "gem 'rails', '~> 8.0'\n"),
+    ("ruby", "fastlane/actions/x.rb", "x\n", "app/models/user.rb", ""),
+    ("android", "build.gradle", "plugins { id 'java' }\n", "app/build.gradle", "android {\n"),
+    ("android", "build.gradle.kts", "java {}\n", "app/src/main/AndroidManifest.xml", ""),
+    ("csharp", "Engine.sln", "Engine.vcxproj\n", "App/App.csproj", ""),
+    ("csharp", "Engine.sln", '"E", "E\\E.vcxproj", "{1}"\n', "App.sln", '"A", "A\\A.fsproj", "{1}"\n'),
+    ("openapi", "openapitools.json", "{}\n", "docs/openapi.yaml", ""),
+    ("openapi", "openapi-config.json", "{}\n", "openapi-config.json", '{"openapi": "3.1.0"}\n'),
+    ("apple_app_target", "project.yml", "title: nlp\n", "project.yml", "name: App\ntargets:\n"),
+    ("angular", "src/app.module.ts", "from '@nestjs/common'\n", "src/app.module.ts", "from '@angular/core'\n"),
+    ("react_native", "app.json", '{"buildpacks": []}\n', "app.json", '{"expo": {}}\n'),
+    ("kubernetes", "deploy/env.yaml", "region: x\n", "deploy/web.yaml", "apiVersion: v1\n"),
+    ("kubernetes", "manifests/site.yaml", "node: x\n", "deploy/helmfile.yaml", ""),
+    ("kubernetes", "deploy/env.yaml", "resources:\n", "deploy/prod/kustomization.yaml", "namespace: x\n"),
+    ("kubernetes", "deploy/env.yaml", "region: x\n", "deploy/helmfile.d/web.yaml", "releases:\n"),
+    ("gitlab_ci", ".gitlab/triage.yml", "rules: []\n", ".gitlab/ci/a.yml", "job:\n  script: make\n"),
+)  # fmt: skip
+
+
+def check_weak_files() -> None:
+    """#298 item 4: a file other tools use too needs more than its name."""
+    bundled = _bundled_guidance()
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-weak-") as tmp:
+        base = Path(tmp)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            blocks = {k: d for tree in bundled[g].values() for k, d in tree.items()}
+            unproved = {k for k, d in blocks.items() if d.get("detect_weak_files")}
+            for n, (key, weak, weak_text, real, real_text) in enumerate(WEAK_FILES):
+                if key not in blocks:
+                    continue
+                unproved.discard(key)
+                # A file of another platform, so the repo has code of its own.
+                alone = make_repo(
+                    base, f"{g}{n}a", {"main.rs": "", weak: weak_text}, git=False
+                )
+                both = make_repo(
+                    base,
+                    f"{g}{n}b",
+                    {"main.rs": "", weak: weak_text} | {real: real_text},
+                    git=False,
+                )
+                hit, why = mod.RepoAnalyzer(str(alone))._judge(blocks[key])
+                check(
+                    f"{g}/{key}: {weak} alone isn't enough, and is named",
+                    not hit
+                    and why.startswith("seen only in files that don't show")
+                    and f"`{weak}`" in why,
+                )
+                check(
+                    f"{g}/{key}: {real} is enough",
+                    mod.RepoAnalyzer(str(both))._judge(blocks[key]) == (True, ""),
+                )
+            check(
+                f"{g}: every block with weak files is covered {unproved}", not unproved
+            )
+            split = mod._split_weak_globs(
+                ["app.json", "**/Deploy/**", "**/*.rb", "x/**/y"],
+                ["**/app.json", "**/deploy/**", "**/fastlane/**"],
+            )
+            check(
+                f"{g}: a glob in both keys is weak itself, and one only in the weak key an exception",
+                split == (("**/*.rb", "x/**/y"), ("**/fastlane/**",)),
+            )
+
+
+# What #298 and the reviews of its fix saw. (what the repo is, the files that
+# matter and their text, how many data files are around them, the platforms
+# detected). A platform only one generator covers is looked for only there.
+REAL_REPOS = (
+    # The issue's, whose other platforms must not load, and near ones that must.
+    ("a token inside a binary file", {"app.py": "", "logo.c": "\x89PNG\0\0jsonwebtoken\n"}, 0, "python"),
+    ("one archived file", {"app.py": "", "archive/2019/App.vue": ""}, 0, "python"),
+    ("a couple of scripts among thousands of data files", {"scripts/a.py": "", "scripts/b.py": ""}, 3000, ""),
+    ("a .dockerignore with no Dockerfile", {"app.py": "", ".dockerignore": ".git\n"}, 0, "python"),
+    ("build-automation Ruby", {"App/A.swift": "import SwiftUI\n", "Package.swift": "", "Gemfile": 'gem "fastlane"\n', "Rakefile": "", "fastlane/Fastfile": "", "fastlane/actions/x.rb": ""}, 0, "swift swiftui swiftpm"),
+    ("the same with a Dockerfile", {"app.py": "", ".dockerignore": ".git\n", "Dockerfile": ""}, 0, "python docker"),
+    ("a Rails app", {"Gemfile": "gem 'rails', '~> 8.0'\n", "config/application.rb": "", "app/models/user.rb": ""}, 0, "ruby"),
+    ("tests and design mocks", {"main.go": "", "tests/run.py": "import jwt\n", "design/mocks/Home.tsx": "", "design/mockup/A.vue": ""}, 0, "go"),
+    # The reviews': the ones listed must load.
+    ("an F# solution", {"App.sln": '"App", "App\\App.fsproj", "{1}"\n', "App/Program.fs": ""}, 0, "csharp"),
+    ("a Visual Basic solution", {"App.sln": '"App", "App\\App.vbproj", "{1}"\n', "App/P.vb": ""}, 0, "csharp"),
+    ("a C++ solution", {"App.sln": '"App", "App\\App.vcxproj", "{1}"\n', "App/main.cpp": ""}, 0, ""),
+    ("two PHP files among 401", {"login.php": "", "upload.php": ""}, 399, "php"),
+    ("one PHP file on a large static site", {"site/contact.php": ""}, 9000, "php"),
+    ("a Unity project", {"Assets/Net.cs": "", "Assets/Player.cs": "", "ProjectSettings/ProjectVersion.txt": ""}, 9000, "csharp"),
+    ("a two-file Lambda authorizer", {"functions/authorizer/handler.py": "import jwt\n", "functions/authorizer/keys.py": ""}, 500, "python jwt"),
+    ("a Lambda in a repo of any size", {"functions/authorizer/lambda_function.py": ""}, 9000, "python"),
+    ("a two-file Ruby service", {"auth/main.rb": "", "auth/db.rb": "", "auth/Gemfile": 'gem "sinatra"\n'}, 500, "ruby"),
+    ("a two-file Java service", {"auth/Auth.java": "", "auth/Token.java": ""}, 500, "java"),
+    ("one Supabase function", {"supabase/functions/pay/index.ts": ""}, 500, "node"),
+    ("one Supabase function in a repo of any size", {"supabase/functions/pay/index.ts": ""}, 9000, "node"),
+    ("a service named archive", {"services/archive/go.mod": "", "services/archive/main.go": ""}, 0, "go"),
+    ("a crate named e2e", {"app.ts": "", "crates/e2e/src/lib.rs": ""}, 0, "node rust"),
+    ("a test environment", {"app.py": "", "infra/test/main.tf": ""}, 0, "python terraform"),
+    ("a service in a fixture", {"app.py": "", "tests/fixtures/services/archive/main.go": ""}, 0, "python"),
+    ("only examples and a workflow", {".github/workflows/ci.yml": "", "examples/go/main.go": "", "examples/py/app.py": ""}, 0, "go python github_actions"),
+    ("examples with a linter config", {"eslint.config.js": "", "examples/a/main.go": "", "examples/a/main.tf": ""}, 0, "node go terraform"),
+    ("examples with a flake.nix", {"flake.nix": "", "examples/a/main.go": "", "examples/a/main.py": "import jwt\njwt.decode(x)\n", "examples/a/main.tf": "", "examples/a/App.tsx": "", "examples/a/Dockerfile": ""}, 0, "go python react terraform docker jwt"),
+    ("Nix code with examples", {"flake.nix": "", "modules/web.nix": "", "examples/a/main.go": ""}, 0, ""),
+    ("examples with a tasks.py", {"tasks.py": "", "examples/a/main.go": ""}, 0, "go python"),
+    ("a binary Swift package with examples", {"Package.swift": "", "Examples/A/A.swift": "import SwiftUI\n"}, 0, "swift swiftui swiftpm"),
+    ("a Lua plugin with fixtures", {"lua/p.lua": "", "tests/fixtures/app.py": "import jwt\n", "tests/fixtures/A.vue": ""}, 0, ""),
+    ("a kustomization under deploy/", {"main.go": "", "deploy/prod/kustomization.yaml": "namespace: prod\n"}, 0, "go kubernetes"),
+)  # fmt: skip
+
+
+def check_real_repos() -> None:
+    """The repos #298 and its reviews named detect what they are built on."""
+    bundled = _bundled_guidance()
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-real-") as tmp:
+        base = Path(tmp)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            covered = {key for tree in bundled[g].values() for key in tree}
+            for n, (what, files, around, platforms) in enumerate(REAL_REPOS):
+                root = make_repo(base, f"{g}{n}", files, git=False)
+                data = [f"data/{i}.csv" for i in range(around)]
+                got = _on_index(mod, root, [*files, *data]).detect_platforms(bundled[g])
+                check(
+                    f"{g}: {what} detects {platforms or 'nothing'} {list(got)}",
+                    set(got) == set(platforms.split()) & covered,
+                )
+
+
+def check_guidance_names_test_dirs() -> None:
+    """A custom block whose glob names a test directory finds its files there."""
+    rels = ["app.py", "tests/unit/test_a.py", "web/__tests__/a.ts", "e2e/login.spec.ts"]
+    rels += ["e2e/fixtures/b.spec.ts", "mocks/c.py"]
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-named-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(
+            base,
+            "repo",
+            {**dict.fromkeys(rels, ""), "tests/unit/test_a.py": "import pytest\n"},
+            git=False,
+        )
+        # None of these blocks has a key this detection added.
+        blocks = {
+            "plain": {"detect_files": ["tests/**/*.py"]},
+            "deep": {"detect_files": ["**/tests/**/*.py"]},
+            "wild": {"detect_files": ["test*/**/*.py"]},
+            "js": {"detect_files": ["**/__tests__/**"]},
+            "e2e": {"detect_files": ["e2e/**/*.spec.ts"]},
+            "all": {
+                "detect_mode": "all",
+                "detect_files": ["tests/**/*.py"],
+                "detect_content": ["^import pytest"],
+            },
+        }
+        # Its files are there too, but only a wildcard says so.
+        star = {"name": "Star", "detect_files": ["**/*.spec.ts"]}
+        guidance = base / "custom.yaml"
+        guidance.write_text(json.dumps({"testing": blocks | {"star": star}}))
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            an = mod.RepoAnalyzer(str(repo))
+            missed = [key for key, data in blocks.items() if not an._judge(data)[0]]
+            check(
+                f"{g}: a glob that names a test directory detects its files there {missed}",
+                not missed,
+            )
+            hit, why = an._judge(star)
+            check(
+                f"{g}: a glob that only reaches into a test directory doesn't",
+                not hit and "`e2e/login.spec.ts`" in why,
+            )
+            outside, inside, _ = an._evidence_for(["tests/**/*.py", "**/*c.py"])
+            check(
+                f"{g}: naming one test directory says nothing about another",
+                "tests/unit/test_a.py" in outside and "mocks/c.py" in inside,
+            )
+            printed = io.StringIO()
+            args = ("-g", str(guidance), "--no-service-map", "-n")
+            status, _err = run_main(mod, str(repo), *args, stdout=printed)
+            check(
+                f"{g}: a guidance file with none of the evidence keys still works that way",
+                status == 0
+                and f"Detected {len(blocks)} platform(s):" in printed.getvalue()
+                and "  - Star: seen only under test" in printed.getvalue(),
+            )
+
+
+def check_search_limit() -> None:
+    """A content search that its file limit ends is reported, never dropped."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-limit-") as tmp:
+        code = [f"src/m{n}.ts" for n in range(5)]
+        tests = [f"e2e/m{n}.spec.ts" for n in range(5)]
+        last, test = "src/z.ts", "e2e/z.spec.ts"
+        repo = make_repo(
+            Path(tmp),
+            "repo",
+            {
+                **dict.fromkeys([*code, *tests], ""),
+                last: "import 'jsonwebtoken'\n",
+                test: "from '@playwright/test'\n",
+            },
+            git=False,
+        )
+        token = {"detect_content": ["jsonwebtoken"]}
+        both = {"detect_mode": "all", "detect_files": ["**/*.ts"], **token}
+        suite = {
+            "detect_mode": "all",
+            "detect_files": ["e2e/**/*.spec.ts"],
+            "detect_content": ["@playwright/test"],
+        }
+        named = {"detect_files": ["e2e/*.ts", "src/*.ts"]}
+        weak = {
+            **named,
+            "detect_weak_files": named["detect_files"],
+            "detect_content": ["@playwright/test"],
+        }
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            full = mod.RepoAnalyzer.MAX_SEARCHED_FILES
+            mod.RepoAnalyzer.MAX_SEARCHED_FILES = 5
+            stopped = "the search for its patterns stopped after 5 files"
+
+            def judge(rels: list[str], block: dict, mod=mod):
+                return _on_index(mod, repo, rels)._judge(block)
+
+            check(
+                f"{g}: test files a block names are searched, however much code there is",
+                full == 5000
+                and judge([*code, last, test], suite) == (True, "")
+                and judge([*code, last, test], suite | {"detect_mode": "any"})[0]
+                and judge([*code, last, test], weak) == (True, ""),
+            )
+            check(
+                f"{g}: code is searched, however many test files a block names",
+                judge([*tests, test, last], both | named) == (True, ""),
+            )
+            check(
+                f"{g}: a platform whose search stopped at the limit is named with that reason",
+                judge([*code, last], token) == (False, stopped)
+                and judge([*code, last], both) == (False, stopped)
+                and judge([*code[1:], last], token) == (True, ""),
+            )
+            check(
+                f"{g}: a search that read every file without a match names nothing",
+                judge(code, token) == (False, "") and judge(code, both) == (False, ""),
+            )
+            hit, why = judge([*code, last], weak)
+            check(
+                f"{g}: a reason that names a file says when the search stopped as well",
+                not hit
+                and why.startswith("seen only in files that don't show")
+                and why.endswith(f"`src/m0.ts`; {stopped}"),
+            )
+            data = [f"data/{n}.csv" for n in range(1000)]
+            hit, why = judge(
+                [*code, last, test, *data], suite | {"detect_manifests": ["x"]}
+            )
+            check(
+                f"{g}: a search that found its answer elsewhere isn't said to have stopped",
+                not hit
+                and why.endswith("`e2e/z.spec.ts`, with no manifest or entry point"),
+            )
+
+
+# Each block with detect_manifests: a file of its code, and for each of those globs
+# a path that only it matches. Written without a manifest beside them, the entry
+# points among these are what is deployed.
+SWIFT_MANIFESTS = (
+    "Package.swift App.xcodeproj/project.pbxproj project.yml ios/Project.swift"
+)
+MANIFESTS = {
+    "go": ("a.go", "svc/go.mod go.work"),
+    "python": ("a.py", "jobs/x/requirements-dev.txt pyproject.toml setup.py setup.cfg Pipfile a/manage.py wsgi.py a/asgi.py web/app.py f/lambda_function.py function_app.py"),
+    "java": ("A.java", "pom.xml build.gradle a/build.gradle.kts build.xml src/main/webapp/WEB-INF/web.xml"),
+    "node": ("a.ts", "package.json deno.json deno.jsonc web/tsconfig.json wrangler.toml api/wrangler.json wrangler.jsonc supabase/functions/pay/index.ts netlify/functions/pay.ts"),
+    "rust": ("a.rs", "Cargo.toml"),
+    "csharp": ("A.cs", "App/App.csproj ProjectSettings/ProjectVersion.txt Assets/Game.asmdef Site/Web.config"),
+    "ruby": ("a.rb", "config/application.rb auth/config.ru x.gemspec auth/app.rb f/lambda_function.rb"),
+    "react": ("A.tsx", "package.json web/next.config.js"),
+    "vue": ("A.vue", "package.json web/nuxt.config.ts"),
+    "angular": ("a.component.ts", "package.json web/angular.json"),
+    "android": ("A.kt", "app/src/main/AndroidManifest.xml build.gradle app/build.gradle.kts"),
+    "flutter": ("a.dart", "app/pubspec.yaml"),
+    **dict.fromkeys(
+        ("swift", "swiftui", "macos_app", "cloudkit", "apple_on_device_ai", "swift_testing"),
+        ("A.swift", SWIFT_MANIFESTS),
+    ),
+}  # fmt: skip
+
+
+def check_manifests() -> None:
+    """Every glob in detect_manifests makes one file enough, whatever the count."""
+    bundled = _bundled_guidance()
+    data = [f"data/f{n}.csv" for n in range(2000)]
+    imports = ("SwiftUI", "AppKit", "CloudKit", "FoundationModels", "Testing")
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-manif-") as tmp:
+        text = "".join(f"import {name}\n" for name in imports)
+        repo = make_repo(Path(tmp), "repo", {"A.swift": text}, git=False)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            blocks = {k: d for tree in bundled[g].values() for k, d in tree.items()}
+            held = {k for k, block in blocks.items() if block.get("detect_manifests")}
+            wrong = sorted(held ^ (MANIFESTS.keys() & blocks.keys()))
+            for key in sorted(held & MANIFESTS.keys()):
+                block, (code, paths_) = blocks[key], MANIFESTS[key]
+
+                def judge(rels: list[str], block=block, mod=mod) -> bool:
+                    return _on_index(mod, repo, [*rels, *data])._judge(block)[0]
+
+                if judge([code]):
+                    wrong.append(f"{key}: {code} alone")
+                wrong += [
+                    f"{key}: {rel}" for rel in paths_.split() if not judge([code, rel])
+                ]
+                # Without its own path here, a glob could go and nothing would fail.
+                globs = block["detect_manifests"]
+                only = [
+                    [glob for glob in globs if mod.glob_match(rel, glob)]
+                    for rel in paths_.split()
+                ]
+                wrong += [f"{key}: no path for {p}" for p in globs if [p] not in only]
+            check(
+                f"{g}: one manifest or entry point is enough whatever the count {wrong}",
+                not wrong,
+            )
+
+
+def check_tiny_share() -> None:
+    """#298 item 5: a handful of files that are a tiny share isn't a platform."""
+    bundled = _bundled_guidance()
+
+    def files(n: int, name: str = "data/f{}.csv") -> list[str]:
+        return [name.format(i) for i in range(n)]
+
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-share-") as tmp:
+        base = Path(tmp)
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            python = bundled[g]["backend"]["python"]
+
+            def judge(rels: list[str], block: dict = python, mod=mod):
+                return _on_index(mod, base, rels)._judge(block)
+
+            handful = mod.RepoAnalyzer.MAX_HANDFUL_FILES
+            one_in = mod.RepoAnalyzer.TINY_SHARE_ONE_IN
+            check(
+                f"{g}: the share limits are 5 files and 1 in 1,000",
+                (handful, one_in) == (5, 1000),
+            )
+            five = files(handful, "src/m{}.py")
+            check(
+                f"{g}: one file in 1,000 is enough, and one in 1,001 isn't",
+                judge(["a.py", *files(999)]) == (True, "")
+                and judge(["a.py", *files(1000)])
+                == (
+                    False,
+                    "seen in only 1 of 1,001 files, such as `a.py`, with no manifest or "
+                    "entry point",
+                ),
+            )
+            check(
+                f"{g}: five files in 5,000 are enough, and five in 5,001 aren't",
+                judge([*five, *files(4995)])[0]
+                and not judge([*five, *files(4996)])[0]
+                and "5 of 5,001 files" in judge([*five, *files(4996)])[1],
+            )
+            check(
+                f"{g}: six files are enough in a repo of any size",
+                judge([*five, "z.py", *files(9000)])[0],
+            )
+            check(
+                f"{g}: one file in a three-file repo is enough",
+                judge(["a.py", "b.csv", "c.csv"])[0],
+            )
+            check(
+                f"{g}: one manifest is enough whatever the count, at any depth",
+                judge(["pyproject.toml", *files(9000)])[0]
+                and judge(["a.py", "jobs/x/requirements-dev.txt", *files(9000)])[0],
+            )
+            check(
+                f"{g}: a manifest in a test directory isn't one, and test files aren't in the share",
+                not judge(["a.py", "tests/pyproject.toml", *files(1000)])[0]
+                and judge(["a.py", *files(500), *files(900, "tests/f{}.csv")])[0],
+            )
+            docker = bundled[g]["infrastructure"]["docker"]
+            check(
+                f"{g}: a block without detect_manifests needs one file",
+                judge(["ops/Dockerfile", *files(9000)], docker)[0],
+            )
+            solution = make_repo(
+                base,
+                f"{g}-sln",
+                {"App.sln": '"App", "App\\App.fsproj", "{1}"\n', "App/P.fs": ""},
+                git=False,
+            )
+            check(
+                f"{g}: a weak file whose text shows the platform is as good as a manifest",
+                _on_index(mod, solution, ["App.sln", "App/P.fs", *files(9000)])._judge(
+                    bundled[g]["backend"]["csharp"]
+                )
+                == (True, ""),
+            )
+            unnamed = [
+                key
+                for category in ("backend", "web", "apple")
+                for key, data in bundled[g][category].items()
+                if any(re.fullmatch(r"\*\*/\*\.\w+", p) for p in data["detect_files"])
+                # An Xcode project's own files are manifests, and any .php file
+                # is an entry point, so one file is enough for either.
+                and key not in ("apple_app_target", "php")
+                and not data.get("detect_manifests")
+            ]
+            check(
+                f"{g}: every language's block names its manifests {unnamed}",
+                not unnamed,
+            )
+
+            # Content blocks: a stray Swift script isn't an Apple app.
+            stray = make_repo(
+                base,
+                f"{g}-stray",
+                {
+                    "tools/icon.swift": "import AppKit\nimport SwiftUI\n",
+                    **dict.fromkeys(files(1000), ""),
+                },
+                git=False,
+            )
+            apple = bundled[g]["apple"]
+            for key in ("swiftui", "macos_app"):
+                hit, why = mod.RepoAnalyzer(str(stray))._judge(apple[key])
+                check(
+                    f"{g}/{key}: one Swift script among 1,000 other files isn't enough",
+                    not hit and "1 of 1,001 files, such as `tools/icon.swift`" in why,
+                )
+            (stray / "Package.swift").write_text("// swift-tools-version:6.0\n")
+            an = mod.RepoAnalyzer(str(stray))
+            check(
+                f"{g}: a Package.swift makes the same script enough",
+                an._judge(apple["swiftui"])[0] and an._judge(apple["macos_app"])[0],
+            )
+
+
+def check_detection_ranking() -> None:
+    """#298 item 6: a path with only test files never displaces one with code."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-rank-") as tmp:
+        base = Path(tmp)
+        block = {"py": {"name": "Py", "detect_files": ["**/*.py"]}}
+        rels = [f"tests/{d}/t{n}.py" for d in "abcdefg" for n in range(9)]
+        # Five files, four of them tests: ranked by its one file of code.
+        rels += ["svc/api/main.py", *(f"svc/api/tests/t{n}.py" for n in range(4))]
+        rels += ["svc/web/a.py", "svc/web/b.py", "cli.py"]
+        code = ["svc/web", "cli.py", "svc/api"]
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            paths_ = _on_index(mod, base, rels).map_component_paths(block)["py"]
+            check(
+                f"{g}: paths with code come first, ranked by their code {paths_}",
+                paths_ == code + [f"tests/{d}" for d in "abcdefg"],
+            )
+            check(
+                f"{g}: 'and N more' hides only test paths here",
+                mod.format_paths(paths_)
+                == "`svc/web`, `cli.py`, `svc/api`, `tests/a`, `tests/b`, `tests/c`, and 4 more",
+            )
+            suite = _on_index(mod, base, [r for r in rels if r.startswith("tests/")])
+            check(
+                f"{g}: a repo of only tests ranks them by size",
+                suite.map_component_paths(block)["py"]
+                == [f"tests/{d}" for d in "abcdefg"],
+            )
+            tests = ["spec/models/a_spec.rb", "spec/support/b.rb", "lib/x/a_spec.rb"]
+            tests += [
+                "AppTests/a/A.swift",
+                "App.UiTests/P.cs",
+                "App/T/LoginTests.swift",
+            ]
+            tests += ["pkg/a_test.go", "a/test_b.py", "b_test.py", "test_c.py"]
+            tests += ["web/a.test.ts", "web/a.spec.tsx", "j/ATest.java", "k/ATest.kt"]
+            plain = ["specs/a.rb", "inspec/a.rb", "contests/a.py", "src/contest.py"]
+            plain += ["src/latest.py", "pkg/test.go", "a/tests.py", "web/spec.ts"]
+            plain += ["App/Test.swift", "j/Tester.java", "k/Contest.kt", "test_a/b.go"]
+            check(
+                f"{g}: the ranking knows a test file by its name or directory",
+                [r for r in tests if not mod.RepoAnalyzer.TEST_PATH.search(r)] == []
+                and [r for r in plain if mod.RepoAnalyzer.TEST_PATH.search(r)] == [],
+            )
+            rails = [f"spec/{d}/{n}_spec.rb" for d in "abcdefg" for n in range(9)]
+            rails += ["app/models/user.rb", "app/jobs/x.rb", "lib/x.rb"]
+            rails += ["lib/x_spec.rb", "lib/y_spec.rb"]
+            ruby = _on_index(mod, base, rails)
+            named = ruby.map_component_paths({"rb": {"detect_files": ["**/*.rb"]}})[
+                "rb"
+            ]
+            check(
+                f"{g}: spec/ ranks last, and still shows what the repo uses {named}",
+                named[:3] == ["app/jobs", "app/models", "lib/x.rb"]
+                and set(named[3:])
+                == {f"spec/{d}" for d in "abcdefg"} | {"lib/x_spec.rb", "lib/y_spec.rb"}
+                and ruby._evidence_paths()[1] == [],
+            )
+
+
+def check_weak_evidence_shown() -> None:
+    """#298: evidence that doesn't count is printed, and the skill names it."""
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-shown-") as tmp:
+        base = Path(tmp)
+        repo = make_repo(
+            base,
+            "shown",
+            {
+                "main.go": "package main\n",
+                ".dockerignore": ".git\n",
+                "tests/`x`!{0}\n# Heading/" + "n" * 200 + ".py": "x = 1\n",
+            },
+            git=False,
+        )
+        for g, path in GENERATORS.items():
+            mod = load_generator(path)
+            printed = io.StringIO()
+            status, _err = run_main(
+                mod, str(repo), "-o", "out.md", "-f", "--no-service-map", stdout=printed
+            )
+            text = (repo / "out.md").read_text()
+            docker = (
+                "seen only in files that don't show the repo uses it, such as "
+                "`.dockerignore`"
+            )
+            check(
+                f"{g}: the summary prints each platform whose evidence was too weak",
+                status == 0
+                and "Not detected, because the evidence was too weak (2):\n"
+                in printed.getvalue()
+                and f"  - Docker: {docker}\n" in printed.getvalue()
+                and "  - Python: seen only under test" in printed.getvalue(),
+            )
+            step = _between(text, "3. **Detect platforms**", "\n4. ")
+            line = next(
+                (ln for ln in step.splitlines() if ln.startswith("   - **Python**")), ""
+            )
+            check(
+                f"{g}: the skill's step 3 names each one, and what to do about it",
+                f"   - **Docker**: no checklist loaded, {docker}\n" in step
+                and "review it as an unknown platform (see Self-Healing)" in step
+                and not detection_line(text, "Docker"),
+            )
+            check(
+                f"{g}: a hostile path in such a line stays one bounded code span [{len(line)}]",
+                line.endswith("…``")
+                and "``tests/`x`\\x21{0}\\x0a# Heading/nnn" in line
+                and len(line) < 500
+                and "\n# Heading" not in text
+                and not command_marks(text),
+            )
+            check_rendering(f"{g}/weak-evidence", text)
+            clean = make_repo(
+                base, f"clean-{g}", {"main.go": "package main\n"}, git=False
+            )
+            printed = io.StringIO()
+            run_main(
+                mod,
+                str(clean),
+                "-o",
+                "out.md",
+                "-f",
+                "--no-service-map",
+                stdout=printed,
+            )
+            check(
+                f"{g}: with no weak evidence, neither says anything about it",
+                "too weak" not in printed.getvalue()
+                and "no checklist loaded" not in (clean / "out.md").read_text().lower(),
+            )
+
+            for name, extra, needle in (
+                ("weak", {"detect_weak_files": "x"}, "detect_weak_files must list"),
+                (
+                    "unprovable",
+                    {"detect_weak_files": ["go.sum"]},
+                    "detect_weak_files needs detect_content",
+                ),
+                ("manifest", {"detect_manifests": [1]}, "detect_manifests must list"),
+                (
+                    "deep",
+                    {"detect_manifests": ["**/" * 9 + "x"]},
+                    "detect_manifests: glob",
+                ),
+                (
+                    "flag",
+                    {"detect_content_in_tests": "yes"},
+                    "detect_content_in_tests must be true or false",
+                ),
+            ):
+                tree = {
+                    "backend": {"go": {"name": "Go", "detect_files": ["*.go"], **extra}}
+                }
+                guidance = base / f"{g}-{name}.yaml"
+                guidance.write_text(json.dumps(tree))
+                status, err = run_main(
+                    mod, str(repo), "-g", str(guidance), "--no-service-map", "-n"
+                )
+                check(
+                    f"{g}: a bad {name} evidence key is a one-line error",
+                    status == 1
+                    and f"backend.go.{needle}" in err
+                    and err.count("\n") == 1,
+                )
+
+
 def main() -> int:
     # In-process RepoAnalyzer calls run git with this process's environment.
     env = isolated_env()
@@ -5407,6 +6340,17 @@ def main() -> int:
     check_untrusted_text()
     check_command_marks_rules()
     check_guidance_command_marks()
+    check_detection_copies()
+    check_evidence_text_and_dirs()
+    check_evidence_in_tests_opt_in()
+    check_weak_files()
+    check_real_repos()
+    check_guidance_names_test_dirs()
+    check_search_limit()
+    check_manifests()
+    check_tiny_share()
+    check_detection_ranking()
+    check_weak_evidence_shown()
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)
