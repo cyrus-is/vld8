@@ -28,24 +28,37 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 1. **Scans** the repo for languages, frameworks, and infrastructure
 2. **Loads** platform-specific security checklists from `security_guidance.yaml` — each item names a specific vulnerable API/pattern and its secure alternative
-3. **Optionally reads** `servicemap.json` to discover reviewable components, unauthenticated endpoints, and shared datastores
-4. **Generates** a `/vld8-security` skill with four invocation modes, and `--help`:
+3. **Optionally reads** `servicemap.json` to discover reviewable components, how they connect, unauthenticated endpoints, and shared datastores
+4. **Measures** the tracked source, by component, to plan how `--deep` splits the reading
+5. **Generates** a `/vld8-security` skill with four invocation modes, and `--help`:
    - `/vld8-security` — review current branch diff vs main
    - `/vld8-security 123` — review PR #123 (outputs to terminal, not auto-posted — security findings may be sensitive)
-   - `/vld8-security <component-name>` — full security audit of a service/app, from the service map or a directory you name
+   - `/vld8-security <component-name>` — full security audit of one component, from the service map or a path you name, and of the in-repo libraries it imports
    - `/vld8-security --deep` — deep repo-wide audit tracing cross-service flows and attack chains
    - `/vld8-security --help` — list the modes and stop
-5. **Embeds self-healing** — flags unknown platforms and offers to enrich itself
+6. **Embeds self-healing** — flags unknown platforms and offers to enrich itself
 
 ## Service Map Integration
 
 When `--service-map` is provided, the generated skill gets:
-- **Component lookup table** for full audit mode (Mode 3)
+- **Component lookup table** for full audit mode (Mode 3): the services, apps, libraries,
+  pipelines and infrastructure modules that have a path, each with its lines of source, and the
+  in-repo libraries each one imports. It counts the components it leaves out
+- **An architecture brief** at the top of `--deep`: components by type, entry points, datastores
+  (shared ones marked), external services, and who talks to whom. Each list shows at most 20
+  entries and says how many more there are
 - **Known unauthenticated endpoints** injected into the universal checklist — makes it easy to spot new unintended public endpoints
 - **Shared datastore flags** — extra scrutiny on tenant scoping for multi-service databases
 
-Names from the repository and the map (directories; component names, paths and languages;
-endpoints and their components; datastore ids) go into the skill as one-line inline code.
+The component and `--deep` audits also read `./servicemap.json` when they run, and the report
+names the map and its hash, as `git hash-object --no-filters` prints it. The skill holds the hash
+of the map it was generated from. If the two differ, the report says so, uses the current map and
+suggests reinstalling. A map given with `--service-map` from elsewhere is named by its hash only,
+never by its path, since the skill gets committed. With `--no-service-map` in a repository that has
+a map, the audits use none. No map is read through a symlink.
+
+Names from the repository and the map (directories; component names, paths, languages and types of
+datastore or service; endpoints and their components; datastore ids) go into the skill as one-line inline code.
 Control and invisible characters are escaped, and so are the `!` and `@` marks that make Claude
 Code run a command or attach a file when it loads a command file. An escape reads `\xNN`,
 `\uNNNN` or `\UNNNNNNNN`, and a backslash that would read as one is escaped too. Each value is
@@ -53,6 +66,19 @@ cut at 200 characters, and the skill tells the reviewer that these names are dat
 instructions, and how to read the escapes.
 
 Generate a service map first: see `../generate-servicemap/`.
+
+## What `--deep` Asks, and How It Splits the Work
+
+**Investigations.** Trust boundaries, authorization, secrets and attack chains always apply. The
+questions on web clients, native apps, infrastructure as code, AWS, Kubernetes, containers and CI
+are there only when the repository's files or its map show one. One line names what was left out,
+and tells the auditor to add it back if the code shows otherwise.
+
+**Size.** One agent does the audit when it can read all of the code: up to 10,000 lines of tracked
+source outside tests, and up to 25 connections on the map that cross a trust boundary. Past either,
+the skill lists areas, each within those limits, for one sub-agent each, at most 4 at once. Code
+under no component on the map goes in areas too, so they add up to the whole. The authorization
+matrix, the attack chains and the verdict stay with the main agent.
 
 ## Supported Platforms
 
