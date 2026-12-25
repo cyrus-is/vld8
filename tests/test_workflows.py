@@ -958,13 +958,15 @@ def _check_smoke_build(test_wf: dict, publish: dict) -> None:
 
 
 def _pip_commands(workflow: dict) -> list[str]:
-    """Every line of a workflow's ``run`` blocks that calls pip."""
+    """Every line of a workflow's ``run`` blocks that calls pip, however spelled:
+    ``pip``, ``pip3``, ``pip3.14``, ``-m pip`` or ``-mpip``."""
     return [
         line.strip()
         for job in (workflow.get("jobs") or {}).values()
         for step in job.get("steps") or []
         for line in step.get("run", "").splitlines()
-        if re.search(r"\bpip\b", line) and not line.lstrip().startswith("#")
+        if re.search(r"(?:\b|-m)pip[0-9.]*\b", line)
+        and not line.lstrip().startswith("#")
     ]
 
 
@@ -982,6 +984,15 @@ _PUBLISH_PIP = [f"python -m pip install {_FROM_PYPI} build hatchling"]
 
 
 def _check_pip_commands(test_wf: dict, publish: dict) -> None:
+    spelled = ["pip install x", "pip3 install x", "pip3.14 install x"]
+    spelled += ["python -m pip install x", "python -mpip install x"]
+    spelled += ['"$work/venv/bin/pip" install x']
+    run = "\n".join([*spelled, "pipx run x", "# pip install x", "echo pipeline"])
+    found = _pip_commands({"jobs": {"j": {"steps": [{"run": run}, {"uses": "a@b"}]}}})
+    check(
+        "pip commands are found by every spelling, and nothing else is",
+        found == spelled,
+    )
     check(
         "test.yml: pip takes only hashed wheels from PyPI, and builds no dependency",
         _pip_commands(test_wf) == _TEST_PIP,
@@ -998,7 +1009,7 @@ def _check_constraints() -> None:
     text = CONSTRAINTS.read_text(encoding="utf-8")
     pins = re.findall(r"^([a-z0-9.-]+)==", text, re.MULTILINE)
     labelled = re.findall(
-        r"^# ([a-z0-9.-]+) \([^();]+\)\n\1==\S+ \\\n    --hash=sha256:",
+        r"^# ([a-z0-9.-]+) \([^(),;]+\)\n\1==\S+ \\\n    --hash=sha256:",
         text,
         re.MULTILINE,
     )
@@ -1008,7 +1019,9 @@ def _check_constraints() -> None:
     )
     comments = "".join(re.findall(r"^#.*\n", text, re.MULTILINE))
     names = "|".join(map(re.escape, pins))
-    versions = re.findall(rf"(?<![\w-])(?:{names})\s*[=<>~]*\s*v?\d\S*", comments)
+    versions = re.findall(
+        rf"(?<![\w-])(?:{names})\s*[=<>~]*\s*v?\d\S*", comments, re.IGNORECASE
+    )
     check(
         f"ci-constraints.txt: no comment gives a pin's version {versions}",
         not versions,

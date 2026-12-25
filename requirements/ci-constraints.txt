@@ -43,6 +43,9 @@
 #      `Accept: application/vnd.pypi.simple.v1+json` and look at the `provenance`
 #      field of every pinned file. A package that was attested and no longer is
 #      needs a reason before it's merged.
+#   6. For pyyaml, raise the floor in pyproject.toml, README.md and
+#      mcp-review/README.md in the same PR: Dependabot raises only the standalone
+#      tools' requirements.txt files, and tests/test_workflows.py holds them equal.
 
 # build (MIT)
 build==1.6.1 \
