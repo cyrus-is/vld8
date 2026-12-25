@@ -4185,6 +4185,16 @@ def check_unlisted_unauthenticated_endpoints() -> None:
             == ""
             and render([component("svc-a")], [{}, None, ""])[0] == "",
         )
+        alone = [
+            [component("svc-a", endpoints=[endpoint("GET", "/", mechanism="none")])],
+            [component("svc-a", endpoints=[endpoint("GET", "/", mechanism="unknown")])],
+            [component("svc-a", stub=True)],
+        ]
+        groups = [list(named(render(components)[0])) for components in alone]
+        check(
+            f"security: each list of what is left out is shown without the others {groups}",
+            groups == [[leaves_out], [undetermined], [unsure]],
+        )
 
         # Shapes the validator leaves unchecked, or that no valid map holds.
         odd = [
