@@ -101,7 +101,7 @@ Every component shares these base fields regardless of type.
 | `type` | enum | yes | One of: `service`, `app`, `library`, `infrastructure`, `pipeline`, `datastore`, `external`. |
 | `source_repo` | string | yes | Name of the repository this component was discovered in. Must match a `name` in `repositories[]`. Null for stubs not yet resolved to a repo. |
 | `path` | string | yes (except stubs) | Path relative to repo root, with forward slashes: no leading `/`, no backslash or drive prefix (`C:`), no `.`, `..` or empty segment, no control, bidi or tag character, at most 1024 characters. Whitespace at either end and every trailing `/` are stripped first (`services/api//` is `services/api`); then a leading `./` names the same path and is dropped. `.` alone is the repository root, and a path that strips to nothing is skipped. Null for external/stub components. See [Schema 1.2 rules](#schema-12-rules). |
-| `description` | string | optional | What this component does. Supports `manual_override`. |
+| `description` | string | optional | What this component does. For a component a deploy serves at a hostname, it ends with every one of them, as in `Served at: api.example.com, my-api.vercel.app (platform default).`: schema 1.2 has no field that holds them all. Supports `manual_override`. |
 | `language` | string | optional | Primary language (lowercase): `typescript`, `python`, `go`, `rust`, `java`, `kotlin`, `ruby`, `csharp`, etc. |
 | `framework` | string | optional | Primary framework: `express`, `fastapi`, `spring-boot`, `rails`, `nextjs`, `react`, `django`, etc. |
 | `platform` | string | optional | Deployment platform: `aws-ecs`, `aws-lambda`, `kubernetes`, `cloud-run`, `vercel`, `netlify`, `heroku`, etc. |
@@ -142,7 +142,7 @@ Every component shares these base fields regardless of type.
   "method": "POST",
   "path": "/api/v1/users",
   "handler": "controllers/user.ts:createUser",
-  "public": false,
+  "public": true,
   "authentication": {
     "mechanism": "jwt",
     "details": "Bearer token validated via middleware/auth.ts"
@@ -162,12 +162,27 @@ Every component shares these base fields regardless of type.
 | `method` | string | yes | HTTP method: GET, POST, PUT, PATCH, DELETE, or `*` for catch-all. For gRPC: the RPC method name. |
 | `path` | string | yes | Route path with parameter placeholders (`:id`, `{id}`). |
 | `handler` | string | optional | File and function that handles this endpoint. |
-| `public` | boolean | yes | Whether this endpoint is exposed without authentication. |
+| `public` | boolean | yes | Whether this endpoint can be reached from outside the host its server runs on, with or without authentication. See below. |
 | `authentication` | object | optional | Auth mechanism. `mechanism` is one of: `jwt`, `api_key`, `oauth2`, `session`, `mtls`, `basic`, `none`, `unknown`. |
 | `authorization` | object | optional | Authz requirements. `type` is one of: `rbac`, `abac`, `acl`, `scope`, `none`, `unknown`. `requirements` lists specific roles/scopes/policies. |
 | `rate_limited` | boolean | optional | Whether rate limiting is applied. |
 | `description` | string | optional | What this endpoint does. |
-| `confidence` | number | yes | Confidence in this endpoint's classification. |
+| `confidence` | number | yes | Confidence in this endpoint's classification, its `public` value included. |
+
+**What `public` means:** reachable from outside the host. The server's bind address, and whether
+anything deploys or runs the server, decide it; the route and its authentication never do.
+- `authentication.mechanism` says how a caller is authenticated. So a route behind a JWT on a deployed
+  server is `public: true` with mechanism `jwt`, and an admin route with no authentication on a
+  server that listens only on loopback is `public: false` with mechanism `none`.
+- A private network is outside the host, so `public: true` doesn't mean the internet can reach it.
+- Where a crawl can't tell, it records `true` and lowers the endpoint's `confidence`: a wrong `false`
+  hides an endpoint from the security review, and a wrong `true` costs one check.
+
+A map crawled before vld8 2.0.4 may use an older reading, in which `public` meant served without
+authentication: there, an endpoint of a loopback-only server can be `true`, and one behind
+authentication on a deployed server `false`. A re-crawl settles it only for the components it
+rewrites: a `manual_override` component, a stale one and another repository's keep the values they
+had. This clarifies the field: the schema version and what the validator accepts stay as they were.
 
 #### env_vars[]
 
@@ -229,6 +244,9 @@ Every component shares these base fields regardless of type.
   "hpa": {"metric": "cpu", "target": 70}
 }
 ```
+
+`ingress.host` holds one hostname. Where a deploy serves the component at more than one, the platform's
+default hostname included, the component's `description` lists them all.
 
 ### type: "infrastructure"
 
@@ -608,7 +626,7 @@ without traversing the full component/connection arrays.
 | `component_counts` | object | yes | Breakdown by component type. |
 | `low_confidence_components` | array | yes | IDs of components with confidence < 0.5. |
 | `shared_datastores` | array | yes | IDs of datastores with `shared: true`. Architectural risk signal. |
-| `unauthenticated_public_endpoints` | array | yes | Endpoints with `public: true` and `authentication.mechanism: "none"`. Security signal. |
+| `unauthenticated_public_endpoints` | array | yes | Every endpoint in the map that can be reached from outside the host with no authentication: `public: true` and `authentication.mechanism: "none"`, whatever its confidence or its component's. In each entry, `component` is the component's `id`, and `endpoint` is the endpoint's `method` and `path`, as in `GET /health`. A stub or low-confidence component can have endpoints the crawl never saw, so an absence here clears nothing. Security signal. |
 | `unmonitored_services` | array | yes | Service/app IDs with empty or missing observability. Operational risk signal. |
 | `repo_staleness` | array | yes | Per-repo crawl age summary. Each entry: `repo` (name), `last_crawled` (ISO 8601), `components` (count from that repo), `age_days` (days since last crawl, computed at generation time). Sorted by `age_days` descending so the stalest repo is first. |
 | `crawl_duration_phases` | object | optional | Time spent in each crawl phase. |
