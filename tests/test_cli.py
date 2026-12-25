@@ -541,11 +541,7 @@ def check_readme_reference(skills: dict[str, str]) -> None:
     for path in (ROOT / "README.md", *sorted(ROOT.glob("*/README.md"))):
         texts[str(path.relative_to(ROOT))] = path.read_text(encoding="utf-8")
     for label, text in sorted(texts.items()):
-        unknown = [
-            option
-            for option in unknown_options(text, documented)
-            if option not in KNOWN_UNDEFINED
-        ]
+        unknown = sorted(set(unknown_options(text, documented)) - set(KNOWN_UNDEFINED))
         check(
             f"{label} gives commands only options they have, in full"
             + (f"; not {', '.join(unknown)}" if unknown else ""),
