@@ -94,7 +94,8 @@ The skill renders them as a table and tells the reviewer to exclude only the rul
 
 `files` is the default deliberately. Under the previous implementation `detect_content` could never
 be reached for a block that declared `detect_files` — which is every block in both guidance files —
-so those patterns have never been evaluated and several are wrong: `go`'s `^module\s+` and `java`'s
+so those patterns have never been evaluated, except on `detect_weak_files` (below), and several are
+wrong: `go`'s `^module\s+` and `java`'s
 `^package\s+[a-z]` both match modern Swift (`package` is a Swift 5.9 access modifier), and
 promoting them to a fallback detects Go and Java in a pure Swift repo.
 
@@ -109,6 +110,36 @@ Two matching gotchas worth knowing before adding a block:
 - **`component_globs`** (optional) sets which paths get named in the generated skill, for blocks
   whose `detect_files` include single manifest files rather than review surfaces. Paths are ranked
   by how much code each contributes, so the ones the skill names are the ones that matter.
+
+### What counts as evidence
+
+Both generators judge what they find before they load a checklist:
+
+- **Test directories don't count.** A file under one of these directories doesn't detect a platform:
+  `test`, `tests`, `e2e`, `testdata`, `test-data`, `test_data`, `fixture`, `fixtures`, `mock`, `mocks`,
+  `mockups`, `examples`, `example-data`, `example_data`, `samples`, `archive`, `archives` and
+  `archived`. Whole directory names are matched, in any case, and underscores around a name are
+  ignored, so `__tests__/` matches and `contest/` doesn't. If a repo has no source code outside
+  those directories, not counting shell scripts and configuration, as in a collection of examples
+  or a test suite, they count like any other.
+- **Binary files don't count as text.** A file with a NUL byte in its first 8,000 bytes, git's own
+  rule, is never searched for `detect_content`.
+- **Some files need a second look.** `detect_weak_files` (optional) lists globs for files that other
+  tools use too, such as `.dockerignore`, or a `Gemfile` that only runs fastlane. One counts only
+  when its text matches one of the block's `detect_content` patterns.
+- **A tiny share isn't a platform.** `detect_manifests` (optional) lists globs for the platform's
+  manifests and entry points, matched anywhere in the repo. A block that has the key, in a repo that
+  has none of those files, isn't detected from 5 files or fewer that are less than 1 in 200 of the
+  files outside test directories. A block without the key is detected from one file.
+- **Blocks about tests opt in.** `detect_content_in_tests: true` searches test directories for
+  `detect_content` as well. `detect_files` still has to match outside them.
+
+A platform seen only on evidence that doesn't count is never dropped silently. The generator prints
+it with the reason, and the skill says that no checklist is loaded for it. In the skill's path lists,
+paths that hold only test files come last.
+
+`vld8 checks` and `vld8 review prepare` choose blocks for the files a change touches, so these rules
+don't apply there.
 
 ## The 8 Evaluation Lenses
 
