@@ -120,6 +120,9 @@ Edit `security_guidance.yaml` to add new platforms or checklist items. Each entr
   checked for every glob when the guidance loads
 - `detect_content`: regex patterns to confirm (for content-only detection like JWT). Each must be a
   regex, and all are compiled when the guidance loads, gated-off blocks included
+- `detect_weak_files`, `detect_manifests` and `detect_content_in_tests` (optional): what the
+  evidence is worth. See *What counts as evidence* in `../generate-peer-review/README.md`, which
+  holds for both generators
 - `checklist`: specific, actionable security items — not generic advice
 
 ## Options

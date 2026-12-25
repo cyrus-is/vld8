@@ -162,7 +162,7 @@ Parse `$ARGUMENTS`:
 1. **Determine mode** — parse arguments (see Invocation Modes above)
 2. **Get the code** — Mode 1: `git diff main...HEAD`, Mode 2: `gh pr diff <number>`, Mode 3: read all the component's files, whether its path is a directory or a single file, and the in-repo libraries it imports
 3. **Detect platforms** — scan file paths to determine which platform checklists apply:
-   - `Sources/SampleApp`, `Package.swift`, `Tests/SampleAppTests`, `macOS/AppDelegate.swift` → **Swift (language & concurrency)**
+   - `Sources/SampleApp`, `Package.swift`, `macOS/AppDelegate.swift`, `Tests/SampleAppTests` → **Swift (language & concurrency)**
    - `Sources/SampleApp` → **SwiftUI**
    - `Sources/SampleApp` → **CloudKit sync**
    - `macOS/AppDelegate.swift` → **macOS app**
@@ -223,7 +223,7 @@ look for the concern — don't just check if a pattern exists.
 
 ## Swift (language & concurrency) Checklist
 
-When reviewing `Sources/SampleApp`, `Package.swift`, `Tests/SampleAppTests`, `macOS/AppDelegate.swift`:
+When reviewing `Sources/SampleApp`, `Package.swift`, `macOS/AppDelegate.swift`, `Tests/SampleAppTests`:
 Each item is a starting point — when you find a match, investigate: is it reachable? What's the blast radius? Are there other instances?
 
 - **Sensitive data in UserDefaults**: Tokens, keys, PII stored in `UserDefaults` — plaintext on disk, included in backups
@@ -682,7 +682,7 @@ exploit paths.
 
 **This skill was generated without a service map.** Unless the audit has one (see **The service map in Modes 3 and 4**), inventory the components yourself before tracing flows: entry points, manifests, pipelines. `/vld8-map` and a reinstall with `--force` add one.
 
-**The code, when this command was generated:** 23 lines in 4 tracked source files. By top-level directory: files at the top level (10), `Sources` (10) and `macOS` (3). Not counted: docs, data, configuration, media, generated files and 1 test file.
+**The code, when this command was generated:** 23 lines in 4 tracked source files. By top-level directory: files at the top level (10), `Sources` (10) and `macOS` (3). Not counted: docs, data, configuration, media, generated files and 1 test, example or archived file.
 
 **One agent.** One agent can read about 10,000 lines and trace about 25 trust boundaries, and this repository is within both, so read all of its source yourself. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows. If the code has clearly outgrown this count, measure it again. Past either limit, suggest reinstalling vld8 with `--force`, which adds the rules for splitting the audit, and name what you leave unread.
 

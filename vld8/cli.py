@@ -307,7 +307,10 @@ def _add_install_parser(sub: argparse._SubParsersAction) -> None:
         "-s",
         metavar="PATH",
         default=None,
-        help="Use an existing service map at PATH instead of discovering/crawling.",
+        help=(
+            "Use an existing service map at PATH instead of discovering/crawling. "
+            "A relative PATH is taken from TARGET."
+        ),
     )
     sm.add_argument(
         "--no-service-map",
@@ -687,7 +690,10 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         "-s",
         default=None,
         metavar="PATH",
-        help="Optional servicemap.json path.",
+        help=(
+            "Service map to read instead of the repo's own (must be external if "
+            "untrusted). A relative PATH is taken from the current directory."
+        ),
     )
     prep.add_argument(
         "--spec",
@@ -760,7 +766,8 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
         metavar="PATH",
         help=(
             "Path to servicemap.json (default: the repo's own, read at the "
-            "review's base, as review prepare reads it)."
+            "review's base, as review prepare reads it). A relative PATH is taken "
+            "from the current directory."
         ),
     )
     size_p.set_defaults(func=_cmd_review_size)
@@ -777,7 +784,7 @@ def _add_review_parser(sub: argparse._SubParsersAction) -> None:
     rep.add_argument(
         "--findings",
         metavar="PATH",
-        default=None,
+        required=True,
         help="Model findings JSON file (Findings Contract v1); not a symlink.",
     )
     rep.add_argument(

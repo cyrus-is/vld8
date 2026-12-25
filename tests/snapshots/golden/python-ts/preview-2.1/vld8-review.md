@@ -705,7 +705,7 @@ what a check that WOULD have caught it should look for. These are the highest-va
 additions to the guidance, because they are defects the checklist is currently blind to.
 
 **GitHub issues are opt-in.** Do NOT auto-file GitHub issues for findings.
-Only create issues if the user explicitly asks (e.g., `/vld8-review 123 --file-issues`).
+Only create issues if the user explicitly asks.
 
 
 ## Mode 4: Deep Repo Review

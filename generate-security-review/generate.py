@@ -43,7 +43,7 @@ import unicodedata
 from collections import Counter
 from collections.abc import Callable, Iterator, Set
 from pathlib import Path
-from typing import NoReturn
+from typing import NamedTuple, NoReturn
 
 import yaml
 
@@ -52,6 +52,8 @@ import yaml
 # which keeps the generators' earlier 2 MB, and the service-map cap, which is
 # the MAX_MAP_BYTES of `vld8 map validate`, so a map it accepts is never refused.
 MAX_TEXT_BYTES = 2_000_000
+# How much of a file git looks at for a NUL byte, which makes the file binary.
+BINARY_CHECK_BYTES = 8000
 MAX_TEXT_CACHE_BYTES = 64 * 1024 * 1024
 MAX_TEXT_CACHE_ENTRIES = 10_000
 MAX_SERVICEMAP_BYTES = 50 * 1024 * 1024
@@ -620,6 +622,36 @@ def glob_match(rel: str, pattern: str) -> bool:
     return _glob_regex(pattern).match(rel) is not None
 
 
+@functools.cache
+def _any_glob_regex(patterns: tuple[str, ...]) -> re.Pattern[str]:
+    """One regex that matches what any of the globs matches; nothing for none."""
+    joined = "|".join(f"(?:{_glob_regex(p).pattern})" for p in patterns)
+    return re.compile(joined or "(?!)", re.IGNORECASE)
+
+
+def _split_weak_globs(
+    globs: list[str], weak_globs: list[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The detect_files globs that aren't weak, and the weak ones that are exceptions.
+
+    A glob in both lists is itself weak, so a file is weak when only such globs
+    match it: `**/deploy/**/*.yaml` is weak, and `**/kustomization.yaml`, which
+    isn't, still counts for `deploy/prod/kustomization.yaml`. A glob only in the
+    weak list is an exception to the others: whatever it matches is weak, as
+    `**/fastlane/**` is to `**/*.rb`. `**/app.json` and `app.json` are one glob
+    here, since blocks list both forms.
+    """
+
+    def bare(glob: str) -> str:
+        return glob.lower().removeprefix("**/")
+
+    own, listed = {bare(g) for g in globs}, {bare(g) for g in weak_globs}
+    return (
+        tuple(g for g in globs if bare(g) not in listed),
+        tuple(g for g in weak_globs if bare(g) not in own),
+    )
+
+
 # The universal checklist, one area per bullet. Kept as data so the generator's
 # summary line counts what it actually emits rather than a hand-kept number.
 UNIVERSAL_AREAS = [
@@ -683,6 +715,81 @@ class RepoAnalyzer:
         ".terraform",
     }
 
+    # Directories that hold what a repo tests with, shows or has retired, not
+    # what it runs. Files under one don't detect a platform (see _evidence_paths).
+    # Matched against whole directory names, in any case, without the underscores
+    # around `__tests__` or `_archive`, so `contest/` and `latest/` don't match.
+    # Left out on purpose: `spec/` and `specs/`, where API specifications live,
+    # and `example/`, which Java and Kotlin packages have in their path
+    # (`src/main/java/com/example/`).
+    TEST_DIRS = frozenset(
+        {
+            "test",
+            "tests",
+            "e2e",
+            "testdata",
+            "test-data",
+            "test_data",
+            "test-fixtures",
+            "test_fixtures",
+            "fixture",
+            "fixtures",
+            "mock",
+            "mocks",
+            "mockup",
+            "mockups",
+            "examples",
+            "example-data",
+            "example_data",
+            "sample",
+            "samples",
+            "archive",
+            "archives",
+            "archived",
+        }
+    )
+
+    # Directories whose children are named after a service, a package or an
+    # environment. A TEST_DIRS name directly under one is such a name, not a test
+    # directory: `services/archive/` archives things, `crates/e2e/` may be the
+    # encryption, and `infra/test/` is a deployed environment. When a real test
+    # directory sits there too, its files count, which costs a spare checklist.
+    # Matched like TEST_DIRS.
+    NAMED_CHILD_DIRS = frozenset(
+        {
+            "services",
+            "apps",
+            "packages",
+            "crates",
+            "cmd",
+            "libs",
+            "modules",
+            "plugins",
+            "functions",
+            "lambdas",
+            "infra",
+            "infrastructure",
+            "terraform",
+            "deploy",
+            "overlays",
+            "environments",
+            "envs",
+        }
+    )
+
+    # A platform seen only in a handful of source files that are a tiny share of
+    # the repo isn't one the repo is built on: at most MAX_HANDFUL_FILES files,
+    # and fewer than one in TINY_SHARE_ONE_IN of the files outside TEST_DIRS,
+    # data files included. The case this is for is a couple of scripts among
+    # thousands of data files. So one file isn't enough among more than 1,000,
+    # two aren't among more than 2,000, nor five among more than 5,000, and six
+    # are enough in a repo of any size. In a repo that large a two-file service
+    # looks the same by numbers, and a lost checklist costs more than a spare
+    # one. The files in a block's detect_manifests tell the two apart: any one
+    # of them lifts the rule.
+    MAX_HANDFUL_FILES = 5
+    TINY_SHARE_ONE_IN = 1000
+
     def __init__(self, repo_path: str):
         self.repo_path = Path(repo_path).resolve()
         if not self.repo_path.is_dir():
@@ -696,6 +803,8 @@ class RepoAnalyzer:
         # path -> (text or None, bytes read); oldest entries go first when full.
         self._text_cache: dict[str, tuple[str | None, int]] = {}
         self._text_cache_bytes = 0
+        self._relative: list[str] | None = None
+        self._evidence: tuple[list[str], list[str]] | None = None
 
     # Third-party trees that are sometimes committed. Skipped even in the git
     # index; everything else that git tracks is the repo's own code.
@@ -891,7 +1000,11 @@ class RepoAnalyzer:
         return real if _in_repo_tree(real, self.repo_path, layout=layout) else None
 
     def relative_paths(self) -> list[str]:
-        return [str(f.relative_to(self.repo_path)) for f in self.file_index]
+        if self._relative is None:
+            self._relative = [
+                str(f.relative_to(self.repo_path)) for f in self.file_index
+            ]
+        return list(self._relative)
 
     def matches_glob(self, pattern: str) -> list[str]:
         return [rel for rel in self.relative_paths() if glob_match(rel, pattern)]
@@ -950,8 +1063,121 @@ class RepoAnalyzer:
         ".kts",
     }
 
+    # The CONTENT_EXTS that are configuration, data or helper scripts, and so
+    # don't show that a repo keeps code outside TEST_DIRS (see _evidence_paths).
+    NON_CODE_EXTS = {
+        ".sh",
+        ".yml",
+        ".yaml",
+        ".json",
+        ".toml",
+        ".plist",
+        ".entitlements",
+        ".xcconfig",
+        ".xcprivacy",
+        ".pbxproj",
+        ".resolved",
+        ".gradle",
+        ".kts",
+    }
+
+    # Every extension that shows a repo keeps code outside TEST_DIRS. It is wider
+    # than CONTENT_EXTS, which is only what the content patterns are searched in:
+    # a Lua or Zig project's fixtures are fixtures too, though no block covers
+    # its language. Markup, interface definitions and notebooks are left out. A
+    # collection of examples may keep one at its root, and taking it for the code
+    # would drop the examples' platforms.
+    SOURCE_EXTS = (CONTENT_EXTS - NON_CODE_EXTS) | {
+        ".adb",
+        ".ads",
+        ".asm",
+        ".bas",
+        ".clj",
+        ".cljc",
+        ".cljs",
+        ".cob",
+        ".cbl",
+        ".coffee",
+        ".cr",
+        ".cu",
+        ".d",
+        ".elm",
+        ".erl",
+        ".f",
+        ".f03",
+        ".f08",
+        ".f90",
+        ".f95",
+        ".fs",
+        ".fsx",
+        ".gd",
+        ".gleam",
+        ".groovy",
+        ".hs",
+        ".hx",
+        ".jl",
+        ".lean",
+        ".lisp",
+        ".lua",
+        ".luau",
+        ".metal",
+        ".ml",
+        ".move",
+        ".nim",
+        ".nix",
+        ".odin",
+        ".pas",
+        ".pl",
+        ".pm",
+        ".psm1",
+        ".purs",
+        ".r",
+        ".rkt",
+        ".s",
+        ".scm",
+        ".sol",
+        ".sql",
+        ".sv",
+        ".tcl",
+        ".v",
+        ".vb",
+        ".vhd",
+        ".vhdl",
+        ".zig",
+    }
+
+    # Tooling that sits at the root of any repo, a collection of examples
+    # included, so it isn't code outside TEST_DIRS there: hidden files such as
+    # `.eslintrc.cjs`, configuration such as `eslint.config.js` or
+    # `karma.conf.js`, task runners, and the build files and manifests that are
+    # written in a language of SOURCE_EXTS.
+    ROOT_TOOLING = re.compile(
+        r"\..+"
+        r"|(?:.+\.(?:config|conf|setup|workspace)|gulpfile|gruntfile|dangerfile)"
+        r"(?:\..+)?\.[cm]?[jt]s"
+        r"|(?:conftest|noxfile|toxfile|setup|tasks|fabfile|dodo|conanfile)\.py"
+        r"|(?:flake|shell|default|devenv)\.nix"
+        r"|(?:package(?:@swift-.+)?|project|workspace|dangerfile)\.swift"
+        r"|jenkinsfile\.groovy|mix\.exs|project\.clj|build\.(?:clj|fsx|rs|zig)",
+        re.IGNORECASE,
+    )
+
+    # Paths that hold tests beside those under TEST_DIRS, for test_paths alone:
+    # rspec's `spec/`, `AppTests/`, and the names test files have in each
+    # language. They still show what the repo uses, so detection counts them.
+    TEST_PATH = re.compile(
+        r"(?:^|/)(?:"
+        r"(?:(?i:_*spec_*)|[^/]*Tests)/"
+        r"|(?:test_[^/]*\.py|[^/]*(?:_test\.(?:py|go)|_spec\.rb|Tests\.swift"
+        r"|Test\.(?:java|kt)|\.(?:test|spec)\.[^/]*))\Z"
+        r")"
+    )
+
     def _read_text(self, f: Path, max_bytes: int = MAX_TEXT_BYTES) -> str | None:
-        """A file's text, cached; None if unreadable, oversized or outside the repo.
+        """A file's text, cached; None if binary, unreadable, oversized or outside the repo.
+
+        Binary means a NUL byte near the start, as git judges it: bytes that
+        happen to spell a pattern inside an image say nothing about the code.
 
         Only a regular file is read, and only when it is inside the repo with
         every symlink resolved; a file the index kept was resolved when it was
@@ -968,7 +1194,8 @@ class RepoAnalyzer:
             except OSError, ValueError:
                 pass
             else:
-                text, size = raw.decode("utf-8", errors="ignore"), len(raw)
+                if b"\0" not in raw[:BINARY_CHECK_BYTES]:
+                    text, size = raw.decode("utf-8", errors="ignore"), len(raw)
         while self._text_cache and (
             len(self._text_cache) >= MAX_TEXT_CACHE_ENTRIES
             or self._text_cache_bytes + size > MAX_TEXT_CACHE_BYTES
@@ -979,16 +1206,24 @@ class RepoAnalyzer:
         self._text_cache_bytes += size
         return text
 
-    def file_contains_any(
+    # How many files one search for a block's content patterns reads.
+    MAX_SEARCHED_FILES = 5000
+
+    def files_containing(
         self,
         patterns: list[str],
         extensions: list[str] | set | None = None,
-        max_files: int = 5000,
-    ) -> bool:
-        """True when any file with a matching extension matches any of the patterns.
+        rels: list[str] | None = None,
+        *,
+        limit: int = 1,
+    ) -> tuple[list[str], bool]:
+        """The first `limit` files that match any of the patterns.
 
-        All of a block's patterns are checked in one pass, and each file is read
-        once per run, so a block with six patterns costs one walk, not six.
+        Looks at `rels`, or at every indexed file, that have one of the
+        extensions, and reads at most MAX_SEARCHED_FILES of them. The flag is
+        True when that cap ended the search, with files left unread. All of a
+        block's patterns are checked in one pass, and each file is read once per
+        run, so a block with six patterns costs one walk, not six.
         """
         # The budget used to be 50 files / 50 KB, which on any real repo was
         # exhausted in the first directory `os.walk` happened to visit. Measured
@@ -999,21 +1234,132 @@ class RepoAnalyzer:
         regexes = [re.compile(p, re.MULTILINE) for p in patterns]
         # None means every file; an explicit empty collection means none.
         exts = None if extensions is None else {e.lower() for e in extensions}
+        found: list[str] = []
         count = 0
-        for f in self.file_index:
+        for rel in self.relative_paths() if rels is None else rels:
+            f = self.repo_path / rel
             if exts is not None and f.suffix.lower() not in exts:
                 continue
             text = self._read_text(f)
             if text is None:
                 continue
             count += 1
-            if count > max_files:
-                break
+            if count > self.MAX_SEARCHED_FILES:
+                return found, True
             if any(r.search(text) for r in regexes):
-                return True
-        return False
+                found.append(rel)
+                if len(found) >= limit:
+                    break
+        return found, False
+
+    def _in_test_dir(self, rel: str) -> bool:
+        """True for a file under one of TEST_DIRS; its own name doesn't count.
+
+        Nor does a name directly under one of NAMED_CHILD_DIRS.
+        """
+        names = [part.lower().strip("_") for part in Path(rel).parts[:-1]]
+        return any(
+            name in self.TEST_DIRS and parent not in self.NAMED_CHILD_DIRS
+            for parent, name in zip(["", *names], names, strict=False)
+        )
+
+    def _names_test_dir(self, glob: str) -> bool:
+        """True if a glob names one of TEST_DIRS: `tests/**/*.py`, not `**/*.py`."""
+        parts = [part.lower().strip("_") for part in glob.split("/")[:-1]]
+        return any(
+            part.strip("*?") and fnmatch.fnmatchcase(name, part)
+            for part in parts
+            for name in self.TEST_DIRS
+        )
+
+    def _is_code(self, rel: str) -> bool:
+        """True for a source file, unless it is ROOT_TOOLING at the root."""
+        path = Path(rel)
+        return path.suffix.lower() in self.SOURCE_EXTS and not (
+            len(path.parts) == 1 and self.ROOT_TOOLING.fullmatch(rel)
+        )
+
+    def _evidence_paths(self) -> tuple[list[str], list[str]]:
+        """The files that can show what the repo uses, and those under TEST_DIRS.
+
+        In a repo that keeps no code outside TEST_DIRS, such as a collection of
+        examples or a test suite, those directories are the code. There every
+        file counts, and the second list is empty.
+        """
+        if self._evidence is None:
+            outside, inside = [], []
+            for rel in self.relative_paths():
+                (inside if self._in_test_dir(rel) else outside).append(rel)
+            if not any(self._is_code(rel) for rel in outside):
+                outside, inside = self.relative_paths(), []
+            self._evidence = outside, inside
+        return self._evidence
+
+    def test_paths(self) -> set[str]:
+        """The files that are tests, examples or archived, by directory or by name.
+
+        For ranking a platform's directories, and for the count of source lines
+        in the security generator.
+        """
+        rels = self.relative_paths()
+        named = (rel for rel in rels if self.TEST_PATH.search(rel))
+        return {*self._evidence_paths()[1], *named}
+
+    def _evidence_for(
+        self, globs: list[str]
+    ) -> tuple[list[str], list[str], frozenset[str]]:
+        """_evidence_paths for a block with these detect_files globs.
+
+        A block whose glob names a test directory, as `tests/**/*.py` does, is
+        about what is in there, so every file that glob matches counts. The third
+        value is those files, which the first list then ends with.
+        """
+        outside, inside = self._evidence_paths()
+        naming = tuple(g for g in globs if self._names_test_dir(g))
+        if not (naming and inside):
+            return outside, inside, frozenset()
+        regex = _any_glob_regex(naming)
+        asked = [rel for rel in inside if regex.match(rel)]
+        return (
+            outside + asked,
+            [rel for rel in inside if not regex.match(rel)],
+            frozenset(asked),
+        )
 
     def detect_platforms(self, guidance: dict) -> dict[str, dict]:
+        return self.judge_platforms(guidance)[0]
+
+    def judge_platforms(
+        self, guidance: dict
+    ) -> tuple[dict[str, dict], dict[str, dict]]:
+        """The platforms detected, and those whose evidence was too weak.
+
+        Leaving a checklist out loses coverage, so evidence that was seen and
+        didn't count is never dropped silently: its platform is in the second
+        dict, with a `why` that the summary and the skill both show. So is a
+        platform whose search ended at MAX_SEARCHED_FILES without an answer.
+        """
+        detected, weak = {}, {}
+        for category_name, platforms in guidance.items():
+            for platform_key, platform_data in platforms.items():
+                hit, why = self._judge(platform_data)
+                # A block with no name is shown by its key.
+                name = platform_data.get("name") or platform_key
+                if hit:
+                    detected[platform_key] = {
+                        **platform_data,
+                        "name": name,
+                        "_category": category_name,
+                    }
+                elif why:
+                    weak[platform_key] = {"name": name, "why": why}
+        return detected, weak
+
+    def _judge(self, data: dict) -> tuple[bool, str]:
+        """Whether a block's platform is in the repo, or why its evidence is weak.
+
+        The reason is "" when nothing matched at all.
+        """
         # `detect_mode` controls how detect_files and detect_content combine:
         #
         #   "files" (default) — detect_files decides. detect_content is consulted
@@ -1022,7 +1368,8 @@ class RepoAnalyzer:
         #                       deliberately: because the old code could never
         #                       reach detect_content for a block that had
         #                       detect_files, those patterns have never once been
-        #                       evaluated, and several are wrong. `go`'s
+        #                       evaluated, except on detect_weak_files, and
+        #                       several are wrong. `go`'s
         #                       `^module\s+` and `java`'s `^package\s+[a-z]` both
         #                       match modern Swift source (`package` is a Swift
         #                       5.9 access modifier), so promoting them to an
@@ -1036,55 +1383,133 @@ class RepoAnalyzer:
         #                       capability sub-block fires on every Swift repo.
         #
         #   "any"             — either signal detects the platform. Opt-in.
-        detected = {}
-        rel_paths = self.relative_paths()
-        for category_name, platforms in guidance.items():
-            for platform_key, platform_data in platforms.items():
-                globs = platform_data.get("detect_files") or []
-                contents = platform_data.get("detect_content", [])
-                mode = platform_data.get("detect_mode", "files")
+        #
+        # Three more keys say what the evidence is worth:
+        #
+        #   detect_weak_files       — globs for files that other tools use too,
+        #                             such as `.dockerignore`. One counts only
+        #                             when its text matches detect_content, and
+        #                             then it is as good as a manifest.
+        #                             _split_weak_globs says which files are weak.
+        #   detect_manifests        — globs for the platform's manifests and entry
+        #                             points. A block that has them is held to
+        #                             MAX_HANDFUL_FILES and TINY_SHARE_ONE_IN
+        #                             unless the repo holds one outside TEST_DIRS.
+        #   detect_content_in_tests — for a block about tests: detect_content is
+        #                             searched under TEST_DIRS too. detect_files
+        #                             still has to match outside them.
+        globs = data.get("detect_files") or []
+        outside, inside, asked = self._evidence_for(globs)
+        contents = data.get("detect_content") or []
+        mode = data.get("detect_mode", "files")
+        if mode == "all" and not (globs and contents):
+            return False, ""
+        named = _any_glob_regex(tuple(globs))
+        sure_globs, exceptions = _split_weak_globs(
+            globs, data.get("detect_weak_files") or []
+        )
+        sure, never_sure = _any_glob_regex(sure_globs), _any_glob_regex(exceptions)
+        manifest = _any_glob_regex(tuple(data.get("detect_manifests") or []))
+        # A block may narrow which extensions its content patterns are
+        # searched in. Without that, a repo whose own files *describe*
+        # a pattern matches it: this repo's guidance YAMLs mention
+        # `import AppKit` and `NSApplicationDelegate` as things to look
+        # for, which was enough to detect a macOS app in a pure Python
+        # repo. Documentation about a platform is not that platform.
+        exts = data.get("detect_content_exts") or self.CONTENT_EXTS
+        by_content = bool(contents) and (mode != "files" or not globs)
+        # Counting stops at the first file past a handful, or at the first file
+        # for a block that isn't held to a share.
+        need = self.MAX_HANDFUL_FILES + 1 if data.get("detect_manifests") else 1
 
-                file_match = any(
-                    glob_match(rel, pattern) for pattern in globs for rel in rel_paths
-                )
+        cut_short = False
 
-                # Only pay for a content scan when it can still change the answer.
-                if not contents:
-                    need_content = False
-                elif mode == "all":
-                    need_content = file_match
-                elif mode == "any":
-                    need_content = not file_match
-                else:  # "files"
-                    need_content = not globs
-                # A block may narrow which extensions its content patterns are
-                # searched in. Without that, a repo whose own files *describe*
-                # a pattern matches it: this repo's guidance YAMLs mention
-                # `import AppKit` and `NSApplicationDelegate` as things to look
-                # for, which was enough to detect a macOS app in a pure Python
-                # repo. Documentation about a platform is not that platform.
-                exts = platform_data.get("detect_content_exts") or self.CONTENT_EXTS
-                content_match = (
-                    self.file_contains_any(contents, extensions=exts)
-                    if need_content
-                    else False
-                )
+        def containing(rels: list[str], limit: int = 1, exts=exts) -> list[str]:
+            """files_containing, noting a search that the read budget ended.
 
-                if mode == "all":
-                    hit = (
-                        bool(globs) and file_match and bool(contents) and content_match
-                    )
-                else:
-                    hit = file_match or content_match
+            The files in `asked` are searched apart from the code, so that
+            neither can use up the other's budget.
+            """
+            nonlocal cut_short
+            parts = [rels]
+            if asked:
+                parts = [
+                    [rel for rel in rels if rel not in asked],
+                    [rel for rel in rels if rel in asked],
+                ]
+            hits, capped = [], False
+            for part in parts:
+                more, cut = self.files_containing(contents, exts, part, limit=limit)
+                hits += more
+                capped |= cut
+            cut_short |= capped and len(hits) < limit
+            return hits
 
-                if hit:
-                    detected[platform_key] = {
-                        **platform_data,
-                        # A block with no name is shown by its key.
-                        "name": platform_data.get("name") or platform_key,
-                        "_category": category_name,
-                    }
-        return detected
+        def enough(found: list[str]) -> bool:
+            return bool(found) and (
+                len(found) >= need
+                or len(found) * self.TINY_SHARE_ONE_IN >= len(outside)
+                or any(manifest.match(rel) for rel in outside)
+            )
+
+        found: list[str] = []
+        unsure: list[str] = []
+        for rel in outside:
+            if named.match(rel):
+                if never_sure.match(rel) or not sure.match(rel):
+                    unsure.append(rel)
+                    continue
+                found.append(rel)
+                if len(found) >= need:
+                    break
+        # A Gemfile that names Rails is Rails' own, whatever the repo's size.
+        if unsure and not enough(found) and containing(unsure, exts=None):
+            return True, ""
+        named_inside = next((rel for rel in inside if named.match(rel)), None)
+
+        # Only pay for a content scan when it can still change the answer. Files
+        # under TEST_DIRS are searched apart from the others, so a large test
+        # tree can't use up the read budget of the code.
+        if mode == "all":
+            if not (found or unsure or named_inside):
+                return False, ""
+            if not containing(outside):
+                named_inside = next(iter(containing(inside)), None)
+                if not (named_inside and data.get("detect_content_in_tests")):
+                    found, unsure = [], []
+        elif by_content and not enough(found):
+            found = list(dict.fromkeys(found + containing(outside, need)))
+            if not found and data.get("detect_content_in_tests"):
+                found = containing(inside, need)
+            if not found and not named_inside:
+                named_inside = next(iter(containing(inside)), None)
+
+        if enough(found):
+            return True, ""
+        if found:
+            why = (
+                f"seen in only {len(found)} of {len(outside):,} files, such as "
+                f"{_md_code(found[0])}, with no manifest or entry point"
+            )
+        elif unsure:
+            why = (
+                "seen only in files that don't show the repo uses it, such as "
+                f"{_md_code(unsure[0])}"
+            )
+        elif named_inside:
+            why = (
+                "seen only under test, fixture, mock, example or archive "
+                f"directories, such as {_md_code(named_inside)}"
+            )
+        else:
+            why = ""
+        if cut_short:
+            why += "; " if why else ""
+            why += (
+                "the search for its patterns stopped after "
+                f"{self.MAX_SEARCHED_FILES:,} files"
+            )
+        return False, why
 
     def _file_matches_any(
         self, rel: str, regexes: list, exts=None, *, _normalized: bool = False
@@ -1115,10 +1540,11 @@ class RepoAnalyzer:
         # - "any": glob match OR content match (e.g. macOS app outside `macOS/`)
         # - "files" (default): glob match when globs exist, else content match
         # Each matched file is counted once regardless of how many globs matched it.
-        # As in file_contains_any, a block reads the content of at most
+        # As in files_containing, a block reads the content of at most
         # `max_files` files.
         component_paths = {}
         rel_paths = self.relative_paths()
+        in_tests = self.test_paths()
         for pk, pd in detected.items():
             counts: dict[str, int] = {}
             mode = pd.get("detect_mode", "files")
@@ -1126,7 +1552,7 @@ class RepoAnalyzer:
             if mode == "all" and not contents:
                 component_paths[pk] = []
                 continue
-            globs = list(
+            globs = tuple(
                 dict.fromkeys(
                     pattern
                     for glob_set in (pd.get("component_globs"), pd.get("detect_files"))
@@ -1134,6 +1560,7 @@ class RepoAnalyzer:
                     for pattern in glob_set
                 )
             )
+            named = _any_glob_regex(globs)
             scoped = mode == "all"
             include_content = bool(contents) and (
                 mode == "any" or (mode != "all" and not globs)
@@ -1154,7 +1581,7 @@ class RepoAnalyzer:
             matched_rels: set[str] = set()
             reads = 0
             for rel in rel_paths:
-                glob_hit = any(glob_match(rel, pattern) for pattern in globs)
+                glob_hit = named.match(rel) is not None
                 if glob_hit and not scoped:
                     matched_rels.add(rel)
                 elif (
@@ -1168,13 +1595,23 @@ class RepoAnalyzer:
                     ):
                         matched_rels.add(rel)
 
+            # A path whose files are all test files, under TEST_DIRS or by
+            # TEST_PATH, goes after every other one, so a trimmed list never
+            # names it in place of the code. Paths with code are ranked by their
+            # other files alone. A block about tests keeps the plain ranking:
+            # there, tests are the point.
+            demoted = set() if pd.get("detect_content_in_tests") else in_tests
+            tested: dict[str, int] = {}
             for rel in matched_rels:
                 parts = Path(rel).parts
                 key = f"{parts[0]}/{parts[1]}" if len(parts) >= 2 else parts[0]
-                counts[key] = counts.get(key, 0) + 1
-            component_paths[pk] = [
-                p for p, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+                tally = tested if rel in demoted else counts
+                tally[key] = tally.get(key, 0) + 1
+            ranked = [
+                sorted(tally.items(), key=lambda kv: (-kv[1], kv[0]))
+                for tally in (counts, tested)
             ]
+            component_paths[pk] = list(dict.fromkeys(p for t in ranked for p, _ in t))
         return component_paths
 
 
@@ -1331,6 +1768,25 @@ def format_paths(paths: list[str], limit: int = 6) -> str:
     shown = ", ".join(_md_code(p) for p in paths[:limit])
     extra = len(paths) - limit
     return shown + (f", and {extra} more" if extra > 0 else "")
+
+
+def weak_rules(weak: dict[str, dict]) -> list[str]:
+    """The skill's lines for platforms seen on evidence too weak to count.
+
+    One bounded line each, so a reviewer whose change touches one knows that no
+    checklist covers it.
+    """
+    rules = [
+        f"   - **{entry['name']}**: no checklist loaded, {entry['why']}"
+        for entry in weak.values()
+    ]
+    if rules:
+        rules.append(
+            "   - If the code under review touches a platform with no checklist "
+            "loaded, review it as an unknown platform (see Self-Healing), and say in "
+            "the report that no checklist covered it."
+        )
+    return rules
 
 
 # ---------------------------------------------------------------------------
@@ -1683,26 +2139,45 @@ def _map_parts(component: dict) -> set[str]:
     return {part for part, found in shown.items() if found}
 
 
+class Stack(NamedTuple):
+    """The STACK_PARTS the repo or its map shows, plus "github-actions"."""
+
+    found: frozenset[str] = frozenset()
+    # Those neither shown nor ruled out: seen only on evidence that doesn't count,
+    # such as a file under TEST_DIRS, or looked for in a search that stopped.
+    unsure: frozenset[str] = frozenset()
+
+
 def find_stack(
     analyzer: RepoAnalyzer,
     detected: dict[str, dict],
+    weak: dict[str, dict],
     service_map: ServiceMapLoader | None,
-) -> frozenset[str]:
-    """The STACK_PARTS the repo or its map shows, plus "github-actions"."""
-    parts = {
-        part for part, keys in _PLATFORM_PARTS.items() if detected.keys() & keys.split()
-    }
-    rel_paths = analyzer.relative_paths()
-    for shown, globs in _FILE_PARTS.items():
-        one = re.compile("|".join(_glob_regex(g).pattern for g in globs.split()), re.I)
-        if any(map(one.match, rel_paths)):
-            parts.update(shown.split())
-    for shown, (pattern, exts) in _TEXT_PARTS.items():
-        missing = {*shown.split()} - parts
-        if missing and analyzer.file_contains_any([pattern], exts):
-            parts |= missing
+) -> Stack:
+    """What the repo is built on, by the same rules of evidence as detection."""
     owned = service_map.own_components() if service_map else []
-    return frozenset(parts.union(*map(_map_parts, owned)))
+    parts, unsure = set().union(*map(_map_parts, owned)), set()
+    for part, keys in _PLATFORM_PARTS.items():
+        if detected.keys() & keys.split():
+            parts.add(part)
+        elif weak.keys() & keys.split():
+            unsure.add(part)
+    outside, inside, _ = analyzer._evidence_for([])
+    for shown, globs in _FILE_PARTS.items():
+        named = _any_glob_regex(tuple(globs.split()))
+        if any(map(named.match, outside)):
+            parts.update(shown.split())
+        elif any(map(named.match, inside)):
+            unsure.update(shown.split())
+    for shown, (pattern, exts) in _TEXT_PARTS.items():
+        if parts.issuperset(shown.split()):
+            continue
+        found, stopped = analyzer.files_containing([pattern], exts, outside)
+        if found:
+            parts.update(shown.split())
+        elif stopped or analyzer.files_containing([pattern], exts, inside)[0]:
+            unsure.update(shown.split())
+    return Stack(frozenset(parts), frozenset(unsure - parts))
 
 
 # ---------------------------------------------------------------------------
@@ -1729,23 +2204,18 @@ MAX_BRIEF_ITEMS = 20
 MAX_UNKNOWN_TYPES = 5
 # The schema's limit on a component path.
 MAX_PATH_CHARS = 1024
-# How much of a file git looks at for a NUL byte, which makes the file binary.
-BINARY_CHECK_BYTES = 8000
 # Bytes read to count lines. A hostile repo can hold MAX_INDEXED_FILES files of
 # MAX_TEXT_BYTES each; a file past this total is reported as not counted.
 MAX_COUNTED_BYTES = 1024 * 1024 * 1024
 
-# Files whose lines are counted: what an auditor reads as code, templates,
-# infrastructure as code and pipelines among it.
-SOURCE_EXTS = frozenset(
+# Files whose lines are counted: what an auditor reads as code. That is wider than
+# the analyzer's SOURCE_EXTS, which show that a repo keeps code of its own: markup,
+# templates, scripts, pipelines and infrastructure as code are read too.
+COUNTED_EXTS = RepoAnalyzer.SOURCE_EXTS | set(
     """
-    .astro .bash .bat .bazel .bicep .bzl .c .cc .cjs .clj .cljs .cmake .cmd .cpp .cs
-    .cshtml .cts .cxx .dart .ejs .erb .erl .ex .exs .fish .fs .go .gql .gradle
-    .graphql .groovy .h .haml .hbs .hcl .hh .hpp .hs .htm .html .hxx .j2 .java .jl
-    .js .jsp .jsx .kt .kts .ksh .liquid .lua .m .mjs .mk .ml .mm .mts .nix .php .pl
-    .pm .prisma .proto .ps1 .psm1 .pug .py .pyi .pyx .r .razor .rb .rego .rs .scala
-    .sh .sol .sql .svelte .swift .tf .tmpl .tpl .ts .tsx .twig .vb .vue .vy .yaml
-    .yml .zig .zsh
+    .astro .bash .bat .bazel .bicep .bzl .cmake .cmd .cshtml .ejs .erb .fish .gql
+    .gradle .graphql .haml .hbs .hcl .htm .html .j2 .jsp .ksh .kts .liquid .mk .prisma
+    .proto .ps1 .pug .pyi .pyx .razor .rego .sh .tmpl .tpl .twig .vy .yaml .yml .zsh
     """.split()
 )
 SOURCE_NAMES = frozenset(
@@ -1770,19 +2240,6 @@ OTHER_EXTS = frozenset(
 GENERATED_NAMES = ("pnpm-lock.yaml", ".terraform.lock.hcl")
 GENERATED_ENDINGS = (".min.js", ".min.mjs", ".pb.go", "_pb2.py", "_pb2_grpc.py")
 
-# Test code, by a whole directory name in any case, or by a file name in the
-# forms the common test runners look for.
-TEST_DIRS = frozenset(
-    """
-    __fixtures__ __mocks__ __tests__ e2e fixtures mocks spec specs test testdata
-    tests
-    """.split()
-)
-_TEST_FILE_RE = re.compile(
-    r"\Atest_|\Aconftest\.py\Z|[._-](?:test|tests|spec)\.\w+\Z"
-    r"|(?:Test|Tests|Spec)\.(?:cs|java|kt|m|mm|php|scala|swift)\Z"
-)
-
 # The component types that hold code in the repo, the most exposed first.
 CODE_TYPES = ("service", "app", "library", "pipeline", "infrastructure")
 # Connections that cross no trust boundary: one side builds or includes the other.
@@ -1791,20 +2248,13 @@ _BUILD_CONNECTIONS = ("library", "infrastructure")
 _LEADING_DOT_SLASH_RE = re.compile(r"\A(?:\./)+(?=[^/])")
 
 
-def _is_test_code(rel: str) -> bool:
-    *dirs, name = rel.split("/")
-    return any(d.casefold() in TEST_DIRS for d in dirs) or bool(
-        _TEST_FILE_RE.search(name)
-    )
-
-
 def _is_source(name: str) -> bool | None:
     """Whether a file holds code, by its name; None when the name doesn't tell."""
     lower = name.casefold()
     ext = os.path.splitext(lower)[1]
     if lower in GENERATED_NAMES or lower.endswith(GENERATED_ENDINGS):
         return False
-    if ext in SOURCE_EXTS:
+    if ext in COUNTED_EXTS:
         return True
     # .gitignore, LICENSE and CODEOWNERS are known by the look of their names.
     known = (ext or lower) in OTHER_EXTS or lower[0] == "."
@@ -1869,7 +2319,7 @@ def _id_key(value) -> tuple[type, object] | None:
 
 @dataclasses.dataclass
 class CodeSize:
-    """The repo's source outside tests, and what wasn't counted."""
+    """The repo's source outside the analyzer's test_paths, and what wasn't counted."""
 
     lines: int = 0
     files: int = 0
@@ -1878,7 +2328,7 @@ class CodeSize:
     unmapped: Counter[str] = dataclasses.field(default_factory=Counter)
     boundaries: int = 0  # the map's trust boundaries at this code
     tracked: bool = True  # False outside git, where every file counts
-    tests: int = 0
+    tests: int = 0  # files of the analyzer's test_paths
     binary: int = 0  # files that look binary, and aren't named as source
     # What may be code: text of a type vld8 doesn't know, by extension; source
     # that looks binary; and source too large to read, or unreadable.
@@ -1911,6 +2361,7 @@ def measure_code(
     components = service_map.get_reviewable_components() if service_map else []
     paths = {_component_path(c) for c in components} - {None}
     size = CodeSize(boundaries=service_map.count_boundaries() if service_map else 0)
+    tests = analyzer.test_paths()
     read = 0
     for f, rel in zip(analyzer.file_index, analyzer.relative_paths(), strict=True):
         source = _is_source(f.name)
@@ -1920,7 +2371,7 @@ def measure_code(
             or analyzer._real.get(str(f)) != f
         ):
             continue
-        if _is_test_code(rel):
+        if rel in tests:
             size.tests += 1
             continue
         try:
@@ -2052,8 +2503,9 @@ class SkillGenerator:
         component_paths: dict[str, list[str]],
         all_known_platforms: list[str],
         service_map: ServiceMapLoader | None,
-        stack: frozenset[str],
+        stack: Stack,
         size: CodeSize,
+        weak: dict[str, dict] | None = None,
         *,
         map_declined: bool = False,
     ) -> str:
@@ -2061,7 +2513,7 @@ class SkillGenerator:
             self._header(),
             self._help_section(),
             self._invocation_section(service_map, size, map_declined),
-            self._process_section(detected, component_paths),
+            self._process_section(detected, component_paths, weak),
             self._threat_model_section(),
             self._severity_section(),
             self._universal_checklist(service_map),
@@ -2279,7 +2731,7 @@ class SkillGenerator:
         if reviewable:
             lines += [
                 "**Available components for full security audit:** (the lines are source, without "
-                "tests or a component nested in the path)\n",
+                "tests, examples, archives or a component nested in the path)\n",
                 "| Name | Type | Path | Language | Lines |",
                 "|------|------|------|----------|-------|",
             ]
@@ -2299,7 +2751,8 @@ class SkillGenerator:
             if not all(map(size.component_lines, reviewable)):
                 lines.append(
                     "Where a path has 0 lines, its code may be in a file type vld8 doesn't count, "
-                    "in tests or in another repository, or the map may be wrong."
+                    "in tests, examples or an archive, or in another repository, or the map may be "
+                    "wrong."
                 )
         if others := service_map.count_others():
             lines.append(
@@ -2308,7 +2761,9 @@ class SkillGenerator:
             )
         return "\n".join(lines) + "\n" if lines else ""
 
-    def _process_section(self, detected: dict, component_paths: dict) -> str:
+    def _process_section(
+        self, detected: dict, component_paths: dict, weak: dict | None = None
+    ) -> str:
         detection_rules = []
         for key, data in detected.items():
             paths = component_paths.get(key, [])
@@ -2318,6 +2773,7 @@ class SkillGenerator:
                 )
             else:
                 detection_rules.append(f"   - (content detection) → **{data['name']}**")
+        detection_rules += weak_rules(weak or {})
         detection_block = "\n".join(detection_rules)
 
         return _render(
@@ -2912,7 +3368,7 @@ class SkillGenerator:
     def _deep_review_section(
         self,
         service_map: ServiceMapLoader | None,
-        stack: frozenset[str],
+        stack: Stack,
         size: CodeSize,
     ) -> str:
         # A sub-agent's prompt is written by the dispatcher, so it gets the rules
@@ -3046,7 +3502,7 @@ class SkillGenerator:
 
         """
         tier = "unsettled" if size.may_be_code else "fits"
-        marks = {*stack, tier if size.one_agent else "past"}
+        marks = {*stack.found, tier if size.one_agent else "past"}
         if not service_map:
             marks.add("no-map")
         return _render(
@@ -3059,7 +3515,7 @@ class SkillGenerator:
             parallel=MAX_PARALLEL_AGENTS,
             agents=MAX_AGENTS,
             subagent_filter=subagent_filter,
-            investigations=_for_marks(INVESTIGATIONS, stack),
+            investigations=_for_marks(INVESTIGATIONS, stack.found),
         )
 
     def _architecture_brief(self, service_map: ServiceMapLoader) -> str:
@@ -3153,13 +3609,20 @@ class SkillGenerator:
             "the brief again from the current one.\n\n" + "\n".join(lines) + "\n\n"
         )
 
-    def _left_out(self, stack: frozenset[str]) -> str:
-        """One line on what the evidence left out: each part, and what to ask of it."""
-        gone = [text for part, text in STACK_PARTS.items() if part not in stack]
-        if not gone:
+    def _left_out(self, stack: Stack) -> str:
+        """What the evidence left out: each part, and what to ask of it."""
+        unsure = [text for part, text in STACK_PARTS.items() if part in stack.unsure]
+        gone = [
+            text
+            for part, text in STACK_PARTS.items()
+            if part not in stack.found | stack.unsure
+        ]
+        said = [f"found no {_listed(gone, 'or')}"] * bool(gone)
+        said += [f"couldn't rule out {_listed(unsure, 'or')}"] * bool(unsure)
+        if not said:
             return "**Left out:** nothing. vld8 found every part this audit asks about."
         return (
-            f"**Left out:** vld8 found no {_listed(gone, 'or')}. If the code shows one after all, "
+            f"**Left out:** vld8 {', and '.join(said)}. If the code shows one after all, "
             "ask about it too, and say so in the report."
         )
 
@@ -3188,7 +3651,8 @@ class SkillGenerator:
                 "connections, without `library` and `infrastructure` ones)."
             )
         others = ["docs", "data", "configuration", "media", "generated files"]
-        others += [_count(size.tests, "test file")] * bool(size.tests)
+        tests = _count(size.tests, "test, example or archived file")
+        others += [tests] * bool(size.tests)
         others += [_count(size.binary, "other binary-looking file")] * bool(size.binary)
         text += f" Not counted: {_listed(others)}."
         types = [
@@ -3284,6 +3748,15 @@ def load_guidance(guidance_path: Path) -> dict:
     return guidance
 
 
+# The keys of a platform block that hold globs.
+GLOB_FIELDS = (
+    "detect_files",
+    "detect_weak_files",
+    "detect_manifests",
+    "component_globs",
+)
+
+
 def check_guidance_patterns(guidance: dict) -> None:
     """Compile every platform's globs and content regexes once, before any scan.
 
@@ -3312,7 +3785,7 @@ def check_guidance_patterns(guidance: dict) -> None:
             name = data.get("name")
             if name is not None and not isinstance(name, str):
                 raise ValueError(f"{category}.{key}.name must be a string")
-            for field in ("detect_files", "component_globs"):
+            for field in GLOB_FIELDS:
                 globs = data.get(field) or []
                 if not isinstance(globs, list) or not all(
                     isinstance(pattern, str) for pattern in globs
@@ -3323,11 +3796,21 @@ def check_guidance_patterns(guidance: dict) -> None:
                         _glob_regex(pattern)
                     except ValueError as exc:
                         raise ValueError(f"{category}.{key}.{field}: {exc}") from None
+            in_tests = data.get("detect_content_in_tests")
+            if in_tests is not None and not isinstance(in_tests, bool):
+                raise ValueError(
+                    f"{category}.{key}.detect_content_in_tests must be true or false"
+                )
             regexes = data.get("detect_content") or []
             if not isinstance(regexes, list) or not all(
                 isinstance(pattern, str) for pattern in regexes
             ):
                 raise ValueError(f"{category}.{key}.detect_content must list strings")
+            if data.get("detect_weak_files") and not regexes:
+                raise ValueError(
+                    f"{category}.{key}.detect_weak_files needs detect_content to "
+                    "check the files' text against"
+                )
             for pattern in regexes:
                 try:
                     re.compile(pattern, re.MULTILINE)
@@ -3455,8 +3938,9 @@ def main():
         "-s",
         default=None,
         help="Path to servicemap.json for richer context, read wherever it points. "
-        "If omitted, <repo>/servicemap.json is used when it resolves inside the repo, "
-        "outside .git/.",
+        "A relative path is taken from the repo. If omitted, <repo>/servicemap.json "
+        "is used when it is a regular file; a symlink there is refused, wherever it "
+        "leads.",
     )
     sm_group.add_argument(
         "--no-service-map",
@@ -3590,9 +4074,9 @@ def main():
         if set_aside := len(service_map.elsewhere):
             print(f"  {set_aside} {service_map.elsewhere_are}, set aside")
 
-    detected = analyzer.detect_platforms(guidance)
+    detected, weak = analyzer.judge_platforms(guidance)
     component_paths = analyzer.map_component_paths(detected)
-    stack = find_stack(analyzer, detected, service_map)
+    stack = find_stack(analyzer, detected, weak, service_map)
     size = measure_code(analyzer, service_map)
     print(
         f"Counted {_count(size.lines, 'source line')} in {_count(size.files, 'file')}; "
@@ -3609,6 +4093,11 @@ def main():
             count = len(data.get("checklist") or [])
             print(f"  ✓ {data['name']:30s} ({count} checklist items)")
 
+    if weak:
+        print(f"\nNot detected, because the evidence was too weak ({len(weak)}):")
+        for entry in weak.values():
+            print(f"  - {entry['name']}: {entry['why']}")
+
     all_known = get_all_platform_keys(guidance)
 
     # Generate
@@ -3622,6 +4111,7 @@ def main():
         service_map,
         stack,
         size,
+        weak,
         map_declined=declined,
     )
 

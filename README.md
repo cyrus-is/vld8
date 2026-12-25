@@ -44,7 +44,7 @@ The map is useful on its own as architecture documentation, and it feeds the rev
 
 ### Review: `/vld8-review` and `/vld8-security`
 
-`vld8 install` generates both commands from your repo. Detection decides which platform guidance each command carries, and it looks only at files git would commit, so build output and gitignored files don't count. After your stack changes, or once you have a service map, regenerate with `vld8 install --force`.
+`vld8 install` generates both commands from your repo. Detection decides which platform guidance each command carries, and it looks only at files git would commit, so build output and gitignored files don't count. Neither do files in test, fixture, example and archive directories, unless the repo has no code anywhere else. A programming language other than PHP, seen in only 1 file of a repo with more than 1,000 files, 2 of more than 2,000, and so on up to 5 of more than 5,000, is left out too, unless the repo has a manifest or entry point for it, such as `package.json` or `manage.py`. A platform seen only on evidence that weak gets no checklist, and the install output and the command both name it and say why. After your stack changes, or once you have a service map, regenerate with `vld8 install --force`.
 
 Both commands take the same four modes, and `--help`:
 
@@ -188,7 +188,7 @@ The regenerated commands end with a comment naming the `vld8` version and previe
 
 ### From Claude Code
 
-`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it with `--force` whenever you want a fresh map and regenerated reviews: without it, it reuses an existing `servicemap.json` and skips command files that exist. It also takes `--no-servicemap`, `--run-build-tools` and `--preview MILESTONE` (see [`/vld8-setup`](#vld8-setup) in the reference).
+`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it with `--force` whenever you want a fresh map and regenerated reviews: without it, it reuses an existing `servicemap.json` and skips command files that exist. It also takes `--no-service-map`, `--run-build-tools` and `--preview MILESTONE` (see [`/vld8-setup`](#vld8-setup) in the reference).
 
 ### Commands the skills use
 
@@ -228,7 +228,7 @@ Their defaults and short forms are in the [Command reference](#vld8-checks).
 - **Files not scanned for content:** check selection scans a changed file's contents for some checks' patterns, up to 1 MiB a file, and up to 64 MiB or 10,000 files read in a run. A file past either cap is still in scope and reviewed, but checks only its contents would select may be missing. The two caps are reported side by side, the same way: `vld8 checks` lists the files as `oversizedPaths` (over 1 MiB) and `contentCapPaths` (past the run's cap), and `prepare.json` counts each in `coverage.checks` (`oversizedPathsCount` and `contentCapPathsCount`, a sample in `oversizedPathsSample` and `contentCapPathsSample`, and `oversizedPathsTruncated` and `contentCapPathsTruncated`) and as an unruled entry, `content-oversized` or `content-cap`, with a reason and the count. Each reason and count also go in the prompt's warnings, the printed summary's `warnings`, and on stderr as `WARNING:`. The run isn't partial, and a report can still approve.
 - **Paths vld8 won't print:** a changed or tracked path whose name vld8 won't print, or that isn't a plain repo-relative path (a control character, a backslash, bytes that aren't UTF-8, more than 1,024 characters), is left out and counted, not fatal. `vld8 checks` and `vld8 review size` report the count as `unsafePathCount`, and `prepare.json` lists it as an `unsafe-path` unruled entry and marks the run partial. A report of such a run can't approve: its verdict is `INCOMPLETE`, or `REQUEST CHANGES` when a finding already blocks, with exit code `2` either way and the reason. The same goes for a run with more than 5,000 changed files (tracked files, for a component or whole-repo review), past which prepare lists the rest as a `file-cap` unruled entry. prepare counts every changed file (every tracked file, for a component or whole-repo review) as git lists it, so a change or repository of any size is capped this way rather than refused; `vld8 checks --diff` and `vld8 review size` refuse a change whose list of files is over 10 MiB, saying so. `--tier fast` exits `2` for both. Context left out of the packet to fit its budget still lets a report approve, with a warning.
 - **Service maps:** `vld8 review size`, `vld8 review prepare` (every mode), `vld8 install`, `vld8 map check-path` and the generators read a service map by one policy:
-  - **Which map:** `--service-map` names one; otherwise the repo's own `servicemap.json`. `review size` and `review prepare` read that at the review's base, where rules come from (see **Where rules and config come from**), never from the working tree or the PR's head: the left side of the range for `--diff`, the PR's base for `--pr`, `HEAD` for `--component` and `--deep`. For `--pr`, `review size` fetches nothing: it reads the map at the base commit `gh` names (`baseRefOid`), and when the clone lacks that commit, or `gh` can't say, it sizes without a map, with a warning. `install` and the generators read the map at the repo root.
+  - **Which map:** `--service-map` names one; otherwise the repo's own `servicemap.json`. `review size` and `review prepare` read that at the review's base, where rules come from (see **Where rules and config come from**), never from the working tree or the PR's head: the left side of the range for `--diff`, the PR's base for `--pr`, `HEAD` for `--component` and `--deep`. For `--pr`, `review size` fetches nothing: it reads the map at the base commit `gh` names (`baseRefOid`), and when the clone lacks that commit, or `gh` can't say, it sizes without a map, with a warning. `install` and the generators read the map at the repo root. A relative `--service-map` is taken from the repo by `install` and the generators, and from the current directory by `review size` and `review prepare`.
   - **Size and nesting:** at most 50 MiB, nested at most 256 levels deep, the caps of `vld8 map validate`.
   - **Symlinks:** the repo's own `servicemap.json` is never read through a symlink, wherever it leads: `review size` and `review prepare` ignore one with a warning, and `install`, `map check-path` and the generators refuse it. `review size` and `review prepare` read no `--service-map` through a link either, as they read none of their input files through one; `install` and the generators read a `--service-map` you name wherever it points, since you chose it.
   - **Strict JSON:** a duplicate key, or `NaN` or `Infinity`, is refused in a map that declares schema 1.2 or later. A map that declares an older schema is read as vld8 2.0.1 read it, the key's last value winning, with a warning; `vld8 map validate` reports it the same way, and the generators always read it so, with a warning.
@@ -268,7 +268,7 @@ Their defaults and short forms are in the [Command reference](#vld8-checks).
 | `vld8 mcp capture` | captured, or (without `--run`) the plan printed | an error | the server wasn't captured: the record says `captured: false`; a usage error |
 | `vld8 checks` and `vld8 review size` | done | failed, including a change too large for them or output that can't be written | a usage error |
 | `vld8 review prepare` | prepared | blocking code findings (`--tier fast` only) | failed, or (`--tier fast`) changed files left out of scope; a usage error |
-| `vld8 review report` | APPROVE | REQUEST CHANGES | INCOMPLETE, invalid input, changed files left out of the review, or a failure; `2` wins over `1` |
+| `vld8 review report` | APPROVE | REQUEST CHANGES | INCOMPLETE, invalid input, changed files left out of the review, or a failure; a usage error; `2` wins over `1` |
 
 A command stopped by a signal ends as that signal would, so a shell reports `128` plus the signal's number: `130` for Ctrl-C, `143` for SIGTERM. Some clean up first: `vld8 review prepare` (see **Interrupted runs**), `vld8 install --crawl`, which stops the crawl's `claude` and exits `143` on SIGTERM, and `vld8 mcp capture`, which stops the server and what it started.
 
@@ -359,7 +359,7 @@ Reviews an MCP server before you trust it (see [MCP review](#mcp-review-vld8-mcp
 Crawls a service map, then runs `vld8 install` (see [From Claude Code](#from-claude-code)).
 
 - `PATH`: the repo to set up, when you name one (default: the current directory).
-- `--no-servicemap`: skip the crawl, ignore any `servicemap.json`, and generate map-less reviews.
+- `--no-service-map`: skip the crawl, ignore any `servicemap.json`, and generate map-less reviews. The older spelling, `--no-servicemap`, still works.
 - `--force`: crawl a fresh map and overwrite the command files (default: reuse an existing map, and skip command files that exist).
 - `--run-build-tools`: as for `/vld8-map`. It applies to the crawl only.
 - `--preview MILESTONE`: passed on to `vld8 install`; repeatable.
@@ -520,7 +520,7 @@ The behavioral pass, `mcp-review/capture_runtime.py`: it launches the server beh
 
 `vld8 review report --findings PATH [options]` checks a review's findings against the code, merges them with the code findings from `--prepare`, and renders the report. Its exit code is the verdict.
 
-- `--findings PATH`: the review's findings, in [Findings Contract v1](vld8/schemas/findings-v1.json). Without it, the report is `INCOMPLETE`.
+- `--findings PATH` (required): the review's findings, in [Findings Contract v1](vld8/schemas/findings-v1.json).
 - `--prepare PATH`: the run's `prepare.json`, to check citations against the reviewed tree.
 - `--prior PATH`: the previous round's findings, or its JSON report, which this round must rule on.
 - `--repo PATH`: the repo to check citations in (default: the current directory).
