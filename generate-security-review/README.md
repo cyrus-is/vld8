@@ -48,7 +48,7 @@ When `--service-map` is provided, the generated skill gets:
 - **An architecture brief** at the top of `--deep`: components by type, entry points, datastores
   (shared ones marked), external services, and who talks to whom. Each list shows at most 20
   entries and says how many more there are, and one line counts the entries no list shows
-- **Known unauthenticated endpoints** injected into the universal checklist — makes it easy to spot new unintended public endpoints
+- **Unauthenticated public endpoints** (reachable from outside the host, with no authentication) in the universal checklist. The skill also names, up to 20 of each, the endpoints the map's components record this way but its own list leaves out, the public endpoints whose authentication the map doesn't determine, and the stub or low-confidence services and apps the list names nothing of
 - **Shared datastore flags** — extra scrutiny on tenant scoping for multi-service databases
 
 In a map of several `repositories`, only this repository's components count for the table, the

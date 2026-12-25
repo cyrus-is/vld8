@@ -40,7 +40,7 @@ Re-running it updates the map in place. Fields marked `"manual_override": true` 
 
 The map is useful on its own as architecture documentation, and it feeds the reviews:
 - the code review uses its components to scope component reviews and to split large diffs;
-- the security review lists the map's intentionally unauthenticated endpoints and shared datastores, and uses its components to scope component reviews.
+- the security review lists the endpoints the map records as reachable from outside the host with no authentication, names what that list may leave out, lists the shared datastores, and uses the map's components to scope component reviews.
 
 ### Review: `/vld8-review` and `/vld8-security`
 

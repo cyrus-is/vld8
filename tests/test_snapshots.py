@@ -638,7 +638,11 @@ def _check_content_invariants(outputs: dict[tuple[str, str, str], str], check) -
     check(
         "servicemap-app: security renders service map endpoints and shared datastores",
         "**Available components for full security audit:**" in sm_sec
-        and "### Known Unauthenticated Endpoints (from service map)" in sm_sec
+        and "### Unauthenticated Public Endpoints (from service map)" in sm_sec
+        and "\n- `gateway`: `GET /health`\n" in sm_sec
+        and "The map's list leaves these out" not in sm_sec
+        and "The map can't vouch for" not in sm_sec
+        and "intentionally public" not in sm_sec
         and "### Shared Datastores (from service map)" in sm_sec
         and "`datastore-users-db`" in sm_sec,
     )
