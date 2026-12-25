@@ -205,9 +205,11 @@ look for the concern — don't just check if a pattern exists.
 - Error messages leaking internals (stack traces, SQL errors, internal URLs)
 
 
-### Known Unauthenticated Endpoints (from service map)
+### Unauthenticated Public Endpoints (from service map)
 
-These endpoints are intentionally public — verify any new unauthenticated endpoints are intentional, and rate-limited where they check a secret (hard exclusion 1):
+The service map can't know whether an endpoint is meant to be open, so being named here clears nothing: verify that those this review covers, and any new unauthenticated endpoints, are intentional, and rate-limited where they check a secret (hard exclusion 1).
+
+**The map lists these** as reachable from outside the host with no authentication:
 
 - `gateway`: `GET /health`
 
