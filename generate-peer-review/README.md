@@ -127,9 +127,13 @@ Both generators judge what they find before they load a checklist:
     test directory's: `services/archive/` and `infra/test/` count. `tests/fixtures/services/archive/`
     doesn't, because of `tests`.
   - **A repo with no source code anywhere else,** such as a collection of examples or a test suite.
-    There, every file counts. Shell scripts, configuration, and tooling files at the root
-    (`*.config.js`, `.eslintrc.js`, `gulpfile.js`, `Gruntfile.js`, `conftest.py`, `noxfile.py`,
-    `setup.py`) aren't taken for source code.
+    There, every file counts. Shell scripts, configuration, and tooling files at the root aren't
+    taken for source code. Tooling files are hidden files, `*.config.js` and the like,
+    `gulpfile.js`, `Gruntfile.js`, Danger's files, `conftest.py`, `noxfile.py`, `toxfile.py`,
+    `setup.py`, `tasks.py`, `fabfile.py`, `dodo.py`, `conanfile.py`, `flake.nix`, `shell.nix`,
+    `default.nix`, `devenv.nix`, `Package.swift`, Tuist's `Project.swift` and `Workspace.swift`,
+    `Jenkinsfile.groovy`, `mix.exs`, `project.clj`, and `build.rs`, `build.zig`, `build.clj` and
+    `build.fsx`.
   - **A block that names the directory.** In custom guidance, `tests/**/*.py` or
     `e2e/**/*.spec.ts` in `detect_files` finds its files there; `**/*.py` doesn't.
 - **Binary files don't count as text.** A file with a NUL byte in its first 8,000 bytes, git's own
@@ -153,7 +157,9 @@ Both generators judge what they find before they load a checklist:
   `detect_content` as well. `detect_files` still has to match outside them.
 
 A platform seen only on evidence that doesn't count is never dropped silently. The generator prints
-it with the reason, and the skill says that no checklist is loaded for it.
+it with the reason, and the skill says that no checklist is loaded for it. The same goes for one
+whose `detect_content` wasn't found before the search stopped, at 5,000 files. Test directories that
+a block names are searched apart from the other files, with a limit of their own.
 
 In the skill's path lists, paths that hold only test files come last. Besides the files in test
 directories, those are the files under `spec/` or a directory whose name ends in `Tests`, and files

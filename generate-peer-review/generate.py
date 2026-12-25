@@ -1145,12 +1145,18 @@ class RepoAnalyzer:
     }
 
     # Tooling that sits at the root of any repo, a collection of examples
-    # included, so it isn't code outside TEST_DIRS there: `eslint.config.js`,
-    # `.eslintrc.cjs`, `gulpfile.js`, `Gruntfile.js`, `conftest.py`,
-    # `noxfile.py` and `setup.py`.
+    # included, so it isn't code outside TEST_DIRS there: hidden files such as
+    # `.eslintrc.cjs`, configuration such as `eslint.config.js` or
+    # `karma.conf.js`, task runners, and the build files and manifests that are
+    # written in a language of SOURCE_EXTS.
     ROOT_TOOLING = re.compile(
-        r"(?:.+\.config|\..+rc|gulpfile|gruntfile)\.[cm]?[jt]s"
-        r"|(?:conftest|noxfile|setup)\.py",
+        r"\..+"
+        r"|(?:.+\.(?:config|conf|setup|workspace)|gulpfile|gruntfile|dangerfile)"
+        r"(?:\..+)?\.[cm]?[jt]s"
+        r"|(?:conftest|noxfile|toxfile|setup|tasks|fabfile|dodo|conanfile)\.py"
+        r"|(?:flake|shell|default|devenv)\.nix"
+        r"|(?:package(?:@swift-.+)?|project|workspace|dangerfile)\.swift"
+        r"|jenkinsfile\.groovy|mix\.exs|project\.clj|build\.(?:clj|fsx|rs|zig)",
         re.IGNORECASE,
     )
 
@@ -1198,6 +1204,9 @@ class RepoAnalyzer:
         self._text_cache_bytes += size
         return text
 
+    # How many files one search for a block's content patterns reads.
+    MAX_SEARCHED_FILES = 5000
+
     def files_containing(
         self,
         patterns: list[str],
@@ -1205,14 +1214,14 @@ class RepoAnalyzer:
         rels: list[str] | None = None,
         *,
         limit: int = 1,
-        max_files: int = 5000,
-    ) -> list[str]:
+    ) -> tuple[list[str], bool]:
         """The first `limit` files that match any of the patterns.
 
         Looks at `rels`, or at every indexed file, that have one of the
-        extensions, and reads at most `max_files` of them. All of a block's
-        patterns are checked in one pass, and each file is read once per run,
-        so a block with six patterns costs one walk, not six.
+        extensions, and reads at most MAX_SEARCHED_FILES of them. The flag is
+        True when that cap ended the search, with files left unread. All of a
+        block's patterns are checked in one pass, and each file is read once per
+        run, so a block with six patterns costs one walk, not six.
         """
         # The budget used to be 50 files / 50 KB, which on any real repo was
         # exhausted in the first directory `os.walk` happened to visit. Measured
@@ -1233,13 +1242,13 @@ class RepoAnalyzer:
             if text is None:
                 continue
             count += 1
-            if count > max_files:
-                break
+            if count > self.MAX_SEARCHED_FILES:
+                return found, True
             if any(r.search(text) for r in regexes):
                 found.append(rel)
                 if len(found) >= limit:
                     break
-        return found
+        return found, False
 
     def _in_test_dir(self, rel: str) -> bool:
         """True for a file under one of TEST_DIRS; its own name doesn't count.
@@ -1284,20 +1293,25 @@ class RepoAnalyzer:
             self._evidence = outside, inside
         return self._evidence
 
-    def _evidence_for(self, globs: list[str]) -> tuple[list[str], list[str]]:
+    def _evidence_for(
+        self, globs: list[str]
+    ) -> tuple[list[str], list[str], frozenset[str]]:
         """_evidence_paths for a block with these detect_files globs.
 
         A block whose glob names a test directory, as `tests/**/*.py` does, is
-        about what is in there, so every file that glob matches counts.
+        about what is in there, so every file that glob matches counts. The third
+        value is those files, which the first list then ends with.
         """
         outside, inside = self._evidence_paths()
         naming = tuple(g for g in globs if self._names_test_dir(g))
         if not (naming and inside):
-            return outside, inside
-        asked = _any_glob_regex(naming)
+            return outside, inside, frozenset()
+        regex = _any_glob_regex(naming)
+        asked = [rel for rel in inside if regex.match(rel)]
         return (
-            outside + [rel for rel in inside if asked.match(rel)],
-            [rel for rel in inside if not asked.match(rel)],
+            outside + asked,
+            [rel for rel in inside if not regex.match(rel)],
+            frozenset(asked),
         )
 
     def detect_platforms(self, guidance: dict) -> dict[str, dict]:
@@ -1310,7 +1324,8 @@ class RepoAnalyzer:
 
         Leaving a checklist out loses coverage, so evidence that was seen and
         didn't count is never dropped silently: its platform is in the second
-        dict, with a `why` that the summary and the skill both show.
+        dict, with a `why` that the summary and the skill both show. So is a
+        platform whose search ended at MAX_SEARCHED_FILES without an answer.
         """
         detected, weak = {}, {}
         for category_name, platforms in guidance.items():
@@ -1372,7 +1387,7 @@ class RepoAnalyzer:
         #                             searched under TEST_DIRS too. detect_files
         #                             still has to match outside them.
         globs = data.get("detect_files") or []
-        outside, inside = self._evidence_for(globs)
+        outside, inside, asked = self._evidence_for(globs)
         contents = data.get("detect_content") or []
         mode = data.get("detect_mode", "files")
         if mode == "all" and not (globs and contents):
@@ -1395,8 +1410,28 @@ class RepoAnalyzer:
         # for a block that isn't held to a share.
         need = self.MAX_HANDFUL_FILES + 1 if data.get("detect_manifests") else 1
 
-        def containing(rels: list[str], limit: int = 1) -> list[str]:
-            return self.files_containing(contents, exts, rels, limit=limit)
+        cut_short = False
+
+        def containing(rels: list[str], limit: int = 1, exts=exts) -> list[str]:
+            """files_containing, noting a search that the read budget ended.
+
+            The files in `asked` are searched apart from the code, so that
+            neither can use up the other's budget.
+            """
+            nonlocal cut_short
+            parts = [rels]
+            if asked:
+                parts = [
+                    [rel for rel in rels if rel not in asked],
+                    [rel for rel in rels if rel in asked],
+                ]
+            hits, capped = [], False
+            for part in parts:
+                more, cut = self.files_containing(contents, exts, part, limit=limit)
+                hits += more
+                capped |= cut
+            cut_short |= capped and len(hits) < limit
+            return hits
 
         def enough(found: list[str]) -> bool:
             return bool(found) and (
@@ -1416,11 +1451,7 @@ class RepoAnalyzer:
                 if len(found) >= need:
                     break
         # A Gemfile that names Rails is Rails' own, whatever the repo's size.
-        if (
-            unsure
-            and not enough(found)
-            and self.files_containing(contents, None, unsure)
-        ):
+        if unsure and not enough(found) and containing(unsure, exts=None):
             return True, ""
         named_inside = next((rel for rel in inside if named.match(rel)), None)
 
@@ -1431,12 +1462,9 @@ class RepoAnalyzer:
             if not (found or unsure or named_inside):
                 return False, ""
             if not containing(outside):
-                seen_inside = next(iter(containing(inside)), None)
-                if not seen_inside:
-                    return False, ""
-                if not data.get("detect_content_in_tests"):
+                named_inside = next(iter(containing(inside)), None)
+                if not (named_inside and data.get("detect_content_in_tests")):
                     found, unsure = [], []
-                named_inside = seen_inside
         elif by_content and not enough(found):
             found = list(dict.fromkeys(found + containing(outside, need)))
             if not found and data.get("detect_content_in_tests"):
@@ -1463,6 +1491,12 @@ class RepoAnalyzer:
             )
         else:
             why = ""
+        if cut_short:
+            why += "; " if why else ""
+            why += (
+                "the search for its patterns stopped after "
+                f"{self.MAX_SEARCHED_FILES:,} files"
+            )
         return False, why
 
     def _file_matches_any(
