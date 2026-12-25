@@ -17,10 +17,13 @@
 #       detect_files: List of files/globs that signal this platform
 #       detect_content: List of regex patterns in files that confirm the platform
 #       detect_weak_files: Globs for files other tools use too (`.dockerignore`);
-#         one counts only when its text matches detect_content
-#       detect_manifests: Globs for manifests and entry points. A platform that
-#         has them listed, and none in the repo, isn't detected from a handful
-#         of files that are a tiny share of the repo
+#         one counts only when its text matches detect_content, which the block
+#         must have. A glob also in detect_files is weak itself, so a file that
+#         another detect_files glob matches counts
+#       detect_manifests: Globs for manifests and entry points: what shows the
+#         platform is built or deployed here. A platform that has them listed,
+#         and none in the repo outside test directories, isn't detected from a
+#         handful of files that are a tiny share of the repo
 #       detect_content_in_tests: true when the block is about tests, so
 #         detect_content is searched in test directories too
 #       checklist: List of specific, actionable security items
@@ -46,6 +49,7 @@ backend:
       - "^module\\s+"
     detect_manifests:
       - "**/go.mod"
+      - "**/go.work"
     checklist:
       - id: go-sql-injection
         title: SQL injection via string formatting
@@ -148,6 +152,13 @@ backend:
       - "**/setup.py"
       - "**/setup.cfg"
       - "**/Pipfile"
+      # What Django, WSGI and ASGI servers, AWS Lambda and Azure Functions start.
+      - "**/manage.py"
+      - "**/wsgi.py"
+      - "**/asgi.py"
+      - "**/app.py"
+      - "**/lambda_function.py"
+      - "**/function_app.py"
     checklist:
       - id: py-sql-injection
         title: SQL injection via string formatting
@@ -240,6 +251,8 @@ backend:
       - "**/pom.xml"
       - "**/build.gradle"
       - "**/build.gradle.kts"
+      - "**/build.xml"
+      - "**/WEB-INF/web.xml"
     checklist:
       - id: java-sql-injection
         title: SQL injection via string concatenation
@@ -332,6 +345,13 @@ backend:
       - "**/package.json"
       - "**/deno.json"
       - "**/deno.jsonc"
+      - "**/tsconfig.json"
+      # Workers and edge functions often have no package.json of their own.
+      - "**/wrangler.toml"
+      - "**/wrangler.json"
+      - "**/wrangler.jsonc"
+      - "**/supabase/functions/**/index.ts"
+      - "**/netlify/functions/**"
     checklist:
       - id: node-prototype-pollution
         title: Prototype pollution
@@ -462,11 +482,17 @@ backend:
     detect_content:
       - "^using\\s+System"
       - "<Project Sdk=\"Microsoft"
-    # Visual Studio writes a solution for C++ too. A C# one has a .csproj beside it.
+      - "\\.(cs|fs|vb)proj\""
+    # Visual Studio writes a solution for C++ too. A .NET one names a C#, F# or
+    # Visual Basic project.
     detect_weak_files:
       - "**/*.sln"
+    # Unity projects often ignore their .csproj, and old ASP.NET sites have none.
     detect_manifests:
       - "**/*.csproj"
+      - "**/ProjectSettings/ProjectVersion.txt"
+      - "**/*.asmdef"
+      - "**/web.config"
     checklist:
       - id: cs-sql-injection
         title: SQL injection via string concatenation
@@ -531,6 +557,8 @@ backend:
       - "**/config/application.rb"
       - "**/config.ru"
       - "**/*.gemspec"
+      - "**/app.rb"
+      - "**/lambda_function.rb"
     checklist:
       - id: ruby-mass-assignment
         title: Mass assignment
@@ -584,10 +612,8 @@ backend:
     detect_content:
       - "^<\\?php"
       - "\"laravel/framework\""
-    detect_manifests:
-      - "**/composer.json"
-      - "**/artisan"
-      - "**/index.php"
+    # No detect_manifests: a web server runs any .php file under its root, so
+    # each one is an entry point.
     checklist:
       - id: php-sql-injection
         title: SQL injection
@@ -948,7 +974,7 @@ apple:
       - '**/*.swift'
       - '*.swift'
       - Package.swift
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     checklist:
       - id: ios-keychain-vs-userdefaults
         title: Sensitive data in UserDefaults
@@ -1029,7 +1055,7 @@ apple:
     detect_content:
       - ^import SwiftUI
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     component_globs:
       - App/**/*.swift
       - Sources/**/*.swift
@@ -1120,7 +1146,7 @@ apple:
       - CKSyncEngine
       - NSPersistentCloudKitContainer
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     component_globs:
       - Sources/**/*.swift
       - '**/*Store*/**/*.swift'
@@ -1152,7 +1178,7 @@ apple:
       - PrivateCloudComputeLanguageModel
       - '@Generable'
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     component_globs:
       - Sources/**/*.swift
       - App/**/*.swift
@@ -1191,7 +1217,7 @@ apple:
       - MACOSX_DEPLOYMENT_TARGET
       - com\.apple\.security\.app-sandbox
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     # Entitlements only under macOS/: every .entitlements file used to count,
     # which pointed the macOS checklist at iOS and extension targets.
     component_globs:
@@ -1317,9 +1343,10 @@ infrastructure:
     detect_content:
       - "^apiVersion:\\s+\\S"
       - "^kind:\\s+(Deployment|StatefulSet|DaemonSet)"
-      - "^(releases|helmfiles|resources):"
-    # These directory names aren't Kubernetes' own. A manifest has an apiVersion;
-    # a helmfile has releases, and a kustomization may have only resources.
+      - "^(releases|helmfiles):"
+    # These directory names aren't Kubernetes' own. A manifest has an apiVersion,
+    # and a part of a helmfile has releases. A kustomization.yaml, helmfile.yaml or
+    # Chart.yaml in one still counts by name: its own glob isn't weak.
     detect_weak_files:
       - "**/manifests/**/*.yaml"
       - "**/deploy/**/*.yaml"

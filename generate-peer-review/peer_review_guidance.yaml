@@ -17,10 +17,13 @@
 #       detect_files: List of files/globs that signal this platform
 #       detect_content: List of regex patterns to confirm
 #       detect_weak_files: Globs for files other tools use too (`.dockerignore`);
-#         one counts only when its text matches detect_content
-#       detect_manifests: Globs for manifests and entry points. A platform that
-#         has them listed, and none in the repo, isn't detected from a handful
-#         of files that are a tiny share of the repo
+#         one counts only when its text matches detect_content, which the block
+#         must have. A glob also in detect_files is weak itself, so a file that
+#         another detect_files glob matches counts
+#       detect_manifests: Globs for manifests and entry points: what shows the
+#         platform is built or deployed here. A platform that has them listed,
+#         and none in the repo outside test directories, isn't detected from a
+#         handful of files that are a tiny share of the repo
 #       detect_content_in_tests: true when the block is about tests, so
 #         detect_content is searched in test directories too
 #       preflight_checks: Known bug patterns (quick to detect, high value)
@@ -42,6 +45,7 @@ backend:
       - "^module\\s+"
     detect_manifests:
       - "**/go.mod"
+      - "**/go.work"
     preflight_checks:
       - id: go-err-shadow
         title: Shadowed error variable
@@ -183,6 +187,13 @@ backend:
       - "**/setup.py"
       - "**/setup.cfg"
       - "**/Pipfile"
+      # What Django, WSGI and ASGI servers, AWS Lambda and Azure Functions start.
+      - "**/manage.py"
+      - "**/wsgi.py"
+      - "**/asgi.py"
+      - "**/app.py"
+      - "**/lambda_function.py"
+      - "**/function_app.py"
     preflight_checks:
 
 
@@ -287,6 +298,8 @@ backend:
       - "**/pom.xml"
       - "**/build.gradle"
       - "**/build.gradle.kts"
+      - "**/build.xml"
+      - "**/WEB-INF/web.xml"
     preflight_checks:
       - id: java-null-deref
         title: Potential NullPointerException
@@ -383,6 +396,13 @@ backend:
       - "**/package.json"
       - "**/deno.json"
       - "**/deno.jsonc"
+      - "**/tsconfig.json"
+      # Workers and edge functions often have no package.json of their own.
+      - "**/wrangler.toml"
+      - "**/wrangler.json"
+      - "**/wrangler.jsonc"
+      - "**/supabase/functions/**/index.ts"
+      - "**/netlify/functions/**"
     preflight_checks:
       - id: node-unhandled-promise
         title: Unhandled promise rejection
@@ -517,11 +537,18 @@ backend:
       - "*.cs"
     detect_content:
       - "^using\\s+System"
-    # Visual Studio writes a solution for C++ too. A C# one has a .csproj beside it.
+      - "<Project Sdk=\"Microsoft"
+      - "\\.(cs|fs|vb)proj\""
+    # Visual Studio writes a solution for C++ too. A .NET one names a C#, F# or
+    # Visual Basic project.
     detect_weak_files:
       - "**/*.sln"
+    # Unity projects often ignore their .csproj, and old ASP.NET sites have none.
     detect_manifests:
       - "**/*.csproj"
+      - "**/ProjectSettings/ProjectVersion.txt"
+      - "**/*.asmdef"
+      - "**/web.config"
     preflight_checks:
       - id: cs-async-void
         title: "async void method"
@@ -579,6 +606,8 @@ backend:
       - "**/config/application.rb"
       - "**/config.ru"
       - "**/*.gemspec"
+      - "**/app.rb"
+      - "**/lambda_function.rb"
     preflight_checks:
       - id: ruby-n-plus-one
         title: N+1 query
@@ -627,10 +656,8 @@ backend:
       - "*.php"
     detect_content:
       - "^<\\?php"
-    detect_manifests:
-      - "**/composer.json"
-      - "**/artisan"
-      - "**/index.php"
+    # No detect_manifests: a web server runs any .php file under its root, so
+    # each one is an entry point.
     preflight_checks:
       - id: php-error-suppress
         title: Error suppression operator
@@ -791,6 +818,7 @@ mobile:
       - "*.kt"
     detect_content:
       - "android {"
+      - "com.android.application"
     # Every Gradle project has these. Android's hold an `android {` block.
     detect_weak_files:
       - "**/build.gradle"
@@ -871,7 +899,7 @@ apple:
   swift:
     name: Swift (language & concurrency)
     detect_files: ["**/*.swift", "*.swift", "Package.swift"]
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     # fires on any Swift repo; holds the checks that are true regardless of UI framework
     preflight_checks:
       - id: swift-unchecked-sendable-unaudited
@@ -972,7 +1000,7 @@ apple:
     detect_files: ["**/*.swift", "*.swift"]
     detect_content: ["^import SwiftUI"]
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     component_globs: ["App/**/*.swift", "Sources/**/*.swift", "**/*View.swift"]
     preflight_checks:
       - id: swiftui-state-owns-expensive-model
@@ -1142,7 +1170,7 @@ apple:
     detect_content: ["^import AppKit", "NSApplicationDelegate", "MACOSX_DEPLOYMENT_TARGET",
                      "com\\.apple\\.security\\.app-sandbox"]
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     # Entitlements only under macOS/: every .entitlements file used to count,
     # which pointed the macOS checklist at iOS and extension targets.
     component_globs: ["**/macOS/**/*.swift", "**/macOS/**/*.entitlements"]
@@ -1177,7 +1205,7 @@ apple:
     detect_files: ["**/*.swift", "*.swift"]
     detect_content: ["^import CloudKit", "CKSyncEngine", "NSPersistentCloudKitContainer"]
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     component_globs: ["Sources/**/*.swift", "**/*Store*/**/*.swift"]
     preflight_checks:
       - id: ck-server-record-changed-not-merged
@@ -1243,7 +1271,7 @@ apple:
     detect_content: ["^import FoundationModels", "LanguageModelSession", "SystemLanguageModel",
                      "PrivateCloudComputeLanguageModel", "@Generable"]
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     component_globs: ["Sources/**/*.swift", "App/**/*.swift"]
     preflight_checks:
       - id: afm-untrusted-content-in-instructions
@@ -1321,7 +1349,7 @@ apple:
     detect_files: ["**/*.swift", "*.swift"]
     detect_content: ["^import Testing", "@Test\\b", "@Suite\\b"]
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
-    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml", "**/Project.swift"]
     # The block is about tests, so its patterns count in Tests/ as well.
     detect_content_in_tests: true
     component_globs: ["Tests/**/*.swift", "**/*Tests.swift"]

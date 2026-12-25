@@ -624,6 +624,29 @@ def _any_glob_regex(patterns: tuple[str, ...]) -> re.Pattern[str]:
     return re.compile(joined or "(?!)", re.IGNORECASE)
 
 
+def _split_weak_globs(
+    globs: list[str], weak_globs: list[str]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The detect_files globs that aren't weak, and the weak ones that are exceptions.
+
+    A glob in both lists is itself weak, so a file is weak when only such globs
+    match it: `**/deploy/**/*.yaml` is weak, and `**/kustomization.yaml`, which
+    isn't, still counts for `deploy/prod/kustomization.yaml`. A glob only in the
+    weak list is an exception to the others: whatever it matches is weak, as
+    `**/fastlane/**` is to `**/*.rb`. `**/app.json` and `app.json` are one glob
+    here, since blocks list both forms.
+    """
+
+    def bare(glob: str) -> str:
+        return glob.lower().removeprefix("**/")
+
+    own, listed = {bare(g) for g in globs}, {bare(g) for g in weak_globs}
+    return (
+        tuple(g for g in globs if bare(g) not in listed),
+        tuple(g for g in weak_globs if bare(g) not in own),
+    )
+
+
 def code_span(text: str) -> str:
     """Wrap text as inline code, even when it contains backticks itself.
 
@@ -709,14 +732,18 @@ class RepoAnalyzer:
             "testdata",
             "test-data",
             "test_data",
+            "test-fixtures",
+            "test_fixtures",
             "fixture",
             "fixtures",
             "mock",
             "mocks",
+            "mockup",
             "mockups",
             "examples",
             "example-data",
             "example_data",
+            "sample",
             "samples",
             "archive",
             "archives",
@@ -724,16 +751,46 @@ class RepoAnalyzer:
         }
     )
 
+    # Directories whose children are named after a service, a package or an
+    # environment. A TEST_DIRS name directly under one is such a name, not a test
+    # directory: `services/archive/` archives things, `crates/e2e/` may be the
+    # encryption, and `infra/test/` is a deployed environment. When a real test
+    # directory sits there too, its files count, which costs a spare checklist.
+    # Matched like TEST_DIRS.
+    NAMED_CHILD_DIRS = frozenset(
+        {
+            "services",
+            "apps",
+            "packages",
+            "crates",
+            "cmd",
+            "libs",
+            "modules",
+            "plugins",
+            "functions",
+            "lambdas",
+            "infra",
+            "infrastructure",
+            "terraform",
+            "deploy",
+            "overlays",
+            "environments",
+            "envs",
+        }
+    )
+
     # A platform seen only in a handful of source files that are a tiny share of
     # the repo isn't one the repo is built on: at most MAX_HANDFUL_FILES files,
     # and fewer than one in TINY_SHARE_ONE_IN of the files outside TEST_DIRS,
     # data files included. The case this is for is a couple of scripts among
-    # thousands of files, about one in a thousand. A lost checklist costs more
-    # than a spare one, so both limits are set well short of that: a repo of up
-    # to 200 files never loses a platform to this rule, five files need more
-    # than 1,000 around them, and six are enough in a repo of any size.
+    # thousands of data files. So one file isn't enough among more than 1,000,
+    # two aren't among more than 2,000, nor five among more than 5,000, and six
+    # are enough in a repo of any size. In a repo that large a two-file service
+    # looks the same by numbers, and a lost checklist costs more than a spare
+    # one. The files in a block's detect_manifests tell the two apart: any one
+    # of them lifts the rule.
     MAX_HANDFUL_FILES = 5
-    TINY_SHARE_ONE_IN = 200
+    TINY_SHARE_ONE_IN = 1000
 
     def __init__(self, repo_path: str):
         self.repo_path = Path(repo_path).resolve()
@@ -1004,8 +1061,8 @@ class RepoAnalyzer:
         ".kts",
     }
 
-    # The CONTENT_EXTS that are configuration, data or helper scripts. A repo
-    # with nothing else outside TEST_DIRS keeps its code in them.
+    # The CONTENT_EXTS that are configuration, data or helper scripts, and so
+    # don't show that a repo keeps code outside TEST_DIRS (see _evidence_paths).
     NON_CODE_EXTS = {
         ".sh",
         ".yml",
@@ -1021,6 +1078,92 @@ class RepoAnalyzer:
         ".gradle",
         ".kts",
     }
+
+    # Every extension that shows a repo keeps code outside TEST_DIRS. It is wider
+    # than CONTENT_EXTS, which is only what the content patterns are searched in:
+    # a Lua or Zig project's fixtures are fixtures too, though no block covers
+    # its language. Markup, interface definitions and notebooks are left out. A
+    # collection of examples may keep one at its root, and taking it for the code
+    # would drop the examples' platforms.
+    SOURCE_EXTS = (CONTENT_EXTS - NON_CODE_EXTS) | {
+        ".adb",
+        ".ads",
+        ".asm",
+        ".bas",
+        ".clj",
+        ".cljc",
+        ".cljs",
+        ".cob",
+        ".cbl",
+        ".coffee",
+        ".cr",
+        ".cu",
+        ".d",
+        ".elm",
+        ".erl",
+        ".f",
+        ".f03",
+        ".f08",
+        ".f90",
+        ".f95",
+        ".fs",
+        ".fsx",
+        ".gd",
+        ".gleam",
+        ".groovy",
+        ".hs",
+        ".hx",
+        ".jl",
+        ".lean",
+        ".lisp",
+        ".lua",
+        ".luau",
+        ".metal",
+        ".ml",
+        ".move",
+        ".nim",
+        ".nix",
+        ".odin",
+        ".pas",
+        ".pl",
+        ".pm",
+        ".psm1",
+        ".purs",
+        ".r",
+        ".rkt",
+        ".s",
+        ".scm",
+        ".sol",
+        ".sql",
+        ".sv",
+        ".tcl",
+        ".v",
+        ".vb",
+        ".vhd",
+        ".vhdl",
+        ".zig",
+    }
+
+    # Tooling that sits at the root of any repo, a collection of examples
+    # included, so it isn't code outside TEST_DIRS there: `eslint.config.js`,
+    # `.eslintrc.cjs`, `gulpfile.js`, `Gruntfile.js`, `conftest.py`,
+    # `noxfile.py` and `setup.py`.
+    ROOT_TOOLING = re.compile(
+        r"(?:.+\.config|\..+rc|gulpfile|gruntfile)\.[cm]?[jt]s"
+        r"|(?:conftest|noxfile|setup)\.py",
+        re.IGNORECASE,
+    )
+
+    # Paths that hold tests beside those under TEST_DIRS, for ranking alone:
+    # rspec's `spec/`, `AppTests/`, and the names test files have in each
+    # language. They still show what the repo uses, so detection counts them.
+    TEST_PATH = re.compile(
+        r"(?:^|/)(?:"
+        r"(?:(?i:_*spec_*)|[^/]*Tests)/"
+        r"|(?:test_[^/]*\.py|[^/]*(?:_test\.(?:py|go)|_spec\.rb|Tests\.swift"
+        r"|Test\.(?:java|kt)|\.(?:test|spec)\.[^/]*))\Z"
+        r")"
+    )
 
     def _read_text(self, f: Path, max_bytes: int = MAX_TEXT_BYTES) -> str | None:
         """A file's text, cached; None if binary, unreadable, oversized or outside the repo.
@@ -1099,9 +1242,30 @@ class RepoAnalyzer:
         return found
 
     def _in_test_dir(self, rel: str) -> bool:
-        """True for a file under one of TEST_DIRS; its own name doesn't count."""
+        """True for a file under one of TEST_DIRS; its own name doesn't count.
+
+        Nor does a name directly under one of NAMED_CHILD_DIRS.
+        """
+        names = [part.lower().strip("_") for part in Path(rel).parts[:-1]]
         return any(
-            part.lower().strip("_") in self.TEST_DIRS for part in Path(rel).parts[:-1]
+            name in self.TEST_DIRS and parent not in self.NAMED_CHILD_DIRS
+            for parent, name in zip(["", *names], names, strict=False)
+        )
+
+    def _names_test_dir(self, glob: str) -> bool:
+        """True if a glob names one of TEST_DIRS: `tests/**/*.py`, not `**/*.py`."""
+        parts = [part.lower().strip("_") for part in glob.split("/")[:-1]]
+        return any(
+            part.strip("*?") and fnmatch.fnmatchcase(name, part)
+            for part in parts
+            for name in self.TEST_DIRS
+        )
+
+    def _is_code(self, rel: str) -> bool:
+        """True for a source file, unless it is ROOT_TOOLING at the root."""
+        path = Path(rel)
+        return path.suffix.lower() in self.SOURCE_EXTS and not (
+            len(path.parts) == 1 and self.ROOT_TOOLING.fullmatch(rel)
         )
 
     def _evidence_paths(self) -> tuple[list[str], list[str]]:
@@ -1115,11 +1279,26 @@ class RepoAnalyzer:
             outside, inside = [], []
             for rel in self.relative_paths():
                 (inside if self._in_test_dir(rel) else outside).append(rel)
-            code = self.CONTENT_EXTS - self.NON_CODE_EXTS
-            if not any(Path(rel).suffix.lower() in code for rel in outside):
+            if not any(self._is_code(rel) for rel in outside):
                 outside, inside = self.relative_paths(), []
             self._evidence = outside, inside
         return self._evidence
+
+    def _evidence_for(self, globs: list[str]) -> tuple[list[str], list[str]]:
+        """_evidence_paths for a block with these detect_files globs.
+
+        A block whose glob names a test directory, as `tests/**/*.py` does, is
+        about what is in there, so every file that glob matches counts.
+        """
+        outside, inside = self._evidence_paths()
+        naming = tuple(g for g in globs if self._names_test_dir(g))
+        if not (naming and inside):
+            return outside, inside
+        asked = _any_glob_regex(naming)
+        return (
+            outside + [rel for rel in inside if asked.match(rel)],
+            [rel for rel in inside if not asked.match(rel)],
+        )
 
     def detect_platforms(self, guidance: dict) -> dict[str, dict]:
         return self.judge_platforms(guidance)[0]
@@ -1182,22 +1361,27 @@ class RepoAnalyzer:
         #
         #   detect_weak_files       — globs for files that other tools use too,
         #                             such as `.dockerignore`. One counts only
-        #                             when its text matches detect_content.
+        #                             when its text matches detect_content, and
+        #                             then it is as good as a manifest.
+        #                             _split_weak_globs says which files are weak.
         #   detect_manifests        — globs for the platform's manifests and entry
         #                             points. A block that has them is held to
         #                             MAX_HANDFUL_FILES and TINY_SHARE_ONE_IN
-        #                             unless the repo holds one.
+        #                             unless the repo holds one outside TEST_DIRS.
         #   detect_content_in_tests — for a block about tests: detect_content is
         #                             searched under TEST_DIRS too. detect_files
         #                             still has to match outside them.
-        outside, inside = self._evidence_paths()
         globs = data.get("detect_files") or []
+        outside, inside = self._evidence_for(globs)
         contents = data.get("detect_content") or []
         mode = data.get("detect_mode", "files")
         if mode == "all" and not (globs and contents):
             return False, ""
         named = _any_glob_regex(tuple(globs))
-        weak = _any_glob_regex(tuple(data.get("detect_weak_files") or []))
+        sure_globs, exceptions = _split_weak_globs(
+            globs, data.get("detect_weak_files") or []
+        )
+        sure, never_sure = _any_glob_regex(sure_globs), _any_glob_regex(exceptions)
         manifest = _any_glob_regex(tuple(data.get("detect_manifests") or []))
         # A block may narrow which extensions its content patterns are
         # searched in. Without that, a repo whose own files *describe*
@@ -1225,16 +1409,19 @@ class RepoAnalyzer:
         unsure: list[str] = []
         for rel in outside:
             if named.match(rel):
-                if weak.match(rel):
+                if never_sure.match(rel) or not sure.match(rel):
                     unsure.append(rel)
                     continue
                 found.append(rel)
                 if len(found) >= need:
                     break
-        if unsure and contents and not enough(found):
-            found += self.files_containing(
-                contents, None, unsure, limit=need - len(found)
-            )
+        # A Gemfile that names Rails is Rails' own, whatever the repo's size.
+        if (
+            unsure
+            and not enough(found)
+            and self.files_containing(contents, None, unsure)
+        ):
+            return True, ""
         named_inside = next((rel for rel in inside if named.match(rel)), None)
 
         # Only pay for a content scan when it can still change the answer. Files
@@ -1312,6 +1499,7 @@ class RepoAnalyzer:
         component_paths = {}
         rel_paths = self.relative_paths()
         in_tests = set(self._evidence_paths()[1])
+        in_tests.update(rel for rel in rel_paths if self.TEST_PATH.search(rel))
         for pk, pd in detected.items():
             counts: dict[str, int] = {}
             mode = pd.get("detect_mode", "files")
@@ -1362,10 +1550,11 @@ class RepoAnalyzer:
                     ):
                         matched_rels.add(rel)
 
-            # A path whose files are all under TEST_DIRS goes after every other
-            # one, so a trimmed list never names it in place of the code. Paths
-            # with code are ranked by the files outside TEST_DIRS alone. A block
-            # about tests keeps the plain ranking: there, tests are the point.
+            # A path whose files are all test files, under TEST_DIRS or by
+            # TEST_PATH, goes after every other one, so a trimmed list never
+            # names it in place of the code. Paths with code are ranked by their
+            # other files alone. A block about tests keeps the plain ranking:
+            # there, tests are the point.
             demoted = set() if pd.get("detect_content_in_tests") else in_tests
             tested: dict[str, int] = {}
             for rel in matched_rels:
@@ -3058,6 +3247,11 @@ def check_guidance_patterns(guidance: dict) -> None:
                 isinstance(pattern, str) for pattern in regexes
             ):
                 raise ValueError(f"{category}.{key}.detect_content must list strings")
+            if data.get("detect_weak_files") and not regexes:
+                raise ValueError(
+                    f"{category}.{key}.detect_weak_files needs detect_content to "
+                    "check the files' text against"
+                )
             for pattern in regexes:
                 try:
                     re.compile(pattern, re.MULTILINE)
