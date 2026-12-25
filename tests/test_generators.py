@@ -3786,7 +3786,7 @@ def check_untrusted_text() -> None:
                     {
                         "method": "!`echo PWNED-METHOD`",
                         "path": "/x" + injected + "-ROUTE\u202e",
-                        "authentication": {"mechanism": "@~/x" + injected + "-AUTH"},
+                        "authentication": {"mechanism": "@./x" + injected + "-AUTH"},
                     },
                     "e`" + injected + "-BARE-EP",
                 ],
