@@ -1764,6 +1764,14 @@ def test_endpoint_public_meaning() -> None:
             )
         ),
     )
+    check(
+        "SKILL.md knows the address of an app this repository's own code starts",
+        "an app object that no code or deploy here starts" in public
+        and "An app this repository's own code starts (`app.run()` or "
+        "`uvicorn.run(app)` under `__main__`) has the address that call sets, or "
+        "else its framework's default."
+        in public,
+    )
     cases += [""] * 7
     expected = {
         "a deployed proxy, ingress or platform": (
@@ -1785,14 +1793,17 @@ def test_endpoint_public_meaning() -> None:
             3,
             ("Unix socket: `false`.**", "Its every address is known", "`127.0.0.1`"),
         ),
-        "a container that only compose files run": (
+        "a container whose published ports are set here": (
             4,
             (
-                "their `ports:` decide.**",
+                "those ports decide.**",
+                "It is deployed only as a container",
+                "Every deploy it has is a compose file, a pipeline or unit that runs "
+                "one, or one that calls `docker run`.",
                 "`true` where one publishes its port on an address that isn't loopback",
                 "`false` where its port is published only on loopback "
                 "(`127.0.0.1:8000:8000`) or not at all",
-                "`network_mode: host`",
+                "`network_mode: host`, `--network host`",
             ),
         ),
         "a deploy on an address that isn't loopback": (

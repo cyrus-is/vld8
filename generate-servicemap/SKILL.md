@@ -655,8 +655,10 @@ Work through components one at a time (or in small batches if they're lightweigh
     It is **unknown** where something out of sight may set it:
     - the server has a deploy or a Dockerfile, and its address is a setting they leave unset, whatever
       the default (`os.getenv("HOST", "127.0.0.1")`), or is loopback only by a framework's default;
-    - the code leaves it to whatever starts or calls it: an app object that no deploy here starts
-      (`app = FastAPI()`, a WSGI app), a Lambda-style handler, a library function whose caller sets it.
+    - the code leaves it to whatever starts or calls it: an app object that no code or deploy here
+      starts (`app = FastAPI()`, a WSGI app), a Lambda-style handler, a library function whose caller
+      sets it. An app this repository's own code starts (`app.run()` or `uvicorn.run(app)` under
+      `__main__`) has the address that call sets, or else its framework's default.
 
   Then the first case that fits decides:
   1. **Something forwards to it: `true`.** The repository deploys or configures something that takes
@@ -668,16 +670,18 @@ Work through components one at a time (or in small batches if they're lightweigh
   3. **It listens only on loopback or a Unix socket: `false`.** Its every address is known, and is
      `127.0.0.1`, `::1`, `localhost` or a socket path. A command here that starts it on any other
      address, even one run by hand, rules this case out.
-  4. **Compose files are its only deploys: their `ports:` decide.** `true` where one publishes its port
-     on an address that isn't loopback, or with no address (`8000:8000`); `false` where its port is
-     published only on loopback (`127.0.0.1:8000:8000`) or not at all. An address that is a variable
-     (`${BIND}:8000:8000`) is case 6. Skip this case under `network_mode: host`, which publishes
-     whatever the server listens on.
+  4. **It is deployed only as a container whose published ports are set here: those ports decide.**
+     Every deploy it has is a compose file, a pipeline or unit that runs one, or one that calls
+     `docker run`. `true` where one publishes its port on an address that isn't loopback, or
+     with no address (`8000:8000`); `false` where its port is published only on loopback
+     (`127.0.0.1:8000:8000`) or not at all. An address that is a variable (`${BIND}:8000:8000`) is
+     case 6. Skip this case under host networking (`network_mode: host`, `--network host`), which
+     publishes whatever the server listens on.
   5. **A deploy runs or ships it on another address: `true`.** That address is known and isn't
      loopback: a wildcard (`0.0.0.0`, `::`, `*`, or none where the framework then listens on every
-     interface) or a network address. Kubernetes manifests that run it are enough, with no Ingress. A pipeline that only
-     pushes its image or publishes it as a library isn't, whatever a compose file publishes: what runs
-     it then is out of sight.
+     interface) or a network address. Kubernetes manifests that run it are enough, with no Ingress. A
+     pipeline that only pushes its image or publishes it as a library isn't, whatever a compose file
+     publishes: what runs it then is out of sight.
   6. **Anything else: you can't tell.** The address is unknown, or nothing here shows what runs the
      server. Don't guess `false`. Record `true`, give the endpoint a `confidence` of at most 0.6, and
      name it in your final report. A wrong `false` hides the endpoint from the security review; a wrong
