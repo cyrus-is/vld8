@@ -5186,7 +5186,7 @@ def check_security_audit_split() -> None:
         "security: the auditing agent plans areas within both limits, 4 at a time and 12 in all",
         "One agent can read about 10,000 lines and trace about 25 trust boundaries, and this repository is past that."
         in large
-        and "Group the components and directories into areas within both limits, and split anything larger by subdirectory. Dispatch one sub-agent for each area with the Agent tool, at most 4 at once, starting the next as one finishes."
+        and "Group the components and directories into areas within both limits, and split anything larger by subdirectory or file. Dispatch one sub-agent for each area with the Agent tool, at most 4 at once, starting the next as one finishes."
         in large
         and "The cross-cutting work stays with you: the authorization matrix over all areas, Attack Chain Analysis, and the verdict."
         in large
