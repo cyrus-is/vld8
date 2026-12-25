@@ -16,6 +16,13 @@
 #       name: Human-readable name
 #       detect_files: List of files/globs that signal this platform
 #       detect_content: List of regex patterns to confirm
+#       detect_weak_files: Globs for files other tools use too (`.dockerignore`);
+#         one counts only when its text matches detect_content
+#       detect_manifests: Globs for manifests and entry points. A platform that
+#         has them listed, and none in the repo, isn't detected from a handful
+#         of files that are a tiny share of the repo
+#       detect_content_in_tests: true when the block is about tests, so
+#         detect_content is searched in test directories too
 #       preflight_checks: Known bug patterns (quick to detect, high value)
 #       focus_areas: Things the reviewer should actively explore
 #       change_type_signals: Patterns that modify review intensity
@@ -33,6 +40,8 @@ backend:
       - "*.go"
     detect_content:
       - "^module\\s+"
+    detect_manifests:
+      - "**/go.mod"
     preflight_checks:
       - id: go-err-shadow
         title: Shadowed error variable
@@ -168,6 +177,12 @@ backend:
       - "*.py"
     detect_content:
       - "^from\\s+\\w+\\s+import"
+    detect_manifests:
+      - "**/requirements*.txt"
+      - "**/pyproject.toml"
+      - "**/setup.py"
+      - "**/setup.cfg"
+      - "**/Pipfile"
     preflight_checks:
 
 
@@ -268,6 +283,10 @@ backend:
       - "*.java"
     detect_content:
       - "^package\\s+[a-z]"
+    detect_manifests:
+      - "**/pom.xml"
+      - "**/build.gradle"
+      - "**/build.gradle.kts"
     preflight_checks:
       - id: java-null-deref
         title: Potential NullPointerException
@@ -360,6 +379,10 @@ backend:
       - "\"fastify\""
       - "\"koa\""
       - "\"hapi\""
+    detect_manifests:
+      - "**/package.json"
+      - "**/deno.json"
+      - "**/deno.jsonc"
     preflight_checks:
       - id: node-unhandled-promise
         title: Unhandled promise rejection
@@ -431,6 +454,8 @@ backend:
       - "*.rs"
     detect_content:
       - "^\\[package\\]"
+    detect_manifests:
+      - "**/Cargo.toml"
     preflight_checks:
       - id: rust-unwrap-in-prod
         title: unwrap/expect on fallible operation
@@ -492,6 +517,11 @@ backend:
       - "*.cs"
     detect_content:
       - "^using\\s+System"
+    # Visual Studio writes a solution for C++ too. A C# one has a .csproj beside it.
+    detect_weak_files:
+      - "**/*.sln"
+    detect_manifests:
+      - "**/*.csproj"
     preflight_checks:
       - id: cs-async-void
         title: "async void method"
@@ -538,6 +568,17 @@ backend:
       - "*.rb"
     detect_content:
       - "^gem\\s+['\"]rails['\"]"
+    # Mobile and other repos keep these to run fastlane, CocoaPods or Rake.
+    # A Gemfile counts when it names Rails (detect_content).
+    detect_weak_files:
+      - "**/Gemfile"
+      - "**/Gemfile.lock"
+      - "**/Rakefile"
+      - "**/fastlane/**"
+    detect_manifests:
+      - "**/config/application.rb"
+      - "**/config.ru"
+      - "**/*.gemspec"
     preflight_checks:
       - id: ruby-n-plus-one
         title: N+1 query
@@ -586,6 +627,10 @@ backend:
       - "*.php"
     detect_content:
       - "^<\\?php"
+    detect_manifests:
+      - "**/composer.json"
+      - "**/artisan"
+      - "**/index.php"
     preflight_checks:
       - id: php-error-suppress
         title: Error suppression operator
@@ -627,6 +672,9 @@ web:
     detect_content:
       - "\"react\""
       - "from 'react'"
+    detect_manifests:
+      - "**/package.json"
+      - "**/next.config.*"
     preflight_checks:
       - id: react-missing-cleanup
         title: useEffect without cleanup
@@ -697,6 +745,9 @@ web:
       - "nuxt.config.*"
     detect_content:
       - "\"vue\""
+    detect_manifests:
+      - "**/package.json"
+      - "**/nuxt.config.*"
     preflight_checks:
       - id: vue-reactive-loss
         title: Reactivity lost by destructuring
@@ -740,6 +791,14 @@ mobile:
       - "*.kt"
     detect_content:
       - "android {"
+    # Every Gradle project has these. Android's hold an `android {` block.
+    detect_weak_files:
+      - "**/build.gradle"
+      - "**/build.gradle.kts"
+    detect_manifests:
+      - "**/AndroidManifest.xml"
+      - "**/build.gradle"
+      - "**/build.gradle.kts"
     preflight_checks:
       - id: android-lifecycle-coroutine
         title: Coroutine not scoped to lifecycle
@@ -812,6 +871,7 @@ apple:
   swift:
     name: Swift (language & concurrency)
     detect_files: ["**/*.swift", "*.swift", "Package.swift"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
     # fires on any Swift repo; holds the checks that are true regardless of UI framework
     preflight_checks:
       - id: swift-unchecked-sendable-unaudited
@@ -912,6 +972,7 @@ apple:
     detect_files: ["**/*.swift", "*.swift"]
     detect_content: ["^import SwiftUI"]
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
     component_globs: ["App/**/*.swift", "Sources/**/*.swift", "**/*View.swift"]
     preflight_checks:
       - id: swiftui-state-owns-expensive-model
@@ -1049,6 +1110,9 @@ apple:
     detect_files: ["**/*.pbxproj", "*.pbxproj", "project.yml", "**/project.yml",
                    "Info.plist", "**/Info.plist", "**/*.entitlements", "*.entitlements",
                    "**/*.xcconfig", "*.xcconfig", "**/PrivacyInfo.xcprivacy", "PrivacyInfo.xcprivacy"]
+    # spaCy and others use project.yml too. XcodeGen's lists targets.
+    detect_weak_files: ["**/project.yml"]
+    detect_content: ["^targets:", "^targetTemplates:", "bundleIdPrefix:"]
     preflight_checks:
       - id: apple-usage-description-missing
         title: Privacy-gated API used with no matching usage description
@@ -1078,6 +1142,7 @@ apple:
     detect_content: ["^import AppKit", "NSApplicationDelegate", "MACOSX_DEPLOYMENT_TARGET",
                      "com\\.apple\\.security\\.app-sandbox"]
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
     # Entitlements only under macOS/: every .entitlements file used to count,
     # which pointed the macOS checklist at iOS and extension targets.
     component_globs: ["**/macOS/**/*.swift", "**/macOS/**/*.entitlements"]
@@ -1112,6 +1177,7 @@ apple:
     detect_files: ["**/*.swift", "*.swift"]
     detect_content: ["^import CloudKit", "CKSyncEngine", "NSPersistentCloudKitContainer"]
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
     component_globs: ["Sources/**/*.swift", "**/*Store*/**/*.swift"]
     preflight_checks:
       - id: ck-server-record-changed-not-merged
@@ -1177,6 +1243,7 @@ apple:
     detect_content: ["^import FoundationModels", "LanguageModelSession", "SystemLanguageModel",
                      "PrivateCloudComputeLanguageModel", "@Generable"]
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
     component_globs: ["Sources/**/*.swift", "App/**/*.swift"]
     preflight_checks:
       - id: afm-untrusted-content-in-instructions
@@ -1254,6 +1321,9 @@ apple:
     detect_files: ["**/*.swift", "*.swift"]
     detect_content: ["^import Testing", "@Test\\b", "@Suite\\b"]
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
+    # The block is about tests, so its patterns count in Tests/ as well.
+    detect_content_in_tests: true
     component_globs: ["Tests/**/*.swift", "**/*Tests.swift"]
     preflight_checks:
       - id: swifttest-vacuous-expectation
@@ -1422,6 +1492,9 @@ infrastructure:
       - "**/compose.yaml"
     detect_content:
       - "^FROM\\s+"
+    # An ignore file without a Dockerfile or a Compose file builds nothing.
+    detect_weak_files:
+      - "**/*.dockerignore"
     preflight_checks:
       - id: docker-layer-order
         title: Dependency install after source copy
@@ -1509,6 +1582,12 @@ api:
       - "**/*swagger*.json"
     detect_content:
       - "openapi:"
+      - "swagger:"
+      - "\"(openapi|swagger)\"\\s*:"
+    # Code generators' settings, not a specification.
+    detect_weak_files:
+      - "**/openapitools.json"
+      - "**/*openapi*config*"
     preflight_checks:
       - id: api-breaking-change
         title: Breaking API change

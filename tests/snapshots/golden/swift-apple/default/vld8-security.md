@@ -140,7 +140,7 @@ Parse `$ARGUMENTS`:
 1. **Determine mode** — parse arguments (see Invocation Modes above)
 2. **Get the code** — Mode 1: `git diff main...HEAD`, Mode 2: `gh pr diff <number>`, Mode 3: read all files in component directory
 3. **Detect platforms** — scan file paths to determine which platform checklists apply:
-   - `Sources/SampleApp`, `Package.swift`, `Tests/SampleAppTests`, `macOS/AppDelegate.swift` → **Swift (language & concurrency)**
+   - `Sources/SampleApp`, `Package.swift`, `macOS/AppDelegate.swift`, `Tests/SampleAppTests` → **Swift (language & concurrency)**
    - `Sources/SampleApp` → **SwiftUI**
    - `Sources/SampleApp` → **CloudKit sync**
    - `macOS/AppDelegate.swift` → **macOS app**
@@ -201,7 +201,7 @@ look for the concern — don't just check if a pattern exists.
 
 ## Swift (language & concurrency) Checklist
 
-When reviewing `Sources/SampleApp`, `Package.swift`, `Tests/SampleAppTests`, `macOS/AppDelegate.swift`:
+When reviewing `Sources/SampleApp`, `Package.swift`, `macOS/AppDelegate.swift`, `Tests/SampleAppTests`:
 Each item is a starting point — when you find a match, investigate: is it reachable? What's the blast radius? Are there other instances?
 
 - **Sensitive data in UserDefaults**: Tokens, keys, PII stored in `UserDefaults` — plaintext on disk, included in backups

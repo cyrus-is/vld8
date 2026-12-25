@@ -16,6 +16,13 @@
 #       name: Human-readable name
 #       detect_files: List of files/globs that signal this platform
 #       detect_content: List of regex patterns in files that confirm the platform
+#       detect_weak_files: Globs for files other tools use too (`.dockerignore`);
+#         one counts only when its text matches detect_content
+#       detect_manifests: Globs for manifests and entry points. A platform that
+#         has them listed, and none in the repo, isn't detected from a handful
+#         of files that are a tiny share of the repo
+#       detect_content_in_tests: true when the block is about tests, so
+#         detect_content is searched in test directories too
 #       checklist: List of specific, actionable security items
 #         - id: unique identifier
 #           title: Short title
@@ -37,6 +44,8 @@ backend:
       - "*.go"
     detect_content:
       - "^module\\s+"
+    detect_manifests:
+      - "**/go.mod"
     checklist:
       - id: go-sql-injection
         title: SQL injection via string formatting
@@ -133,6 +142,12 @@ backend:
       - "*.py"
     detect_content:
       - "^from\\s+\\w+\\s+import"
+    detect_manifests:
+      - "**/requirements*.txt"
+      - "**/pyproject.toml"
+      - "**/setup.py"
+      - "**/setup.cfg"
+      - "**/Pipfile"
     checklist:
       - id: py-sql-injection
         title: SQL injection via string formatting
@@ -221,6 +236,10 @@ backend:
       - "*.java"
     detect_content:
       - "^package\\s+[a-z]"
+    detect_manifests:
+      - "**/pom.xml"
+      - "**/build.gradle"
+      - "**/build.gradle.kts"
     checklist:
       - id: java-sql-injection
         title: SQL injection via string concatenation
@@ -309,6 +328,10 @@ backend:
       - "\"fastify\""
       - "\"koa\""
       - "\"hapi\""
+    detect_manifests:
+      - "**/package.json"
+      - "**/deno.json"
+      - "**/deno.jsonc"
     checklist:
       - id: node-prototype-pollution
         title: Prototype pollution
@@ -382,6 +405,8 @@ backend:
       - "*.rs"
     detect_content:
       - "^\\[package\\]"
+    detect_manifests:
+      - "**/Cargo.toml"
     checklist:
       - id: rust-unsafe-block
         title: Unsafe block usage
@@ -437,6 +462,11 @@ backend:
     detect_content:
       - "^using\\s+System"
       - "<Project Sdk=\"Microsoft"
+    # Visual Studio writes a solution for C++ too. A C# one has a .csproj beside it.
+    detect_weak_files:
+      - "**/*.sln"
+    detect_manifests:
+      - "**/*.csproj"
     checklist:
       - id: cs-sql-injection
         title: SQL injection via string concatenation
@@ -490,6 +520,17 @@ backend:
       - "Rakefile"
     detect_content:
       - "^gem\\s+['\"]rails['\"]"
+    # Mobile and other repos keep these to run fastlane, CocoaPods or Rake.
+    # A Gemfile counts when it names Rails (detect_content).
+    detect_weak_files:
+      - "**/Gemfile"
+      - "**/Gemfile.lock"
+      - "**/Rakefile"
+      - "**/fastlane/**"
+    detect_manifests:
+      - "**/config/application.rb"
+      - "**/config.ru"
+      - "**/*.gemspec"
     checklist:
       - id: ruby-mass-assignment
         title: Mass assignment
@@ -543,6 +584,10 @@ backend:
     detect_content:
       - "^<\\?php"
       - "\"laravel/framework\""
+    detect_manifests:
+      - "**/composer.json"
+      - "**/artisan"
+      - "**/index.php"
     checklist:
       - id: php-sql-injection
         title: SQL injection
@@ -604,6 +649,9 @@ web:
       - "\"react\""
       - "\"next\""
       - "from 'react'"
+    detect_manifests:
+      - "**/package.json"
+      - "**/next.config.*"
     checklist:
       - id: react-xss
         title: XSS via dangerouslySetInnerHTML
@@ -664,6 +712,9 @@ web:
     detect_content:
       - "\"vue\""
       - "\"nuxt\""
+    detect_manifests:
+      - "**/package.json"
+      - "**/nuxt.config.*"
     checklist:
       - id: vue-v-html
         title: XSS via v-html
@@ -695,7 +746,13 @@ web:
       - "**/*.module.ts"
       - "*.module.ts"
     detect_content:
-      - "\"@angular/core\""
+      - "['\"]@angular/core['\"]"
+    # NestJS names its modules this way too. Angular's import @angular/core.
+    detect_weak_files:
+      - "**/*.module.ts"
+    detect_manifests:
+      - "**/package.json"
+      - "**/angular.json"
     checklist:
       - id: angular-bypass-security
         title: Security bypass APIs
@@ -736,6 +793,14 @@ mobile:
     detect_content:
       - "android {"
       - "com.android.application"
+    # Every Gradle project has these. Android's hold an `android {` block.
+    detect_weak_files:
+      - "**/build.gradle"
+      - "**/build.gradle.kts"
+    detect_manifests:
+      - "**/AndroidManifest.xml"
+      - "**/build.gradle"
+      - "**/build.gradle.kts"
     checklist:
       - id: android-shared-prefs
         title: Secrets in unencrypted SharedPreferences
@@ -808,6 +873,10 @@ mobile:
       - "app.json"
     detect_content:
       - "\"react-native\""
+      - "\"expo\"\\s*:"
+    # Heroku and others use app.json too. Expo's has an "expo" key.
+    detect_weak_files:
+      - "**/app.json"
     checklist:
       - id: rn-asyncstorage-secrets
         title: Secrets in AsyncStorage
@@ -839,6 +908,8 @@ mobile:
     detect_content:
       - "flutter:"
       - "sdk: flutter"
+    detect_manifests:
+      - "**/pubspec.yaml"
     checklist:
       - id: flutter-shared-prefs-secrets
         title: Secrets in SharedPreferences
@@ -877,6 +948,7 @@ apple:
       - '**/*.swift'
       - '*.swift'
       - Package.swift
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
     checklist:
       - id: ios-keychain-vs-userdefaults
         title: Sensitive data in UserDefaults
@@ -957,6 +1029,7 @@ apple:
     detect_content:
       - ^import SwiftUI
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
     component_globs:
       - App/**/*.swift
       - Sources/**/*.swift
@@ -997,6 +1070,9 @@ apple:
       - '**/PrivacyInfo.xcprivacy'
       - 'PrivacyInfo.xcprivacy'
       - PrivacyInfo.xcprivacy
+    # spaCy and others use project.yml too. XcodeGen's lists targets.
+    detect_weak_files: ["**/project.yml"]
+    detect_content: ["^targets:", "^targetTemplates:", "bundleIdPrefix:"]
     checklist:
       - id: ios-ats-exception
         title: App Transport Security exceptions
@@ -1044,6 +1120,7 @@ apple:
       - CKSyncEngine
       - NSPersistentCloudKitContainer
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
     component_globs:
       - Sources/**/*.swift
       - '**/*Store*/**/*.swift'
@@ -1075,6 +1152,7 @@ apple:
       - PrivateCloudComputeLanguageModel
       - '@Generable'
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
     component_globs:
       - Sources/**/*.swift
       - App/**/*.swift
@@ -1113,6 +1191,7 @@ apple:
       - MACOSX_DEPLOYMENT_TARGET
       - com\.apple\.security\.app-sandbox
     detect_content_exts: [".swift", ".entitlements", ".plist", ".pbxproj", ".xcconfig", ".xcprivacy"]
+    detect_manifests: ["**/Package.swift", "**/*.pbxproj", "**/project.yml"]
     # Entitlements only under macOS/: every .entitlements file used to count,
     # which pointed the macOS checklist at iOS and extension targets.
     component_globs:
@@ -1236,8 +1315,14 @@ infrastructure:
       - "**/manifests/**/*.yaml"
       - "**/deploy/**/*.yaml"
     detect_content:
-      - "^apiVersion:\\s+apps/"
+      - "^apiVersion:\\s+\\S"
       - "^kind:\\s+(Deployment|StatefulSet|DaemonSet)"
+      - "^(releases|helmfiles|resources):"
+    # These directory names aren't Kubernetes' own. A manifest has an apiVersion;
+    # a helmfile has releases, and a kustomization may have only resources.
+    detect_weak_files:
+      - "**/manifests/**/*.yaml"
+      - "**/deploy/**/*.yaml"
     checklist:
       - id: k8s-privileged-container
         title: Privileged container
@@ -1295,6 +1380,9 @@ infrastructure:
       - "**/compose.yaml"
     detect_content:
       - "^FROM\\s+"
+    # An ignore file without a Dockerfile or a Compose file builds nothing.
+    detect_weak_files:
+      - "**/*.dockerignore"
     checklist:
       - id: docker-run-as-root
         title: Container runs as root
@@ -1386,6 +1474,10 @@ infrastructure:
     detect_content:
       - "^stages:"
       - "^variables:"
+      - "^[ \\t]+script:"
+    # GitLab keeps other settings here too. A pipeline file has jobs with a script.
+    detect_weak_files:
+      - ".gitlab/**/*.yml"
     checklist:
       - id: gitlab-variable-exposure
         title: CI variable exposure
@@ -1418,6 +1510,11 @@ api:
     detect_content:
       - "openapi:"
       - "swagger:"
+      - "\"(openapi|swagger)\"\\s*:"
+    # Code generators' settings, not a specification.
+    detect_weak_files:
+      - "**/openapitools.json"
+      - "**/*openapi*config*"
     checklist:
       - id: api-missing-auth
         title: Endpoints without authentication
