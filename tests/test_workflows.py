@@ -15,9 +15,11 @@ the tag it publishes and the publish job's dist check (both run on an empty
 PATH), the keys publish.yml and each of its jobs and steps may set (no
 workflow-level ``defaults``, no ``continue-on-error``, and no ``if``, ``env`` or
 ``shell`` on a check step), that no ``run`` block in either workflow contains a
-``${{ }}`` expression, the smoke test's sdist-then-wheel build, the
-diff-coverage gate and its coverage config, and Dependabot coverage without
-running workflows or creating tags/releases.
+``${{ }}`` expression, the smoke test's sdist-then-wheel build, that every
+install from PyPI in either workflow is hash-checked and wheel-only, that the
+constraints file's comments match its pins, that every PyYAML floor the repo
+states is the same, the diff-coverage gate and its coverage config, and
+Dependabot coverage without running workflows or creating tags/releases.
 """
 
 from __future__ import annotations
@@ -40,6 +42,7 @@ PUBLISH_YML = ROOT / ".github" / "workflows" / "publish.yml"
 TEST_YML = ROOT / ".github" / "workflows" / "test.yml"
 DEPENDABOT_YML = ROOT / ".github" / "dependabot.yml"
 PYPROJECT = ROOT / "pyproject.toml"
+CONSTRAINTS = ROOT / "requirements" / "ci-constraints.txt"
 
 _SHA_RE = re.compile(r"^[^@\s]+@[0-9a-f]{40}\Z", re.ASCII)
 _PY_HEREDOC_RE = re.compile(
@@ -954,6 +957,105 @@ def _check_smoke_build(test_wf: dict, publish: dict) -> None:
     )
 
 
+def _pip_commands(workflow: dict) -> list[str]:
+    """Every line of a workflow's ``run`` blocks that calls pip."""
+    return [
+        line.strip()
+        for job in (workflow.get("jobs") or {}).values()
+        for step in job.get("steps") or []
+        for line in step.get("run", "").splitlines()
+        if re.search(r"\bpip\b", line) and not line.lstrip().startswith("#")
+    ]
+
+
+# What pip may run in each workflow, in order. All but the smoke test's offline
+# install into its venv fetch from PyPI, so they take only hashed wheels.
+_FROM_PYPI = "--require-hashes --only-binary=:all:"
+_TEST_PIP = [
+    f"python -m pip install {_FROM_PYPI} build hatchling pyyaml ruff",
+    f"python -m pip install {_FROM_PYPI} coverage diff-cover",
+    f'python -m pip download {_FROM_PYPI} --no-deps --dest "$work/dist" pyyaml',
+    'PIP_CONSTRAINT= "$work/wheel-venv/bin/pip" install --no-index '
+    '--find-links "$work/dist" "$work/dist"/vld8-*.whl "$work/dist"/scrutineer-*.whl',
+]
+_PUBLISH_PIP = [f"python -m pip install {_FROM_PYPI} build hatchling"]
+
+
+def _check_pip_commands(test_wf: dict, publish: dict) -> None:
+    check(
+        "test.yml: pip takes only hashed wheels from PyPI, and builds no dependency",
+        _pip_commands(test_wf) == _TEST_PIP,
+    )
+    check(
+        "publish.yml: pip takes only hashed wheels from PyPI, and builds no dependency",
+        _pip_commands(publish) == _PUBLISH_PIP,
+    )
+
+
+def _check_constraints() -> None:
+    """Dependabot moves the pins and hashes but never the comments, so the
+    comments may not give a version, and must cover the pins there are."""
+    text = CONSTRAINTS.read_text(encoding="utf-8")
+    pins = re.findall(r"^([a-z0-9.-]+)==", text, re.MULTILINE)
+    labelled = re.findall(
+        r"^# ([a-z0-9.-]+) \([^();]+\)\n\1==\S+ \\\n    --hash=sha256:",
+        text,
+        re.MULTILINE,
+    )
+    check(
+        "ci-constraints.txt: each pin has hashes, and only its name and licence above",
+        pins and labelled == pins,
+    )
+    comments = "".join(re.findall(r"^#.*\n", text, re.MULTILINE))
+    names = "|".join(map(re.escape, pins))
+    versions = re.findall(rf"(?<![\w-])(?:{names})\s*[=<>~]*\s*v?\d\S*", comments)
+    check(
+        f"ci-constraints.txt: no comment gives a pin's version {versions}",
+        not versions,
+    )
+    # "Attested (…): a, b." and then one "* name: role" line per unattested pin.
+    attested = re.search(r"^#   - Attested [^:]*:([^.]*)\.$", comments, re.MULTILINE)
+    listed = re.findall(r"[a-z0-9-]+", attested[1]) if attested else []
+    listed += re.findall(r"^#     \* ([a-z0-9.-]+): ", comments, re.MULTILINE)
+    check(
+        "ci-constraints.txt: the provenance lists name each pin once "
+        f"{sorted(set(listed) ^ set(pins))}",
+        sorted(listed) == sorted(pins),
+    )
+
+
+_FLOOR_RE = re.compile(r"pyyaml\s*>=\s*([0-9]+(?:\.[0-9]+)*)(?:\s*,\s*<[0-9.]+)?")
+
+
+def _pyyaml_floors(requirements: list[str]) -> list[str]:
+    """The floor of each PyYAML requirement; "?" for one that isn't `>=X[,<Y]`."""
+    return [
+        m[1] if (m := _FLOOR_RE.fullmatch(req.strip())) else "?"
+        for req in requirements
+        if re.match(r"\s*pyyaml\b", req, re.IGNORECASE)
+    ]
+
+
+def _check_pyyaml_floor() -> None:
+    """The package, the standalone tools and the READMEs state one PyYAML floor."""
+    pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
+    floors = {"pyproject.toml": _pyyaml_floors(pyproject["project"]["dependencies"])}
+    for tool in ("generate-peer-review", "generate-security-review", "mcp-review"):
+        path = f"{tool}/requirements.txt"
+        lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+        floors[path] = _pyyaml_floors(lines)
+    for path in ("README.md", "mcp-review/README.md"):
+        code = re.findall(r"`([^`\n]+)`", (ROOT / path).read_text(encoding="utf-8"))
+        floors[path] = _pyyaml_floors([c for c in code if re.search("[<>=~]", c)])
+    package = floors["pyproject.toml"]
+    check(
+        f"every PyYAML floor is pyproject.toml's; move them together {floors}",
+        len(package) == 1
+        and package != ["?"]
+        and all(found == package for found in floors.values()),
+    )
+
+
 def _check_coverage_config() -> None:
     pyproject = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))
     coverage_cfg = pyproject.get("tool", {}).get("coverage", {})
@@ -1095,6 +1197,9 @@ def main() -> int:
     _check_publish_workflow(publish)
     _check_coverage_gate(test_wf)
     _check_smoke_build(test_wf, publish)
+    _check_pip_commands(test_wf, publish)
+    _check_constraints()
+    _check_pyyaml_floor()
     _check_coverage_config()
     _check_action_pin_detection()
     _check_dependabot(dependabot)
