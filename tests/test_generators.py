@@ -5189,6 +5189,10 @@ def check_security_audit_stack() -> None:
         "library": ("lib.py", "x = 1\n", set()),
         "react": ("App.tsx", "x\n", {"web"}),
         "sveltekit": ("src/routes/+page.svelte", "x\n", {"web"}),
+        **{
+            ext: (f"views/a.{ext}", "x\n", {"web"})
+            for ext in ("pug", "haml", "twig", "liquid", "gohtml")
+        },
         "astro": ("src/pages/index.astro", "x\n", {"web"}),
         "static": ("public/index.html", "x\n", {"web"}),
         "django": ("app/templates/users/login.html", "x\n", {"web"}),
@@ -5446,7 +5450,7 @@ def check_security_audit_size() -> None:
             "| `auth` | library | `libs/auth` |  | 7 |" in table
             and "| `ci` | pipeline | `.github/workflows/ci.yml` |  | 8 |" in table
             and "| `cli` | app | `cli.sh` |  | 2 |" in table
-            and "Where a path has 0 lines, its code may be in a file type vld8 doesn't count, in tests, examples or an archive, or in another repository, or the map may be wrong."
+            and "Where a path has 0 lines, its code may be in a file type vld8 doesn't count, in tests, examples or an archive, in a directory vld8 skips, such as `vendor`, or in another repository, or the map may be wrong."
             in table
             and "Not in the table: external services (1), datastores (1), stubs (1), components with no path (1), components of an unknown type (1)."
             in table,
@@ -5493,6 +5497,13 @@ def check_security_audit_size() -> None:
         check(
             f"security: the count and detection agree on what a test is {sizes}",
             [(s.lines, s.files, s.tests) for s in sizes] == [(7, 3, 3), (10, 2, 0)],
+        )
+        gem = ["Gemfile", "Rakefile", "a.gemspec", "lib/a.rb", "lib/tasks/a.rake"]
+        gem += ["config.ru", "A.podspec", "web/a.gohtml", "web/a.html.heex"]
+        size = _audit(mod, make_repo(base, "gem", dict.fromkeys(gem, "x\n")))[1]
+        check(
+            f"security: Ruby's build files and HTML templates are counted {size}",
+            (size.files, size.may_be_code) == (len(gem), 0),
         )
         plain = make_repo(base, "plain", {"a/b.py": "x\n"}, git=False)
         loader, size, _ = _audit(mod, plain)
@@ -5541,7 +5552,7 @@ def check_security_audit_uncounted() -> None:
         text = _deep_section(mod, None, unknown)
         check(
             "security: files that may be code are named by type and size",
-            "**Not counted, and may be code:** 4 text files of a type vld8 doesn't know (2 `.foo`, 1 `` .`f` ``, 1 with no extension), 1 binary-looking source file and 1 source file too large or unreadable (2,000,001 bytes).\n"
+            "**Not counted, and may be code:** 4 text files of a type vld8 doesn't know (2 `.foo`, 1 `` .`f` ``, 1 with no extension), 1 binary-looking source file and 1 source file too large or unreadable (2,000,001 bytes). Those files are in: `src` (4), files at the top level (1) and `web` (1).\n"
             in text
             and "generated files and 1 other binary-looking file." in text,
         )
@@ -5550,15 +5561,53 @@ def check_security_audit_uncounted() -> None:
             "**One agent.**" in _deep_section(mod, None, known)
             and "**One agent.**" not in text
             and "**Settle the size first.**" in text
-            and "Look at those before you decide, and count the lines of any that are."
+            and "but what it couldn't count may be code. Look at that before you decide, and count the lines of any that is."
             in text
             and all(rule in " ".join(text.split()) for rule in _SUBAGENT_RULES),
         )
-        with mock.patch.object(mod, "MAX_UNKNOWN_TYPES", 1):
+        with mock.patch.object(mod, "MAX_UNCOUNTED", 1):
             cut = _deep_section(mod, None, unknown)
         check(
-            "security: the unknown types listed are cut to the most common",
-            "4 text files of a type vld8 doesn't know (2 `.foo`, 2 more types)" in cut,
+            "security: the unknown types and their directories are cut to the most common",
+            "4 text files of a type vld8 doesn't know (2 `.foo`, 2 more types)" in cut
+            and "Those files are in: `src` (4) and 2 more." in cut,
+        )
+        # Each kind by itself settles nothing, whatever the size of the rest.
+        kinds = {
+            "4 text files": {rel: d for rel, d in unsure.items() if rel[:4] == "src/"},
+            "1 binary-looking source file.": {"web/clip.ts": b"x\0\n"},
+            "1 source file too large": {"huge.sql": unsure["huge.sql"]},
+            "": {"img/a.bin": b"\0"},
+        }
+        tiers = {}
+        for kind, files in kinds.items():
+            alone = make_repo(base, f"alone-{len(tiers)}", {"a.py": "x\n"})
+            for rel, data in files.items():
+                (alone / rel).parent.mkdir(exist_ok=True)
+                (alone / rel).write_bytes(data)
+            _git(alone, "add", "-A")
+            size = _audit(mod, alone)[1]
+            for lines in (size.lines, mod.MAX_AGENT_LINES + 1):
+                size.lines = lines
+                found = _deep_section(mod, None, size)
+                tiers[kind, lines] = (
+                    f"**Not counted, and may be code:** {kind}" in found,
+                    [
+                        t
+                        for t in ("One agent.", "Settle", "Split the")
+                        if f"**{t}" in found
+                    ],
+                    "First count the lines of what may be code but wasn't counted, and put what is code into areas too."
+                    in found,
+                )
+        want = {}
+        for kind in kinds:
+            said = bool(kind)
+            want[kind, 1] = (said, ["Settle" if said else "One agent."], False)
+            want[kind, mod.MAX_AGENT_LINES + 1] = (said, ["Split the"], said)
+        check(
+            f"security: each kind of uncounted file alone is settled first, past the limits too {tiers}",
+            tiers == want,
         )
         with mock.patch.object(mod, "MAX_COUNTED_BYTES", 1):
             _, capped, _ = _audit(mod, repo)
@@ -5568,10 +5617,91 @@ def check_security_audit_uncounted() -> None:
         )
 
 
+def check_security_audit_skipped() -> None:
+    """The directories the index skips are named, and never pass for a small repository."""
+    mod = load_generator(GENERATORS["security"])
+    gen = mod.SkillGenerator(vld8_version="0")
+    files = {
+        "main.go": "x\n",
+        "vendor/a/a.go": "x\n",
+        "vendor/a/b.go": "x\n",
+        "vendor/c.go": "x\n",
+        "web/node_modules/x/i.js": "x\n",
+        "svc/vendor/own.go": "x\n",
+        "build/out.js": "x\n",
+    }
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-skipped-") as tmp:
+        base = Path(tmp).resolve()
+        repo = make_repo(base, "tracked", files)
+        # Neither is what an audit covers, so neither is said to be left out.
+        (repo / "Pods").mkdir()
+        (repo / "Pods" / "local.m").write_text("x\n")
+        walked = make_repo(base, "walked", files, git=False)
+        (walked / ".git").mkdir()
+        sizes = {r.name: _audit(mod, r)[1] for r in (repo, walked)}
+        check(
+            f"security: the skipped directories seen are recorded, with their tracked files {sizes}",
+            [(s.lines, s.skipped) for s in sizes.values()]
+            == [
+                (3, {"vendor": 3, "node_modules": 1}),
+                (1, {"vendor": 0, "node_modules": 0, "build": 0}),
+            ],
+        )
+        texts = [_deep_section(mod, None, size) for size in sizes.values()]
+        with mock.patch.object(mod, "MAX_UNCOUNTED", 1):
+            cut = _deep_section(mod, None, sizes["tracked"])
+        check(
+            "security: the skipped directories are named under Not counted, in a list that is cut",
+            "generated files and third-party directories (`vendor`: 3 files, `node_modules`: 1 file).\n"
+            in texts[0]
+            and "generated files and third-party, build and tool directories (`build`, `node_modules`, `vendor`).\n"
+            in texts[1]
+            and "third-party directories (`vendor`: 3 files, 1 more).\n" in cut
+            and all("**One agent.**" in text for text in texts),
+        )
+        parts = {
+            "main.go": (False, False),
+            "svc/vendor": (False, True),
+            "build": (False, True),
+            "vendor/a": (True, True),
+            "./vendor/a/b.go": (True, True),
+            "web/node_modules": (True, True),
+        }
+        got = {}
+        for path in parts:
+            audits = [_audit(mod, r, [_component("c", path)]) for r in (repo, walked)]
+            found = [_deep_section(mod, loader, size) for loader, size, _ in audits]
+            got[path] = tuple("**Settle the size first.**" in text for text in found)
+            assert all(("**One agent.**" in t) != ("**Settle" in t) for t in found)
+        check(
+            f"security: a component in a skipped directory is never one agent's work {got}",
+            got == parts,
+        )
+        loader, size, _ = _audit(
+            mod, repo, [_component("a", "vendor/a"), _component("c", "vendor/c.go")]
+        )
+        text = _deep_section(mod, loader, size)
+        size.lines = mod.MAX_AGENT_LINES + 1
+        check(
+            "security: such a component is named as what may be code, in both tiers",
+            all(
+                "**Not counted, and may be code:** 2 components in a skipped directory (`vendor/a`, `vendor/c.go`).\n"
+                in t
+                for t in (text, _deep_section(mod, loader, size))
+            )
+            and "**Split the audit.**" in _deep_section(mod, loader, size)
+            and "| `a` | service | `vendor/a` |  | 0 |"
+            in gen._component_table(loader, size),
+        )
+
+
 def check_security_audit_split() -> None:
     """#298, item 7: past one agent's limits, the auditing agent splits the work."""
     mod = load_generator(GENERATORS["security"])
     lines, most = mod.MAX_AGENT_LINES, mod.MAX_AGENT_BOUNDARIES
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-bare-") as tmp:
+        (Path(tmp) / "m.json").write_text("{}")
+        bare_map = mod.ServiceMapLoader(str(Path(tmp) / "m.json"))
     tiers = {
         (0, 0): "**One agent.**",
         (lines, most): "**One agent.**",
@@ -5581,7 +5711,7 @@ def check_security_audit_split() -> None:
     texts = {
         limits: " ".join(
             _deep_section(
-                mod, None, mod.CodeSize(lines=limits[0], boundaries=limits[1])
+                mod, bare_map, mod.CodeSize(lines=limits[0], boundaries=limits[1])
             ).split()
         )
         for limits in tiers
@@ -5603,7 +5733,7 @@ def check_security_audit_split() -> None:
         in large
         and "The cross-cutting work stays with you: the authorization matrix over all areas, Attack Chain Analysis, and the verdict."
         in large
-        and "**At most 12 areas.** If the whole repository would take more, tell the user how many, audit the 12 most exposed, and name the rest as not examined: that is scope left unread, so the verdict is INCOMPLETE, or AT RISK if a finding makes it so. The user can ask for more."
+        and "**At most 12 areas.** If the whole repository would take more, tell the user how many, audit the 12 most exposed (first those reached from outside the host without authentication), and name the rest as not examined: that is scope left unread, so the verdict is INCOMPLETE, or AT RISK if a finding makes it so. The user can ask for more."
         in large,
     )
     check(
@@ -5616,6 +5746,26 @@ def check_security_audit_split() -> None:
     check(
         "security: Mode 4 gives its sub-agents the rules, and only where it dispatches them",
         all(rule in large for rule in _SUBAGENT_RULES) and "Sub-agents" not in small,
+    )
+    odd = mod.CodeSize(odd=1)
+    no_map = [_deep_section(mod, None, size) for size in (mod.CodeSize(), odd)]
+    mapped = [small, _deep_section(mod, bare_map, odd)]
+    counted = ("this repository is within", "What vld8 counted is within")
+    count = "Count the trust boundaries as you do: vld8 counts only a map's."
+    check(
+        "security: without a map, only the line limit is claimed, and the boundaries are to be counted",
+        all(
+            f"{said} the line limit" in text
+            and count in text
+            and "is within both" not in text
+            for said, text in zip(counted, no_map, strict=True)
+        )
+        and all(
+            f"{said} both" in text and count not in text
+            for said, text in zip(counted, mapped, strict=True)
+        )
+        and "Past either limit, suggest `/vld8-map`, then reinstalling vld8 with `--force`, which"
+        in no_map[0],
     )
 
     with tempfile.TemporaryDirectory(prefix="vld8-gen-split-") as tmp:
@@ -5685,6 +5835,12 @@ def check_security_audit_repositories() -> None:
             table = gen._component_table(loader, size)
             return ids, size.boundaries, stack, table, gen._architecture_brief(loader)
 
+        loader, _, _ = _audit(mod, other, components, links, **several)
+        check(
+            "security: where the map doesn't show which repository this is, only a path with no files sets a component aside",
+            [c["id"] for c in loader.own_components()]
+            == ["api", "unsaid", "billing", "store"],
+        )
         found = {
             "by directory": audited(here, **several),
             "by origin": audited(remote, **several),
@@ -5701,7 +5857,7 @@ def check_security_audit_repositories() -> None:
                 "by directory": (["api", "unsaid"], 1, frozenset()),
                 "by origin": (["api", "unsaid"], 1, frozenset()),
                 # No name matches, so a component needs files at its path.
-                "unnamed": (["api", "unsaid", "billing"], 4, frozenset()),
+                "unnamed": (["api", "unsaid", "billing"], 4, {"aws"}),
                 "one repository": (every, 4, {"aws", "iac"}),
                 "schema 1.0": (every, 4, {"aws", "iac"}),
             },
@@ -5715,7 +5871,7 @@ def check_security_audit_repositories() -> None:
             in brief
             and "**Who talks to whom (4):** `api` → `billing` (`http`); `billing` → "
             in brief
-            and "components with no files here, since the map doesn't show which of its repositories this is (2)"
+            and "datastores (1), components with no files here, since the map doesn't show which of its repositories this is (1)"
             in found["unnamed"][3],
         )
         map_path = base / "map.json"
@@ -5996,8 +6152,36 @@ def check_security_architecture_brief() -> None:
     )
     check(
         "security: a map with no endpoints sends the auditor to the code for them",
-        "- **Entry points:** none on the map: find them in the code"
+        "- **Entry points:** none shown: find them in the code"
         in brief([_component("a", "a", endpoints="x")]),
+    )
+    routes = [
+        {"path": f"/{public}/{auth}", "public": public, "authentication": how}
+        for public in (False, True)
+        for auth, how in (
+            ("jwt", {"mechanism": "jwt"}),
+            ("unknown", {"mechanism": "unknown"}),
+            ("missing", None),
+            ("none", {"mechanism": "None"}),
+        )
+    ]
+    routes = brief([_component("a", "a", endpoints=routes)])
+    means = "An entry point marked `public` can be reached from outside the host, with or without authentication; in a map crawled before vld8 2.0.4, the mark may mean only that it has none."
+    check(
+        "security: entry points reached from outside come first, those that may be open before the rest",
+        re.findall(r"`/(\w+/\w+)`", routes)
+        == [
+            f"{public}/{auth}"
+            for public in (True, False)
+            for auth in ("unknown", "missing", "none", "jwt")
+        ]
+        and "`a` `/True/jwt` (public, auth `jwt`)" in routes,
+    )
+    check(
+        "security: the brief says what public means, as the schema does, when it marks one",
+        means in routes
+        and means in text
+        and "marked `public`" not in brief([api | {"endpoints": ["GET /c"]}]),
     )
     many = [
         _component(f"n{i}", "a", endpoints=[{"method": "GET", "path": "/"}])
@@ -6250,7 +6434,11 @@ def check_evidence_text_and_dirs() -> None:
             root += ["Package.swift", "Package@swift-5.10.swift", "Dangerfile.swift"]
             root += ["Project.swift", "Workspace.swift", "Jenkinsfile.groovy"]
             root += ["project.clj", "build.clj", "build.fsx", "build.rs", "build.zig"]
+            root += ["rector.php", "Setup.hs", "Makefile.PL", "knexfile.js"]
+            root += ["knexfile.ts", "jest.preset.js", "env.d.ts", "a.d.mts"]
+            root += ["plopfile.js", "plopfile.mjs"]
             plain = ["app.py", "config.ts", "setup.js", "home.nix", "App.swift"]
+            plain += ["d.ts", "preset.js", "a.d.js", "setup.php", "Main.hs", "a.pl"]
             plain += ["a.exs", "mybuild.rs", "core.clj", *(f"x/{rel}" for rel in root)]
             # These have no source extension, so they never were code.
             root += ["Rakefile", "justfile", "build.sh", "build.gradle.kts"]
@@ -6617,6 +6805,20 @@ def check_search_limit() -> None:
             check(
                 f"{g}: a search that read every file without a match names nothing",
                 judge(code, token) == (False, "") and judge(code, both) == (False, ""),
+            )
+            # These tests are searched only to name one, so all the code was read.
+            many = [*tests, "e2e/y.spec.ts", test]
+            check(
+                f"{g}: a search that stopped among the test files says nothing of the code",
+                judge([last, *many], {"detect_content": ["nope"]}) == (False, "")
+                and judge([last, *many], both | {"detect_content": ["nope"]})
+                == (False, ""),
+            )
+            opted = {"detect_content": ["nope"], "detect_content_in_tests": True}
+            check(
+                f"{g}: it is said of a block that counts the test files",
+                judge([last, *many], opted) == (False, stopped)
+                and judge([last, *many], both | opted) == (False, stopped),
             )
             hit, why = judge([*code, last], weak)
             check(
@@ -7498,6 +7700,7 @@ def main() -> int:
     check_security_audit_regexes()
     check_security_audit_size()
     check_security_audit_uncounted()
+    check_security_audit_skipped()
     check_security_audit_split()
     check_security_audit_repositories()
     check_security_audit_map()

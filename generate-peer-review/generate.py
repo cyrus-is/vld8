@@ -36,7 +36,7 @@ import threading
 import time
 import tomllib
 import unicodedata
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import NoReturn
 
@@ -802,6 +802,10 @@ class RepoAnalyzer:
         # The repo-relative paths the index kept that git doesn't track; None
         # when git didn't list them.
         self.untracked: set[str] | None = None
+        # The skipped directories that were seen, by name, each with how many
+        # tracked files it holds; 0 in a walk, which doesn't look inside them.
+        self.skipped: dict[str, int] = {}
+        self._walked = False
         # path -> (text or None, bytes read); oldest entries go first when full.
         self._text_cache: dict[str, tuple[str | None, int]] = {}
         self._text_cache_bytes = 0
@@ -811,6 +815,20 @@ class RepoAnalyzer:
     # Third-party trees that are sometimes committed. Skipped even in the git
     # index; everything else that git tracks is the repo's own code.
     TRACKED_SKIP_DIRS = {"node_modules", "bower_components", "Pods", "Carthage"}
+
+    def skipped_dir(self, dirs: Sequence[str]) -> str | None:
+        """The first of a path's directories that the index skips; None for none.
+
+        In git that is for a tracked file: a third-party tree, and `vendor/`
+        only at the top. A walk skips build output and tools' directories too.
+        """
+        if self._walked:
+            names = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
+        else:
+            names = self.TRACKED_SKIP_DIRS
+            if dirs and dirs[0] == "vendor":
+                return "vendor"
+        return next((d for d in dirs if d in names), None)
 
     @property
     def file_index(self) -> list[Path]:
@@ -898,16 +916,13 @@ class RepoAnalyzer:
         untracked: set[str] = set()
         kept_bytes = 0
 
-        def keep(
-            rel: str, skipped: set[str], top_vendor: bool, tracked: bool = True
-        ) -> None:
+        def keep(rel: str, tracked: bool) -> None:
             nonlocal kept_bytes
-            parts = Path(rel).parts
-            if (
-                (top_vendor and len(parts) > 1 and parts[0] == "vendor")
-                or any(p in skipped for p in parts[:-1])
-                or rel in kept
-            ):
+            dirs = Path(rel).parts[:-1]
+            if tracked and (name := self.skipped_dir(dirs)):
+                self.skipped[name] = self.skipped.get(name, 0) + 1
+                return
+            if rel in kept or (not tracked and any(d in untracked_skip for d in dirs)):
                 return
             kept.add(rel)
             if not tracked:
@@ -932,13 +947,13 @@ class RepoAnalyzer:
             run_git(["rev-parse", "--show-prefix"], set_prefix)
             tracked = run_git(
                 ["ls-files", "-z", "--cached", "--recurse-submodules"],
-                lambda rel: keep(rel, self.TRACKED_SKIP_DIRS, True),
+                lambda rel: keep(rel, True),
             )
             if prefix and not tracked:
                 return None
             run_git(
                 ["ls-files", "-z", "--others", "--exclude-standard", "--", *excludes],
-                lambda rel: keep(rel, untracked_skip, False, tracked=False),
+                lambda rel: keep(rel, False),
             )
         except OSError, subprocess.SubprocessError:
             return None
@@ -959,9 +974,12 @@ class RepoAnalyzer:
         # regular file is kept: a dangling link, a FIFO or a socket names no
         # file, so it can't say what platform the repo is.
         skip = self.SKIP_DIRS | self.TRACKED_SKIP_DIRS
+        self._walked, self.skipped = True, {}
         files = []
         path_bytes = 0
         for root, dirs, names in os.walk(self.repo_path):
+            seen = skip.intersection(dirs) - {".git"}
+            self.skipped.update(dict.fromkeys(seen, 0))
             dirs[:] = sorted(d for d in dirs if d not in skip)
             for name in sorted(names):
                 real = self._repo_file(f := Path(root) / name)
@@ -1151,12 +1169,13 @@ class RepoAnalyzer:
     # Tooling that sits at the root of any repo, a collection of examples
     # included, so it isn't code outside TEST_DIRS there: hidden files such as
     # `.eslintrc.cjs`, configuration such as `eslint.config.js` or
-    # `karma.conf.js`, task runners, and the build files and manifests that are
-    # written in a language of SOURCE_EXTS.
+    # `karma.conf.js`, type declarations, task runners, and the build files and
+    # manifests that are written in a language of SOURCE_EXTS.
     ROOT_TOOLING = re.compile(
         r"\..+"
-        r"|(?:.+\.(?:config|conf|setup|workspace)|gulpfile|gruntfile|dangerfile)"
-        r"(?:\..+)?\.[cm]?[jt]s"
+        r"|(?:.+\.(?:config|conf|setup|workspace|preset)"
+        r"|gulpfile|gruntfile|dangerfile|knexfile|plopfile)(?:\..+)?\.[cm]?[jt]s"
+        r"|.+\.d\.[cm]?ts|rector\.php|setup\.hs|makefile\.pl"
         r"|(?:conftest|noxfile|toxfile|setup|tasks|fabfile|dodo|conanfile)\.py"
         r"|(?:flake|shell|default|devenv)\.nix"
         r"|(?:package(?:@swift-.+)?|project|workspace|dangerfile)\.swift"
@@ -1424,13 +1443,15 @@ class RepoAnalyzer:
         # for a block that isn't held to a share.
         need = self.MAX_HANDFUL_FILES + 1 if data.get("detect_manifests") else 1
 
+        opted_in = data.get("detect_content_in_tests")
         cut_short = False
 
         def containing(rels: list[str], limit: int = 1, exts=exts) -> list[str]:
             """files_containing, noting a search that the read budget ended.
 
             The files in `asked` are searched apart from the code, so that
-            neither can use up the other's budget.
+            neither can use up the other's budget. A search of the test files
+            that only looks for one to name says nothing by stopping.
             """
             nonlocal cut_short
             parts = [rels]
@@ -1444,7 +1465,8 @@ class RepoAnalyzer:
                 more, cut = self.files_containing(contents, exts, part, limit=limit)
                 hits += more
                 capped |= cut
-            cut_short |= capped and len(hits) < limit
+            if rels is not inside or opted_in:
+                cut_short |= capped and len(hits) < limit
             return hits
 
         def enough(found: list[str]) -> bool:
@@ -1477,11 +1499,11 @@ class RepoAnalyzer:
                 return False, ""
             if not containing(outside):
                 named_inside = next(iter(containing(inside)), None)
-                if not (named_inside and data.get("detect_content_in_tests")):
+                if not (named_inside and opted_in):
                     found, unsure = [], []
         elif by_content and not enough(found):
             found = list(dict.fromkeys(found + containing(outside, need)))
-            if not found and data.get("detect_content_in_tests"):
+            if not found and opted_in:
                 found = containing(inside, need)
             if not found and not named_inside:
                 named_inside = next(iter(containing(inside)), None)

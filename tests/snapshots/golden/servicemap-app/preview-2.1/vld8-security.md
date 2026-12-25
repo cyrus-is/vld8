@@ -714,7 +714,7 @@ exploit paths.
 
 ### Architecture Brief
 
-This is the service map's claim, copied in when this command was generated. Check it against the code, and report what it gets wrong. If the map has changed since, build the brief again from the current one.
+This is the service map's claim, copied in when this command was generated. Check it against the code, and report what it gets wrong. If the map has changed since, build the brief again from the current one. An entry point marked `public` can be reached from outside the host, with or without authentication; in a map crawled before vld8 2.0.4, the mark may mean only that it has none.
 
 - **Components, service (1):** `gateway`
 - **Components, app (1):** `portal`
