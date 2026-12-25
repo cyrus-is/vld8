@@ -690,8 +690,9 @@ class RepoAnalyzer:
         self._file_index: list[Path] | None = None
         # str(path) -> path with symlinks resolved, for each file the index kept.
         self._real: dict[str, Path] = {}
-        # The repo-relative paths the index kept that git doesn't track.
-        self.untracked: set[str] = set()
+        # The repo-relative paths the index kept that git doesn't track; None
+        # when git didn't list them.
+        self.untracked: set[str] | None = None
         # path -> (text or None, bytes read); oldest entries go first when full.
         self._text_cache: dict[str, tuple[str | None, int]] = {}
         self._text_cache_bytes = 0
