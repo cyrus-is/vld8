@@ -2782,7 +2782,7 @@ with tempfile.TemporaryDirectory(prefix="vld8-an-shape-") as _stmp:
         "analyzer CLI: a behavioral finding with a null severity counts as MEDIUM",
         _counts[1]["MEDIUM"] == _counts[0]["MEDIUM"] + 1 and "null" not in _counts[1],
     )
-    # PyYAML builds a base-60 integer in quadratic time, so it is refused.
+    # PyYAML reads a base-60 integer as a plain number, so it is refused, however long.
     for _label, _yaml_text in (
         ("a long base-60 integer", "n: " + "1:" * 80_000 + "0\n"),
         ("an explicit base-60 integer", "n: !!int '1:0'\n"),

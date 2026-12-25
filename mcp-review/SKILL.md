@@ -40,6 +40,7 @@ A server can be perfectly secure (SAFE) and still want to read every message you
 /vld8-mcp --config <path>         # Review a specific config file
 /vld8-mcp --tools <path>          # Also consume a tools/list JSON for the tool-surface pass
 /vld8-mcp --allowlist <path>      # Also check the client's permission grants for approval drift
+/vld8-mcp --cleanup               # Delete the source Pass 3 fetched, without asking first
 /vld8-mcp --behavioral            # Opt in to Pass 5 — RUNS the server to observe what it does
 /vld8-mcp --help                  # Show help and stop
 ```
@@ -429,7 +430,7 @@ vld8 mcp capture --config .mcp.json --server weather \
 # Fold the record back into the review. The ANALYZER still never runs anything —
 # it reads the record exactly like a tools/list.
 vld8 mcp analyze --config .mcp.json --server weather \
-  --tools tools.json --behavioral behavioral.json
+  --tools-list tools.json --behavioral behavioral.json
 ```
 
 What the harness does, and why each part is safe to rely on:
@@ -668,11 +669,11 @@ vld8 mcp analyze --config claude_desktop_config.json
 
 # One server + its tool surface (Pass 1 + 2)
 vld8 mcp analyze \
-  --config .mcp.json --server github --tools github-tools.json
+  --config .mcp.json --server github --tools-list github-tools.json
 
 # With approval-drift check + suppressions reconciled
 vld8 mcp analyze \
-  --config .mcp.json --server github --tools tools.json \
+  --config .mcp.json --server github --tools-list tools.json \
   --allowlist .claude/settings.json \
   --suppressions .claude/vld8-mcp-suppressions.json
 
@@ -699,6 +700,7 @@ USAGE:
   /vld8-mcp --config <path>  Review a specific config file
   /vld8-mcp --tools <path>   Also consume a tools/list JSON (tool-surface pass)
   /vld8-mcp --allowlist <p>  Also check the client's grants for approval drift
+  /vld8-mcp --cleanup        Delete the source Pass 3 fetched, without asking first
   /vld8-mcp --behavioral     Opt in to Pass 5 — RUNS the server to observe it
   /vld8-mcp --help           Show this help
 
