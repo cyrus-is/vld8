@@ -179,7 +179,25 @@ def test_cli_and_help() -> None:
     )
 
     p_no_args = run_cli("review", "report")
-    check("missing --findings exits 2", p_no_args.returncode == 2)
+    check(
+        "review report without --findings is a usage error that names it",
+        p_no_args.returncode == 2
+        and p_no_args.stdout == ""
+        and "arguments are required: --findings" in p_no_args.stderr,
+    )
+    p_no_file = run_cli("review", "report", "--findings", "no-such-findings.json")
+    check(
+        "review report with a --findings file that isn't there is INCOMPLETE",
+        p_no_file.returncode == 2
+        and "**Verdict:** INCOMPLETE (exit code 2)" in p_no_file.stdout
+        and "ERROR: --findings: cannot open findings file" in p_no_file.stderr,
+    )
+    no_findings = report.build_report(findings_path=None)
+    check(
+        "build_report without findings is INCOMPLETE and says why",
+        no_findings["exitCode"] == 2
+        and no_findings["errors"]["inputErrors"] == ["--findings: path is required"],
+    )
 
     err_buf = io.StringIO()
     bad_fmt_code = report.run_report(findings_path=None, fmt="xml", stderr=err_buf)

@@ -29,10 +29,12 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 ## Invocation
 
 ```
-/vld8-setup [--no-servicemap] [--force] [--run-build-tools] [--preview <milestone>]
+/vld8-setup [--no-service-map] [--force] [--run-build-tools] [--preview <milestone>]
 ```
 
-- `--no-servicemap`: skip the crawl, ignore any existing `servicemap.json`, and generate map-less skills (faster; no cross-service analysis).
+- `--no-service-map`: skip the crawl, ignore any existing `servicemap.json`, and generate map-less skills (faster; no cross-service analysis).
+  The older spelling, `--no-servicemap`, is still accepted and means the same: read it as
+  `--no-service-map` in every step below.
 - `--force`: overwrite existing command files and re-crawl the service map.
 - `--run-build-tools`: let the crawl run the target's build tools, such as `swift package dump-package`,
   to read its module graph exactly. They run code from the target, so pass it only for a repo you trust.
@@ -121,13 +123,13 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 
 ### 2. Produce the service map (the agentic part)
 
-Unless `--no-servicemap` was passed:
+Unless `--no-service-map` was passed:
 
 - If `servicemap.json` at the target root is a symlink (`test -L '<target>/servicemap.json'`, true even
   when the link names nothing), stop and tell the user, with or without `--force`. Never crawl: the crawl
   would write to the file the link names, wherever that is. Never reuse it either: no vld8 command reads
   a repo's own map through a link, and the installer refuses it. They can replace the link with a
-  regular file, or re-run with `--no-servicemap`.
+  regular file, or re-run with `--no-service-map`.
 - If `servicemap.json` already exists at the target root and the user did not pass `--force`, reuse it.
 - Otherwise **perform the service-map crawl yourself**: the four-phase deep crawl
   (discovery → deep dive → trace connections → assemble) writing `servicemap.json` to the target root.
@@ -177,7 +179,7 @@ Pass `--force` when step 2 crawled a fresh map or the user passed `--force`. Wit
 keeps every command file that already exists, so the review skills would never pick up the new map.
 `--force` overwrites only the five `vld8-*` command files, with vld8's copied and generated skills, and
 the installer still refuses one that is a symlink. Leave `--force` out when you reused an existing map
-and the user didn't pass it. With `--no-servicemap`, pass `--force` only if the user did.
+and the user didn't pass it. With `--no-service-map`, pass `--force` only if the user did.
 
 If the installer refuses because `.claude` or `.claude/commands` is a symlink that leads outside the
 repo, tell the user where it points, word for word from the error. Ask whether they made that link
@@ -188,10 +190,11 @@ If you reused an existing map in step 2 rather than crawling, leave out `--servi
 installer then finds the map at the root itself, and uses it only as a regular file, never through
 a symlink.
 
-If `--no-servicemap` was requested, pass `--no-service-map` instead of `--service-map`
-so the installer ignores any existing `servicemap.json` and runs the generators with
-`--no-service-map`. Pass each `--preview <milestone>` the user gave on to the installer unchanged. Without
-one, the review skills are regenerated with the default output, which also undoes an earlier preview.
+If `--no-service-map` was requested, in either spelling, pass `--no-service-map`, the only one the
+installer takes, instead of `--service-map`, so the installer ignores any existing `servicemap.json`
+and runs the generators without a map. Pass each `--preview <milestone>` the user gave on to the
+installer unchanged. Without one, the review skills are regenerated with the default output, which
+also undoes an earlier preview.
 Don't pass `--run-build-tools` to the installer: it applies only to the crawl in step 2, and the installer
 refuses it without `--crawl`.
 

@@ -808,7 +808,12 @@ servicemap.json is found" lists, and no others.
 Components are never removed from the map automatically. They can only be:
 - **Updated** (re-crawled from their source repo)
 - **Marked stale** (not found in their own source repo during a re-crawl)
-- **Explicitly deleted** by the user (e.g., `/vld8-map --remove-repo my-old-repo`)
+- **Deleted by the user**, in the map itself: no `/vld8-map` argument does it. To take out a whole
+  repository, delete the components whose `source_repo` names it, the connections to or from them,
+  every `evidence[]` entry whose `repo` names it, its `repositories[]` entry, and its name and its
+  components' ids wherever else the map lists them, such as in `consumers` and `metadata`. Then
+  run `vld8 map validate` on the map: it reports a connection, `source_repo` or `evidence[]` entry
+  that still names something deleted, and a wrong `metadata` count, but not the other lists.
 
 ### When an existing servicemap.json is found:
 

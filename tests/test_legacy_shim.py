@@ -99,12 +99,14 @@ def main() -> int:
     )
 
     unread: dict[str, object] = {}
+    # A report whose findings can't be read writes its errors to stderr.
+    no_file = ("review", "report", "--findings", "no-such-findings.json")
     for stderr in ("read-only", "no reader"):
         code, out = run_unread("scrutineer", stderr, "servicemap", "schema")
         unread[f"schema, {stderr}"] = (code, Path(out.strip()).is_file())
         unread[f"report, {stderr}"] = (
-            run_unread("scrutineer", stderr, "review", "report")[0],
-            run_unread("vld8", stderr, "review", "report")[0],
+            run_unread("scrutineer", stderr, *no_file)[0],
+            run_unread("vld8", stderr, *no_file)[0],
         )
     check(
         "with a stderr nothing can be written to, the shim exits as vld8 does",

@@ -675,8 +675,8 @@ class _NoAnchorSafeLoader(yaml.SafeLoader):
     object, so a few hundred bytes of nested aliases make a structure whose
     every path the depth check would walk. The bundled guidance uses none.
 
-    It refuses YAML 1.1's base-60 integers (``1:30:00``) too: PyYAML builds
-    one in time quadratic in its length, so a long one runs for minutes."""
+    It refuses YAML 1.1's base-60 integers (``1:30:00``) too: PyYAML reads
+    that one as the number 5400, so a time or a ratio would change unnoticed."""
 
     def compose_node(self, parent, index):
         event = self.peek_event()
@@ -1903,7 +1903,8 @@ def data_profile(tools: list[dict], g: Guidance) -> dict:
 # misses: a "read secrets" tool is fine, an "HTTP POST" tool is fine, but a
 # server exposing both is a read-then-send exfil chain. Computed deterministically
 # over the union of (active config findings + tool capabilities + data categories)
-# for the analyzed set. Most meaningful scoped to one server (--server + --tools).
+# for the analyzed set. Most meaningful scoped to one server (--server +
+# --tools-list).
 # ---------------------------------------------------------------------------
 
 

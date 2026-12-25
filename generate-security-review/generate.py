@@ -2688,8 +2688,9 @@ def main():
         "-s",
         default=None,
         help="Path to servicemap.json for richer context, read wherever it points. "
-        "If omitted, <repo>/servicemap.json is used when it resolves inside the repo, "
-        "outside .git/.",
+        "A relative path is taken from the repo. If omitted, <repo>/servicemap.json "
+        "is used when it is a regular file; a symlink there is refused, wherever it "
+        "leads.",
     )
     sm_group.add_argument(
         "--no-service-map",
