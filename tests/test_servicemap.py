@@ -1710,7 +1710,10 @@ def test_endpoint_public_meaning() -> None:
     check(
         "schema.md says older maps may use the older reading, and changes no version",
         "A map crawled before vld8 2.0.4 may use an older reading" in meaning
-        and "A re-crawl settles it." in meaning
+        and "A re-crawl settles it only for the components it rewrites: a "
+        "`manual_override` component, a stale one and another repository's keep the "
+        "values they had."
+        in meaning
         and "the schema version and what the validator accepts stay as they were."
         in meaning,
     )
@@ -1726,28 +1729,87 @@ def test_endpoint_public_meaning() -> None:
     phase_2 = "\n## Phase 2: Deep Dive"
     services = skill_md.partition(phase_2)[2].partition("\n### Infrastructure\n")[0]
     public = between(services, "\n- **Each endpoint's `public`**:", "\n- **Hostnames**")
-    cases = re.split(r" (?=[1-5]\. \*\*)", public)
+    cases = re.split(r" (?=[1-6]\. \*\*)", public)
     check(
         "SKILL.md decides `public` by the bind address and what runs the server",
         "The server's bind address, and whether anything deploys or runs the server, "
         "decide it; the route and its auth never do."
         in public
         and "private (behind auth middleware)" not in " ".join(skill_md.split())
-        and len(cases) == 6,
+        and "Then the first case that fits decides:" in cases[0]
+        and len(cases) == 7,
     )
-    cases += [""] * 6
+    check(
+        "SKILL.md says a Dockerfile or a hand-run command is no deploy",
+        "**A deploy** is anything in the repository that runs or ships the server"
+        in public
+        and "A Dockerfile alone isn't one" in public
+        and "Nor is a test, or a command someone runs by hand (a `package.json` "
+        "script, a Makefile target, a README command)."
+        in public,
+    )
+    check(
+        "SKILL.md calls an address unknown where something out of sight may set it",
+        "It is **unknown** where something out of sight may set it" in public
+        and "its address is a setting they leave unset, whatever the default "
+        '(`os.getenv("HOST", "127.0.0.1")`)'
+        in public
+        and all(
+            code in public
+            for code in (
+                "`app = FastAPI()`",
+                "a WSGI app",
+                "a Lambda-style handler",
+                "a library function whose caller sets it",
+            )
+        ),
+    )
+    cases += [""] * 7
     expected = {
         "a deployed proxy, ingress or platform": (
             1,
-            ("a reverse proxy, an ingress,", "even where the server listens only on"),
+            (
+                ": `true`.**",
+                "whatever the server's address: a reverse proxy, an ingress,",
+            ),
         ),
-        "a Unix socket or loopback": (2, ("Unix socket", "`127.0.0.1`", ": `false`.")),
-        "a server nothing can start": (3, ("listen call: `false`.",)),
-        "a wildcard bind that something runs": (4, ("`0.0.0.0`", "an app): `true`.")),
-        "a server or address it can't tell": (
+        "a dead listen call, and not library code": (
+            2,
+            (
+                ": `false`.**",
+                "none of that program's entry points reaches it",
+                "Library code isn't dead",
+            ),
+        ),
+        "a Unix socket or loopback": (
+            3,
+            ("Unix socket: `false`.**", "Its every address is known", "`127.0.0.1`"),
+        ),
+        "a container that only compose files run": (
+            4,
+            (
+                "their `ports:` decide.**",
+                "`true` where one publishes its port on an address that isn't loopback",
+                "`false` where its port is published only on loopback "
+                "(`127.0.0.1:8000:8000`) or not at all",
+                "`network_mode: host`",
+            ),
+        ),
+        "a deploy on an address that isn't loopback": (
             5,
             (
-                "nothing in the repository runs or deploys it",
+                ": `true`.**",
+                "`0.0.0.0`",
+                "with no Ingress",
+                "A pipeline that only pushes its image or publishes it as a library "
+                "isn't",
+            ),
+        ),
+        "a server or address it can't tell": (
+            6,
+            (
+                "**Anything else: you can't tell.**",
+                "nothing here shows what runs the server",
                 "Don't guess `false`. Record `true`, give the endpoint a `confidence` "
                 "of at most 0.6, and name it in your final report.",
             ),
@@ -1787,6 +1849,11 @@ def test_endpoint_public_meaning() -> None:
         in " ".join(skill_md.split())
         and "**Endpoints recorded `public: true` because the crawl couldn't tell**"
         in output
+        and "**Endpoints with no authentication recorded `public: false`**: every "
+        "endpoint this crawl recorded with mechanism `none` and `public: false`, by "
+        "server, with the Phase 2 case that made it so (2, 3 or 4)"
+        in output
+        and "**Components whose `public` values may use the older reading**" in output
         and "**Not in `unauthenticated_public_endpoints`**" in output
         and "**Hostnames the map doesn't hold**" in output,
     )

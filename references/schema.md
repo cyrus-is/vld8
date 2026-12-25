@@ -180,8 +180,9 @@ anything deploys or runs the server, decide it; the route and its authentication
 
 A map crawled before vld8 2.0.4 may use an older reading, in which `public` meant served without
 authentication: there, an endpoint of a loopback-only server can be `true`, and one behind
-authentication on a deployed server `false`. A re-crawl settles it. This clarifies the field: the
-schema version and what the validator accepts stay as they were.
+authentication on a deployed server `false`. A re-crawl settles it only for the components it
+rewrites: a `manual_override` component, a stale one and another repository's keep the values they
+had. This clarifies the field: the schema version and what the validator accepts stay as they were.
 
 #### env_vars[]
 

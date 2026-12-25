@@ -644,28 +644,44 @@ Work through components one at a time (or in small batches if they're lightweigh
   it; the route and its auth never do. A route behind a JWT on a deployed server is `public: true`
   with mechanism `jwt`, and an admin route with no auth on a loopback-only server is `public: false`
   with mechanism `none`. A private network is outside the host too, so `true` doesn't mean the
-  internet. Take the bind address from what starts the server (a flag, a variable it sets, a config
-  file it names), else from the code, the default it gives a setting included, else from the
-  framework's default. Then take the first of these that fits the server, and where the repository
-  starts it in more than one way, `true` if any way gives `true`:
-  1. **Something forwards requests from outside the host to it**, and the repository deploys or
-     configures that: a reverse proxy, an ingress, a load balancer, a tunnel, or the hosting platform
-     itself (an API gateway route, a function URL, a Vercel or Cloudflare deployment). `true` for
-     each endpoint it forwards to, even where the server listens only on loopback or a Unix socket.
-     The endpoints it doesn't forward to go by the rules below.
-  2. **It listens only on a Unix socket or on loopback** (`127.0.0.1`, `::1`, `localhost`, or a
-     container port published only there, as in `ports: "127.0.0.1:8000:8000"`): `false`.
-  3. **Nothing can start it**, as no program's entry point or command reaches the listen call: `false`.
-  4. **It listens on a wildcard** (`0.0.0.0`, `::`, `*`, or a port with no address where the
-     framework then listens on every interface) **or on any other address that isn't loopback, and
-     something in the repository deploys, runs or ships it** (an image, a unit, a `Procfile` line, a
-     compose service, a pipeline, an app): `true`. A container port that nothing publishes is `true`
-     as well: the repository can't show how else the image is run.
-  5. **You can't tell**: the address is a setting with no default whose value the repository doesn't
-     show, or the server has an entry point but nothing in the repository runs or deploys it, so
-     something elsewhere may. Don't guess `false`. Record `true`, give the endpoint a `confidence` of
-     at most 0.6, and name it in your final report. A wrong `false` hides the endpoint from the
-     security review; a wrong `true` costs one check.
+  internet. First find the server's deploys and its address:
+  - **A deploy** is anything in the repository that runs or ships the server: a systemd unit, a
+    `Procfile` line, a compose service, a Kubernetes manifest, infrastructure code, or a pipeline that
+    deploys it or publishes its image, package or app. A Dockerfile alone isn't one: it says how to
+    build an image, not that anything runs it. Nor is a test, or a command someone runs by hand (a
+    `package.json` script, a Makefile target, a README command).
+  - **The address** is what a deploy or the Dockerfile sets (a flag, a variable, a config file), else
+    what the code sets, else the framework's default. Deploys that differ give the server several.
+    It is **unknown** where something out of sight may set it:
+    - the server has a deploy or a Dockerfile, and its address is a setting they leave unset, whatever
+      the default (`os.getenv("HOST", "127.0.0.1")`), or is loopback only by a framework's default;
+    - the code leaves it to whatever starts or calls it: an app object that no deploy here starts
+      (`app = FastAPI()`, a WSGI app), a Lambda-style handler, a library function whose caller sets it.
+
+  Then the first case that fits decides:
+  1. **Something forwards to it: `true`.** The repository deploys or configures something that takes
+     requests from outside the host and passes them to this endpoint, whatever the server's address: a
+     reverse proxy, an ingress, a load balancer, a tunnel, an API gateway route, a function URL, a
+     hosting platform (Vercel, Cloudflare). An endpoint it doesn't pass requests to goes on to case 2.
+  2. **Its listen call is dead: `false`.** The call is in a program of this repository, and none of
+     that program's entry points reaches it. Library code isn't dead: other code may call it.
+  3. **It listens only on loopback or a Unix socket: `false`.** Its every address is known, and is
+     `127.0.0.1`, `::1`, `localhost` or a socket path. A command here that starts it on any other
+     address, even one run by hand, rules this case out.
+  4. **Compose files are its only deploys: their `ports:` decide.** `true` where one publishes its port
+     on an address that isn't loopback, or with no address (`8000:8000`); `false` where its port is
+     published only on loopback (`127.0.0.1:8000:8000`) or not at all. An address that is a variable
+     (`${BIND}:8000:8000`) is case 6. Skip this case under `network_mode: host`, which publishes
+     whatever the server listens on.
+  5. **A deploy runs or ships it on another address: `true`.** That address is known and isn't
+     loopback: a wildcard (`0.0.0.0`, `::`, `*`, or none where the framework then listens on every
+     interface) or a network address. Kubernetes manifests that run it are enough, with no Ingress. A pipeline that only
+     pushes its image or publishes it as a library isn't, whatever a compose file publishes: what runs
+     it then is out of sight.
+  6. **Anything else: you can't tell.** The address is unknown, or nothing here shows what runs the
+     server. Don't guess `false`. Record `true`, give the endpoint a `confidence` of at most 0.6, and
+     name it in your final report. A wrong `false` hides the endpoint from the security review; a wrong
+     `true` costs one check.
 - **Hostnames**: every hostname a deploy serves the component at is an entry point, not only its main
   one. Read them from ingress rules, DNS records, gateway, CDN and platform configuration. Include the
   default hostname the platform gives a deploy (`*.vercel.app`, `*.workers.dev`, `*.run.app`, an API
@@ -1050,6 +1066,15 @@ After writing the file, report to the user:
 - Any components with confidence below 0.5 (these need human review)
 - **Endpoints recorded `public: true` because the crawl couldn't tell**: each one, by server, with
   what the repository doesn't show: the bind address, or what runs the server (see Phase 2).
+- **Endpoints with no authentication recorded `public: false`**: every endpoint this crawl recorded
+  with mechanism `none` and `public: false`, by server, with the Phase 2 case that made it so (2, 3 or
+  4) and the file and line that show it. The security review doesn't list these, so this is where the
+  user can catch a wrong `false`.
+- **Components whose `public` values may use the older reading**: each `service` or `app` with
+  endpoints that this crawl didn't rewrite: a `manual_override` one, a stale one, or another
+  repository's. A map crawled before vld8 2.0.4 could read `public` as "served without
+  authentication", and the map doesn't say which version wrote it. Another repository's needs a
+  re-crawl of that repository; the user has to check the others.
 - **Not in `unauthenticated_public_endpoints`**: each `service` or `app` that is a stub or has a
   confidence below 0.5 and has no entry there, and each `public: true` endpoint whose mechanism is
   `unknown` or missing, with the reason it has no entry.
