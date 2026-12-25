@@ -39,7 +39,7 @@ Alternatives considered:
 
 ## Consequences
 
-- `requirements/ci-constraints.txt` records each pin's date, the releases held back until they're a week old, and each package's provenance.
+- `requirements/ci-constraints.txt` records the pinning rules, and each package's licence and provenance. Since 2026-12-25 it no longer gives pin dates, upload dates or held-back releases: Dependabot moves the pins but not the comments, so those went stale. `git blame` has the day a pin moved, and PyPI has the upload date.
 - Dependabot opens a grouped weekly PR against `staging` for pip and for GitHub Actions, each with a 7-day cooldown. Actions stay pinned to commit SHAs.
-- The bar governs what vld8 adopts, and what CI and releases build with. A user's install still resolves the package's own requirement, `pyyaml>=6.0`.
+- The bar governs what vld8 adopts, and what CI and releases build with. A user's install still resolves the package's own requirement: the PyYAML floor in `pyproject.toml`, which since 2026-12-25 is the same one the standalone tools state.
 - A new dependency also needs a reason: the standard library comes first (`ENGINEERING.md`).
