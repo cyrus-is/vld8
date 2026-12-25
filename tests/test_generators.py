@@ -3934,8 +3934,9 @@ def check_unlisted_unauthenticated_endpoints() -> None:
     """#244: the security skill names what the map's unauthenticated list leaves out.
 
     The list is the crawl's own summary. Endpoints its components record as
-    public with no authentication, and stub or low-confidence services and
-    apps, are named beside it, whatever the shape of the map.
+    public with no authentication, or with none determined, and stub or
+    low-confidence services and apps, are named beside it, whatever the shape
+    of the map.
     """
     mod = load_generator(GENERATORS["security"])
 
@@ -4000,6 +4001,7 @@ def check_unlisted_unauthenticated_endpoints() -> None:
 
         lists = "The map lists these"
         leaves_out = "The map's list leaves these out,"
+        undetermined = "Public, authentication not determined:"
         unsure = "The map can't vouch for these services and apps:"
 
         section, printed = render(
@@ -4013,6 +4015,12 @@ def check_unlisted_unauthenticated_endpoints() -> None:
                         endpoint("GET", "/me", mechanism="jwt"),
                         endpoint("GET", "/admin", public=False),
                         endpoint("GET", "/odd", mechanism="unknown"),
+                        endpoint("GET", "/bare") | {"authentication": {}},
+                        {"method": "GET", "path": "/gone", "public": True},
+                        endpoint("GET", "/in", public=False, mechanism="unknown"),
+                        endpoint("GET", "/listed", mechanism="unknown"),
+                        endpoint("GetUser", "/users.v1.Users/GetUser"),
+                        endpoint("ListUsers", "/users.v1.Users/ListUsers"),
                     ],
                 ),
                 component("svc-far", stub=True, confidence=0.0),
@@ -4028,17 +4036,42 @@ def check_unlisted_unauthenticated_endpoints() -> None:
             [
                 {"component": "svc-api", "endpoint": "GET /health"},
                 {"component": "svc-known", "endpoint": "GET /k"},
+                {"component": "svc-api", "endpoint": "GET /listed"},
+                {
+                    "component": "svc-api",
+                    "endpoint": "ListUsers /users.v1.Users/ListUsers",
+                },
             ],
         )
         groups = named(section)
         check(
             f"security: endpoints the map's unauthenticated list leaves out are named {groups}",
-            groups.get(lists) == ["`svc-api`: `GET /health`", "`svc-known`: `GET /k`"]
+            groups.get(lists)
+            == [
+                "`svc-api`: `GET /health`",
+                "`svc-known`: `GET /k`",
+                "`svc-api`: `GET /listed`",
+                "`svc-api`: `ListUsers /users.v1.Users/ListUsers`",
+            ]
             and groups.get(leaves_out)
-            == ["`svc-api`: `POST /login`", "`svc-dim`: `GET /dim`"]
-            and "  2 known unauthenticated endpoints\n"
-            "  2 more that the map's own list leaves out\n"
+            == [
+                "`svc-api`: `post /login`",
+                "`svc-api`: `GetUser /users.v1.Users/GetUser`",
+                "`svc-dim`: `GET /dim`",
+            ]
+            and "  4 known unauthenticated endpoints\n"
+            "  3 more that the map's own list leaves out\n"
             in printed,
+        )
+        check(
+            "security: public endpoints whose authentication the map doesn't determine "
+            "are named, unless its list names them",
+            groups.get(undetermined)
+            == [
+                "`svc-api`: `GET /odd`",
+                "`svc-api`: `GET /bare`",
+                "`svc-api`: `GET /gone`",
+            ],
         )
         check(
             "security: stub and low-confidence services and apps the list names nothing "
@@ -4058,6 +4091,14 @@ def check_unlisted_unauthenticated_endpoints() -> None:
             "they check a secret (hard exclusion 1)."
             in section
             and "intentionally public" not in section,
+        )
+        check(
+            "security: the section says an endpoint may be there by a guess or an older "
+            "map's reading",
+            "An endpoint may be named here because the crawl couldn't tell whether it "
+            "can be reached from outside the host, or, in a map crawled before vld8 "
+            "2.0.4, only because it has no authentication, so check its server's bind "
+            "address, and what forwards to it, first." in section,
         )
 
         # The list's entries, in each form that names svc-api's GET /health.
@@ -4115,7 +4156,14 @@ def check_unlisted_unauthenticated_endpoints() -> None:
 
         cap = mod.MAX_UNLISTED
         many = [
-            component(f"svc-{n}", confidence=0.1, endpoints=[endpoint("GET", f"/{n}")])
+            component(
+                f"svc-{n}",
+                confidence=0.1,
+                endpoints=[
+                    endpoint("GET", f"/{n}"),
+                    endpoint("PUT", f"/{n}", mechanism="unknown"),
+                ],
+            )
             for n in range(cap + 3)
         ]
         cut, exact = named(render(many)[0]), named(render(many[:cap])[0])
@@ -4126,7 +4174,7 @@ def check_unlisted_unauthenticated_endpoints() -> None:
                 and cut[group][-1] == "and 3 more in the service map"
                 and len(exact.get(group, [])) == cap
                 and "more in the service map" not in " ".join(exact[group])
-                for group in (leaves_out, unsure)
+                for group in (leaves_out, undetermined, unsure)
             )
             and lists not in cut,
         )
@@ -4152,6 +4200,11 @@ def check_unlisted_unauthenticated_endpoints() -> None:
                     {"public": True, "authentication": {"mechanism": "none"}},
                     endpoint(["GET"], "/list-method"),
                     endpoint("GET", {"a": 1}),
+                    endpoint("GET", "/cased", mechanism=" None"),
+                    endpoint("GET", "/twice", mechanism="Unknown"),
+                    endpoint("GET", "/twice"),
+                    endpoint("GET", "/number", mechanism=7),
+                    endpoint("GET", "/other", mechanism="aws_iam"),
                 ],
             ),
             component(7, "seven", [endpoint("GET", "/7")]),
@@ -4170,9 +4223,17 @@ def check_unlisted_unauthenticated_endpoints() -> None:
                 "`svc-odd`: (an unnamed endpoint)",
                 "`svc-odd`: `/list-method`",
                 "`svc-odd`: `GET`",
+                "`svc-odd`: `GET /cased`",
+                "`svc-odd`: `GET /twice`",
                 "`7`: `GET /7`",
                 "`(a JSON array)`: `GET /none`",
                 "(an unnamed component): `GET /blank`",
+            ]
+            and groups.get(undetermined)
+            == [
+                "`svc-odd`: (an unnamed endpoint)",
+                "`svc-odd`: `GET /twice`",
+                "`svc-odd`: `GET /number`",
             ]
             and unsure not in groups,
         )
@@ -4193,14 +4254,19 @@ def check_unlisted_unauthenticated_endpoints() -> None:
             [
                 component(
                     "svc`" + injected,
-                    endpoints=[endpoint("GET", "/a" + injected + "L" * 5000)],
+                    endpoints=[
+                        endpoint("GET", "/a" + injected + "L" * 5000),
+                        endpoint(
+                            "GET" + injected, "/b" + "L" * 5000, mechanism="unknown"
+                        ),
+                    ],
                     stub=True,
                 )
             ]
         )
         check(
             "security: what the list leaves out is shown as bounded, escaped code",
-            "INJECTED" in section
+            section.count("INJECTED") == 5
             and not re.search(r"^\W*INJECTED", section, re.MULTILINE)
             and not command_marks(section)
             and "L" * mod.MAX_SHOWN_CHARS not in section

@@ -1468,12 +1468,14 @@ class ServiceMapLoader:
 
     def get_unlisted_unauthenticated(
         self,
-    ) -> tuple[list[tuple[dict, str]], list[dict]]:
+    ) -> tuple[list[tuple[dict, str]], list[tuple[dict, str]], list[dict]]:
         """What the map's services and apps say that its unauthenticated list doesn't.
 
-        Returns two lists, in map order:
-        - each endpoint with `public: true` and mechanism `none` that the list
-          doesn't name, with its component, as "METHOD path";
+        Returns three lists, in map order. The first two hold endpoints with
+        `public: true` that the list doesn't name, each with its component, as
+        "METHOD path" in the map's own spelling:
+        - those with mechanism `none`;
+        - those whose mechanism is `unknown` or missing;
         - each stub or low-confidence component the list names no endpoint of,
           since the map can't show that it has none.
 
@@ -1503,7 +1505,7 @@ class ServiceMapLoader:
             if owner is not None and endpoint:
                 listed.setdefault(owner, set()).add(endpoint)
 
-        unlisted = []
+        unlisted, undetermined = [], []
         for i, c in enumerate(components):
             covered, seen = listed.get(i, set()), set()
             endpoints = c.get("endpoints")
@@ -1511,21 +1513,26 @@ class ServiceMapLoader:
                 if not isinstance(ep, dict) or ep.get("public") is not True:
                     continue
                 auth = ep.get("authentication")
-                if not isinstance(auth, dict) or auth.get("mechanism") != "none":
+                mechanism = auth.get("mechanism") if isinstance(auth, dict) else None
+                # The validator only warns about a mechanism such as "None".
+                mechanism = _words(mechanism).lower() or "unknown"
+                if mechanism not in ("none", "unknown"):
                     continue
                 path = _words(ep.get("path"))
-                key = f"{_words(ep.get('method')).upper()} {path}".strip()
+                shown = f"{_words(ep.get('method'))} {path}".strip()
+                key = _endpoint_key(shown)
                 # An entry may give the path alone, which covers its every method.
-                if key not in covered and path not in covered and key not in seen:
-                    seen.add(key)
-                    unlisted.append((c, key))
+                if key in covered or path in covered or (mechanism, key) in seen:
+                    continue
+                seen.add((mechanism, key))
+                (unlisted if mechanism == "none" else undetermined).append((c, shown))
 
         unsure = [
             c
             for i, c in enumerate(components)
             if i not in listed and (c.get("stub") or _is_low_confidence(c))
         ]
-        return unlisted, unsure
+        return unlisted, undetermined, unsure
 
     def get_shared_datastores(self) -> list:
         """Datastore IDs flagged as shared — multi-tenant risk signal; [] unless a list."""
@@ -1851,8 +1858,8 @@ class SkillGenerator:
                 shown = _md_code(ep)
             if shown:
                 entries.append(f"- {shown}")
-        unlisted, unsure = service_map.get_unlisted_unauthenticated()
-        if not (entries or unlisted or unsure):
+        unlisted, undetermined, unsure = service_map.get_unlisted_unauthenticated()
+        if not (entries or unlisted or undetermined or unsure):
             return []
 
         def component_code(c: dict) -> str:
@@ -1862,12 +1869,22 @@ class SkillGenerator:
             extra = len(found) - MAX_UNLISTED
             return [f"- and {extra} more in the service map"] if extra > 0 else []
 
+        def endpoint_lines(found: list[tuple[dict, str]]) -> list[str]:
+            shown = [
+                f"- {component_code(c)}: {_md_code(ep) or '(an unnamed endpoint)'}"
+                for c, ep in found[:MAX_UNLISTED]
+            ]
+            return [*shown, *more(found), ""]
+
         lines = [
             "\n### Unauthenticated Public Endpoints (from service map)\n",
             "The service map can't know whether an endpoint is meant to be open, so being "
             "named here clears nothing: verify that those this review covers, and any new "
             "unauthenticated endpoints, are intentional, and rate-limited where they check "
-            "a secret (hard exclusion 1).\n",
+            "a secret (hard exclusion 1). An endpoint may be named here because the crawl "
+            "couldn't tell whether it can be reached from outside the host, or, in a map "
+            "crawled before vld8 2.0.4, only because it has no authentication, so check its "
+            "server's bind address, and what forwards to it, first.\n",
         ]
         if entries:
             lines.append(
@@ -1880,11 +1897,15 @@ class SkillGenerator:
                 "**The map's list leaves these out,** though its components record them "
                 "the same way:\n"
             )
-            lines += [
-                f"- {component_code(c)}: {_md_code(key) or '(an unnamed endpoint)'}"
-                for c, key in unlisted[:MAX_UNLISTED]
-            ]
-            lines += [*more(unlisted), ""]
+            lines += endpoint_lines(unlisted)
+        if undetermined:
+            lines.append(
+                "**Public, authentication not determined:** the map records these as "
+                "reachable from outside the host, but not whether they authenticate a "
+                "caller, so its list leaves them out. For those this review covers, find "
+                "out from the code:\n"
+            )
+            lines += endpoint_lines(undetermined)
         if unsure:
             lines.append(
                 "**The map can't vouch for these services and apps:** it holds only a stub "

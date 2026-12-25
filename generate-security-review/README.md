@@ -41,7 +41,7 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 When `--service-map` is provided, the generated skill gets:
 - **Component lookup table** for full audit mode (Mode 3)
-- **Unauthenticated public endpoints** (reachable from outside the host, with no authentication) in the universal checklist. The skill also names, up to 20 of each, the endpoints the map's components record this way but its own list leaves out, and the stub or low-confidence services and apps the list names nothing of
+- **Unauthenticated public endpoints** (reachable from outside the host, with no authentication) in the universal checklist. The skill also names, up to 20 of each, the endpoints the map's components record this way but its own list leaves out, the public endpoints whose authentication the map doesn't determine, and the stub or low-confidence services and apps the list names nothing of
 - **Shared datastore flags** — extra scrutiny on tenant scoping for multi-service databases
 
 Names from the repository and the map (directories; component names, paths and languages;
