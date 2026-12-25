@@ -251,14 +251,6 @@ def legacy_repo(target: Path) -> tuple[Path, Path]:
 # ("`vld8 install`", "--example"): "why it isn't documented".
 README_UNDOCUMENTED: dict[tuple[str, str], str] = {}
 
-# Options a skill or a README gives a command that doesn't define them, as
-# unknown_options names them, each with the reason it is let through.
-KNOWN_UNDEFINED: dict[str, str] = {
-    "`/vld8-review` --file-issues": (
-        "the review skill's example of a user asking for issues; no mode takes it"
-    ),
-}
-
 
 def parser_options(parser: argparse.ArgumentParser) -> set[str]:
     """A parser's own option strings, long and short, -h and --help aside."""
@@ -366,14 +358,15 @@ def bullet_options(entry: str) -> set[str]:
 
     A bullet opens with the code spans that name its parameter, comma
     separated, then perhaps a note in parentheses, then a colon, such as
-    "- `--force`, `-f`: …" or "- `--repo DIR` (required): …"; each span that
-    starts with "-" names an option by its first word. A bullet of prose that
-    opens with a code span isn't one, and options the bullet's own text
-    mentions, such as another one it needs, aren't counted.
+    "- `--force`, `-f`: …" or "- `--repo DIR` (required): …", or the arrow the
+    review skills use, "- `--deep` → …"; each span that starts with "-" names
+    an option by its first word. A bullet of prose that opens with a code span
+    isn't one, and options the bullet's own text mentions, such as another one
+    it needs, aren't counted.
     """
     found: set[str] = set()
     for line in entry.splitlines():
-        lead = re.match(r"- (`[^`]+`(?:, `[^`]+`)*)(?: \([^)]*\))?:", line)
+        lead = re.match(r"- (`[^`]+`(?:, `[^`]+`)*)(?: \([^)]*\))?(?::| →)", line)
         if lead:
             for span in re.findall(r"`([^`]+)`", lead.group(1)):
                 word = span.split()[0]
@@ -387,12 +380,12 @@ def option_words(text: str) -> set[str]:
     return set(re.findall(r"(?<![\w-])--?[A-Za-z][\w-]*", re.sub(r"\s#\s.*", "", text)))
 
 
-def skill_options(name: str, text: str) -> tuple[set[str], set[str], set[str] | None]:
-    """The options a slash command's skill names, in each place it lists them.
+def skill_options(name: str, text: str) -> tuple[set[str], list[str]]:
+    """The options a slash command's skill takes, and each place that lacks one.
 
-    First its Invocation section's usage lines, which start with the command
-    itself, then the bullets there that open with an option, then its Help
-    section's usage lines: None for a skill that has no such section.
+    Its Invocation section names them in its usage lines, which start with the
+    command itself, and in its bullets. A Help section, for a skill that has
+    one, names them again in its usage lines.
     """
 
     def section(title: str) -> str | None:
@@ -402,11 +395,25 @@ def skill_options(name: str, text: str) -> tuple[set[str], set[str], set[str] | 
     def usage(body: str) -> set[str]:
         return option_words("\n".join(re.findall(rf"^ *(/{name}\b.*)", body, re.M)))
 
-    invocation = section("Invocation") or ""
-    bullets = re.findall(r"^- `(--?[A-Za-z][\w-]*)", invocation, re.M)
-    help_text = section("Help")
-    helped = None if help_text is None else usage(help_text)
-    return usage(invocation), set(bullets), helped
+    invocation, help_text = section("Invocation") or "", section("Help")
+    lines, bullets = usage(invocation), bullet_options(invocation)
+    options = lines | bullets
+    if not options:
+        return set(), ["no options found in its Invocation section"]
+    helped = options if help_text is None else usage(help_text)
+    named = options | helped
+    # An Invocation section needn't say twice that the skill takes --help.
+    once = options & {"--help"}
+    lacking = {
+        "usage lines lack": named - lines - once,
+        "bullets lack": named - bullets - once,
+        "help lacks": named - helped,
+    }
+    return options, [
+        f"its {place} {', '.join(sorted(gone))}"
+        for place, gone in lacking.items()
+        if gone
+    ]
 
 
 def unknown_options(text: str, documented: dict[str, set[str]]) -> list[str]:
@@ -415,13 +422,14 @@ def unknown_options(text: str, documented: dict[str, set[str]]) -> list[str]:
     ``documented`` maps a command, such as "`vld8 mcp analyze`" or
     "`/vld8-map`", to its options. argparse takes a prefix of an option too,
     but one stops working when another option starts the same way, so a prefix
-    is unknown here. A file such as .claude/vld8-mcp-suppressions.json is no
-    command.
+    is unknown here. A command ends at a shell separator, which a synopsis's
+    "(--a | --b)" isn't. A file such as .claude/vld8-mcp-suppressions.json is
+    no command.
     """
     found = []
     for words, rest in re.findall(
         r"((?<![\w.])/vld8-\w+(?![\w-])|\bvld8>?'? (?:(?:map|mcp|review) [\w-]+|\w+))"
-        r"([^`\n]*)",
+        r"((?:(?!\s(?:&&|\|\|)\s|;\s|\s\|\s+(?![\s-]))[^`\n])*)",
         text.replace("\\\n", " "),
     ):
         key = "`" + re.sub(r"^vld8\W+", "vld8 ", words) + "`"
@@ -486,16 +494,11 @@ def check_readme_reference(skills: dict[str, str]) -> None:
     )
     documented["`generate.py`"] = set().union(*generators.values())
     for name, text in sorted(skills.items()):
-        usage, bullets, helped = skill_options(name, text)
-        options = usage | bullets
-        # A skill needn't say twice in one section that it takes --help.
-        off = (usage ^ bullets) - {"--help"}
-        if helped is not None:
-            off |= options ^ helped
+        options, lacking = skill_options(name, text)
         check(
             f"/{name}'s usage lines, bullets and help list the same options"
-            + (f"; not all have {', '.join(sorted(off))}" if off else ""),
-            options and not off,
+            + "".join(f"; {why}" for why in lacking),
+            not lacking,
         )
         documented[f"`/{name}`"] = options
     check(
@@ -543,7 +546,7 @@ def check_readme_reference(skills: dict[str, str]) -> None:
     for path in (ROOT / "README.md", *sorted(ROOT.glob("*/README.md"))):
         texts[str(path.relative_to(ROOT))] = path.read_text(encoding="utf-8")
     for label, text in sorted(texts.items()):
-        unknown = sorted(set(unknown_options(text, documented)) - set(KNOWN_UNDEFINED))
+        unknown = sorted(set(unknown_options(text, documented)))
         check(
             f"{label} gives commands only options they have, in full"
             + (f"; not {', '.join(unknown)}" if unknown else ""),
@@ -577,6 +580,47 @@ def check_reference_helpers() -> None:
             },
         )
         == ["`vld8 mcp analyze` --tools", "`/vld8-map` --gone"],
+    )
+    check(
+        "a command's options end at a shell separator, but not at a synopsis's |",
+        [
+            unknown_options(
+                line, {"`vld8 checks`": {"--diff"}, "`vld8 install`": set()}
+            )
+            for line in (
+                "vld8 checks --diff R | jq -r .checks",
+                "vld8 checks --diff R || echo -e bad",
+                "vld8 checks --diff R && git commit -am x && vld8 install . --gone",
+                "vld8 install . --gone; vld8 checks --bad R; echo -e done",
+                "vld8 checks (--changed PATH... | --diff R |  --bad) [--gone]",
+            )
+        ]
+        == [
+            [],
+            [],
+            ["`vld8 install` --gone"],
+            ["`vld8 install` --gone", "`vld8 checks` --bad"],
+            [f"`vld8 checks` {option}" for option in ("--bad", "--changed", "--gone")],
+        ],
+    )
+    skill = (
+        "## Invocation\n/vld8-x [--all] [--help]\n- `--all`, `-a` (optional): all.\n"
+        "- `--one` → one.\n## Help\n  /vld8-x --all  All\n  /vld8-x --two  Two\n"
+    )
+    check(
+        "a skill's option check reads every span a bullet opens with, and names "
+        "each place that lacks an option",
+        skill_options("vld8-x", skill)
+        == (
+            {"--all", "-a", "--one", "--help"},
+            [
+                "its usage lines lack --one, --two, -a",
+                "its bullets lack --two",
+                "its help lacks --help, --one, -a",
+            ],
+        )
+        and skill_options("vld8-x", skill.replace("## Invocation", "## Usage"))
+        == (set(), ["no options found in its Invocation section"]),
     )
     with tempfile.TemporaryDirectory() as tmp:
         script = Path(tmp) / "script.py"
