@@ -1301,6 +1301,11 @@ def _md_code(value, *, in_table: bool = False) -> str:
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
+def _listed(items: list[str], word: str = "and") -> str:
+    """The items as an English list: "a, b and c"."""
+    return f" {word} ".join(filter(None, (", ".join(items[:-1]), *items[-1:])))
+
+
 def format_paths(paths: list[str], limit: int = 6) -> str:
     """Render component paths for the skill, saying so when the list is trimmed.
 
@@ -1479,6 +1484,123 @@ class ServiceMapLoader:
         """Datastore IDs flagged as shared — multi-tenant risk signal; [] unless a list."""
         found = self.data.get("metadata", {}).get("shared_datastores")
         return found if isinstance(found, list) else []
+
+
+# ---------------------------------------------------------------------------
+# Stack
+# ---------------------------------------------------------------------------
+
+# The parts of a stack that Mode 4 asks about only on evidence: how the skill
+# names each, and the questions an auditor adds back when the code shows one
+# after all. "github-actions" adds only a detail to "ci", so it isn't listed.
+STACK_PARTS = {
+    "web": ("web client", "token storage, logout"),
+    "native": ("native app", "token storage, deep links, logout"),
+    "iac": ("infrastructure as code", "public exposure, encryption"),
+    "aws": ("AWS", "IAM scope, secrets in task definitions"),
+    "kubernetes": ("Kubernetes", "service account rights, privileged pods"),
+    "containers": ("containers", "root, secrets in layers, runtime sockets"),
+    "ci": ("CI", "untrusted pull requests, secrets in jobs"),
+}
+CLIENT_PARTS = frozenset({"web", "native"})
+INFRA_PARTS = frozenset({"iac", "aws", "kubernetes", "containers", "ci"})
+
+# The evidence for each: a detected platform, by its key in the guidance;
+_PLATFORM_PARTS = {
+    "react": ("web",),
+    "vue": ("web",),
+    "angular": ("web",),
+    "android": ("native",),
+    "react_native": ("native",),
+    "flutter": ("native",),
+    "swiftui": ("native",),
+    "apple_app_target": ("native",),
+    "macos_app": ("native",),
+    "cloudkit": ("native",),
+    "terraform": ("iac",),
+    "kubernetes": ("kubernetes",),
+    "docker": ("containers",),
+    "github_actions": ("ci", "github-actions"),
+    "gitlab_ci": ("ci",),
+}
+# a file no platform in the guidance looks for;
+_FILE_PARTS = {
+    "ci": (
+        "**/Jenkinsfile",
+        ".buildkite/*.yml",
+        ".circleci/config.yml",
+        ".travis.yml",
+        "azure-pipelines.yml",
+        "bitbucket-pipelines.yml",
+    ),
+    "iac": ("**/*.bicep", "**/Pulumi.yaml", "**/cdk.json", "**/samconfig.toml"),
+    "aws": ("**/cdk.json", "**/samconfig.toml"),
+}
+# an AWS provider or resource in Terraform, or a CloudFormation template;
+_AWS_TERRAFORM = r"^\s*(?:provider|resource|data)\s+\"aws[_\"]"
+_AWS_TEMPLATE = r"^\s*[\"']?AWSTemplateFormatVersion"
+# and what a service map says of a component, compared with these values only.
+_WEB_FRAMEWORKS = frozenset(
+    "angular astro next next.js nextjs nuxt react remix svelte sveltekit vue".split()
+)
+_NATIVE_FRAMEWORKS = frozenset(
+    "appkit flutter jetpack-compose react-native swiftui uikit".split()
+)
+_KUBERNETES_TOOLS = frozenset("argocd helm kustomize kyverno".split())
+
+
+def _map_parts(component: dict) -> set[str]:
+    """The stack parts one component of a service map shows."""
+
+    def said(key: str) -> str:
+        value = component.get(key)
+        return value.strip().casefold() if isinstance(value, str) else ""
+
+    parts = set()
+    platform = said("platform")
+    if component["type"] == "infrastructure":
+        in_cluster = said("provider") == "kubernetes"
+        if in_cluster or said("iac_tool") in _KUBERNETES_TOOLS:
+            parts.add("kubernetes")
+        else:
+            parts.add("iac")
+        if said("provider") == "aws":
+            parts.add("aws")
+    if component["type"] == "pipeline":
+        parts.add("ci")
+        if said("ci_platform") == "github-actions":
+            parts.add("github-actions")
+    if platform.startswith("aws-"):
+        parts.add("aws")
+    if platform == "kubernetes" or component.get("kubernetes"):
+        parts.add("kubernetes")
+    if component.get("container"):
+        parts.add("containers")
+    if said("framework") in _WEB_FRAMEWORKS:
+        parts.add("web")
+    if said("framework") in _NATIVE_FRAMEWORKS or platform in ("ios", "android"):
+        parts.add("native")
+    return parts
+
+
+def find_stack(
+    analyzer: RepoAnalyzer,
+    detected: dict[str, dict],
+    service_map: ServiceMapLoader | None,
+) -> frozenset[str]:
+    """The STACK_PARTS the repo or its map shows, plus "github-actions"."""
+    parts = {part for key in detected for part in _PLATFORM_PARTS.get(key, ())}
+    for part, globs in _FILE_PARTS.items():
+        if part not in parts and any(map(analyzer.matches_glob, globs)):
+            parts.add(part)
+    if analyzer.file_contains_any([_AWS_TERRAFORM], {".tf"}):
+        parts.add("aws")
+    elif analyzer.file_contains_any([_AWS_TEMPLATE], {".json", ".yaml", ".yml"}):
+        parts |= {"iac", "aws"}
+    for component in service_map.data.get("components", []) if service_map else []:
+        if component["type"] != "external" and not component.get("stub"):
+            parts |= _map_parts(component)
+    return frozenset(parts)
 
 
 # ---------------------------------------------------------------------------
@@ -1777,6 +1899,25 @@ def measure_code(
 # ---------------------------------------------------------------------------
 
 
+# Mode 4's investigations, by the names the skill cites them by. A repository
+# can lack some, so a number would go stale: cite one by name, and only where
+# the same evidence that brings it in holds.
+TRUST_BOUNDARIES = "Trust Boundary Mapping"
+AUTHORIZATION = "Authorization Audit"
+SECRETS = "Secret Lifecycle Audit"
+CLIENTS = "Client Security"
+INFRASTRUCTURE = "Infrastructure & Deployment Security"
+ATTACK_CHAINS = "Attack Chain Analysis"
+INVESTIGATIONS = (
+    TRUST_BOUNDARIES,
+    AUTHORIZATION,
+    SECRETS,
+    CLIENTS,
+    INFRASTRUCTURE,
+    ATTACK_CHAINS,
+)
+
+
 class SkillGenerator:
     """Generates the vld8-security.md skill file."""
 
@@ -1793,6 +1934,7 @@ class SkillGenerator:
         component_paths: dict[str, list[str]],
         all_known_platforms: list[str],
         service_map: ServiceMapLoader | None,
+        stack: frozenset[str],
         size: CodeSize,
     ) -> str:
         sections = [
@@ -1823,7 +1965,7 @@ class SkillGenerator:
         sections.append(self._agentic_security_analysis())
         sections.append(self._false_positive_filtering(detected))
         sections.append(self._output_format())
-        sections.append(self._deep_review_section(service_map, size))
+        sections.append(self._deep_review_section(service_map, stack, size))
         sections.append(self._self_heal_section(all_known_platforms))
 
         return "\n".join(sections) + self._preview_marker()
@@ -1938,11 +2080,11 @@ class SkillGenerator:
             ```
             /vld8-security --deep
             ```
-            Full repository-level security audit that traces trust boundaries across services,
-            audits auth boundaries end-to-end, traces secrets from storage through infrastructure
-            to runtime, and chains low-severity findings into exploit paths. This is the most
-            thorough mode — it finds cross-service authorization gaps, secret exposure across
-            layers, and attack chains that per-component reviews miss.
+            Full repository-level security audit that traces trust boundaries across components,
+            audits auth boundaries end-to-end, traces secrets from storage to runtime, and chains
+            low-severity findings into exploit paths. This is the most thorough mode — it finds
+            the authorization gaps, secret exposure and attack chains that per-component reviews
+            miss.
         """)
         ]
 
@@ -2599,7 +2741,10 @@ class SkillGenerator:
         """)
 
     def _deep_review_section(
-        self, service_map: ServiceMapLoader | None, size: CodeSize
+        self,
+        service_map: ServiceMapLoader | None,
+        stack: frozenset[str],
+        size: CodeSize,
     ) -> str:
         # A sub-agent's prompt is written by the dispatcher, so it gets the rules
         # verbatim, not a paraphrase, and its own limits on checks. It drops
@@ -2638,8 +2783,8 @@ class SkillGenerator:
                 "fresh context, so give it its area's paths and the investigations below. It reads "
                 "its area in full, runs them there, and also returns the ways in it found with the "
                 "check on each, and whatever it left unread. The cross-cutting work stays with you: "
-                "the authorization matrix over all areas, chaining, and the verdict."
-                + subagent_filter
+                "the authorization matrix over all areas, "
+                f"{ATTACK_CHAINS}, and the verdict." + subagent_filter
             )
             strategy.append(self._areas(size))
         return _render(
@@ -2648,16 +2793,16 @@ class SkillGenerator:
 
             **Role:** You are a world-class Security Auditor performing a comprehensive security
             assessment of this entire repository. Think like an attacker who has been given the
-            source code and unlimited time. Your job is to find every way in — from the public
-            API to the infrastructure layer, from the mobile app to the database, from the CI
-            pipeline to the secret store. Evaluate as if this is a pre-launch security audit
-            where the findings determine whether the system goes live.
+            source code and unlimited time. Evaluate as if this is a pre-launch security audit
+            where the findings determine whether the system goes live. Your job is to find every
+            way in: {ways_in}.
 
-            **Scope:** EVERYTHING. Backend services, mobile apps, web apps, infrastructure as
-            code, CI/CD pipelines, secret management, IAM policies, network configuration.
+            **Scope:** EVERYTHING in the repository: {layers}.
             No layer is out of scope. The investigations below are starting points — if you
             find a thread worth pulling, follow it. Your best findings will come from chaining
             multiple low-severity issues into real exploit paths.
+
+            {left_out}
 
             ### Adaptive Execution Strategy
 
@@ -2666,77 +2811,14 @@ class SkillGenerator:
             ### What the Investigations Report
 
             The hard exclusions' opening rule holds for the investigations:
-            - **Investigation 6 is mostly hardening, and so are Investigation 3's questions on
-              action pinning, IAM scope and MFA, and Investigation 4's on certificate pinning
-              and background screenshots.** Report such a gap only as a step in an access path
-              you can name (hard exclusion 7). Reliability gaps, such as single points of
-              failure, backups or rollback, are not security findings.
-            - **Investigation 3 traces every secret, but reports one only when it gives a
+            - **A missing hardening measure is a lead, not a finding{hardening}.**
+              Report such a gap only as a step in an access path you can name (hard exclusion
+              7). Reliability gaps, such as single points of failure, backups or rollback, are
+              not security findings.
+            - **The {secrets} traces every secret, but reports one only when it gives a
               principal access it shouldn't have** (hard exclusion 2).
 
-            ### Investigation 1: Trust Boundary Mapping
-
-            Trace every trust boundary in the system. Read the actual auth middleware, not just
-            config. For each boundary:
-            - Client → API gateway: How is the user authenticated? JWT? Cookie? API key?
-              Are issuer/audience claims validated? Can tokens from one app be used in another?
-            - API gateway → Internal services: What authenticates internal calls? Is it a
-              shared secret or per-service? Is the comparison timing-safe?
-            - Internal services → Database: Is tenant scoping at query level, RLS, or both?
-              What happens if a query accidentally omits the tenant filter?
-            - Services → External APIs: How are API keys/secrets delivered?
-
-            For each boundary: If breached, what's the blast radius? Map it.
-
-            ### Investigation 2: Cross-Service Authorization Audit
-
-            Build an authorization matrix. For EVERY endpoint across ALL services:
-            - Is it authenticated? By what mechanism?
-            - Is it authorized? Does it verify the caller owns the target resource?
-            - Are destructive operations (merge/purge/delete) on an admin router or regular API?
-            - Could a valid authenticated user access OTHER users' data? (authenticated ≠ authorized)
-            - Are there defense-in-depth ownership checks? Do they fail OPEN (skip on missing
-              header) or fail CLOSED (reject on missing header)?
-
-            ### Investigation 3: Secret Lifecycle Audit
-
-            Trace EVERY secret from rest to runtime. Read the Terraform task definitions:
-            - Is each secret delivered as a `secrets` reference or a plain `environment_variable`?
-            - Are secrets visible in `DescribeTaskDefinition` API output?
-            - Are secrets logged in error messages, debug output, or audit logs?
-            - Are secrets hardcoded in source, config files, CI workflows, or Dockerfiles?
-            - Are CI/CD GitHub Actions pinned to SHA or mutable version tags?
-            - Are IAM policies scoped to specific resources or using `Resource: *`?
-            - Is MFA required for high-privilege access (admin portal, AWS console)?
-
-            ### Investigation 4: Mobile & Client Security
-
-            For EVERY mobile app and web client:
-            - **Token storage**: Keychain/EncryptedSharedPreferences, or plaintext?
-            - **Certificate pinning**: Configured for production domains? Or only dev?
-            - **Deep link handling**: Are parameters validated? Could a crafted link bypass auth?
-            - **Background screenshot**: Is PII masked when app enters background?
-            - **Logout completeness**: Are tokens revoked? Is local data cleared? Including
-              databases, caches, push notification tokens?
-            - **PII in logs**: Are error messages sanitized? Are debug logs compiled out of release?
-
-            ### Investigation 5: Attack Chain Analysis
-
-            This is where you earn your keep. Combine findings from Investigations 1-4:
-            - "If an attacker obtains X, they can reach Y, which gives them Z"
-            - Chain multiple LOW findings into HIGH exploit paths
-            - Consider: stolen device, compromised BFF, leaked internal secret, rogue admin,
-              prompt injection → data pollution → trust exploitation
-            - For each chain: what's the precondition, what's the exploit, what's the impact?
-
-            ### Investigation 6: Infrastructure & Deployment Security
-
-            Review IaC and CI/CD:
-            - **Networking**: Single points of failure? Public exposure of internal resources?
-            - **Database**: Deletion protection? Encryption at rest and in transit? Backup retention?
-            - **Containers**: Running as root? Base images pinned? Secrets in build layers?
-            - **CI/CD**: Self-hosted runners on public repos? Secrets in logs? Unpinned actions?
-            - **Deployment**: Can a bad deploy be rolled back? Are migrations reversible?
+            {investigations}
 
             ### Agentic Freedom
 
@@ -2760,7 +2842,7 @@ class SkillGenerator:
             <High-level security posture — 2-3 sentences>
 
             ### Trust Boundary Map
-            <Visual: client → gateway → services → DB, with auth at each boundary>
+            <Visual: each party and the boundaries between them, with the auth at each>
 
             ### Critical Attack Chains
             <Multi-step exploit paths that combine findings — each as a numbered vuln
@@ -2773,13 +2855,7 @@ class SkillGenerator:
             <Each secret that gives a principal access it shouldn't have (hard exclusion 2),
             as a table: secret | storage | delivery | logged? | who gains access>
 
-            ### Mobile & Client Security
-            <Token storage, deep links, logout completeness>
-
-            ### Infrastructure Gaps
-            <Access paths through networking, IAM or CI/CD (hard exclusion 7)>
-
-            ### Cross-Service Findings
+            {stack_sections}### Cross-Component Findings
             <Issues that span multiple components>
 
             ### Unverified
@@ -2806,7 +2882,260 @@ class SkillGenerator:
 
         """,
             strategy="\n\n".join(strategy),
+            ways_in=self._ways_in(stack),
+            layers=self._layers(stack),
+            left_out=self._left_out(stack, service_map is not None),
+            hardening=self._hardening(stack),
+            secrets=SECRETS,
+            investigations=self._investigations(stack),
+            stack_sections=self._stack_sections(stack),
         )
+
+    # The parts of Mode 4 that follow the stack, each a string of whole lines or
+    # a phrase within one.
+
+    def _ways_in(self, stack: frozenset[str]) -> str:
+        ways = ["from the entry points to the data behind them"]
+        if stack & CLIENT_PARTS:
+            ways.append("from the client to the backend it calls")
+        if stack & {"iac", "kubernetes", "containers"}:
+            ways.append("from the workload to the infrastructure under it")
+        if "ci" in stack:
+            ways.append("from the CI pipeline to the secrets it holds")
+        return _listed(ways)
+
+    def _layers(self, stack: frozenset[str]) -> str:
+        by_part = {
+            "web": "web clients",
+            "native": "native apps",
+            "iac": "infrastructure as code",
+            "kubernetes": "Kubernetes manifests",
+            "containers": "container builds",
+            "ci": "CI/CD pipelines",
+        }
+        found = [layer for part, layer in by_part.items() if part in stack]
+        return _listed(
+            ["application and library code", *found, "configuration", "secret handling"]
+        )
+
+    def _left_out(self, stack: frozenset[str], mapped: bool) -> str:
+        """One line naming what the evidence left out, and how to add it back."""
+        gone = [
+            f"{name} ({questions})"
+            for part, (name, questions) in STACK_PARTS.items()
+            if part not in stack
+        ]
+        if not gone:
+            return (
+                "**Left out:** nothing. This repository shows every part of a stack that this "
+                "audit has questions on."
+            )
+        whole = [
+            name
+            for name, parts in ((CLIENTS, CLIENT_PARTS), (INFRASTRUCTURE, INFRA_PARTS))
+            if not stack & parts
+        ]
+        without = f", so there is no {_listed(whole, 'or')} investigation" * bool(whole)
+        return (
+            f"**Left out:** the {'files and the map' if mapped else 'files'} show no "
+            f"{_listed(gone, 'or')}{without}. If the "
+            "code shows otherwise, add those questions back, and say so in the report."
+        )
+
+    def _hardening(self, stack: frozenset[str]) -> str:
+        covers = []
+        if stack & INFRA_PARTS:
+            covers.append(f"most of {INFRASTRUCTURE}")
+        if "native" in stack:
+            covers.append("certificate pinning and background screenshots")
+        return f", {_listed(covers)} included" if covers else ""
+
+    def _investigations(self, stack: frozenset[str]) -> str:
+        """The investigations this repository calls for, in the order they run."""
+
+        def bullets(*items: tuple[object, str]) -> str:
+            return "\n".join(f"- {text}" for wanted, text in items if wanted)
+
+        aws, ci, native, web = (p in stack for p in ("aws", "ci", "native", "web"))
+        cluster, containers = "kubernetes" in stack, "containers" in stack
+        iac = "iac" in stack
+        written = [
+            (
+                TRUST_BOUNDARIES,
+                "Trace every trust boundary: each place where data or control passes to a party "
+                "that trusts it differently, such as client to server, service to service, service "
+                "to data store, or one process or user to another. Read the code that enforces it, "
+                "not just its config. For each one:\n"
+                "- How is the sender identified: a session, a token, a key, an OS user, or not at "
+                "all? Is the check complete (issuer, audience, expiry, timing-safe comparison)?\n"
+                "- Can a credential meant for one party be used at another? Is it shared, or one "
+                "per caller?\n"
+                "- Does the receiver validate what it is handed, or trust the sender to have?\n"
+                "- Where one store holds several users' data, what scopes each access (the "
+                "query, row-level security, file permissions)? What happens "
+                "if one leaves the scope out?\n"
+                "- Calls to external services: How are their keys and secrets delivered?\n\n"
+                "For each boundary: If breached, what's the blast radius? Map it.",
+            ),
+            (
+                AUTHORIZATION,
+                "Build an authorization matrix of EVERY way in across ALL components: endpoints, "
+                "RPC and IPC handlers, webhooks, queue consumers, commands, and files or links the "
+                "program opens.\n"
+                "- Is the caller authenticated? By what mechanism?\n"
+                "- Is it authorized? Does the code verify that it owns the target resource? "
+                "(authenticated ≠ authorized)\n"
+                "- Do destructive operations (merge/purge/delete) need more than regular ones?\n"
+                "- Are there defense-in-depth ownership checks? Do they fail OPEN (skip when the "
+                "identity is missing) or fail CLOSED (reject)?",
+            ),
+            (
+                SECRETS,
+                "Trace EVERY secret from rest to runtime:\n"
+                + bullets(
+                    (
+                        True,
+                        "How does it reach the process that uses it, and who else can read it on "
+                        "the way?",
+                    ),
+                    (
+                        aws,
+                        "Does a task or function definition deliver it by reference (`secrets`), or "
+                        "as a plain environment variable that `DescribeTaskDefinition` shows?",
+                    ),
+                    (
+                        True,
+                        "Is it hardcoded in "
+                        + _listed(
+                            ["source", "config files"]
+                            + ["CI workflows"] * ci
+                            + ["image layers"] * containers
+                            + ["IaC"] * iac,
+                            "or",
+                        )
+                        + "?",
+                    ),
+                    (
+                        True,
+                        "Is it logged in error messages, debug output, or audit logs?",
+                    ),
+                ),
+            ),
+        ]
+        if native or web:
+            safe = ["the Keychain or encrypted preferences"] * native
+            safe += ["an `HttpOnly` cookie"] * web
+            readable = ["plaintext"] * native + ["storage any script can read"] * web
+            written.append(
+                (
+                    CLIENTS,
+                    f"For EVERY {_listed(['web client'] * web + ['native app'] * native)}:\n"
+                    + bullets(
+                        (
+                            True,
+                            f"**Token storage**: In {_listed(safe, 'or')}, or in "
+                            f"{_listed(readable, 'or')}?",
+                        ),
+                        (
+                            native,
+                            "**Certificate pinning**: Configured for production domains? Or only "
+                            "dev?",
+                        ),
+                        (
+                            native,
+                            "**Deep link handling**: Are parameters validated? Could a crafted link "
+                            "bypass auth?",
+                        ),
+                        (
+                            native,
+                            "**Background screenshot**: Is PII masked when app enters background?",
+                        ),
+                        (
+                            True,
+                            "**Logout completeness**: Are tokens revoked? Is local data cleared, "
+                            "caches and databases included?",
+                        ),
+                        (
+                            True,
+                            "**PII in logs**: Are error messages sanitized? Are debug logs left out "
+                            "of release builds?",
+                        ),
+                    ),
+                )
+            )
+        if stack & INFRA_PARTS:
+            pinned = " Actions pinned to a SHA, or to mutable tags?"
+            written.append(
+                (
+                    INFRASTRUCTURE,
+                    bullets(
+                        (
+                            iac or cluster,
+                            "**Networking**: Public exposure of internal resources?",
+                        ),
+                        (iac, "**Database**: Encryption at rest and in transit?"),
+                        (
+                            aws,
+                            "**IAM**: Policies scoped to specific resources, or `Resource: *`? MFA "
+                            "for high-privilege access?",
+                        ),
+                        (
+                            cluster,
+                            "**Kubernetes**: Privileged pods or host mounts? Which service accounts "
+                            "can read secrets or create pods?",
+                        ),
+                        (
+                            containers,
+                            "**Containers**: Running as root? Base images pinned? Secrets in build "
+                            "layers? The runtime socket mounted?",
+                        ),
+                        (
+                            ci,
+                            "**CI/CD**: Can an outside pull request reach secrets or a self-hosted "
+                            "runner? Secrets in logs?"
+                            + pinned
+                            * ("github-actions" in stack),
+                        ),
+                    ),
+                )
+            )
+        attackers = ["leaked internal secret", "rogue admin"]
+        attackers += ["stolen device"] * native + ["compromised frontend"] * web
+        attackers += ["malicious pull request"] * ci
+        written.append(
+            (
+                ATTACK_CHAINS,
+                "This is where you earn your keep. Combine what the other investigations found:\n"
+                '- "If an attacker obtains X, they can reach Y, which gives them Z"\n'
+                "- Chain multiple LOW findings into HIGH exploit paths\n"
+                f"- Consider: {', '.join(attackers)}, prompt injection → data pollution → trust "
+                "exploitation\n"
+                "- For each chain: what's the precondition, what's the exploit, what's the impact?",
+            )
+        )
+        return "\n\n".join(
+            f"### Investigation: {name}\n\n{text}" for name, text in written
+        )
+
+    def _stack_sections(self, stack: frozenset[str]) -> str:
+        """Mode 4's report sections that only some stacks have."""
+        text = ""
+        if stack & CLIENT_PARTS:
+            links = "deep links, " * ("native" in stack)
+            text += f"### {CLIENTS}\n<Token storage, {links}logout completeness>\n\n"
+        if stack & INFRA_PARTS:
+            paths = {
+                "networking": stack & {"iac", "kubernetes"},
+                "IAM": "aws" in stack,
+                "containers": "containers" in stack,
+                "CI/CD": "ci" in stack,
+            }
+            through = _listed([name for name, found in paths.items() if found], "or")
+            text += (
+                f"### Infrastructure Gaps\n<Access paths through {through} "
+                "(hard exclusion 7)>\n\n"
+            )
+        return text
 
     def _measured(self, service_map: ServiceMapLoader | None, size: CodeSize) -> str:
         """What was counted when the skill was generated, and what wasn't."""
@@ -2819,15 +3148,13 @@ class SkillGenerator:
                 f", {size.unmapped:,} of them under no component on the map, and "
                 f"{size.boundaries:,} connections on it that cross a trust boundary"
             )
-        text += ". Data, docs and generated files aren't counted"
-        if size.tests:
-            text += f", nor are {size.tests:,} test files"
+        text += f". Not counted: data, docs, generated files and test files ({size.tests:,})."
         if size.uncounted:
             text += (
-                f". {size.uncounted:,} source files were too large or unreadable to count, "
-                "so read those too"
+                f" Nor are source files too large or unreadable to count ({size.uncounted:,}), "
+                "which you still read."
             )
-        return text + "."
+        return text
 
     def _areas(self, size: CodeSize) -> str:
         lines = [
@@ -3226,6 +3553,7 @@ def main():
 
     detected = analyzer.detect_platforms(guidance)
     component_paths = analyzer.map_component_paths(detected)
+    stack = find_stack(analyzer, detected, service_map)
     size = measure_code(analyzer, service_map)
     print(
         f"Counted {size.lines} source lines in {size.files} files: "
@@ -3247,7 +3575,7 @@ def main():
     # Generate
     generator = SkillGenerator(previews=previews)
     skill_content = generator.generate(
-        detected, component_paths, all_known, service_map, size
+        detected, component_paths, all_known, service_map, stack, size
     )
 
     if args.dry_run:

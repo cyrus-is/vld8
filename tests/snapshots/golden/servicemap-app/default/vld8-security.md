@@ -119,11 +119,11 @@ Process:
 ```
 /vld8-security --deep
 ```
-Full repository-level security audit that traces trust boundaries across services,
-audits auth boundaries end-to-end, traces secrets from storage through infrastructure
-to runtime, and chains low-severity findings into exploit paths. This is the most
-thorough mode — it finds cross-service authorization gaps, secret exposure across
-layers, and attack chains that per-component reviews miss.
+Full repository-level security audit that traces trust boundaries across components,
+audits auth boundaries end-to-end, traces secrets from storage to runtime, and chains
+low-severity findings into exploit paths. This is the most thorough mode — it finds
+the authorization gaps, secret exposure and attack chains that per-component reviews
+miss.
 
 
 **Available components for full security audit:**
@@ -671,97 +671,73 @@ let the user decide whether to share.
 
 **Role:** You are a world-class Security Auditor performing a comprehensive security
 assessment of this entire repository. Think like an attacker who has been given the
-source code and unlimited time. Your job is to find every way in — from the public
-API to the infrastructure layer, from the mobile app to the database, from the CI
-pipeline to the secret store. Evaluate as if this is a pre-launch security audit
-where the findings determine whether the system goes live.
+source code and unlimited time. Evaluate as if this is a pre-launch security audit
+where the findings determine whether the system goes live. Your job is to find every
+way in: from the entry points to the data behind them and from the client to the backend it calls.
 
-**Scope:** EVERYTHING. Backend services, mobile apps, web apps, infrastructure as
-code, CI/CD pipelines, secret management, IAM policies, network configuration.
+**Scope:** EVERYTHING in the repository: application and library code, web clients, configuration and secret handling.
 No layer is out of scope. The investigations below are starting points — if you
 find a thread worth pulling, follow it. Your best findings will come from chaining
 multiple low-severity issues into real exploit paths.
 
+**Left out:** the files and the map show no native app (token storage, deep links, logout), infrastructure as code (public exposure, encryption), AWS (IAM scope, secrets in task definitions), Kubernetes (service account rights, privileged pods), containers (root, secrets in layers, runtime sockets) or CI (untrusted pull requests, secrets in jobs), so there is no Infrastructure & Deployment Security investigation. If the code shows otherwise, add those questions back, and say so in the report.
+
 ### Adaptive Execution Strategy
 
-**The code, when this command was generated:** 9 lines in 3 tracked source files, 3 of them under no component on the map, and 2 connections on it that cross a trust boundary. Data, docs and generated files aren't counted.
+**The code, when this command was generated:** 9 lines in 3 tracked source files, 3 of them under no component on the map, and 2 connections on it that cross a trust boundary. Not counted: data, docs, generated files and test files (0).
 
 **One agent.** One can read about 10,000 lines and trace about 25 boundaries, and this repository is within that. Read all of its source yourself. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows.
 
 ### What the Investigations Report
 
 The hard exclusions' opening rule holds for the investigations:
-- **Investigation 6 is mostly hardening, and so are Investigation 3's questions on
-  action pinning, IAM scope and MFA, and Investigation 4's on certificate pinning
-  and background screenshots.** Report such a gap only as a step in an access path
-  you can name (hard exclusion 7). Reliability gaps, such as single points of
-  failure, backups or rollback, are not security findings.
-- **Investigation 3 traces every secret, but reports one only when it gives a
+- **A missing hardening measure is a lead, not a finding.**
+  Report such a gap only as a step in an access path you can name (hard exclusion
+  7). Reliability gaps, such as single points of failure, backups or rollback, are
+  not security findings.
+- **The Secret Lifecycle Audit traces every secret, but reports one only when it gives a
   principal access it shouldn't have** (hard exclusion 2).
 
-### Investigation 1: Trust Boundary Mapping
+### Investigation: Trust Boundary Mapping
 
-Trace every trust boundary in the system. Read the actual auth middleware, not just
-config. For each boundary:
-- Client → API gateway: How is the user authenticated? JWT? Cookie? API key?
-  Are issuer/audience claims validated? Can tokens from one app be used in another?
-- API gateway → Internal services: What authenticates internal calls? Is it a
-  shared secret or per-service? Is the comparison timing-safe?
-- Internal services → Database: Is tenant scoping at query level, RLS, or both?
-  What happens if a query accidentally omits the tenant filter?
-- Services → External APIs: How are API keys/secrets delivered?
+Trace every trust boundary: each place where data or control passes to a party that trusts it differently, such as client to server, service to service, service to data store, or one process or user to another. Read the code that enforces it, not just its config. For each one:
+- How is the sender identified: a session, a token, a key, an OS user, or not at all? Is the check complete (issuer, audience, expiry, timing-safe comparison)?
+- Can a credential meant for one party be used at another? Is it shared, or one per caller?
+- Does the receiver validate what it is handed, or trust the sender to have?
+- Where one store holds several users' data, what scopes each access (the query, row-level security, file permissions)? What happens if one leaves the scope out?
+- Calls to external services: How are their keys and secrets delivered?
 
 For each boundary: If breached, what's the blast radius? Map it.
 
-### Investigation 2: Cross-Service Authorization Audit
+### Investigation: Authorization Audit
 
-Build an authorization matrix. For EVERY endpoint across ALL services:
-- Is it authenticated? By what mechanism?
-- Is it authorized? Does it verify the caller owns the target resource?
-- Are destructive operations (merge/purge/delete) on an admin router or regular API?
-- Could a valid authenticated user access OTHER users' data? (authenticated ≠ authorized)
-- Are there defense-in-depth ownership checks? Do they fail OPEN (skip on missing
-  header) or fail CLOSED (reject on missing header)?
+Build an authorization matrix of EVERY way in across ALL components: endpoints, RPC and IPC handlers, webhooks, queue consumers, commands, and files or links the program opens.
+- Is the caller authenticated? By what mechanism?
+- Is it authorized? Does the code verify that it owns the target resource? (authenticated ≠ authorized)
+- Do destructive operations (merge/purge/delete) need more than regular ones?
+- Are there defense-in-depth ownership checks? Do they fail OPEN (skip when the identity is missing) or fail CLOSED (reject)?
 
-### Investigation 3: Secret Lifecycle Audit
+### Investigation: Secret Lifecycle Audit
 
-Trace EVERY secret from rest to runtime. Read the Terraform task definitions:
-- Is each secret delivered as a `secrets` reference or a plain `environment_variable`?
-- Are secrets visible in `DescribeTaskDefinition` API output?
-- Are secrets logged in error messages, debug output, or audit logs?
-- Are secrets hardcoded in source, config files, CI workflows, or Dockerfiles?
-- Are CI/CD GitHub Actions pinned to SHA or mutable version tags?
-- Are IAM policies scoped to specific resources or using `Resource: *`?
-- Is MFA required for high-privilege access (admin portal, AWS console)?
+Trace EVERY secret from rest to runtime:
+- How does it reach the process that uses it, and who else can read it on the way?
+- Is it hardcoded in source or config files?
+- Is it logged in error messages, debug output, or audit logs?
 
-### Investigation 4: Mobile & Client Security
+### Investigation: Client Security
 
-For EVERY mobile app and web client:
-- **Token storage**: Keychain/EncryptedSharedPreferences, or plaintext?
-- **Certificate pinning**: Configured for production domains? Or only dev?
-- **Deep link handling**: Are parameters validated? Could a crafted link bypass auth?
-- **Background screenshot**: Is PII masked when app enters background?
-- **Logout completeness**: Are tokens revoked? Is local data cleared? Including
-  databases, caches, push notification tokens?
-- **PII in logs**: Are error messages sanitized? Are debug logs compiled out of release?
+For EVERY web client:
+- **Token storage**: In an `HttpOnly` cookie, or in storage any script can read?
+- **Logout completeness**: Are tokens revoked? Is local data cleared, caches and databases included?
+- **PII in logs**: Are error messages sanitized? Are debug logs left out of release builds?
 
-### Investigation 5: Attack Chain Analysis
+### Investigation: Attack Chain Analysis
 
-This is where you earn your keep. Combine findings from Investigations 1-4:
+This is where you earn your keep. Combine what the other investigations found:
 - "If an attacker obtains X, they can reach Y, which gives them Z"
 - Chain multiple LOW findings into HIGH exploit paths
-- Consider: stolen device, compromised BFF, leaked internal secret, rogue admin,
-  prompt injection → data pollution → trust exploitation
+- Consider: leaked internal secret, rogue admin, compromised frontend, prompt injection → data pollution → trust exploitation
 - For each chain: what's the precondition, what's the exploit, what's the impact?
-
-### Investigation 6: Infrastructure & Deployment Security
-
-Review IaC and CI/CD:
-- **Networking**: Single points of failure? Public exposure of internal resources?
-- **Database**: Deletion protection? Encryption at rest and in transit? Backup retention?
-- **Containers**: Running as root? Base images pinned? Secrets in build layers?
-- **CI/CD**: Self-hosted runners on public repos? Secrets in logs? Unpinned actions?
-- **Deployment**: Can a bad deploy be rolled back? Are migrations reversible?
 
 ### Agentic Freedom
 
@@ -785,7 +761,7 @@ which every audit has.
 <High-level security posture — 2-3 sentences>
 
 ### Trust Boundary Map
-<Visual: client → gateway → services → DB, with auth at each boundary>
+<Visual: each party and the boundaries between them, with the auth at each>
 
 ### Critical Attack Chains
 <Multi-step exploit paths that combine findings — each as a numbered vuln
@@ -798,13 +774,10 @@ with category slug, severity, confidence, exploit scenario, and fix>
 <Each secret that gives a principal access it shouldn't have (hard exclusion 2),
 as a table: secret | storage | delivery | logged? | who gains access>
 
-### Mobile & Client Security
-<Token storage, deep links, logout completeness>
+### Client Security
+<Token storage, logout completeness>
 
-### Infrastructure Gaps
-<Access paths through networking, IAM or CI/CD (hard exclusion 7)>
-
-### Cross-Service Findings
+### Cross-Component Findings
 <Issues that span multiple components>
 
 ### Unverified
