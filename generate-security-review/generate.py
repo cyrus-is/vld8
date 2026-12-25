@@ -1659,8 +1659,9 @@ def find_stack(
 ) -> frozenset[str]:
     """The STACK_PARTS the repo or its map shows, plus "github-actions"."""
     parts = {part for key in detected for part in _PLATFORM_PARTS.get(key, ())}
+    rel_paths = analyzer.relative_paths()
     for part, globs in _FILE_PARTS.items():
-        if part not in parts and any(map(analyzer.matches_glob, globs)):
+        if any(glob_match(rel, pattern) for pattern in globs for rel in rel_paths):
             parts.add(part)
     if analyzer.file_contains_any([_AWS_TERRAFORM], {".tf"}):
         parts.add("aws")
