@@ -412,7 +412,7 @@ def skill_options(name: str, text: str) -> tuple[set[str], set[str] | None]:
 
 
 def unknown_options(text: str, documented: dict[str, set[str]]) -> list[str]:
-    """Each command line in ``text`` that names an option its command lacks.
+    """Each option ``text`` gives a command that lacks it, after the command.
 
     ``documented`` maps a command, such as "`vld8 mcp analyze`" or
     "`/vld8-map`", to its options. argparse takes a prefix of an option too,
