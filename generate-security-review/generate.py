@@ -1488,10 +1488,9 @@ class ServiceMapLoader:
     def scope_to(self, analyzer: RepoAnalyzer) -> None:
         """Set aside the components of other repositories than the analyzer's.
 
-        In a map of several, that is each whose `source_repo` names another
-        one, as for vld8's checks.usable_service_map. That uses them all when
-        it can't tell which repository this is; here, where another one's code
-        would count as this one's, a component then needs files at its path.
+        In a map of several, that is each whose `source_repo` names another, as
+        for vld8's checks.usable_service_map. When it can't tell which one this
+        is, that uses them all; here a component then needs files at its path.
         """
         several, name = _map_repo_name(self.data, analyzer.repo_path)
         if not several:
@@ -1525,12 +1524,8 @@ class ServiceMapLoader:
         In CODE_TYPES' order, and the map's own within a type, so that a list
         cut short keeps the services.
         """
-        found = [
-            c
-            for c in self.own_components()
-            if c["type"] in CODE_TYPES and c.get("path")
-        ]
-        return sorted(found, key=lambda c: CODE_TYPES.index(c["type"]))
+        found = [c for c in self.own_components() if c.get("path")]
+        return [c for kind in CODE_TYPES for c in found if c["type"] == kind]
 
     def count_others(self) -> str:
         """How many components get_reviewable_components leaves out, by why; "" for none."""
@@ -1628,7 +1623,8 @@ _FILE_PARTS = {
     "web": """**/index.html **/templates/**/*.html **/*.html.* **/*.blade.php **/*.astro
         **/*.cshtml **/*.ejs **/*.erb **/*.hbs **/*.jsp **/*.razor **/*.svelte""",
     "ci": """**/Jenkinsfile .buildkite/*.yaml .buildkite/*.yml .circleci/config.yml
-        .drone.yml .travis.yml **/azure-pipelines*.yaml **/azure-pipelines*.yml bitbucket-pipelines.yml""",
+        .drone.yml .travis.yml **/azure-pipelines*.yaml **/azure-pipelines*.yml
+        bitbucket-pipelines.yml""",
     "ci aws": "**/buildspec.yml",
     "iac": "**/*.bicep **/Pulumi.yaml",
     "iac aws": "**/cdk.json **/samconfig.toml **/serverless.yaml **/serverless.yml",
@@ -1651,14 +1647,12 @@ _TEXT_PARTS = {
     ),
 }
 # and what a service map says of a component, compared with these values only.
-_AWS_ENGINES = frozenset("dynamodb s3 sns sqs".split())
-_WEB_FRAMEWORKS = frozenset(
-    "angular astro next next.js nextjs nuxt react remix svelte sveltekit vue".split()
-)
-_NATIVE_FRAMEWORKS = frozenset(
-    "appkit flutter jetpack-compose react-native swiftui uikit".split()
-)
-_KUBERNETES_TOOLS = frozenset("argocd helm kustomize kyverno".split())
+_AWS_ENGINES = "dynamodb s3 sns sqs".split()
+_WEB_FRAMEWORKS = """
+    angular astro next next.js nextjs nuxt react remix svelte sveltekit vue
+    """.split()
+_NATIVE_FRAMEWORKS = "appkit flutter jetpack-compose react-native swiftui uikit".split()
+_KUBERNETES_TOOLS = "argocd helm kustomize kyverno".split()
 
 
 def _map_parts(component: dict) -> set[str]:
@@ -1729,8 +1723,7 @@ MAX_AGENT_BOUNDARIES = 25
 # and in all: three rounds of them, unless the user asks for more.
 MAX_PARALLEL_AGENTS = 4
 MAX_AGENTS = 12
-# How much of the map and the count the skill holds. The rest is counted,
-# never dropped silently.
+# How much of the map and the count the skill lists. The rest is counted.
 MAX_TABLE_ROWS = 100
 MAX_BRIEF_ITEMS = 20
 MAX_UNKNOWN_TYPES = 5
@@ -1767,7 +1760,7 @@ OTHER_EXTS = frozenset(
     """
     .adoc .cfg .conf .crt .css .csproj .csv .diff .entitlements .geojson .gif .ico
     .in .ini .jpeg .jpg .json .json5 .jsonc .jsonl .less .lock .log .map .markdown
-    .md .mdx .mod .ndjson .patch .pbxproj .pdf .pem .plist .png .po .pot .properties
+    license .md .mdx .mod .ndjson .patch .pbxproj .pdf .pem .plist .png .po .pot .properties
     .resolved .resx .rst .sass .scss .sln .snap .storyboard .strings .sum .svg
     .tfvars .toml .tsv .txt .typed .webmanifest .webp .woff .woff2 .xcconfig
     .xcprivacy .xcscheme .xcstrings .xcworkspacedata .xib .xml
@@ -1814,7 +1807,8 @@ def _is_source(name: str) -> bool | None:
     if ext in SOURCE_EXTS:
         return True
     # .gitignore, LICENSE and CODEOWNERS are known by the look of their names.
-    if ext in OTHER_EXTS or lower[0] == "." or (not ext and name.isupper()):
+    known = (ext or lower) in OTHER_EXTS or lower[0] == "."
+    if known or (not ext and name.isupper()):
         return lower in SOURCE_NAMES
     return lower.split(".", 1)[0] in SOURCE_NAMES or None
 
@@ -1875,20 +1869,19 @@ def _id_key(value) -> tuple[type, object] | None:
 
 @dataclasses.dataclass
 class CodeSize:
-    """The repo's source outside tests, as Mode 4 plans by it, and what wasn't counted."""
+    """The repo's source outside tests, and what wasn't counted."""
 
     lines: int = 0
     files: int = 0
-    # Lines by component path, and by top-level directory under no component:
-    # "" is the files directly at the top.
+    # Lines by component path, and by top-level directory ("" for none) elsewhere.
     by_component: Counter[str] = dataclasses.field(default_factory=Counter)
     unmapped: Counter[str] = dataclasses.field(default_factory=Counter)
     boundaries: int = 0  # the map's trust boundaries at this code
     tracked: bool = True  # False outside git, where every file counts
     tests: int = 0
     binary: int = 0  # files that look binary, and aren't named as source
-    # Files that may be code: text of a type vld8 doesn't know, by extension;
-    # source that looks binary; and source too large to read, or unreadable.
+    # What may be code: text of a type vld8 doesn't know, by extension; source
+    # that looks binary; and source too large to read, or unreadable.
     unknown: Counter[str] = dataclasses.field(default_factory=Counter)
     odd: int = 0
     unread: int = 0
@@ -1943,7 +1936,7 @@ def measure_code(
             data = _read_capped(f, MAX_TEXT_BYTES, follow_symlinks=False)
         except OSError, ValueError:
             size.unread += 1
-            size.unread_bytes += os.lstat(f).st_size
+            size.unread_bytes += os.lstat(f).st_size if os.path.lexists(f) else 0
             continue
         read += len(data)
         if (lines := _count_lines(data)) is None:
@@ -2291,8 +2284,7 @@ class SkillGenerator:
                 "|------|------|------|----------|-------|",
             ]
             for c in reviewable[:MAX_TABLE_ROWS]:
-                # The type is one of CODE_TYPES: get_reviewable_components
-                # keeps no other.
+                # The type is one of CODE_TYPES.
                 lines.append(
                     f"| {_md_code(c['name'], in_table=True)} | {c['type']} "
                     f"| {_md_code(c['path'], in_table=True)} "
@@ -3053,12 +3045,10 @@ class SkillGenerator:
             ```
 
         """
-        fits = "unsettled" if size.may_be_code else "fits"
-        marks = {
-            *stack,
-            fits if size.one_agent else "past",
-            *["no-map"] * (not service_map),
-        }
+        tier = "unsettled" if size.may_be_code else "fits"
+        marks = {*stack, tier if size.one_agent else "past"}
+        if not service_map:
+            marks.add("no-map")
         return _render(
             _for_marks(template, marks),
             left_out=self._left_out(stack),

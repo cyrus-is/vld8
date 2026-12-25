@@ -29,7 +29,8 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 1. **Scans** the repo for languages, frameworks, and infrastructure
 2. **Loads** platform-specific security checklists from `security_guidance.yaml` — each item names a specific vulnerable API/pattern and its secure alternative
 3. **Optionally reads** `servicemap.json` to discover reviewable components, how they connect, unauthenticated endpoints, and shared datastores
-4. **Measures** the tracked source, by component, to plan how `--deep` splits the reading
+4. **Measures** the tracked source, by component and directory, so that `--deep` knows whether one
+   agent can read it all
 5. **Generates** a `/vld8-security` skill with four invocation modes, and `--help`:
    - `/vld8-security` — review current branch diff vs main
    - `/vld8-security 123` — review PR #123 (outputs to terminal, not auto-posted — security findings may be sensitive)
@@ -42,16 +43,21 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 When `--service-map` is provided, the generated skill gets:
 - **Component lookup table** for full audit mode (Mode 3): the services, apps, libraries,
-  pipelines and infrastructure modules that have a path, each with its lines of source, and the
-  in-repo libraries each one imports. It counts the components it leaves out
+  pipelines and infrastructure modules that have a path, each with its lines of source. It counts
+  the components it leaves out
 - **An architecture brief** at the top of `--deep`: components by type, entry points, datastores
   (shared ones marked), external services, and who talks to whom. Each list shows at most 20
-  entries and says how many more there are
+  entries and says how many more there are, and one line counts the entries no list shows
 - **Known unauthenticated endpoints** injected into the universal checklist — makes it easy to spot new unintended public endpoints
 - **Shared datastore flags** — extra scrutiny on tenant scoping for multi-service databases
 
-The component and `--deep` audits also read `./servicemap.json` when they run, and the report
-names the map and its hash, as `git hash-object --no-filters` prints it. The skill holds the hash
+In a map of several `repositories`, only this repository's components count for the table, the
+stack and the size. This repository is known by its `origin` remote, or else by its directory's
+name. When neither is in the map, a component counts if its path has files here.
+
+The component and `--deep` audits also read `./servicemap.json` when they run, as data, even when
+git doesn't track it. The report names the map and its hash, as `git hash-object --no-filters`
+prints it, and says when the map is untracked or modified. The skill holds the hash
 of the map it was generated from. If the two differ, the report says so, uses the current map and
 suggests reinstalling. A map given with `--service-map` from elsewhere is named by its hash only,
 never by its path, since the skill gets committed. With `--no-service-map` in a repository that has
@@ -71,15 +77,23 @@ Generate a service map first: see `../generate-servicemap/`.
 
 **Investigations.** Trust boundaries, authorization, secrets and attack chains always apply. The
 questions on web clients, native apps, infrastructure as code, AWS, Kubernetes, containers and CI
-are there only when the repository's files or its map show one. One line names what was left out,
-and tells the auditor to add it back if the code shows otherwise.
+are there only when the repository's files or its map show one. One line names what was left out
+and its key questions, and tells the auditor to ask them if the code shows otherwise.
 
-**Size.** One agent does the audit when it can read all of the code: up to 10,000 lines of tracked
-source outside tests, and up to 25 connections on the map that cross a trust boundary. Past either,
-the skill lists areas within those limits, for one sub-agent each, at most 4 at once. A single
-component with more connections than that gets several sub-agents, which share them out. Code
-under no component on the map goes in areas too, so they add up to the whole. The authorization
-matrix, the attack chains and the verdict stay with the main agent.
+**Size.** The skill gives the auditor what the generator counted: the lines of tracked source
+outside tests, in all, by component and by top-level directory, and the map's distinct connections
+that cross a trust boundary. One agent does the audit when the whole is within 10,000 lines and 25
+of those connections. Past either, the auditor groups the code into areas within the same limits,
+for one sub-agent each, at most 4 at once. The authorization matrix, the attack chains and the
+verdict stay with the main agent.
+
+An audit takes at most 12 areas unless the user asks for more. If the whole repository would take
+more, the auditor says how many, covers the 12 most exposed and names the rest as not examined, so
+the verdict can't be CLEAR.
+
+**What wasn't counted.** Text files of a type the generator doesn't know, source files that look
+binary, and source files over 2 MB may all be code. The skill says how many of each there are, and
+has the auditor look at them before it decides that one agent is enough.
 
 ## Supported Platforms
 

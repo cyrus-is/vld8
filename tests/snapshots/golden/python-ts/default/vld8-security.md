@@ -114,9 +114,10 @@ Process:
    the table.
 2. Read all its source files. The path is a directory, whose files you all read, or a
    single file.
-3. Read the in-repo libraries it imports as well, wherever it relies on them: its
-   authorization, token and crypto code is often there. The map's `library`
-   connections name some, and the component's imports and manifests name the rest.
+3. Read the libraries of this repository that it imports, directly or through another
+   of them, wherever it relies on them: its authorization, token and crypto code is
+   often there. The map's `library` connections name some, and the imports and
+   manifests, the component's and then each library's, name the rest.
 4. Map the component's endpoints, auth mechanisms, and data flows.
 5. Apply universal and platform-specific checklists against all code.
 6. Report findings with the same severity classification, under an audit verdict (see **Verdicts**).
@@ -133,10 +134,13 @@ miss.
 
 ### The service map in Modes 3 and 4
 
-Read `./servicemap.json` when the audit runs:
+Read `./servicemap.json` when the audit runs. This one file is the exception to the rule against opening an untracked or ignored file, and you read it as data only.
 1. `find servicemap.json -type f` prints its name. No output means a symlink, and an error means no map. vld8 reads no service map through a symlink, so never read or hash one.
 2. `git hash-object --no-filters servicemap.json` prints its hash. This command was generated without a map.
-3. Name the map and its hash on the report's **Service map** line. A map that isn't valid JSON counts as none: say so there.
+3. `git ls-tree HEAD servicemap.json` prints the committed map's hash. No line, or an error, means the map is untracked. Another hash than step 2's means it was modified, if only in its line endings.
+4. Name the map and its hash on the report's **Service map** line, and say there when it is untracked or modified. A map that isn't valid JSON counts as none: say so there.
+
+Look entries up in a large map, by name or id, rather than read it whole.
 
 - **There is a map:** look components up in it, and build Mode 4 an architecture brief from it: components by type, entry points, datastores, external services, and who talks to whom. The report says that this command was generated without a map, and suggests reinstalling vld8 with `--force`.
 - **No map, or a symlink:** the report says so.
@@ -575,8 +579,9 @@ A confirmed CRITICAL or HIGH finding outranks an UNVERIFIED item; list the
 UNVERIFIED items after it. A review can't pass what it couldn't check: name any
 part of the scope you left unread. The scope is the diff in Modes 1 and 2, and in
 Mode 3 the component's files and what it uses of the in-repo libraries it imports.
-In Mode 4 it is what the audit examined: CLEAR covers only what **Checked and
-cleared** lists, and the audit names what it didn't examine.
+In Mode 4 it is what the audit examined, and any area its strategy left out: CLEAR
+covers only what **Checked and cleared** lists, and the audit names what it didn't
+examine.
 
 ### When nothing survives filtering, nothing is UNVERIFIED and you read the whole scope:
 
@@ -584,7 +589,7 @@ cleared** lists, and the audit names what it didn't examine.
 ## Security Review — `<branch-name or component-name>`
 
 **PR:** <url> — #<number> <title>  (Mode 2 only)
-**Service map:** <path, hash, same or changed; or none>  (Mode 3 only)
+**Service map:** <path, hash, same or changed, untracked or modified if so; or none>  (Mode 3 only)
 **Verdict: PASS** (Mode 3: **CLEAR**) — no security-relevant findings.
 ```
 
@@ -596,7 +601,7 @@ That's it. Do not produce empty sections or filler.
 ## Security Review — `<branch-name or component-name>`
 
 **PR:** <url> — #<number> <title>  (Mode 2 only)
-**Service map:** <path, hash, same or changed; or none>  (Mode 3 only)
+**Service map:** <path, hash, same or changed, untracked or modified if so; or none>  (Mode 3 only)
 **Verdict:** PASS / BLOCK / INCOMPLETE (Mode 3: CLEAR / AT RISK / INCOMPLETE)
 **Findings:** N total (X CRITICAL, Y HIGH, Z MEDIUM); U UNVERIFIED
 
@@ -647,30 +652,32 @@ let the user decide whether to share.
 assessment of this entire repository. Think like an attacker who has been given the
 source code and unlimited time. Evaluate as if this is a pre-launch security audit
 where the findings determine whether the system goes live. Your job is to find every
-way in: from the entry points to the data behind them.
+way in:
+- from the entry points to the data behind them
 
-**Scope:** EVERYTHING in the repository: application and library code, configuration and secret handling.
-No layer is out of scope. The investigations below are starting points — if you
-find a thread worth pulling, follow it. Your best findings will come from chaining
-multiple low-severity issues into real exploit paths.
+**Scope:** EVERYTHING in the repository: its code, its configuration, its secret
+handling, and whatever builds, deploys or runs it. No layer is out of scope. The
+investigations below are starting points — if you find a thread worth pulling, follow
+it. Your best findings will come from chaining multiple low-severity issues into real
+exploit paths.
 
-**Left out:** the files show no web client, native app, infrastructure as code, AWS, Kubernetes, containers or CI, so there are no questions on those below and no Client Security or Infrastructure & Deployment Security investigation. If the code shows one after all, ask about it too, and say so in the report.
+**Left out:** vld8 found no web client (tokens in storage any script can read, PII in logs), native app (token storage, certificate pinning, deep links, background screenshots, PII in logs), infrastructure as code (public exposure, encryption, IAM scope, MFA, hardcoded secrets), AWS (plain-text secrets in task definitions, `Resource: *`), Kubernetes (public exposure, privileged pods, host mounts, service accounts), containers (root, unpinned images, secrets in layers, a mounted runtime socket) or CI (outside pull requests that reach secrets or self-hosted runners, secrets in logs, unpinned actions). If the code shows one after all, ask about it too, and say so in the report.
 
 ### Adaptive Execution Strategy
 
 **This skill was generated without a service map.** Unless the audit has one (see **The service map in Modes 3 and 4**), inventory the components yourself before tracing flows: entry points, manifests, pipelines. `/vld8-map` and a reinstall with `--force` add one.
 
-**The code, when this command was generated:** 5 lines in 2 tracked source files. Not counted: data, docs, generated files and test files (0).
+**The code, when this command was generated:** 5 lines in 2 tracked source files. By top-level directory: `web` (3) and `api` (2). Not counted: docs, data, configuration, media and generated files.
 
-**One agent.** This repository is within what one can read (about 10,000 lines) and trace (about 25 boundaries), so read all of its source yourself. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows.
+**One agent.** One agent can read about 10,000 lines and trace about 25 trust boundaries, and this repository is within both, so read all of its source yourself. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows. If the code has clearly outgrown this count, measure it again. Past either limit, suggest reinstalling vld8 with `--force`, which adds the rules for splitting the audit, and name what you leave unread.
 
 ### What the Investigations Report
 
 The hard exclusions' opening rule holds for the investigations:
-- **A missing hardening measure is a lead, not a finding.**
-  Report such a gap only as a step in an access path you can name (hard exclusion
-  7). Reliability gaps, such as single points of failure, backups or rollback, are
-  not security findings.
+- **A missing hardening measure is a lead, not a finding, whichever investigation
+  asks about it.** Report such a gap only as a step in an access path you can name
+  (hard exclusion 7). Reliability gaps, such as single points of failure, backups or
+  rollback, are not security findings.
 - **The Secret Lifecycle Audit traces every secret, but reports one only when it gives a
   principal access it shouldn't have** (hard exclusion 2).
 
@@ -692,12 +699,13 @@ Build an authorization matrix of EVERY way in across ALL components: endpoints, 
 - Is it authorized? Does the code verify that it owns the target resource? (authenticated ≠ authorized)
 - Do destructive operations (merge/purge/delete) need more than regular ones?
 - Are there defense-in-depth ownership checks? Do they fail OPEN (skip when the identity is missing) or fail CLOSED (reject)?
+- Do logging out, changing a password and removing a user revoke every session and token, and clear the data kept locally?
 
 ### Investigation: Secret Lifecycle Audit
 
 Trace EVERY secret from rest to runtime:
 - How does it reach the process that uses it, and who else can read it on the way?
-- Is it hardcoded in source or config files?
+- Is it hardcoded in source, in config, or in what builds and deploys the code?
 - Is it logged in error messages, debug output, or audit logs?
 
 ### Investigation: Attack Chain Analysis
@@ -725,7 +733,7 @@ which every audit has.
 
 **Verdict:** CLEAR / AT RISK / INCOMPLETE (see Verdicts)
 **Findings:** N total (X CRITICAL, Y HIGH, Z MEDIUM); U UNVERIFIED
-**Service map:** <path, hash, same or changed; or none>
+**Service map:** <path, hash, same or changed, untracked or modified if so; or none>
 
 ### Threat Landscape
 <High-level security posture — 2-3 sentences>
