@@ -815,9 +815,10 @@ Components are never removed from the map automatically. They can only be:
      it, and its `repositories[]` entry.
   2. Turn each of its components that is still in use into a stub: a connection's `target`, one
      that a component that stays names, such as in `managed_by` or `targets`, or one whose own
-     `consumers` still lists an id. Keep the component's `id`, `name`, `type` and the fields its
-     type requires (see "Required fields the validator enforces"), and set the rest as "Stub
-     Entries" in the schema describes. Delete the repository's other components.
+     `consumers` still lists an id. Keep the component's `id`, `name`, `type`, its `consumers` if
+     it has any, and the other fields its type requires (see "Required fields the validator
+     enforces"), and set the rest as "Stub Entries" in the schema describes. Delete the
+     repository's other components.
   3. Recompute `metadata`, and run `vld8 map validate` on the map. It doesn't check the ids in
      `consumers`, `managed_by` or `targets`.
   4. Tell the user to re-run `/vld8-map` in each repository that still refers to a stub.
