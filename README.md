@@ -294,7 +294,7 @@ A relative `--output` follows a symlinked directory on the way only to somewhere
 
 ## Requirements
 
-- Python 3.14+ and `pyyaml>=6.0`, which pip installs for you.
+- Python 3.14+ and `pyyaml>=6.0.5`, which pip installs for you.
 - [Claude Code](https://claude.ai/code) to run the commands.
 - `git` 2.31 or later; 2.38 or later for the protection against tracked directories laid out as bare repositories. Detection reads git's file list, and falls back to walking the directory outside a git repo.
 - [`gh`](https://cli.github.com) for PR mode in both reviews.

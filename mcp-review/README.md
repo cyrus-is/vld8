@@ -318,7 +318,7 @@ contain only placeholders — no live-looking secrets are committed.
 ## Requirements
 
 - Python 3.14+
-- `pyyaml>=6.0.4`
+- `pyyaml>=6.0.5`
 - [Claude Code](https://claude.ai/code) to run the `/vld8-mcp` skill
 - For `validate_findings.py --run`: a `claude` CLI that supports `--tools`, `--restricted`,
   `--permission-mode dontAsk`, `--disable-slash-commands` and `--strict-mcp-config`, in a PATH directory

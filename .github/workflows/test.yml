@@ -52,8 +52,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install dependencies
         run: |
-          python -m pip install --require-hashes --only-binary=:all: build cython hatchling ruff setuptools wheel
-          python -m pip install --require-hashes --no-build-isolation pyyaml
+          python -m pip install --require-hashes --only-binary=:all: build hatchling pyyaml ruff
       - name: Install coverage tools
         if: matrix.coverage
         run: |
@@ -99,7 +98,7 @@ jobs:
           pkg_version=$(python -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"])')
           test -f "$work/dist/vld8-$pkg_version.tar.gz"
           test -f "$work/dist/vld8-$pkg_version-py3-none-any.whl"
-          python -m pip wheel --require-hashes --no-build-isolation --no-deps --wheel-dir "$work/dist" pyyaml
+          python -m pip download --require-hashes --only-binary=:all: --no-deps --dest "$work/dist" pyyaml
           python -m venv "$work/wheel-venv"
           # Both wheels at once, so the forwarding package's vld8 requirement
           # resolves to the wheel just built rather than to PyPI.
