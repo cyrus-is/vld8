@@ -879,7 +879,20 @@ servicemap.json is found" lists, and no others.
 Components are never removed from the map automatically. They can only be:
 - **Updated** (re-crawled from their source repo)
 - **Marked stale** (not found in their own source repo during a re-crawl)
-- **Explicitly deleted** by the user (e.g., `/vld8-map --remove-repo my-old-repo`)
+- **Deleted at the user's request**, in the map itself: no `/vld8-map` argument does it. To take
+  out a whole repository, and keep what the other repositories depend on in it:
+  1. Delete every connection whose `source` is one of its components (those whose `source_repo`
+     names it), their ids from every `consumers` list, every `evidence[]` entry whose `repo` names
+     it, and its `repositories[]` entry.
+  2. Turn each of its components that is still in use into a stub: a connection's `target`, one
+     that a component that stays names, such as in `managed_by` or `targets`, or one whose own
+     `consumers` still lists an id. Keep the component's `id`, `name`, `type`, its `consumers` if
+     it has any, and the other fields its type requires (see "Required fields the validator
+     enforces"), and set the rest as "Stub Entries" in the schema describes. Delete the
+     repository's other components.
+  3. Recompute `metadata`, and run `vld8 map validate` on the map. It doesn't check the ids in
+     `consumers`, `managed_by` or `targets`.
+  4. Tell the user to re-run `/vld8-map` in each repository that still refers to a stub.
 
 ### When an existing servicemap.json is found:
 

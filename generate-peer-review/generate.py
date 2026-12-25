@@ -2423,7 +2423,7 @@ class SkillGenerator:
             additions to the guidance, because they are defects the checklist is currently blind to.
 
             **GitHub issues are opt-in.** Do NOT auto-file GitHub issues for findings.
-            Only create issues if the user explicitly asks (e.g., `/vld8-review 123 --file-issues`).
+            Only create issues if the user explicitly asks.
 
         """)
 
@@ -2938,8 +2938,9 @@ def main():
         "-s",
         default=None,
         help="Path to servicemap.json for richer context, read wherever it points. "
-        "If omitted, <repo>/servicemap.json is used when it resolves inside the repo, "
-        "outside .git/.",
+        "A relative path is taken from the repo. If omitted, <repo>/servicemap.json "
+        "is used when it is a regular file; a symlink there is refused, wherever it "
+        "leads.",
     )
     sm_group.add_argument(
         "--no-service-map",

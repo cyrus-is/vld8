@@ -252,6 +252,77 @@ def test_backward_compat() -> None:
         not SM.validate_map(migrated).errors,
     )
 
+    # Taking a repository out as SKILL.md describes leaves a stub for each of its
+    # components still in use. A stub needs its type's own required fields too.
+    removed = _base_v12_map()
+    for comp_id, own in (
+        ("svc-pay", {"type": "service"}),
+        (
+            "datastore-orders",
+            {
+                "type": "datastore",
+                "engine": "postgresql",
+                "shared": True,
+                "consumers": ["svc-api"],
+            },
+        ),
+        (
+            "ext-stripe",
+            {
+                "type": "external",
+                "vendor": "stripe",
+                "category": "payments",
+                "consumers": ["svc-api"],
+            },
+        ),
+    ):
+        removed["components"].append(
+            {
+                "id": comp_id,
+                "name": comp_id.split("-", 1)[1],
+                "source_repo": None,
+                "path": None,
+                "confidence": 0.0,
+                "discovery_method": "Used by svc-api",
+                "last_crawled": "2026-11-24T12:00:00Z",
+                "stub": True,
+                "stub_reason": "Its repository was taken out of the map",
+                **own,
+            }
+        )
+        removed["connections"].append(
+            {
+                "id": f"conn-api-{comp_id}",
+                "source": "svc-api",
+                "target": comp_id,
+                "type": "database" if own["type"] == "datastore" else "http",
+                "async": False,
+                "confidence": 0.9,
+                "discovery_method": "client",
+            }
+        )
+    removed["metadata"].update(
+        total_components=6,
+        total_connections=3,
+        total_stubs=3,
+        component_counts={
+            "service": 2,
+            "app": 1,
+            "infrastructure": 1,
+            "datastore": 1,
+            "external": 1,
+        },
+    )
+    res_removed = SM.validate_map(removed)
+    del removed["components"][-2]["engine"], removed["components"][-1]["vendor"]
+    check(
+        "a map with stubs for a removed repository's components validates cleanly, "
+        "but not without the fields their types require",
+        not res_removed.errors
+        and not res_removed.warnings
+        and len(SM.validate_map(removed).errors) == 2,
+    )
+
     v11 = _base_v12_map()
     v11["schema_version"] = "1.1.0"
     res11 = SM.validate_map(v11)

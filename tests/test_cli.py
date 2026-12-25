@@ -295,8 +295,8 @@ runpy.run_path(script, run_name="__main__")
 """
 
 
-def script_options(script: Path) -> tuple[int, set[str]]:
-    """A bundled script's exit code under OPTIONS_PROBE, and its option strings.
+def script_options(script: Path) -> tuple[set[str], str]:
+    """A bundled script's option strings, by OPTIONS_PROBE; or none, and why.
 
     They come from the script's own parser, short forms included, so an option
     its usage line leaves out, such as an action's second option string, is
@@ -313,13 +313,14 @@ def script_options(script: Path) -> tuple[int, set[str]]:
                 text=True,
                 timeout=120,
             )
-        except subprocess.TimeoutExpired:
-            return -1, set()
+        except subprocess.TimeoutExpired as exc:
+            return set(), f"timed out after {exc.timeout} seconds"
     for line in proc.stdout.splitlines():
-        if line.startswith("OPTIONS "):
-            found = set(json.loads(line.removeprefix("OPTIONS ")))
-            return proc.returncode, found - {"-h", "--help"}
-    return proc.returncode, set()
+        if proc.returncode == 0 and line.startswith("OPTIONS "):
+            found = set(json.loads(line.removeprefix("OPTIONS "))) - {"-h", "--help"}
+            return found, "" if found else "its parser defines no options"
+    last = (proc.stderr.strip().splitlines() or ["nothing on stderr"])[-1]
+    return set(), f"exit {proc.returncode}: {last}"
 
 
 def readme_reference() -> tuple[str, list[tuple[str, str]]]:
@@ -356,13 +357,16 @@ def bullet_options(entry: str) -> set[str]:
     """The option strings an entry's bullets name.
 
     A bullet opens with the code spans that name its parameter, comma
-    separated, before its colon, such as "- `--force`, `-f`: …"; each span
-    that starts with "-" names an option by its first word. Options the
-    bullet's own text mentions, such as another one it needs, aren't counted.
+    separated, then perhaps a note in parentheses, then a colon, such as
+    "- `--force`, `-f`: …" or "- `--repo DIR` (required): …", or the arrow the
+    review skills use, "- `--deep` → …"; each span that starts with "-" names
+    an option by its first word. A bullet of prose that opens with a code span
+    isn't one, and options the bullet's own text mentions, such as another one
+    it needs, aren't counted.
     """
     found: set[str] = set()
     for line in entry.splitlines():
-        lead = re.match(r"- ((?:`[^`]+`(?:, )?)+)", line)
+        lead = re.match(r"- (`[^`]+`(?:, `[^`]+`)*)(?: \([^)]*\))?(?::| →)", line)
         if lead:
             for span in re.findall(r"`([^`]+)`", lead.group(1)):
                 word = span.split()[0]
@@ -371,15 +375,82 @@ def bullet_options(entry: str) -> set[str]:
     return found
 
 
-def check_readme_reference() -> None:
+def option_words(text: str) -> set[str]:
+    """The options command lines name, such as {"--repo"} for "x --repo DIR  # y"."""
+    return set(re.findall(r"(?<![\w-])--?[A-Za-z][\w-]*", re.sub(r"\s#\s.*", "", text)))
+
+
+def skill_options(name: str, text: str) -> tuple[set[str], list[str]]:
+    """The options a slash command's skill takes, and each place that lacks one.
+
+    Its Invocation section names them in its usage lines, which start with the
+    command itself, and in its bullets. A Help section, for a skill that has
+    one, names them again in its usage lines.
+    """
+
+    def section(title: str) -> str | None:
+        found = re.search(rf"^## {title}\b.*?(?=^## |\Z)", text, re.M | re.S)
+        return found and found.group()
+
+    def usage(body: str) -> set[str]:
+        return option_words("\n".join(re.findall(rf"^ *(/{name}\b.*)", body, re.M)))
+
+    invocation, help_text = section("Invocation") or "", section("Help")
+    lines, bullets = usage(invocation), bullet_options(invocation)
+    options = lines | bullets
+    if not options:
+        return set(), ["no options found in its Invocation section"]
+    helped = options if help_text is None else usage(help_text)
+    named = options | helped
+    # An Invocation section needn't say twice that the skill takes --help.
+    once = options & {"--help"}
+    lacking = {
+        "usage lines lack": named - lines - once,
+        "bullets lack": named - bullets - once,
+        "help lacks": named - helped,
+    }
+    return options, [
+        f"its {place} {', '.join(sorted(gone))}"
+        for place, gone in lacking.items()
+        if gone
+    ]
+
+
+def unknown_options(text: str, documented: dict[str, set[str]]) -> list[str]:
+    """Each option ``text`` gives a command that lacks it, after the command.
+
+    ``documented`` maps a command, such as "`vld8 mcp analyze`" or
+    "`/vld8-map`", to its options. argparse takes a prefix of an option too,
+    but one stops working when another option starts the same way, so a prefix
+    is unknown here. A command ends at a shell separator, which a synopsis's
+    "(--a | --b)" isn't. A file such as .claude/vld8-mcp-suppressions.json is
+    no command.
+    """
+    found = []
+    for words, rest in re.findall(
+        r"((?<![\w.])/vld8-\w+(?![\w-])|\bvld8>?'? (?:(?:map|mcp|review) [\w-]+|\w+))"
+        r"((?:(?!\s(?:&&|\|\|)\s|;\s|\s\|\s+(?![\s-]))[^`\n])*)",
+        text.replace("\\\n", " "),
+    ):
+        key = "`" + re.sub(r"^vld8\W+", "vld8 ", words) + "`"
+        if key in documented:
+            unknown = option_words(rest) - documented[key] - {"-h", "--help"}
+            found += [f"{key} {option}" for option in sorted(unknown)]
+    return found
+
+
+def check_readme_reference(skills: dict[str, str]) -> None:
     """README.md's Command reference documents every command and option.
 
     Each command has exactly one entry, and each of its option strings, long
     and short, opens a bullet there, so a new command or option can't go
-    undocumented. Each option a bullet names is one the command takes, so none
-    stays documented after it goes. `vld8 mcp …` and `vld8 map validate` pass
-    their arguments to a script, whose options come from its own parser, and
-    the two review generators, which share one entry, must take the same ones.
+    undocumented. Each entry names a command there is, and each option a bullet
+    names is one the command takes, so none stays documented after it goes.
+    `vld8 mcp …` and `vld8 map validate` pass their arguments to a script,
+    whose options come from its own parser, and the two review generators,
+    which share one entry, must take the same ones. A slash command's options
+    come from ``skills``, the text `vld8 install` wrote for each. The commands
+    the skills and the READMEs give must name those options in full.
     """
     root = cli.build_parser()
     reference, entries = readme_reference()
@@ -396,18 +467,19 @@ def check_readme_reference() -> None:
     scripts = {f"mcp {name}": script for name, script in paths.MCP_SCRIPTS.items()}
     scripts["map validate"] = paths.SERVICEMAP_VALIDATOR
     for words, script in scripts.items():
-        rc, options = script_options(script)
+        options, why = script_options(script)
         check(
-            f"`vld8 {words}`'s script, {script.name}, runs and has options",
-            rc == 0 and options,
+            f"`vld8 {words}`'s script, {script.name}, runs and has options"
+            + (f"; {why}" if why else ""),
+            not why,
         )
         commands[words] = commands.get(words, mcp_own) | options
     documented = {f"`vld8 {words}`": options for words, options in commands.items()}
     generators: dict[str, set[str]] = {}
     for generator in (paths.PEER_GENERATOR, paths.SECURITY_GENERATOR):
-        rc, options = script_options(generator)
+        options, why = script_options(generator)
         name = f"{generator.parent.name}/{generator.name}"
-        check(f"{name} runs and has options", rc == 0 and options)
+        check(f"{name} runs and has options" + (f"; {why}" if why else ""), not why)
         generators[name] = options
     only = [
         f"only {name} takes {', '.join(sorted(options - other))}"
@@ -421,6 +493,14 @@ def check_readme_reference() -> None:
         not only,
     )
     documented["`generate.py`"] = set().union(*generators.values())
+    for name, text in sorted(skills.items()):
+        options, lacking = skill_options(name, text)
+        check(
+            f"/{name}'s usage lines, bullets and help list the same options"
+            + "".join(f"; {why}" for why in lacking),
+            not lacking,
+        )
+        documented[f"`/{name}`"] = options
     check(
         "the parser walk reaches vld8's nested commands",
         {"install", "checks", "review report", "map hash", "mcp capture"}
@@ -443,16 +523,202 @@ def check_readme_reference() -> None:
             + (f"; not an option: {', '.join(stale)}" if stale else ""),
             len(bodies) == 1 and not missing and not stale,
         )
-    root_missing = sorted(
-        option
-        for option in parser_options(root)
-        if not re.search(rf"`(vld8 )?{re.escape(option)}[` ]", reference)
+    gone = sorted(
+        {span for head in headings for span in re.findall(r"`[^`]+`", head)}
+        - set(documented)
     )
     check(
-        "README's Command reference names vld8's own options"
-        + (f"; missing {', '.join(root_missing)}" if root_missing else ""),
-        not root_missing,
+        "README's Command reference has no entry for a command there isn't"
+        + (f"; not a command: {', '.join(gone)}" if gone else ""),
+        not gone,
     )
+    # vld8's own options are in the paragraph that opens its section.
+    intro = re.search(r"^### The `vld8` CLI\n(.*?)^#", reference, re.M | re.S)
+    named = option_words(" ".join(re.findall(r"`[^`]+`", intro[1]))) if intro else set()
+    own = parser_options(root) | {"-h", "--help"}
+    check(
+        "README's Command reference names vld8's own options, and only those"
+        + (f"; missing {', '.join(sorted(own - named))}" if own - named else "")
+        + (f"; not an option: {', '.join(sorted(named - own))}" if named - own else ""),
+        named == own,
+    )
+    texts = {f"/{name}": text for name, text in skills.items()}
+    for path in (ROOT / "README.md", *sorted(ROOT.glob("*/README.md"))):
+        texts[str(path.relative_to(ROOT))] = path.read_text(encoding="utf-8")
+    for label, text in sorted(texts.items()):
+        unknown = sorted(set(unknown_options(text, documented)))
+        check(
+            f"{label} gives commands only options they have, in full"
+            + (f"; not {', '.join(unknown)}" if unknown else ""),
+            not unknown,
+        )
+
+
+def check_reference_helpers() -> None:
+    """What check_readme_reference reads, and what it says when it can't."""
+    check(
+        "a README bullet names options only before its colon, not in prose",
+        bullet_options(
+            "- `--all DIR`, `-a DIR`: with `--not-this`.\n"
+            "- `--repo DIR` (required): the repo.\n"
+            "- `PATH`: the map.\n"
+            "- `--prose` and the rest are explained above: see there.\n"
+        )
+        == {"--all", "-a", "--repo"},
+    )
+    check(
+        "an option a command lacks is found across a continued line, as is a prefix",
+        unknown_options(
+            "vld8 mcp analyze --config c \\\n  --tools t\n"
+            "`PYTHONPATH= '<vld8>' install . --force` or `/vld8-map --gone x --repo y`\n"
+            "vld8 install .  # not --crawl\n"
+            "Edit .claude/vld8-map-notes.json",
+            {
+                "`vld8 mcp analyze`": {"--config", "--tools-list"},
+                "`vld8 install`": {"--force"},
+                "`/vld8-map`": {"--repo"},
+            },
+        )
+        == ["`vld8 mcp analyze` --tools", "`/vld8-map` --gone"],
+    )
+    check(
+        "a command's options end at a shell separator, but not at a synopsis's |",
+        [
+            unknown_options(
+                line, {"`vld8 checks`": {"--diff"}, "`vld8 install`": set()}
+            )
+            for line in (
+                "vld8 checks --diff R | jq -r .checks",
+                "vld8 checks --diff R || echo -e bad",
+                "vld8 checks --diff R && git commit -am x && vld8 install . --gone",
+                "vld8 install . --gone; vld8 checks --bad R; echo -e done",
+                "vld8 checks (--changed PATH... | --diff R |  --bad) [--gone]",
+            )
+        ]
+        == [
+            [],
+            [],
+            ["`vld8 install` --gone"],
+            ["`vld8 install` --gone", "`vld8 checks` --bad"],
+            [f"`vld8 checks` {option}" for option in ("--bad", "--changed", "--gone")],
+        ],
+    )
+    skill = (
+        "## Invocation\n/vld8-x [--all] [--help]\n- `--all`, `-a` (optional): all.\n"
+        "- `--one` → one.\n## Help\n  /vld8-x --all  All\n  /vld8-x --two  Two\n"
+    )
+    check(
+        "a skill's option check reads every span a bullet opens with, and names "
+        "each place that lacks an option",
+        skill_options("vld8-x", skill)
+        == (
+            {"--all", "-a", "--one", "--help"},
+            [
+                "its usage lines lack --one, --two, -a",
+                "its bullets lack --two",
+                "its help lacks --help, --one, -a",
+            ],
+        )
+        and skill_options("vld8-x", skill.replace("## Invocation", "## Usage"))
+        == (set(), ["no options found in its Invocation section"]),
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / "script.py"
+        reasons = []
+        for body in (
+            "raise RuntimeError('no parser')",
+            "",
+            "import argparse; argparse.ArgumentParser().parse_args()",
+        ):
+            script.write_text(body + "\n")
+            reasons.append(script_options(script))
+        late = subprocess.TimeoutExpired("python", 120)
+        with mock.patch.object(subprocess, "run", side_effect=late):
+            reasons.append(script_options(script))
+    check(
+        "a script whose options can't be read says why",
+        reasons
+        == [
+            (set(), "exit 1: RuntimeError: no parser"),
+            (set(), "exit 0: nothing on stderr"),
+            (set(), "its parser defines no options"),
+            (set(), "timed out after 120 seconds"),
+        ],
+    )
+
+
+def check_relative_service_map() -> None:
+    """Each command takes a relative --service-map from where its help says.
+
+    Each runs from a directory outside the repo, once with a map only in the
+    repo and once with a map only in that directory.
+    """
+    with tempfile.TemporaryDirectory(prefix="vld8-cli-smrel-") as tmp:
+        repo, cwd = Path(tmp).resolve() / "repo", Path(tmp).resolve() / "cwd"
+        for where in (repo, cwd):
+            where.mkdir()
+            (where / f"{where.name}.json").write_text(
+                '{"schema_version": "1.2.0", "components": []}\n'
+            )
+        (repo / "a.py").write_text("x = 1\n")
+        _git(repo, "init", "-q", "-b", "main")
+        _git(repo, "add", "a.py")
+        _git(repo, "commit", "-q", "-m", "a")
+        vld8_cmd = ["-P", "-m", "vld8"]
+        commands = {
+            "install": ([*vld8_cmd, "install", str(repo), "--force"], "TARGET", "repo"),
+            "review size": (
+                [*vld8_cmd, "review", "size", "--repo", str(repo), "--diff", "HEAD"],
+                "the current directory",
+                "cwd",
+            ),
+            "review prepare": (
+                [*vld8_cmd, "review", "prepare", "--repo", str(repo), "--deep"],
+                "the current directory",
+                "cwd",
+            ),
+        }
+        for generator in (paths.PEER_GENERATOR, paths.SECURITY_GENERATOR):
+            commands[generator.parent.name] = (
+                [str(generator), str(repo), "--dry-run"],
+                "the repo",
+                "repo",
+            )
+        env = {**os.environ, "PYTHONPATH": str(ROOT)}
+        for name, (argv, base, holder) in commands.items():
+            runs = {
+                args[-1]: subprocess.run(
+                    [sys.executable, *argv, *args],
+                    cwd=cwd,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                for args in (
+                    ["--help"],
+                    ["--service-map", "repo.json"],
+                    ["--service-map", "cwd.json"],
+                )
+            }
+            help_text = " ".join(runs.pop("--help").stdout.split())
+            # A generator goes on without a map it can't find, and says so.
+            used = [
+                map_name.removesuffix(".json")
+                for map_name, proc in runs.items()
+                if proc.returncode == 0 and "service map not found" not in proc.stdout
+            ]
+            check(
+                f"{name} takes a relative --service-map from {base}, as its help says",
+                used == [holder]
+                and re.search(
+                    rf"A relative (PATH|path) is taken from {base}\.", help_text
+                ),
+            )
+            if name.startswith("generate-"):
+                check(
+                    f"{name}'s help says a symlinked servicemap.json is refused",
+                    "a symlink there is refused, wherever it leads" in help_text,
+                )
 
 
 def main() -> int:
@@ -617,6 +883,9 @@ def main() -> int:
                 used_sm <= servicemap_actions,
             )
         mcp_text = (cmd_dir / paths.MCP_COMMAND).read_text()
+        slash_commands = {
+            f.removesuffix(".md"): (cmd_dir / f).read_text() for f in expected
+        }
         check(
             "a default install has no preview marker",
             all(
@@ -994,8 +1263,14 @@ def main() -> int:
 
         setup_text = (cmd_dir / paths.SETUP_COMMAND).read_text()
         check(
-            "vld8-setup skill passes --no-service-map when --no-servicemap is set",
-            "--no-service-map" in setup_text
+            "vld8-setup skill takes --no-service-map, and its older spelling, and "
+            "passes on only the spelling the installer takes",
+            "- `--no-service-map`: skip the crawl" in setup_text
+            and "The older spelling, `--no-servicemap`, is still accepted" in setup_text
+            and setup_text.count("--no-servicemap") == 1
+            and "If `--no-service-map` was requested, in either spelling, pass "
+            "`--no-service-map`"
+            in setup_text
             and "omit `--service-map`" not in setup_text,
         )
 
@@ -4650,7 +4925,7 @@ def main() -> int:
         and "fi; d=${d%/*}; done" not in step1
         and step1.index("check `PATH`")
         < step1.index("The **target repo** is the current working directory")
-        and "--no-servicemap` was passed, check `PATH`" not in step1,
+        and "--no-service-map` was passed, check `PATH`" not in step1,
     )
     check(
         "/vld8-setup runs go list by an absolute path outside the target and its "
@@ -4685,7 +4960,7 @@ def main() -> int:
     )
     check(
         "/vld8-setup lets the crawl run build tools only when the user passed the flag",
-        "/vld8-setup [--no-servicemap] [--force] [--run-build-tools] [--preview "
+        "/vld8-setup [--no-service-map] [--force] [--run-build-tools] [--preview "
         "<milestone>]"
         in setup_md
         and "Follow it with `--run-build-tools` among its arguments only when the user "
@@ -6961,7 +7236,9 @@ def main() -> int:
         run_cli("review", "prepare", "--help").returncode == 0,
     )
 
-    check_readme_reference()
+    check_relative_service_map()
+    check_reference_helpers()
+    check_readme_reference(slash_commands)
 
     for n, ok in _results:
         print(("PASS " if ok else "FAIL ") + n)

@@ -283,7 +283,7 @@ Detection logic lives in `analyze_mcp.py`; this YAML is the data it keys off. Ad
 
 The file (or a `--guidance` override) must be a YAML mapping of at most 10 MiB. Anchors and aliases
 (`&name`, `*name`) are rejected, so write each value out in full, and so are YAML 1.1 base-60
-integers such as `1:30:00`, which PyYAML builds in quadratic time; quote such a value. Each section
+integers such as `1:30:00`, which PyYAML reads as the number 5400; quote such a value. Each section
 keeps the bundled file's shape: catalog entries are mappings of strings plus a `patterns` list, lists
 hold strings, and every pattern must compile. A value of the wrong shape, or a bad regex, is reported
 by where it is in the file.
