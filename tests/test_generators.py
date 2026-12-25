@@ -4931,8 +4931,8 @@ def check_security_audit_stack() -> None:
 def check_security_audit_regexes() -> None:
     """Text from the repo takes the audit's patterns linear time.
 
-    A pattern that crosses lines takes minutes on the first text, so the bound
-    is far above what a slow machine needs and far below that.
+    One that crosses lines takes a minute or more on the first two texts, and
+    these take under a second, so the bound suits a slow machine too.
     """
     mod = load_generator(GENERATORS["security"])
     patterns = {
@@ -4949,7 +4949,7 @@ def check_security_audit_regexes() -> None:
         start = time.process_time()
         for text in texts:
             regex.search(text)
-        if (took := time.process_time() - start) > 20:
+        if (took := time.process_time() - start) > 10:
             slow[name] = took
     check(f"security: no pattern takes quadratic time {slow}", not slow)
 
@@ -5071,6 +5071,15 @@ def check_security_audit_size() -> None:
             "security: a component at the root holds what no other path covers",
             [rooted.component_lines(c) for c in pair] == [32, 15]
             and not rooted.unmapped,
+        )
+        deep = "/".join(["d" * 60] * 40)
+        holders = [*mod._holders(f"{deep}/a.py")]
+        check(
+            "security: a very deep file is looked up by paths the schema allows only",
+            len(holders) == 17
+            and [*map(len, holders[-3:])] == [121, 60, 0]
+            and all(deep.startswith(h) for h in holders)
+            and [*mod._holders("a/b.py")] == ["a/b.py", "a", ""],
         )
         plain = make_repo(base, "plain", {"a/b.py": "x\n"}, git=False)
         loader, size, _ = _audit(mod, plain)
@@ -5295,6 +5304,21 @@ def check_security_audit_repositories() -> None:
             in brief
             and "components with no files here, since the map doesn't show which of its repositories this is (2)"
             in found["unnamed"][3],
+        )
+        map_path = base / "map.json"
+        map_path.write_text(
+            json.dumps({"components": components, "connections": links} | several)
+        )
+        out = io.StringIO()
+        status, _ = run_main(mod, str(here), "-s", str(map_path), "-n", stdout=out)
+        printed = out.getvalue()
+        check(
+            "security: the generator says which components it set aside",
+            status == 0
+            and "  2 reviewable components\n" in printed
+            and "  3 components of other repositories, set aside\n" in printed
+            and "Counted 6 source lines in 2 files; 0 more files may be code\n"
+            in printed,
         )
         with mock.patch.object(mod, "__file__", str(base / "alone" / "generate.py")):
             alone = audited(here, **several)
