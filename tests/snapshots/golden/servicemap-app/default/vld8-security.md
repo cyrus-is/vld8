@@ -680,11 +680,21 @@ No layer is out of scope. The investigations below are starting points — if yo
 find a thread worth pulling, follow it. Your best findings will come from chaining
 multiple low-severity issues into real exploit paths.
 
-**Left out:** the files and the map show no native app (token storage, deep links, logout), infrastructure as code (public exposure, encryption), AWS (IAM scope, secrets in task definitions), Kubernetes (service account rights, privileged pods), containers (root, secrets in layers, runtime sockets) or CI (untrusted pull requests, secrets in jobs), so there is no Infrastructure & Deployment Security investigation. If the code shows otherwise, add those questions back, and say so in the report.
+**Left out:** the files and the map show no native app (token storage, deep links, logout), infrastructure as code (public exposure, encryption, IAM scope), AWS (secrets in task definitions), Kubernetes (service account rights, privileged pods), containers (root, secrets in layers, runtime sockets) or CI (untrusted pull requests, secrets in jobs), so there is no Infrastructure & Deployment Security investigation. If the code shows otherwise, add those questions back, and say so in the report.
+
+### Architecture Brief
+
+This is the service map's claim, copied in when this command was generated. Check it against the code, and report what it gets wrong. If the map has changed since, build the brief again from the current one.
+
+- **Components, service (1):** `gateway`
+- **Components, app (1):** `portal`
+- **Entry points (1):** `gateway` `GET /health` (public, auth `none`)
+- **Datastores (1):** `users-db` (`postgres`, **shared**)
+- **Who talks to whom (2):** `portal` → `gateway` (`http`); `gateway` → `users-db` (`database`)
 
 ### Adaptive Execution Strategy
 
-**The code, when this command was generated:** 9 lines in 3 tracked source files, 3 of them under no component on the map, and 2 connections on it that cross a trust boundary. Not counted: data, docs, generated files and test files (0).
+**The code, when this command was generated:** 9 lines in 3 tracked source files, 3 of them under no component on the map (`db`); connections on the map that cross a trust boundary: 2. Not counted: data, docs, generated files and test files (0).
 
 **One agent.** One can read about 10,000 lines and trace about 25 boundaries, and this repository is within that. Read all of its source yourself. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows.
 

@@ -1446,7 +1446,11 @@ class ServiceMapLoader:
             why[kind] = why.get(kind, 0) + 1
         return ", ".join(f"{n:,} {kind}" for kind, n in why.items())
 
-    def _connections(self) -> list[dict]:
+    def count_connections(self) -> int:
+        found = self.data.get("connections")
+        return len(found) if isinstance(found, list) else 0
+
+    def connections(self) -> list[dict]:
         """The map's connections that name both ends; the validator holds them to it."""
         found = self.data.get("connections")
         return [
@@ -1465,7 +1469,7 @@ class ServiceMapLoader:
         """
         here = {_id_key(c["id"]) for c in self.get_reviewable_components()}
         found: dict[tuple[type, object], set[int]] = {}
-        for i, c in enumerate(self._connections()):
+        for i, c in enumerate(self.connections()):
             if c.get("type") not in _BUILD_CONNECTIONS:
                 for end in {_id_key(c["source"]), _id_key(c["target"])} & here:
                     found.setdefault(end, set()).add(i)
@@ -1496,8 +1500,8 @@ class ServiceMapLoader:
 STACK_PARTS = {
     "web": ("web client", "token storage, logout"),
     "native": ("native app", "token storage, deep links, logout"),
-    "iac": ("infrastructure as code", "public exposure, encryption"),
-    "aws": ("AWS", "IAM scope, secrets in task definitions"),
+    "iac": ("infrastructure as code", "public exposure, encryption, IAM scope"),
+    "aws": ("AWS", "secrets in task definitions"),
     "kubernetes": ("Kubernetes", "service account rights, privileged pods"),
     "containers": ("containers", "root, secrets in layers, runtime sockets"),
     "ci": ("CI", "untrusted pull requests, secrets in jobs"),
@@ -1623,6 +1627,7 @@ MAX_PARALLEL_AGENTS = 4
 MAX_AREAS = 24
 MAX_AREA_PATHS = 12
 MAX_TABLE_ROWS = 100
+MAX_BRIEF_ITEMS = 20
 # Bytes read to count lines. A hostile repo can hold MAX_INDEXED_FILES files of
 # MAX_TEXT_BYTES each; a file past this total is reported as not counted.
 MAX_COUNTED_BYTES = 1024 * 1024 * 1024
@@ -1734,13 +1739,26 @@ class CodeSize:
     files: int
     tests: int  # test files, left out of the count
     uncounted: int  # source files too large, unreadable or past MAX_COUNTED_BYTES
-    unmapped: int  # lines under no component
+    unmapped: Part | None  # what lies under no component, as one part
     boundaries: int  # connections that cross a trust boundary, on the map
     by_path: dict[tuple[str, ...], int]  # each component path's lines
     areas: list[list[Part]]
 
     def component_lines(self, component: dict) -> int:
         return self.by_path.get(_path_parts(component.get("path")), 0)
+
+
+def _whole(files: list[tuple[tuple[str, ...], int]], depth: int) -> Part:
+    """The files under one path as one part, whatever its size (see _split)."""
+    tops: dict[str, int] = {}
+    if not depth:
+        for segments, n in files:
+            tops[segments[0]] = tops.get(segments[0], 0) + n
+    return Part(
+        "/".join(files[0][0][:depth]),
+        sum(n for _, n in files),
+        names=tuple(sorted(tops, key=lambda top: (-tops[top], top))),
+    )
 
 
 def _split(files: list[tuple[tuple[str, ...], int]], depth: int) -> list[Part]:
@@ -1756,15 +1774,10 @@ def _split(files: list[tuple[tuple[str, ...], int]], depth: int) -> list[Part]:
     stack = [(files, depth)]
     while stack:
         here, depth = stack.pop()
-        path = "/".join(here[0][0][:depth])
-        lines = sum(n for _, n in here)
+        whole = _whole(here, depth)
+        path, lines = whole.path, whole.lines
         if lines <= MAX_AGENT_LINES:
-            tops: dict[str, int] = {}
-            if not depth:
-                for segments, n in here:
-                    tops[segments[0]] = tops.get(segments[0], 0) + n
-            names = tuple(sorted(tops, key=lambda top: (-tops[top], top)))
-            parts.append(Part(path, lines, names=names))
+            parts.append(whole)
             continue
         if len(here[0][0]) == depth:
             for start in range(0, lines, MAX_AGENT_LINES):
@@ -1887,7 +1900,7 @@ def measure_code(
         files=len(counts),
         tests=tests,
         uncounted=uncounted,
-        unmapped=sum(n for _, n in rest),
+        unmapped=_whole(rest, 0) if rest else None,
         boundaries=len(set().union(*crossing.values())),
         by_path={parts: sum(n for _, n in files) for parts, files, _ in groups},
         areas=_group(planned),
@@ -2775,12 +2788,13 @@ class SkillGenerator:
                 "and the highest-risk data flows."
             )
         else:
+            brief = ", the Architecture Brief" if service_map else ""
             strategy.append(
                 f"**Sub-agents, one per area.** One agent can read about {MAX_AGENT_LINES:,} lines "
                 f"and trace about {MAX_AGENT_BOUNDARIES} boundaries, and this repository is past "
                 "that. Dispatch a sub-agent for each area below with the Agent tool, at most "
                 f"{MAX_PARALLEL_AGENTS} at once, starting the next as one finishes. Each gets a "
-                "fresh context, so give it its area's paths and the investigations below. It reads "
+                f"fresh context, so give it its area's paths{brief} and the investigations below. It reads "
                 "its area in full, runs them there, and also returns the ways in it found with the "
                 "check on each, and whatever it left unread. The cross-cutting work stays with you: "
                 "the authorization matrix over all areas, "
@@ -2804,7 +2818,7 @@ class SkillGenerator:
 
             {left_out}
 
-            ### Adaptive Execution Strategy
+            {brief}### Adaptive Execution Strategy
 
             {strategy}
 
@@ -2885,10 +2899,109 @@ class SkillGenerator:
             ways_in=self._ways_in(stack),
             layers=self._layers(stack),
             left_out=self._left_out(stack, service_map is not None),
+            brief=self._architecture_brief(service_map) if service_map else "",
             hardening=self._hardening(stack),
             secrets=SECRETS,
             investigations=self._investigations(stack),
             stack_sections=self._stack_sections(stack),
+        )
+
+    def _architecture_brief(self, service_map: ServiceMapLoader) -> str:
+        """What the map says the system is, each list cut at MAX_BRIEF_ITEMS."""
+        components = service_map.data.get("components", [])
+        names: dict[tuple[type, object], object] = {}
+        by_type: dict[str, list[dict]] = {}
+        endpoints: list[tuple[dict, object]] = []
+        for c in components:
+            names.setdefault(_id_key(c["id"]), c["name"])
+            known = c["type"] in (*CODE_TYPES, "datastore", "external")
+            by_type.setdefault(c["type"] if known else "of an unknown type", []).append(
+                c
+            )
+            found = c.get("endpoints")
+            endpoints += ((c, e) for e in (found if isinstance(found, list) else []))
+
+        def few(items: list, show: Callable[..., str], separator: str = ", ") -> str:
+            text = separator.join(map(show, items[:MAX_BRIEF_ITEMS]))
+            extra = len(items) - MAX_BRIEF_ITEMS
+            return text + (f"{separator}and {extra:,} more" if extra > 0 else "")
+
+        def name(c: dict) -> str:
+            shown = _md_code(c["name"]) or _md_code(c["id"]) or "(unnamed)"
+            return shown + " (a stub)" * bool(c.get("stub"))
+
+        def end(value: object) -> str:
+            key = _id_key(value)
+            shown = _md_code(names.get(key)) or _md_code(value) or "(unnamed)"
+            return shown + " (not on the map)" * (key not in names)
+
+        def noted(c: dict, key: str, *marks: str) -> str:
+            notes = [*filter(None, (_md_code(c.get(key)),)), *marks]
+            return name(c) + (f" ({', '.join(notes)})" if notes else "")
+
+        def is_public(entry: tuple[dict, object]) -> bool:
+            return isinstance(entry[1], dict) and entry[1].get("public") is True
+
+        def endpoint(entry: tuple[dict, object]) -> str:
+            c, e = entry
+            if not isinstance(e, dict):
+                return f"{name(c)} {_md_code(e) or '(unnamed)'}"
+            route = (e[k] for k in ("method", "path") if isinstance(e.get(k), str))
+            auth = e.get("authentication")
+            auth = _md_code(auth.get("mechanism")) if isinstance(auth, dict) else ""
+            notes = ["public"] * is_public(entry) + [f"auth {auth}"] * bool(auth)
+            return f"{name(c)} {_md_code(' '.join(route)) or '(unnamed)'}" + (
+                f" ({', '.join(notes)})" if notes else ""
+            )
+
+        listed = service_map.get_shared_datastores()
+        shared_ids = {_id_key(i) for i in listed} - {None}
+
+        def is_shared(c: dict) -> bool:
+            return c.get("shared") is True or _id_key(c["id"]) in shared_ids
+
+        stores = sorted(by_type.pop("datastore", []), key=lambda c: not is_shared(c))
+        externals = by_type.pop("external", [])
+        kinds = [k for k in (*CODE_TYPES, "of an unknown type") if k in by_type]
+        endpoints.sort(key=lambda entry: not is_public(entry))
+        links = sorted(
+            service_map.connections(), key=lambda c: c.get("type") in _BUILD_CONNECTIONS
+        )
+        lines = [
+            f"- **Components, {kind} ({len(by_type[kind]):,}):** {few(by_type[kind], name)}"
+            for kind in kinds
+        ]
+        lines.append(
+            f"- **Entry points ({len(endpoints):,}):** {few(endpoints, endpoint)}"
+            if endpoints
+            else "- **Entry points:** none on the map, so find them in the code"
+        )
+        if stores:
+            shown = few(
+                stores,
+                lambda c: noted(c, "engine", *["**shared**"] * is_shared(c)),
+            )
+            lines.append(f"- **Datastores ({len(stores):,}):** {shown}")
+        if externals:
+            shown = few(externals, lambda c: noted(c, "category"))
+            lines.append(f"- **External services ({len(externals):,}):** {shown}")
+        if links:
+            shown = few(
+                links,
+                lambda c: (
+                    f"{end(c['source'])} → {end(c['target'])}"
+                    f" ({_md_code(c.get('type')) or 'no type'})"
+                ),
+                "; ",
+            )
+            lines.append(f"- **Who talks to whom ({len(links):,}):** {shown}")
+        if malformed := service_map.count_connections() - len(links):
+            lines.append(f"- **Connections with no usable end:** {malformed:,}")
+        return (
+            "### Architecture Brief\n\n"
+            "This is the service map's claim, copied in when this command was generated. Check it "
+            "against the code, and report what it gets wrong. If the map has changed since, build "
+            "the brief again from the current one.\n\n" + "\n".join(lines) + "\n\n"
         )
 
     # The parts of Mode 4 that follow the stack, each a string of whole lines or
@@ -3075,9 +3188,10 @@ class SkillGenerator:
                         ),
                         (iac, "**Database**: Encryption at rest and in transit?"),
                         (
-                            aws,
-                            "**IAM**: Policies scoped to specific resources, or `Resource: *`? MFA "
-                            "for high-privilege access?",
+                            iac or aws,
+                            "**IAM**: Policies scoped to specific resources"
+                            + ", or `Resource: *`" * aws
+                            + "? MFA for high-privilege access?",
                         ),
                         (
                             cluster,
@@ -3126,7 +3240,7 @@ class SkillGenerator:
         if stack & INFRA_PARTS:
             paths = {
                 "networking": stack & {"iac", "kubernetes"},
-                "IAM": "aws" in stack,
+                "IAM": stack & {"iac", "aws"},
                 "containers": "containers" in stack,
                 "CI/CD": "ci" in stack,
             }
@@ -3144,9 +3258,14 @@ class SkillGenerator:
             f"{size.files:,} tracked source files"
         )
         if service_map:
+            if size.unmapped:
+                text += (
+                    f", {size.unmapped.lines:,} of them under no component on the map "
+                    f"({format_paths(list(size.unmapped.names))})"
+                )
             text += (
-                f", {size.unmapped:,} of them under no component on the map, and "
-                f"{size.boundaries:,} connections on it that cross a trust boundary"
+                f"; connections on the map that cross a trust boundary: "
+                f"{size.boundaries:,}"
             )
         text += f". Not counted: data, docs, generated files and test files ({size.tests:,})."
         if size.uncounted:

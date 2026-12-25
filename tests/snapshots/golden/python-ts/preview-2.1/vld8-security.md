@@ -634,7 +634,7 @@ No layer is out of scope. The investigations below are starting points — if yo
 find a thread worth pulling, follow it. Your best findings will come from chaining
 multiple low-severity issues into real exploit paths.
 
-**Left out:** the files show no web client (token storage, logout), native app (token storage, deep links, logout), infrastructure as code (public exposure, encryption), AWS (IAM scope, secrets in task definitions), Kubernetes (service account rights, privileged pods), containers (root, secrets in layers, runtime sockets) or CI (untrusted pull requests, secrets in jobs), so there is no Client Security or Infrastructure & Deployment Security investigation. If the code shows otherwise, add those questions back, and say so in the report.
+**Left out:** the files show no web client (token storage, logout), native app (token storage, deep links, logout), infrastructure as code (public exposure, encryption, IAM scope), AWS (secrets in task definitions), Kubernetes (service account rights, privileged pods), containers (root, secrets in layers, runtime sockets) or CI (untrusted pull requests, secrets in jobs), so there is no Client Security or Infrastructure & Deployment Security investigation. If the code shows otherwise, add those questions back, and say so in the report.
 
 ### Adaptive Execution Strategy
 
