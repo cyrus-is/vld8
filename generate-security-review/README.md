@@ -47,13 +47,15 @@ When `--service-map` is provided, the generated skill gets:
   the components it leaves out
 - **An architecture brief** at the top of `--deep`: components by type, entry points, datastores
   (shared ones marked), external services, and who talks to whom. Each list shows at most 20
-  entries and says how many more there are, and one line counts the entries no list shows
+  entries and says how many more there are, and one line counts the entries no list shows. Entry
+  points that can be reached from outside the host come first, and among them those the map doesn't
+  show to authenticate a caller
 - **Unauthenticated public endpoints** (reachable from outside the host, with no authentication) in the universal checklist. The skill also names, up to 20 of each, the endpoints the map's components record this way but its own list leaves out, the public endpoints whose authentication the map doesn't determine, and the stub or low-confidence services and apps the list names nothing of
 - **Shared datastore flags** — extra scrutiny on tenant scoping for multi-service databases
 
 In a map of several `repositories`, only this repository's components count for the table, the
 stack and the size. This repository is known by its `origin` remote, or else by its directory's
-name. When neither is in the map, a component counts if its path has files here.
+name. When neither is in the map, a component counts unless its path has no files here.
 
 The component and `--deep` audits also read `./servicemap.json` when they run, as data, even when
 git doesn't track it. The report names the map and its hash, as `git hash-object --no-filters`
@@ -78,22 +80,37 @@ Generate a service map first: see `../generate-servicemap/`.
 **Investigations.** Trust boundaries, authorization, secrets and attack chains always apply. The
 questions on web clients, native apps, infrastructure as code, AWS, Kubernetes, containers and CI
 are there only when the repository's files or its map show one. One line names what was left out
-and its key questions, and tells the auditor to ask them if the code shows otherwise.
+and its key questions, and tells the auditor to ask them if the code shows otherwise. It says which
+parts vld8 couldn't rule out: those seen only on evidence that doesn't count, such as a file under
+`tests/`, and those whose search stopped at 5,000 files.
 
 **Size.** The skill gives the auditor what the generator counted: the lines of tracked source
-outside tests, in all, by component and by top-level directory, and the map's distinct connections
-that cross a trust boundary. One agent does the audit when the whole is within 10,000 lines and 25
-of those connections. Past either, the auditor groups the code into areas within the same limits,
-for one sub-agent each, at most 4 at once. The authorization matrix, the attack chains and the
-verdict stay with the main agent.
+outside tests, examples and archives, in all, by component and by top-level directory, and the map's
+distinct connections that cross a trust boundary. One agent does the audit when the whole is within
+10,000 lines and 25 of those connections. Without a map nothing counts the connections, so the skill
+claims the line limit only and has the auditor count the boundaries. Past either limit, the auditor
+groups the code into areas within both, for one sub-agent each, at most 4 at once. The authorization
+matrix, the attack chains and the verdict stay with the main agent. Tests, examples and archives are
+the files that don't count as evidence, and those named like tests: see *What counts as evidence* in
+`../generate-peer-review/README.md`.
 
 An audit takes at most 12 areas unless the user asks for more. If the whole repository would take
 more, the auditor says how many, covers the 12 most exposed and names the rest as not examined, so
-the verdict can't be CLEAR.
+the verdict can't be CLEAR. The most exposed are first those reached from outside the host without
+authentication.
 
-**What wasn't counted.** Text files of a type the generator doesn't know, source files that look
-binary, and source files over 2 MB may all be code. The skill says how many of each there are, and
-has the auditor look at them before it decides that one agent is enough.
+**What wasn't counted.** The skill names it, each list cut to its 5 largest entries:
+- **What may be code:** text files of a type the generator doesn't know, source files that look
+  binary, source files over 2 MB, and components of the map whose path is in a skipped directory. The
+  skill says how many of each there are and which top-level directories hold the files. The auditor
+  looks at them before it decides that one agent is enough, or, past the limits, before it plans the
+  areas.
+- **Skipped directories:** a top-level `vendor/`, and `node_modules`, `bower_components`, `Pods` and
+  `Carthage` anywhere, each with its number of tracked files. Outside git, build output and tools'
+  directories such as `build` and `.venv` are skipped too, and named without a number.
+- **Tests, examples and archives,** by number.
+
+In git, only tracked files are counted or named here.
 
 ## Supported Platforms
 
