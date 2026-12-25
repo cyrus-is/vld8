@@ -2458,7 +2458,7 @@ def _id_key(value) -> tuple[type, object] | None:
 
 @dataclasses.dataclass
 class CodeSize:
-    """The repo's source outside the analyzer's test_paths, and what wasn't counted."""
+    """The repo's source outside tests (see measure_code), and what wasn't counted."""
 
     lines: int = 0
     files: int = 0
@@ -2467,7 +2467,7 @@ class CodeSize:
     unmapped: Counter[str] = dataclasses.field(default_factory=Counter)
     boundaries: int = 0  # the map's trust boundaries at this code
     tracked: bool = True  # False outside git, where every file counts
-    tests: int = 0  # files of the analyzer's test_paths
+    tests: int = 0  # test, example and archived files
     binary: int = 0  # files that look binary, and aren't named as source
     # What may be code: text of a type vld8 doesn't know, by extension; source
     # that looks binary; and source too large to read, or unreadable.
@@ -2504,7 +2504,10 @@ def measure_code(
 
     Only tracked files count, since those are what an audit covers. A symlink
     is passed over: the file it names is counted where it is. A file belongs
-    to the component with the longest path that holds it.
+    to the component with the longest path that holds it. A component is code
+    whatever its directory is called, so its files are judged as tests by their
+    path inside it: `tests/a.js` in a component at `examples/shop` is one, and
+    `examples/shop/server.js` isn't.
     """
     components = service_map.get_reviewable_components() if service_map else []
     paths = {_component_path(c) for c in components} - {None}
@@ -2520,7 +2523,13 @@ def measure_code(
             or analyzer._real.get(str(f)) != f
         ):
             continue
-        if rel in tests:
+        owner = next((p for p in _holders(rel) if p in paths), None)
+        inside = rel.removeprefix(owner).lstrip("/") if owner else rel
+        if rel in tests and (
+            not owner
+            or analyzer._in_test_dir(inside)
+            or analyzer.TEST_PATH.search(inside)
+        ):
             size.tests += 1
             continue
         try:
@@ -2547,7 +2556,7 @@ def measure_code(
             continue
         size.files += 1
         size.lines += lines
-        if (owner := next((p for p in _holders(rel) if p in paths), None)) is not None:
+        if owner is not None:
             size.by_component[owner] += lines
         else:
             size.unmapped[top] += lines

@@ -5498,6 +5498,64 @@ def check_security_audit_size() -> None:
             f"security: the count and detection agree on what a test is {sizes}",
             [(s.lines, s.files, s.tests) for s in sizes] == [(7, 3, 3), (10, 2, 0)],
         )
+        # A component on the map is code, so only what is under its path is judged.
+        files = {
+            "main.go": 1,
+            "examples/shop/server.js": 2,
+            "examples/shop/services/archive/a.js": 4,
+            "examples/shop/tests/x.js": 8,
+            "examples/shop/x.test.js": 16,
+            "examples/shop/samples/kit/a.js": 32,
+            "examples/shop/samples/kit/test/a.js": 64,
+            "examples/other/a.js": 128,
+            "tests/e2e-runner/src/run.ts": 256,
+            "tests/e2e-runner/fixtures/a.ts": 512,
+            "tests/unit.py": 1024,
+            "archive/old.py": 2048,
+            "services/archive/a.go": 4096,
+        }
+        under = make_repo(base, "under", {rel: "x\n" * n for rel, n in files.items()})
+        plain_code = {"": 1, "services": 4096}
+        shop, kit = "examples/shop", "examples/shop/samples/kit"
+        runner = "tests/e2e-runner"
+        # component paths -> (lines by component, lines under none, test files)
+        cases = {
+            (): ({}, plain_code, 11),
+            (".",): ({"": 4097}, {}, 11),
+            (shop,): ({shop: 6}, plain_code, 9),
+            ("./examples/shop/", "."): ({shop: 6, "": 4097}, {}, 9),
+            (shop, kit): ({shop: 6, kit: 32}, plain_code, 8),
+            ("examples", kit): ({"examples": 134, kit: 32}, plain_code, 7),
+            (runner,): ({runner: 256}, plain_code, 10),
+            ("archive/old.py",): ({"archive/old.py": 2048}, plain_code, 10),
+            # What is code by its whole path stays code under a component.
+            ("services",): ({"services": 4096}, {"": 1}, 11),
+        }
+        wrong = {}
+        for mapped, want in cases.items():
+            parts = [_component(f"c{i}", path) for i, path in enumerate(mapped)]
+            _, size, analyzer = _audit(mod, under, parts)
+            if (got := (size.by_component, size.unmapped, size.tests)) != want:
+                wrong[mapped] = got
+        check(
+            f"security: a mapped component's files are judged by their path inside it {wrong}",
+            not wrong,
+        )
+        check(
+            "security: detection still takes a mapped component's directory for examples",
+            {f"{shop}/server.js", f"{runner}/src/run.ts"} <= analyzer.test_paths()
+            and f"{shop}/server.js" not in analyzer._evidence_paths()[0],
+        )
+        big = {"main.go": "x\n", f"{shop}/a.js": "x\n" * mod.MAX_AGENT_LINES}
+        big = make_repo(base, "big", big)
+        found = [
+            _deep_section(mod, *_audit(mod, big, [_component("c", path)])[:2])
+            for path in (shop, "main.go")
+        ]
+        check(
+            "security: a large component under examples/ is split, and with no component there it isn't",
+            "**Split the audit.**" in found[0] and "**One agent.**" in found[1],
+        )
         gem = ["Gemfile", "Rakefile", "a.gemspec", "lib/a.rb", "lib/tasks/a.rake"]
         gem += ["config.ru", "A.podspec", "web/a.gohtml", "web/a.html.heex"]
         size = _audit(mod, make_repo(base, "gem", dict.fromkeys(gem, "x\n")))[1]

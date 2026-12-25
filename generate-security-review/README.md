@@ -92,7 +92,9 @@ claims the line limit only and has the auditor count the boundaries. Past either
 groups the code into areas within both, for one sub-agent each, at most 4 at once. The authorization
 matrix, the attack chains and the verdict stay with the main agent. Tests, examples and archives are
 the files that don't count as evidence, and those named like tests: see *What counts as evidence* in
-`../generate-peer-review/README.md`.
+`../generate-peer-review/README.md`. A component on the map is code whatever its directory is called,
+so its files are judged by their path inside it: for a component at `examples/shop`,
+`examples/shop/server.js` counts and `examples/shop/tests/x.js` doesn't.
 
 An audit takes at most 12 areas unless the user asks for more. If the whole repository would take
 more, the auditor says how many, covers the 12 most exposed and names the rest as not examined, so
