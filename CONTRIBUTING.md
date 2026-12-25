@@ -52,7 +52,7 @@ your_platform:
       severity_if_found: HIGH  # CRITICAL, HIGH, MEDIUM, LOW
 ```
 
-In both files, a block for a programming language lists its manifests and entry points in `detect_manifests`, so a couple of stray scripts in a large repo don't load its checklist. If one of its `detect_files` is a file other tools use too, list it in `detect_weak_files`. See *What counts as evidence* in [`generate-peer-review/README.md`](generate-peer-review/README.md).
+In both files, a block for a programming language lists its manifests and entry points in `detect_manifests`, so a couple of stray scripts in a large repo don't load its checklist. If one of its `detect_files` is a file other tools use too, list it in `detect_weak_files`, and give `detect_content` a pattern that shows the file is the platform's. See *What counts as evidence* in [`generate-peer-review/README.md`](generate-peer-review/README.md).
 
 Both generators self-heal — if they detect an unknown platform in a repo, they'll flag it. If you see that happen, consider contributing the platform.
 
