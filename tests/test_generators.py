@@ -5685,7 +5685,7 @@ def check_security_audit_skipped() -> None:
         check(
             "security: such a component is named as what may be code, in both tiers",
             all(
-                "**Not counted, and may be code:** 2 components in a skipped directory (`vendor/a`, `vendor/c.go`).\n"
+                "**Not counted, and may be code:** 2 component paths in skipped directories (`vendor/a`, `vendor/c.go`).\n"
                 in t
                 for t in (text, _deep_section(mod, loader, size))
             )

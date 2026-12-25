@@ -2477,7 +2477,7 @@ class CodeSize:
     unread_bytes: int = 0
     # Those files by top-level directory, "" for none.
     unsure_in: Counter[str] = dataclasses.field(default_factory=Counter)
-    # The directories the analyzer skipped, and the components in one of them.
+    # The directories the analyzer skipped, and the component paths in one.
     skipped: dict[str, int] = dataclasses.field(default_factory=dict)
     skipped_components: list[str] = dataclasses.field(default_factory=list)
 
@@ -3924,7 +3924,7 @@ class SkillGenerator:
             f"{texts} of a type vld8 doesn't know ({', '.join(types)})": size.unknown,
             _count(size.odd, "binary-looking source file"): size.odd,
             f"{unread} too large or unreadable ({size.unread_bytes:,} bytes)": size.unread,
-            f"{_count(len(inside), 'component')} in a skipped directory ({', '.join(paths)})": inside,
+            f"{_count(len(inside), 'component path')} in skipped directories ({', '.join(paths)})": inside,
         }
         if size.unsettled:
             found = _listed([what for what, n in unsure.items() if n])
