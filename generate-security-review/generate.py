@@ -1559,17 +1559,17 @@ class ServiceMapLoader:
 # Stack
 # ---------------------------------------------------------------------------
 
-# The parts of a stack that Mode 4 asks about only on evidence: how the skill
-# names each, and the questions an auditor adds back when the code shows one
-# after all. "github-actions" adds only a detail to "ci", so it isn't listed.
+# The parts of a stack that Mode 4 asks about only on evidence, and how the
+# skill names each. "github-actions" adds only a detail to "ci", so it isn't
+# listed.
 STACK_PARTS = {
-    "web": ("web client", "token storage, logout"),
-    "native": ("native app", "token storage, deep links, logout"),
-    "iac": ("infrastructure as code", "public exposure, encryption, IAM scope"),
-    "aws": ("AWS", "secrets in task definitions"),
-    "kubernetes": ("Kubernetes", "service account rights, privileged pods"),
-    "containers": ("containers", "root, secrets in layers, runtime sockets"),
-    "ci": ("CI", "untrusted pull requests, secrets in jobs"),
+    "web": "web client",
+    "native": "native app",
+    "iac": "infrastructure as code",
+    "aws": "AWS",
+    "kubernetes": "Kubernetes",
+    "containers": "containers",
+    "ci": "CI",
 }
 CLIENT_PARTS = frozenset({"web", "native"})
 INFRA_PARTS = frozenset({"iac", "aws", "kubernetes", "containers", "ci"})
@@ -2938,10 +2938,10 @@ class SkillGenerator:
             )
         if len(size.areas) <= 1:
             strategy.append(
-                f"**One agent.** One can read about {MAX_AGENT_LINES:,} lines and trace about "
-                f"{MAX_AGENT_BOUNDARIES} boundaries, and this repository is within that. Read all "
-                "of its source yourself. Prioritize depth on auth boundaries, secret handling, "
-                "and the highest-risk data flows."
+                f"**One agent.** This repository is within what one can read (about "
+                f"{MAX_AGENT_LINES:,} lines) and trace (about {MAX_AGENT_BOUNDARIES} boundaries), "
+                "so read all of its source yourself. Prioritize depth on auth boundaries, secret "
+                "handling, and the highest-risk data flows."
             )
         else:
             brief = ", the Architecture Brief" if service_map else ""
@@ -3190,11 +3190,7 @@ class SkillGenerator:
 
     def _left_out(self, stack: frozenset[str], mapped: bool) -> str:
         """One line naming what the evidence left out, and how to add it back."""
-        gone = [
-            f"{name} ({questions})"
-            for part, (name, questions) in STACK_PARTS.items()
-            if part not in stack
-        ]
+        gone = [name for part, name in STACK_PARTS.items() if part not in stack]
         if not gone:
             return (
                 "**Left out:** nothing. This repository shows every part of a stack that this "
@@ -3205,11 +3201,11 @@ class SkillGenerator:
             for name, parts in ((CLIENTS, CLIENT_PARTS), (INFRASTRUCTURE, INFRA_PARTS))
             if not stack & parts
         ]
-        without = f", so there is no {_listed(whole, 'or')} investigation" * bool(whole)
+        without = f" and no {_listed(whole, 'or')} investigation" * bool(whole)
         return (
             f"**Left out:** the {'files and the map' if mapped else 'files'} show no "
-            f"{_listed(gone, 'or')}{without}. If the "
-            "code shows otherwise, add those questions back, and say so in the report."
+            f"{_listed(gone, 'or')}, so there are no questions on those below{without}. If the "
+            "code shows one after all, ask about it too, and say so in the report."
         )
 
     def _hardening(self, stack: frozenset[str]) -> str:

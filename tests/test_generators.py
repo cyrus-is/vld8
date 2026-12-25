@@ -4713,7 +4713,8 @@ def _check_investigations_cited(text: str, label: str) -> None:
     check(
         f"{label}: an investigation left out is named on one line, with how to add it back",
         all((n in left_out) == (n not in contained) for n in names)
-        and left_out.count("**Left out:**") == 1,
+        and left_out.count("**Left out:**") == 1
+        and "ask about it too, and say so in the report." in left_out,
     )
     chain = "prompt injection → data pollution → trust exploitation"
     check(
@@ -4792,7 +4793,7 @@ def check_security_audit_stack() -> None:
         contained = re.findall(r"^### Investigation: (.+)$", text, re.MULTILINE)
         cited = {n for n in mod.INVESTIGATIONS if n in body}
         gone = set(mod.INVESTIGATIONS) - set(contained)
-        named = {p for p, (name, _) in mod.STACK_PARTS.items() if name in left_out}
+        named = {p for p, name in mod.STACK_PARTS.items() if name in left_out}
         said = {p for p, words in _STACK_WORDS.items() if any(w in body for w in words)}
         if (
             cited != set(contained)
@@ -5000,6 +5001,13 @@ def check_security_audit_size() -> None:
             "security: a long component table is cut, and says by how much",
             cut.count("| service |") == 2
             and "The map has 9 more of these: look them up there." in cut,
+        )
+        pair = [_component("root", "."), _component("api", "services/api")]
+        _, rooted, _ = _audit(mod, repo, pair)
+        check(
+            "security: a component at the root holds what no other path covers",
+            [rooted.component_lines(c) for c in pair] == [32, 15]
+            and rooted.unmapped is None,
         )
         with mock.patch.object(mod, "MAX_COUNTED_BYTES", 1):
             _, capped, _ = _audit(mod, repo)

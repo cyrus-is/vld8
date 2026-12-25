@@ -668,7 +668,7 @@ No layer is out of scope. The investigations below are starting points — if yo
 find a thread worth pulling, follow it. Your best findings will come from chaining
 multiple low-severity issues into real exploit paths.
 
-**Left out:** the files show no web client (token storage, logout), infrastructure as code (public exposure, encryption, IAM scope), AWS (secrets in task definitions), Kubernetes (service account rights, privileged pods), containers (root, secrets in layers, runtime sockets) or CI (untrusted pull requests, secrets in jobs), so there is no Infrastructure & Deployment Security investigation. If the code shows otherwise, add those questions back, and say so in the report.
+**Left out:** the files show no web client, infrastructure as code, AWS, Kubernetes, containers or CI, so there are no questions on those below and no Infrastructure & Deployment Security investigation. If the code shows one after all, ask about it too, and say so in the report.
 
 ### Adaptive Execution Strategy
 
@@ -676,7 +676,7 @@ multiple low-severity issues into real exploit paths.
 
 **The code, when this command was generated:** 23 lines in 4 tracked source files. Not counted: data, docs, generated files and test files (1).
 
-**One agent.** One can read about 10,000 lines and trace about 25 boundaries, and this repository is within that. Read all of its source yourself. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows.
+**One agent.** This repository is within what one can read (about 10,000 lines) and trace (about 25 boundaries), so read all of its source yourself. Prioritize depth on auth boundaries, secret handling, and the highest-risk data flows.
 
 ### What the Investigations Report
 
