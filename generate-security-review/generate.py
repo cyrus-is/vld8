@@ -1664,7 +1664,7 @@ def find_stack(
             parts.add(part)
     if analyzer.file_contains_any([_AWS_TERRAFORM], {".tf"}):
         parts.add("aws")
-    elif analyzer.file_contains_any([_AWS_TEMPLATE], {".json", ".yaml", ".yml"}):
+    elif analyzer.file_contains_any([_AWS_TEMPLATE], {".template", ".yaml", ".yml"}):
         parts |= {"iac", "aws"}
     for component in service_map.data.get("components", []) if service_map else []:
         if component["type"] != "external" and not component.get("stub"):
