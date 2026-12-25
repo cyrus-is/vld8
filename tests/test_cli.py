@@ -387,12 +387,12 @@ def option_words(text: str) -> set[str]:
     return set(re.findall(r"(?<![\w-])--?[A-Za-z][\w-]*", re.sub(r"\s#\s.*", "", text)))
 
 
-def skill_options(name: str, text: str) -> tuple[set[str], set[str] | None]:
-    """The options a slash command's skill defines, and those its help lists.
+def skill_options(name: str, text: str) -> tuple[set[str], set[str], set[str] | None]:
+    """The options a slash command's skill names, in each place it lists them.
 
-    Its Invocation section defines an option in a usage line, one that starts
-    with the command itself, or by opening a bullet with it. The help is the
-    usage lines of its Help section; None for a skill that has no such section.
+    First its Invocation section's usage lines, which start with the command
+    itself, then the bullets there that open with an option, then its Help
+    section's usage lines: None for a skill that has no such section.
     """
 
     def section(title: str) -> str | None:
@@ -405,10 +405,8 @@ def skill_options(name: str, text: str) -> tuple[set[str], set[str] | None]:
     invocation = section("Invocation") or ""
     bullets = re.findall(r"^- `(--?[A-Za-z][\w-]*)", invocation, re.M)
     help_text = section("Help")
-    return (
-        usage(invocation) | set(bullets),
-        None if help_text is None else usage(help_text),
-    )
+    helped = None if help_text is None else usage(help_text)
+    return usage(invocation), set(bullets), helped
 
 
 def unknown_options(text: str, documented: dict[str, set[str]]) -> list[str]:
@@ -488,11 +486,15 @@ def check_readme_reference(skills: dict[str, str]) -> None:
     )
     documented["`generate.py`"] = set().union(*generators.values())
     for name, text in sorted(skills.items()):
-        options, helped = skill_options(name, text)
-        off = sorted(options ^ helped) if helped is not None else []
+        usage, bullets, helped = skill_options(name, text)
+        options = usage | bullets
+        # A skill needn't say twice in one section that it takes --help.
+        off = (usage ^ bullets) - {"--help"}
+        if helped is not None:
+            off |= options ^ helped
         check(
-            f"/{name}'s help lists the options its Invocation section defines"
-            + (f"; only one has {', '.join(off)}" if off else ""),
+            f"/{name}'s usage lines, bullets and help list the same options"
+            + (f"; not all have {', '.join(sorted(off))}" if off else ""),
             options and not off,
         )
         documented[f"`/{name}`"] = options
