@@ -675,8 +675,10 @@ class _NoAnchorSafeLoader(yaml.SafeLoader):
     object, so a few hundred bytes of nested aliases make a structure whose
     every path the depth check would walk. The bundled guidance uses none.
 
-    It refuses YAML 1.1's base-60 integers (``1:30:00``) too: PyYAML reads
-    that one as the number 5400, so a time or a ratio would change unnoticed."""
+    It refuses YAML 1.1's base-60 integers (``1:30:00``) too. PyYAML reads
+    that one as the number 5400, and the shape checks below refuse a number
+    almost anywhere, but without naming the cause and the line, as this error
+    does."""
 
     def compose_node(self, parent, index):
         event = self.peek_event()

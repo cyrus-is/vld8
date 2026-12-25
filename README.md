@@ -268,7 +268,7 @@ Their defaults and short forms are in the [Command reference](#vld8-checks).
 | `vld8 mcp capture` | captured, or (without `--run`) the plan printed | an error | the server wasn't captured: the record says `captured: false`; a usage error |
 | `vld8 checks` and `vld8 review size` | done | failed, including a change too large for them or output that can't be written | a usage error |
 | `vld8 review prepare` | prepared | blocking code findings (`--tier fast` only) | failed, or (`--tier fast`) changed files left out of scope; a usage error |
-| `vld8 review report` | APPROVE | REQUEST CHANGES | INCOMPLETE, invalid input, changed files left out of the review, or a failure; `2` wins over `1` |
+| `vld8 review report` | APPROVE | REQUEST CHANGES | INCOMPLETE, invalid input, changed files left out of the review, or a failure; a usage error; `2` wins over `1` |
 
 A command stopped by a signal ends as that signal would, so a shell reports `128` plus the signal's number: `130` for Ctrl-C, `143` for SIGTERM. Some clean up first: `vld8 review prepare` (see **Interrupted runs**), `vld8 install --crawl`, which stops the crawl's `claude` and exits `143` on SIGTERM, and `vld8 mcp capture`, which stops the server and what it started.
 
