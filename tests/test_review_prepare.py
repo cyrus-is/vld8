@@ -4200,6 +4200,36 @@ def _check_rendered_commands(root: Path, cmd: Any, ran: Any) -> None:
         json.dumps([labels, range_on_tty.stdout[-200:]]),
     )
 
+    # With submodule.recurse, a search of a commit goes into the submodule,
+    # where the submodule's own config applies.
+    _git(repo, "config", "submodule.recurse", "true")
+    _arm_hooks(repo / "sm", cmd, [("core.fsmonitor", cmd("sub-fsmonitor"))])
+    ran()
+    spans = _code_spans(" ".join(prompt.split()))
+    show = next(s for s in spans if s.endswith("<target>:'<path>'"))
+    grep = next(s for s in spans if " grep -e '<pattern>'" in s)
+    read = next(s for s in spans if s.endswith(" <blob>"))
+    blob = _git(repo, "rev-parse", f"{target_oid}:a.txt")
+    for name, line, want in (
+        (
+            "search",
+            grep.replace("<pattern>", "^S2").replace("<commit>", target_oid),
+            f"{target_oid}:sm/s.txt:S2\n",
+        ),
+        (
+            "read",
+            show.replace("<target>", target_oid).replace("<path>", "a.txt"),
+            "A\nB\n",
+        ),
+        ("blob read", read.replace("<blob>", blob), "A\nB\n"),
+    ):
+        proc = _run_sh(line, repo)
+        check(
+            f"the prompt's {name} command runs nothing, in the repo or its submodule",
+            (labels := ran()) == [] and proc.stdout == want,
+            json.dumps([labels, proc.stdout[-200:], proc.stderr[-200:]]),
+        )
+
 
 def test_rendered_commands_run_nothing_the_repos_config_names() -> None:
     """The git commands prompt.md gives, run in a repo whose config names commands."""
