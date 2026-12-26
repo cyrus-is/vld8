@@ -93,24 +93,26 @@ GIT_CONFIG_ARGS = (
     "safe.bareRepository=explicit",
 )
 
-# The options every `git fetch` in the skill carries, so no hook, program the
-# repo's git config names or submodule's own config runs with it. A hooksPath
-# that isn't a directory turns hook files off. hook.<event>.enabled does it for
-# hooks set in git's config, which git has had since 2.54; it works by event from
-# 2.55, and does nothing before. maintenance.auto is the garbage collection that
-# ends a fetch and has hooks of its own.
+# The options every `git fetch` in the skill carries. The fetch then starts no
+# hook, fsmonitor or automatic maintenance, and doesn't fetch in submodules. The
+# repo's settings for reaching a remote still apply. A hooksPath that isn't a
+# directory turns hook files off. hook.<event>.enabled does it for hooks set in
+# git's config, which git has had since 2.54; it works by event from 2.55, and
+# does nothing before. maintenance.auto is the garbage collection that ends a
+# fetch and has hooks of its own.
 SKILL_GIT_FETCH = (
     "git -c core.fsmonitor=false -c core.hooksPath=/dev/null "
     "-c hook.reference-transaction.enabled=false -c maintenance.auto=false "
     "fetch --no-recurse-submodules"
 )
 
-# The options for checking out a PR's files. With hooks on, one that installs
-# dependencies after a checkout would run the PR's own install scripts.
+# The options for checking out a PR's files and submodules. A hook that installs
+# dependencies after a checkout would run the PR's own install scripts. A checkout
+# fetches too, in a partial clone or for a submodule, so maintenance is off too.
 SKILL_GIT_CHECKOUT_OPTIONS = (
     "-c core.fsmonitor=false -c core.hooksPath=/dev/null "
     "-c hook.post-checkout.enabled=false -c hook.post-index-change.enabled=false "
-    "-c hook.reference-transaction.enabled=false"
+    "-c hook.reference-transaction.enabled=false -c maintenance.auto=false"
 )
 
 # What `git rev-parse --local-env-vars` lists: variables from the calling
@@ -2077,8 +2079,8 @@ class SkillGenerator:
             f"   path, `<wt>` below, is `${{TMPDIR:-/tmp}}/vld8-<repo>-pr-123`, where `<repo>` is this\n"
             f"   repository's directory name.\n"
             f"   - Fetch the head: {fetch_chain}\n"
-            f"   - `git worktree remove --force <wt> 2>/dev/null; git {SKILL_GIT_CHECKOUT_OPTIONS} worktree add --detach <wt> <headRefOid>`. Keep its options: with hooks on, one that installs dependencies after a checkout would run the PR's code. If that fails (usually because none of the fetches brought the PR's commit), run no Phase 0 stage, review the diff, and say in the report that Phase 0 didn't run and why.\n"
-            f"   - Same-repository PR not treated as a fork (Phase 0 says when to): first run `git -C <wt> config --get-regexp '^submodule\\..*\\.update$' '^!'`, which lists each submodule whose update runs a command from the git config. If it prints nothing, run `git -C <wt> {SKILL_GIT_CHECKOUT_OPTIONS} submodule update --init --recursive`. If it prints any, leave the submodules out, tell the user which settings it named, and say in the report that the submodules weren't checked out. A fork's PR, or one treated as a fork, follows Phase 0's fork rule instead.\n"
+            f"   - `git worktree remove --force <wt> 2>/dev/null; git {SKILL_GIT_CHECKOUT_OPTIONS} worktree add --detach <wt> <headRefOid>`. Keep its options: a hook that installs dependencies after a checkout would run the PR's code. If that fails (usually because none of the fetches brought the PR's commit), run no Phase 0 stage, review the diff, and say in the report that Phase 0 didn't run and why.\n"
+            f"   - Same-repository PR not treated as a fork (Phase 0 says when to): first run, on its own, `git -C <wt> config --get-regexp '^submodule\\..*\\.update$' '^!'`, which lists each submodule whose update runs a command from the git config. Finding none is the normal case: it exits 1, which isn't a failure, so don't join it to the update with `&&`. If it prints nothing, run `git -C <wt> {SKILL_GIT_CHECKOUT_OPTIONS} submodule update --init --recursive`. If it prints any, leave the submodules out, tell the user which settings it named, and say in the report that the submodules weren't checked out. A fork's PR, or one treated as a fork, follows Phase 0's fork rule instead.\n"
             f"   - Shell state doesn't carry from one command to the next, so run each as `cd <wt> && …` in a single call.\n"
             f"   - Run Phase 0 there, and read the PR's surrounding code there in Phases 1–3. Without a worktree, read it at the PR's head, never in your checkout: {read_at_head}\n"
             f"   - Remove it with `git worktree remove --force <wt>` when the review ends, including when it stops early.\n"

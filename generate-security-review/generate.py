@@ -98,12 +98,13 @@ GIT_CONFIG_ARGS = (
     "safe.bareRepository=explicit",
 )
 
-# The options every `git fetch` in the skill carries, so no hook, program the
-# repo's git config names or submodule's own config runs with it. A hooksPath
-# that isn't a directory turns hook files off. hook.<event>.enabled does it for
-# hooks set in git's config, which git has had since 2.54; it works by event from
-# 2.55, and does nothing before. maintenance.auto is the garbage collection that
-# ends a fetch and has hooks of its own.
+# The options every `git fetch` in the skill carries. The fetch then starts no
+# hook, fsmonitor or automatic maintenance, and doesn't fetch in submodules. The
+# repo's settings for reaching a remote still apply. A hooksPath that isn't a
+# directory turns hook files off. hook.<event>.enabled does it for hooks set in
+# git's config, which git has had since 2.54; it works by event from 2.55, and
+# does nothing before. maintenance.auto is the garbage collection that ends a
+# fetch and has hooks of its own.
 SKILL_GIT_FETCH = (
     "git -c core.fsmonitor=false -c core.hooksPath=/dev/null "
     "-c hook.reference-transaction.enabled=false -c maintenance.auto=false "
