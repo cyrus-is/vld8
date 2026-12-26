@@ -1,25 +1,25 @@
 # vld8 roadmap: from 2.0 to the original pipeline
 
-**Status:** approved 2026-11-23; revised 2026-11-24 for the code-first conversion (`docs/plans/2026-11-24-code-first-engine.md`), approved when #122 merged on 2026-11-25; that approval was the design review, per `ENGINEERING.md`. Progress updated 2026-12-25.
+**Status:** approved 2026-11-23; revised 2026-11-24 for the code-first conversion (`docs/plans/2026-11-24-code-first-engine.md`), approved when #122 merged on 2026-11-25; that approval was the design review, per `ENGINEERING.md`. Progress updated 2026-12-26.
 
 **Design:**
 - The restructure plan, `docs/plans/2026-11-23-restructure.md` (landed in PR #45), holds the reasoning, the alternatives and the risks.
 - The code-first engine design, `docs/plans/2026-11-24-code-first-engine.md`, reshapes releases 2.1–2.4.
 - This roadmap puts both in order and says what each release has to prove.
 
-**Where we are (2026-12-25):**
+**Where we are (2026-12-26):**
 - **Released:**
   - vld8 2.0.0 shipped the rename, the generator fixes and the install fixes.
   - 2.0.1 fixed three review-guidance defects found by validation (#92–#94) and added `vld8 install --preview` (#81).
   - 2.0.2 (2026-12-09) shipped map schema 1.2, the Python 3.14 floor, the 2.0.x fixes and hardening, four new `vld8 map` verbs (`hash`, `skill`, `check-path` and `links`), and 2.1's CLI helpers, which no skill calls yet.
   - 2.0.3 (2026-12-20) gave the security review an UNVERIFIED state, audit verdicts and checks that read only committed files (#296), ran the map crawl in Claude Code's `--restricted` mode with none of the user's settings (#289), and hardened the map skills and crawl (#284, #285, #287, #288).
-- **Ready to release:** 2.0.4 is on `staging`, with its version bump (#312):
-  - the security review fitted to its repository (#298): investigations from the detected platforms, a short architecture brief from the map, work sized by lines of code, and the map read when the audit runs (#308); a checklist loads only on evidence that the repository uses the technology (#307); the audit's rules and exclusions settled (#310);
-  - one meaning for an endpoint's `public` flag, reachable from outside the host it runs on, with or without a login (#306, for #244). #231's run check and #141's listeners (2.4) are the lasting fixes;
-  - the map skill's safety checks run before it opens anything in the repository, and the generated git commands no longer start an fsmonitor or signature program that a repository's config names (#310, #311);
-  - the CLI and skill inconsistencies that #300's command audit found (#309, for #301).
+  - 2.0.4 (2026-12-26) shipped:
+    - the security review fitted to its repository (#298): investigations from the detected platforms, a short architecture brief from the map, work sized by lines of code, and the map read when the audit runs (#308); a checklist loads only on evidence that the repository uses the technology (#307); the audit's rules and exclusions settled (#310);
+    - one meaning for an endpoint's `public` flag, reachable from outside the host it runs on, with or without a login (#306, for #244). #231's run check and #141's listeners (2.4) are the lasting fixes;
+    - the map skill's safety checks run before it opens anything in the repository, and the generated git commands no longer start an fsmonitor or signature program that a repository's config names (#310, #311);
+    - the CLI and skill inconsistencies that #300's command audit found (#309, for #301).
 
-  It waits on Cyrus's go-ahead. Applying the repository's own review rules (#298's item 13) stays with #52, in 2.1 behind `--preview 2.1`.
+    Applying the repository's own review rules (#298's item 13) stays with #52, in 2.1 behind `--preview 2.1`.
 - **Built, not yet in use:** 2.1's verbs, shipped in 2.0.2:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
@@ -182,7 +182,6 @@ Every item below traces to one of these:
 | Archive `scrutineer` on PyPI | Cyrus | Rename |
 | Update the GitHub repo description, which still describes Scrutineer | Cyrus | Rename |
 | Point vld8.ai at cyrus.is/building/vld8 | Cyrus | Plan D8 |
-| **Release 2.0.4:** the security review fitted to its repository (#298), the map's `public` rule (#244), and the fixes listed under *Where we are* are on `staging`, with the version bump (#312). It waits on Cyrus's go-ahead. The notes must call out what changes for an existing setup:<br>• each repo's skills must be regenerated: `vld8 install --force` keeps the map, and `/vld8-setup --force` crawls again;<br>• a map made before 2.0.4 can use the older reading of `public`, so re-crawl; the crawl's report names the components it left as they were (#306);<br>• fewer checklists load, and each one left out is named (#307);<br>• a component or `--deep` audit reads committed files only (#310);<br>• a `--deep` audit covers at most 12 areas unless asked for the rest, and one that needs more can't end CLEAR (#308);<br>• `/vld8-map` and `/vld8-setup` stop on a broken link in the user's `PATH`, or an entry they can't follow, even when no crawl is needed; `vld8 install --crawl` doesn't (#311);<br>• `vld8 review report` needs `--findings` (#309);<br>• the PyYAML floor is 6.0.5 (#304, #305) | Cyrus | Release train |
 | **The replay** (#125), on consumer loops' recorded history (private):<br>• the candidate lister is frozen before the test changes are chosen, and no change that informed the design is eligible;<br>• three arms: the old prompt, today's thorough prompt, and that prompt plus vld8's code findings and candidates;<br>• win, partial, tie and loss outcomes are fixed before any run.<br>The result decides how much of 2.2's candidate machinery gets built | vld8 | Design §15 |
 | Write `decisions/` records (#174) for: the MCP auditor built instead of the triage layer (April, written up after the fact); the rename (D7); dev-tooling positioning (D3). Also the design's decisions D9–D11, D13, D14 and D17, design §17; D12, D15 and D16 are recorded | vld8 | STD, CR-8 |
 | **Follow-ups from the 2.0.x fixes and hardening:** <br>• addressed by merged PRs and closed: #216, #217, #224, #226, #227, #233, #235, #241 and #242 (see Done), a root component by name (#228, by #262), the map validator's origin lookup (#243, by #272), #257 and #259 (by #284, #285 and #287), #294 (by #296), what an endpoint's `public` flag means (#244, by #306), the security review fitted to its repository (#298, by #307, #308 and #310), and the inconsistencies found by #300's command audit (#301, by #305 and #309); <br>• open: crawling a symlink-free copy of the tree (#230); checking that declared services exist and run (#231); an fd-based walk for map reads (#290); schema 1.3's validator checks (#291); and the follow-ups from the reviews of #245, #252 and #284–#289 (#246, #261, #286, #292, #293) | vld8 | Reviews |
@@ -205,7 +204,7 @@ Every item below traces to one of these:
 
 **What ships:** the three verbs, with 2.1's precision items placed where they belong (design §9). The skills switch to them behind the 2.1 preview flag (see *Release train*), and today's generated skills stay the default until the gate passes. The commands themselves ship earlier, as CLI helpers no skill calls.
 
-**Built (2026-11-25 and 26), on `staging`.** No skill calls the new commands yet:
+**Built (2026-11-25 and 26), released in 2.0.2.** No skill calls the new commands yet:
 - findings contract v1 with fingerprints (#144);
 - `vld8 review report` (#152);
 - `vld8 checks --changed` and `vld8 review size` (#153);
