@@ -19,8 +19,10 @@ import ast
 import codecs
 import contextlib
 import copy
+import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import re
@@ -36,6 +38,7 @@ import time
 import types
 import unicodedata
 import urllib.parse
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -4388,6 +4391,20 @@ def _fill(template: str, **values: str) -> str:
     return template
 
 
+# With these options a fetch starts no hook, fsmonitor or automatic maintenance, and
+# doesn't fetch in submodules. The repo's settings for reaching a remote still apply.
+_SAFE_FETCH = (
+    "git -c core.fsmonitor=false -c core.hooksPath=/dev/null "
+    "-c hook.reference-transaction.enabled=false -c maintenance.auto=false "
+    "fetch --no-recurse-submodules"
+)
+# These keep the same from starting when a PR's files are checked out.
+_SAFE_CHECKOUT = (
+    "-c core.fsmonitor=false -c core.hooksPath=/dev/null "
+    "-c hook.post-checkout.enabled=false -c hook.post-index-change.enabled=false "
+    "-c hook.reference-transaction.enabled=false -c maintenance.auto=false"
+)
+
 # Where the skills fetch a PR's head from when `origin` isn't its repository.
 _UPSTREAM_FETCH = (
     "fetch the same way from the upstream repository instead: from its remote if you "
@@ -4753,7 +4770,8 @@ def check_security_filter_and_verdicts(text: str, label: str) -> None:
     )
     check(
         f"{label}: Mode 2 fetches the PR's head, a fork's included, for its checks",
-        "3. Fetch the PR's head, which the checks in **Check Before You Discard** read: `git -c core.fsmonitor=false fetch origin pull/123/head`."
+        "3. Fetch the PR's head, which the checks in **Check Before You Discard** "
+        f"read: `{_SAFE_FETCH} origin pull/123/head`."
         in flat
         and f"If that fails, or `git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), {_UPSTREAM_FETCH}"
         in flat,
@@ -6431,6 +6449,62 @@ def _plant_programs(repo: Path, tag: str, ran: Path) -> None:
         _git(repo, "config", key, command)
 
 
+# The hooks a checkout or a fetch can run.
+_CHECKOUT_HOOKS = (
+    "post-checkout",
+    "post-index-change",
+    "pre-auto-gc",
+    "reference-transaction",
+)
+
+
+def _plant_hook_files(git_dir: Path, tag: str, ran: Path) -> None:
+    """Give a git directory, or a template for one, a file for each hook."""
+    (git_dir / "hooks").mkdir(parents=True, exist_ok=True)
+    for event in _CHECKOUT_HOOKS:
+        hook = git_dir / "hooks" / event
+        hook.write_text(f"#!/bin/sh\necho {tag}-hook-file >> {shlex.quote(str(ran))}\n")
+        hook.chmod(0o755)
+
+
+def _plant_user_config(config: Path, ran: Path, hooks: bool) -> None:
+    """Have the user's git config name programs for git to run in any repo.
+
+    One is for the garbage collection that ends a fetch, which gc.auto=1 has
+    collect as soon as it finds what _plant_junk leaves. With ``hooks``, there is
+    one for each hook too.
+    """
+    log = f">> {shlex.quote(str(ran))}"
+    settings = {
+        "gc.auto": "1",
+        "gc.autoDetach": "false",
+        "maintenance.autoDetach": "false",
+        "maintenance.strategy": "gc",
+        "gc.recentObjectsHook": f"echo gc {log}; :",
+    }
+    for event in _CHECKOUT_HOOKS if hooks else ():
+        settings[f"hook.planted-{event}.command"] = f"echo config-{event} {log}; :"
+        settings[f"hook.planted-{event}.event"] = event
+    for key, value in settings.items():
+        _git(config.parent, "config", "-f", str(config), key, value)
+
+
+def _plant_junk(git_dir: Path) -> None:
+    """Leave two loose objects for git's garbage collection to collect.
+
+    It samples objects/17. They are unreachable and a month old, so it asks
+    gc.recentObjectsHook about them, then prunes them.
+    """
+    old = time.time() - 30 * 86400
+    blobs = (b"blob 9\0junk %04d" % i for i in range(10000))
+    named = ((hashlib.sha1(blob).hexdigest(), blob) for blob in blobs)
+    for oid, blob in itertools.islice((n for n in named if n[0][:2] == "17"), 2):
+        path = git_dir / "objects" / "17" / oid[2:]
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(zlib.compress(blob))
+        os.utime(path, (old, old))
+
+
 def _ran(ran: Path, commands: list[str], repo: Path) -> tuple[set[str], list]:
     """The planted programs that `commands` ran in `repo`, and each one's result."""
     ran.write_text("")
@@ -6562,8 +6636,9 @@ _SAFE_DIFF = (
 
 # The options that keep a program the repo's config names from running.
 _SAFE_OPTIONS = re.compile(
-    r" (?:-c core\.fsmonitor=false|--no-(?:ext-diff|textconv|show-signature|filters)"
-    r"|--submodule=short|--pretty=medium)(?= )"
+    r" (?:-c (?:core\.fsmonitor|hook\.[a-z-]+\.enabled|maintenance\.auto)=false"
+    r"|-c core\.hooksPath=/dev/null|--submodule=short|--pretty=medium"
+    r"|--no-(?:ext-diff|textconv|show-signature|filters|recurse-submodules))(?= )"
 )
 
 
@@ -6596,9 +6671,10 @@ def check_skill_git_runs_nothing(outputs: dict, base: Path) -> None:
     sub = make_repo(base, "git-sub", {"s.py": "old\n"})
     repo = make_repo(base, "git-repo", files)
     allow = ("-c", "protocol.file.allow=always")
-    _git(repo, *allow, "submodule", "add", str(sub), "sub")
+    _git(repo, *allow, "submodule", "add", "--name", "My sub", str(sub), "sub")
     _git(repo, "commit", "-qm", "submodule")
-    # A pull request that moves the submodule, which a fetch then looks into.
+    # A pull request that moves the submodule, which a fetch then looks into. No
+    # branch holds its new commit, so an update fetches after it clones.
     origin = base / "git-origin"
     _git(base, *allow, "clone", "-q", "--recurse-submodules", str(repo), str(origin))
     (sub / "s.py").write_text("newer\n")
@@ -6606,6 +6682,10 @@ def check_skill_git_runs_nothing(outputs: dict, base: Path) -> None:
     _git(origin, *allow, "submodule", "update", "-q", "--remote")
     _git(origin, "commit", "-qam", "pull request")
     _git(origin, "update-ref", "refs/pull/123/head", "HEAD")
+    _git(sub, "update-ref", "refs/pull/1/head", "HEAD")
+    _git(sub, "reset", "-q", "--hard", "HEAD~1")
+    _git(sub, "config", "uploadpack.allowAnySHA1InWant", "true")
+    _git(origin, "config", "uploadpack.allowFilter", "true")
     head = _run_sh("git rev-parse HEAD", origin).stdout.strip()
     for name in ("origin", "upstream"):
         _git(repo, "remote", "add", name, str(origin))
@@ -6619,12 +6699,26 @@ def check_skill_git_runs_nothing(outputs: dict, base: Path) -> None:
     for where, tag in ((repo, "repo"), (repo / "sub", "sub")):
         _plant_programs(where, tag, ran)
     _git(repo, "commit", "-qS", "--allow-empty", "-m", "signed")
+    # git turns off config's hooks by event since 2.55 (2.54 does it only by name),
+    # and has had the garbage collection's hook since 2.42.
+    version = _git_version()
+    config_hooks, gc_hook = version >= (2, 55), version >= (2, 42)
+    # A new worktree clones its submodules, whose hooks come from the user's
+    # template and config, and whose loose objects come with them.
+    template, config = base / "git-template", base / "git-user-config"
+    _plant_hook_files(repo / ".git", "repo", ran)
+    _plant_hook_files(repo / ".git" / "modules" / "My sub", "sub", ran)
+    _plant_hook_files(template, "template", ran)
+    _plant_user_config(config, ran, config_hooks)
+    _plant_junk(sub / ".git")
+    pack = f"echo sub-uploadpack >> {shlex.quote(str(ran))}; git-upload-pack"
+    _git(repo / "sub", "config", "remote.origin.uploadpack", pack)
 
-    values = {"wt": str(base / "git-wt"), "headRefOid": head, "base": "main"}
+    values = {"headRefOid": head, "base": "main"}
     values |= {"commit": "HEAD", "rev": "HEAD", "path": "a.py", "pattern": "old"}
     every = {c for found in given.values() for c in found}
     # The upstream repository's remote, or its URL, takes `origin`'s place.
-    chain = next(c for c in every if c.endswith(" fetch origin pull/123/head"))
+    chain = next(c for c in every if c == f"{_SAFE_FETCH} origin pull/123/head")
     every |= {chain.replace(" origin ", f" {r} ") for r in ("upstream", f"'{origin}'")}
     steps = (" fetch ", " worktree add ", " submodule ", "git worktree remove")
 
@@ -6635,41 +6729,117 @@ def check_skill_git_runs_nothing(outputs: dict, base: Path) -> None:
 
     commands = sorted(every, key=step)
 
-    def run(command: str) -> tuple[set[str], subprocess.CompletedProcess]:
-        line = "export GIT_ALLOW_PROTOCOL=file; " + _fill(command, **values)
-        started, (done,) = _ran(ran, [line], repo)
+    checkout = next(c for c in commands if " worktree add " in c)
+    update = next(c for c in commands if " submodule update " in c)
+    env = f"GIT_CONFIG_GLOBAL={shlex.quote(str(config))} "
+    env += f"GIT_TEMPLATE_DIR={shlex.quote(str(template))}"
+
+    def run(
+        command: str, where: Path = repo
+    ) -> tuple[set[str], subprocess.CompletedProcess]:
+        if " submodule update " in command:
+            # It clones only in a new worktree.
+            run(checkout, where)
+        # A garbage collection prunes the last ones.
+        _plant_junk(where / ".git")
+        line = f"export GIT_ALLOW_PROTOCOL=file {env}; "
+        line += _fill(command, wt=f"{where}-wt", **values)
+        started, (done,) = _ran(ran, [line], where)
         return started, done
 
     # Each option keeps some command from running a program, on its own.
+    without = {
+        (option, command): run(command.replace(option, "", 1))[0]
+        for command in commands
+        for option in _SAFE_OPTIONS.findall(command)
+    }
     needed: dict[str, set[str]] = {}
-    for command in commands:
-        for option in _SAFE_OPTIONS.findall(command):
-            names = run(command.replace(option, "", 1))[0]
-            needed.setdefault(option, set()).update(names)
+    for (option, _), names in without.items():
+        needed.setdefault(option, set()).update(names)
     planted = set().union(*needed.values())
+    # The options this git doesn't have, or has nothing planted for.
+    gc_off = " -c maintenance.auto=false"
+    idle = {o for o in needed if o.startswith(" -c hook.") and not config_hooks}
+    idle |= set() if gc_hook else {gc_off}
     check(
         f"without any one of the options that turn a program off, one of the skills' git commands runs it {needed}",
-        len(needed) == 7
-        and all(needed.values())
+        len(needed) == 13
+        and all(needed[o] for o in {*needed} - idle)
+        and planted >= {"repo-hook-file", "template-hook-file", "sub-uploadpack"}
         and planted
         >= {f"{t}-{p}" for t in ("repo", "sub") for p in ("fsmonitor", "external")}
         | {"repo-clean", "repo-textconv", "repo-gpg"},
     )
+    # A fetch that skips submodules doesn't read the index, and a checkout fetches
+    # only in a partial clone. These fetches update no ref, and older git runs no
+    # hook for that: 2.47 doesn't, and 2.54 does.
+    unproven = {
+        (option, command)
+        for (option, command), names in without.items()
+        if not names
+        and option not in idle
+        and (command in (checkout, update) or command.startswith(_SAFE_FETCH))
+        and (option, command) != (gc_off, checkout)
+        and not (option == " -c core.fsmonitor=false" and " fetch " in command)
+        and not (
+            option == " -c core.hooksPath=/dev/null"
+            and " fetch " in command
+            and version < (2, 54)
+        )
+    }
+    check(
+        f"each fetch, checkout and submodule update runs a program without any one of its options {unproven}",
+        not unproven,
+    )
+    # A partial clone's checkout fetches the files it lacks.
+    partial = {}
+    for name, command in (
+        ("git-partial", checkout),
+        ("git-partial-gc", checkout.replace(gc_off, "")),
+    ):
+        url = f"file://{origin}"
+        _git(base, *allow, "clone", "-qn", "--filter=blob:none", url, name)
+        run(chain, base / name)
+        partial[name] = run(command, base / name)[0]
+        partial[name] |= {p.name for p in base.glob(f"{name}-wt/*.py")}
+    check(
+        f"peer: a partial clone's checkout, which fetches, starts no garbage collection {partial}",
+        partial["git-partial"] == {"a.py"}
+        and partial["git-partial-gc"] >= ({"gc", "a.py"} if gc_hook else {"a.py"}),
+    )
     results = {c: run(c) for c in commands}
     started = {c: names for c, (names, _) in results.items() if names}
-    failed = [c for c, (_, done) in results.items() if done.returncode]
+    # `git config --get-regexp` exits 1 when no setting matches.
+    lookup = next(c for c in commands if " config --get-regexp " in c)
+    failed = [c for c, (_, done) in results.items() if done.returncode != (c == lookup)]
     subcommands = {re.sub(r"^git (?:-[cC] \S+ )*(\S+).*", r"\1", c) for c in commands}
     check(
         f"no git command the review skills or the map skill give runs such a program, in the repo or a submodule {started} {failed}",
         not started
         and not failed
         and subcommands
-        == {"cat-file", "diff", "diff-index", "fetch", "grep", "hash-object", "log"}
+        == {"cat-file", "config", "diff", "diff-index", "fetch", "grep"}
+        | {"hash-object", "log"}
         | {"ls-files", "ls-tree", "remote", "rev-parse", "show", "submodule"}
         | {"worktree"}
         and "+old, changed\n" in results[f"{_SAFE_DIFF}main...HEAD"][1].stdout
         and "    signed\n"
         in next(results[c][1].stdout for c in commands if " log " in c),
+    )
+    # A submodule's update can be a command, which no option turns off.
+    key = "submodule.My sub.update"
+    found = {}
+    for value in ("none", f"!echo repo-update >> {shlex.quote(str(ran))}; :"):
+        _git(repo, "config", key, value)
+        run(checkout)
+        looked = run(lookup)[1]
+        found[value[0]] = (looked.returncode, looked.stdout, run(update)[0])
+    _git(repo, "config", "--unset", key)
+    check(
+        f"peer: before a submodule update, the skill's lookup names one that runs a command, and passes one set to none {found}",
+        found["n"] == (1, "", set())
+        and found["!"][1].startswith(f"{key} !echo ")
+        and found["!"][2] == {"repo-update"},
     )
 
 
@@ -8042,14 +8212,25 @@ def main() -> int:
     # #93: Phase 0 runs on the PR's head, in a worktree, and not on a fork's code unasked.
     check(
         "peer: Mode 2 checks the PR out in a worktree for Phase 0",
-        "`git -c core.fsmonitor=false fetch origin pull/123/head`" in py
+        f"`{_SAFE_FETCH} origin pull/123/head`" in py
         and _UPSTREAM_FETCH in py
         and "`--json sshUrl -q .sshUrl`" in py
-        and "git -c core.fsmonitor=false worktree add --detach <wt> <headRefOid>" in py
+        and f"git {_SAFE_CHECKOUT} worktree add --detach <wt> <headRefOid>" in py
         and "5. Review the diff." in py
         and "6. Post findings" in py,
     )
     flat = " ".join(py.split())
+    check(
+        "peer: Mode 2 updates submodules only when its lookup, run on its own, finds no command",
+        "first run, on its own, `git -C <wt> config --get-regexp "
+        "'^submodule\\..*\\.update$' '^!'`, which lists each submodule whose update "
+        "runs a command from the git config. Finding none is the normal case: it exits "
+        "1, which isn't a failure, so don't join it to the update with `&&`. If it "
+        "prints nothing, run "
+        f"`git -C <wt> {_SAFE_CHECKOUT} submodule update --init --recursive`. If it "
+        "prints any, leave the submodules out, tell the user which settings it named, "
+        "and say in the report that the submodules weren't checked out." in flat,
+    )
     check(
         "peer: Phase 0 runs nothing on a fork's code, linters included, without a go-ahead",
         "isCrossRepository: true" in flat
@@ -8135,7 +8316,7 @@ def main() -> int:
         "worktree" not in no_phase0
         and "Read surrounding code at the PR's head, never in your checkout"
         in no_phase0
-        and "`git -c core.fsmonitor=false fetch origin pull/123/head`" in no_phase0
+        and f"`{_SAFE_FETCH} origin pull/123/head`" in no_phase0
         and _UPSTREAM_FETCH in no_phase0
         and "`--json sshUrl -q .sshUrl`" in no_phase0
         and "`git cat-file -e <headRefOid>`" in no_phase0
@@ -8201,7 +8382,7 @@ def main() -> int:
     peer_chain = _between(py, "- Fetch the head: ", "\n")
     check(
         "security: Mode 2 fetches the PR's head with the peer skill's fetch chain",
-        "`git -c core.fsmonitor=false fetch origin pull/123/head`" in peer_chain
+        f"`{_SAFE_FETCH} origin pull/123/head`" in peer_chain
         and "3. Fetch the PR's head, which the checks in **Check Before You Discard** "
         f"read: {peer_chain}\n"
         in sec,
