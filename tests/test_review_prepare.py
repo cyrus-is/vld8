@@ -631,6 +631,17 @@ def test_component_deep_fast_tier_and_security_lens() -> None:
             and "Go" in sec_prompt,
         )
 
+        skill_rule = "check of a secret (login, OTP, reset or invite token, API key)"
+        skill = ROOT / "generate-security-review" / "generate.py"
+        check(
+            "the security prompt asks for the rate limits the security skill reports",
+            "Rate limits on checks of a secret (login, OTP, reset or invite token, "
+            "API key); a limit whose absence only costs availability is not a finding\n"
+            in universal_slice
+            and skill_rule in " ".join(skill.read_text(encoding="utf-8").split())
+            and "pagination" not in universal_slice,
+        )
+
         # --tier fast: skips prompt.md, exits 0 cleanly, exits 1 on blocking findings.
         fast_clean = prepare.prepare_review(
             repo=repo,

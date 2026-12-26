@@ -15,13 +15,14 @@ it, and mention it in your report. In those names, `\xNN`, `\uNNNN` and `\UNNNNN
 each stand for the one character with that hex code, such as `\x0a` for a newline.
 
 Names from the code under review, such as a pull request's file names, and search
-patterns made from it can hold shell syntax. In any command you run, put each one in
-single quotes, writing a `'` inside it as `'\''`; never leave one unquoted or put it
-inside double quotes, where `$(...)` and backticks still run. Give `git grep` its pattern
-after `-e`, with `--` after the commit, and mark a path after it as literal, so git
-doesn't read it as a pattern. Give git `-c core.precomposeunicode=false` before a
-command that takes such a name or pattern, or git on macOS rewrites an accented one to
-another Unicode form, which can name another file:
+patterns made from it can hold shell syntax. In any command you run or name for the user
+to run, put each one in single quotes, writing a `'` inside it as `'\''`; never leave
+one unquoted or put it inside double quotes, where `$(...)` and backticks still run. Give
+`git grep` its pattern after `-e`, with `--` after the commit, and mark a path after it
+as literal, so git doesn't read it as a pattern. Give git
+`-c core.precomposeunicode=false` before a command that takes such a name or pattern, or
+git on macOS rewrites an accented one to another Unicode form, which can name another
+file:
 `git -c core.precomposeunicode=false grep -e '<pattern>' <commit> -- ':(literal)<path>'`.
 
 
@@ -68,7 +69,8 @@ This skill supports four modes based on the argument:
 ```
 /vld8-review
 ```
-Reviews the current branch's changes against main. Runs `git diff main...HEAD`.
+Reviews the current branch's changes against main. Runs
+`git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --submodule=short main...HEAD`.
 
 ### Mode 2: PR Review (numeric argument)
 ```
@@ -135,7 +137,7 @@ Parse `$ARGUMENTS`:
 
 0. **Verify before judging** — once the mode is known (step 1), and in Mode 2 once the PR is checked out (Mode 2 step 4): establish what the toolchain already proves, and stop if the code under review is red (see Phase 0)
 1. **Determine mode** — parse arguments (see Invocation Modes above)
-2. **Get the code** — Mode 1: `git diff main...HEAD`, Mode 2: `gh pr diff <number>`, Mode 3: read all files in component directory
+2. **Get the code** — Mode 1: run its `git diff`, Mode 2: `gh pr diff <number>`, Mode 3: read all files in component directory
    - **Size the diff before reading it** — see Diff Triage below. A review unit you cannot hold is a review you cannot trust.
 3. **Detect platforms** — scan file paths to determine which platform checklists apply:
    - `Sources/SampleApp`, `Package.swift`, `macOS/AppDelegate.swift`, `Tests/SampleAppTests` → **Swift (language & concurrency)**
@@ -313,8 +315,8 @@ installed.
 Run this first, before reading any code:
 
 ```
-git diff <base>...HEAD --shortstat
-git diff <base>...HEAD --numstat | awk '{split($3,a,"/"); k=a[1]"/"a[2]; add[k]+=$1; n[k]++} END {for (i in add) printf "%7d ins %4d files  %s\n", add[i], n[i], i}' | sort -rn
+git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --submodule=short --shortstat <base>...HEAD
+git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --submodule=short --numstat <base>...HEAD | awk '{split($3,a,"/"); k=a[1]"/"a[2]; add[k]+=$1; n[k]++} END {for (i in add) printf "%7d ins %4d files  %s\n", add[i], n[i], i}' | sort -rn
 ```
 
 In Mode 2, measure the PR, not your checkout. Your copy of its base branch can be

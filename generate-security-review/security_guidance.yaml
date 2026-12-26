@@ -27,6 +27,8 @@
 #       detect_content_in_tests: true when the block is about tests, so
 #         detect_content is searched in test directories too
 #       checklist: List of specific, actionable security items
+#         that the skill's hard exclusions leave something of: one they always
+#         discard, such as a ReDoS, wastes the reviewer's time
 #         - id: unique identifier
 #           title: Short title
 #           pattern: What to look for (the vulnerable code pattern)
@@ -64,13 +66,6 @@ backend:
         secure_alternative: "Use `=` assignment for inner errors or use distinct variable names (`err2`, `innerErr`)"
         owasp: "A04:2021 Insecure Design"
         severity_if_found: HIGH
-
-      - id: go-goroutine-leak
-        title: Goroutine leak via fire-and-forget
-        pattern: "`go func()` without context cancellation, timeout, or WaitGroup"
-        secure_alternative: "Pass `context.Context` with timeout; use `errgroup.Group` or `sync.WaitGroup` for lifecycle management"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: MEDIUM
 
       - id: go-race-condition
         title: Shared state without synchronization
@@ -119,13 +114,6 @@ backend:
         pattern: "`slog`, `log`, or `fmt.Printf` logging raw request bodies, auth responses, emails, phone numbers, or tokens"
         secure_alternative: "Log only non-sensitive identifiers (user ID, request ID); redact or omit PII fields"
         owasp: "A09:2021 Security Logging and Monitoring Failures"
-        severity_if_found: MEDIUM
-
-      - id: go-unbounded-read
-        title: Unbounded request body read
-        pattern: "`io.ReadAll(r.Body)` without `http.MaxBytesReader` — allows memory exhaustion via large payloads"
-        secure_alternative: "Wrap with `http.MaxBytesReader(w, r.Body, maxBytes)` before reading"
-        owasp: "A04:2021 Insecure Design"
         severity_if_found: MEDIUM
 
       - id: go-template-injection
@@ -230,13 +218,6 @@ backend:
         owasp: "A05:2021 Security Misconfiguration"
         severity_if_found: MEDIUM
 
-      - id: py-regex-dos
-        title: ReDoS via catastrophic backtracking
-        pattern: "User input matched against regex with nested quantifiers like `(a+)+`, `(a|a)*`, `(.*a){x}`"
-        secure_alternative: "Use `re2` library or audit regex for polynomial/exponential complexity; add timeout with `regex` library"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: MEDIUM
-
   java:
     name: Java
     detect_files:
@@ -289,10 +270,10 @@ backend:
         owasp: "A02:2021 Cryptographic Failures"
         severity_if_found: HIGH
 
-      - id: java-log-injection
-        title: Log injection
-        pattern: "User input passed directly to `logger.info()`, `logger.error()`, etc. without sanitization — enables log forging"
-        secure_alternative: "Use parameterized logging: `logger.info('User: {}', userId)` and strip newlines from user input"
+      - id: java-pii-logs
+        title: PII in log statements
+        pattern: "`logger.info()`, `logger.debug()`, or `System.out.println()` given raw request bodies, auth responses, emails, phone numbers, or tokens"
+        secure_alternative: "Log only non-sensitive identifiers (user ID, request ID); redact or omit PII fields"
         owasp: "A09:2021 Security Logging and Monitoring Failures"
         severity_if_found: MEDIUM
 
@@ -309,13 +290,6 @@ backend:
         secure_alternative: "Use `AES/GCM/NoPadding` or `AES/CBC/PKCS5Padding` with random IV"
         owasp: "A02:2021 Cryptographic Failures"
         severity_if_found: HIGH
-
-      - id: java-regex-dos
-        title: ReDoS via Pattern
-        pattern: "`Pattern.compile()` with nested quantifiers on user input without timeout"
-        secure_alternative: "Audit regex complexity; use `Matcher` with a timeout thread or limit input length"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: MEDIUM
 
   node:
     name: Node.js / JavaScript / TypeScript
@@ -402,13 +376,6 @@ backend:
         owasp: "A07:2021 Identification and Authentication Failures"
         severity_if_found: CRITICAL
 
-      - id: node-regex-dos
-        title: ReDoS via user input
-        pattern: "`new RegExp(userInput)` or complex regex with nested quantifiers on user data"
-        secure_alternative: "Escape user input with a regex escape function; use `re2` library for untrusted patterns"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: MEDIUM
-
       - id: node-open-redirect
         title: Open redirect
         pattern: "`res.redirect(req.query.url)` or `res.redirect(req.body.returnUrl)` without validation"
@@ -435,26 +402,12 @@ backend:
         owasp: "A04:2021 Insecure Design"
         severity_if_found: MEDIUM
 
-      - id: rust-unwrap-panic
-        title: Unwrap/expect on untrusted input
-        pattern: "`.unwrap()` or `.expect()` on `Result`/`Option` from user input, network, or file I/O — panics in production"
-        secure_alternative: "Use `?` operator, `match`, or `.unwrap_or_default()` for error handling on untrusted input"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: MEDIUM
-
       - id: rust-sql-format
         title: SQL injection via format!
         pattern: "`format!()` or string interpolation used to build SQL queries"
         secure_alternative: "Use query builder with bind params: `sqlx::query('SELECT * WHERE id = $1').bind(id)`"
         owasp: "A03:2021 Injection"
         severity_if_found: CRITICAL
-
-      - id: rust-unchecked-index
-        title: Unchecked array/slice indexing
-        pattern: "Direct index access `arr[i]` on untrusted index without bounds check — panics on out-of-bounds"
-        secure_alternative: "Use `.get(i)` which returns `Option`, or validate bounds before indexing"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: MEDIUM
 
       - id: rust-command-injection
         title: Command injection
@@ -465,8 +418,8 @@ backend:
 
       - id: rust-crypto-rand
         title: Weak random for security
-        pattern: "`rand::thread_rng()` for tokens or secrets — not cryptographically secure by default in all contexts"
-        secure_alternative: "Use `rand::rngs::OsRng` or `getrandom` crate for cryptographic randomness"
+        pattern: "Tokens, keys, or secrets from `SmallRng`, `fastrand`, or any generator given a fixed or guessable seed, such as `StdRng::seed_from_u64(...)`"
+        secure_alternative: "Use the `getrandom` crate, or `rand::rng()` (`rand::thread_rng()` before 0.9), which is cryptographically secure and seeded by the operating system"
         owasp: "A02:2021 Cryptographic Failures"
         severity_if_found: HIGH
 
@@ -792,13 +745,6 @@ web:
         pattern: "`[innerHTML]='userContent'` — Angular sanitizes by default but complex HTML may bypass it"
         secure_alternative: "Prefer text interpolation `{{ }}` when possible; audit that sanitizer handles the specific HTML patterns"
         owasp: "A03:2021 Injection"
-        severity_if_found: MEDIUM
-
-      - id: angular-http-interception
-        title: Missing auth interceptor
-        pattern: "HTTP calls via `HttpClient` to protected endpoints without an auth interceptor attaching tokens"
-        secure_alternative: "Implement `HttpInterceptor` that adds auth headers to outgoing requests"
-        owasp: "A07:2021 Identification and Authentication Failures"
         severity_if_found: MEDIUM
 
 # =============================================================================
@@ -1313,13 +1259,6 @@ infrastructure:
         owasp: "A07:2021 Identification and Authentication Failures"
         severity_if_found: CRITICAL
 
-      - id: tf-missing-logging
-        title: Missing audit logging
-        pattern: "AWS resources (ALB, S3, RDS) without access logging or CloudTrail configuration"
-        secure_alternative: "Enable access logs on ALBs, S3 server access logging, RDS audit logging"
-        owasp: "A09:2021 Security Logging and Monitoring Failures"
-        severity_if_found: MEDIUM
-
       - id: tf-public-rds
         title: Publicly accessible RDS
         pattern: "`publicly_accessible = true` on `aws_db_instance`"
@@ -1371,13 +1310,6 @@ infrastructure:
         secure_alternative: "Use `Secret` resources (base64), or external secrets operators (AWS SM, Vault)"
         owasp: "A07:2021 Identification and Authentication Failures"
         severity_if_found: HIGH
-
-      - id: k8s-no-resource-limits
-        title: Missing resource limits
-        pattern: "Containers without `resources.limits.cpu` and `resources.limits.memory`"
-        secure_alternative: "Set resource limits to prevent resource exhaustion attacks"
-        owasp: "A05:2021 Security Misconfiguration"
-        severity_if_found: LOW
 
       - id: k8s-host-network
         title: Host network/PID namespace
@@ -1590,25 +1522,11 @@ api:
         owasp: "A05:2021 Security Misconfiguration"
         severity_if_found: MEDIUM
 
-      - id: gql-depth-limit
-        title: Unbounded query depth
-        pattern: "No query depth limiting — allows deeply nested queries that cause exponential server load"
-        secure_alternative: "Use `graphql-depth-limit` or equivalent to cap query depth (typically 7-10 levels)"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: HIGH
-
-      - id: gql-complexity-limit
-        title: Unbounded query complexity
-        pattern: "No query complexity analysis — allows queries that resolve millions of objects"
-        secure_alternative: "Implement query cost analysis; reject queries exceeding complexity threshold"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: HIGH
-
-      - id: gql-batch-abuse
-        title: Batch query abuse
-        pattern: "GraphQL endpoint accepts arrays of queries without per-batch limits"
-        secure_alternative: "Limit batch size (e.g., max 10 operations per request)"
-        owasp: "A04:2021 Insecure Design"
+      - id: gql-batch-rate-limit
+        title: Batching past the rate limit on a secret
+        pattern: "One request holds many guesses at a password, code or token, as an array of operations or as aliases in one query, while the rate limit counts requests"
+        secure_alternative: "Count each operation and alias against the limit, or refuse more than one such mutation per request"
+        owasp: "A07:2021 Identification and Authentication Failures"
         severity_if_found: MEDIUM
 
       - id: gql-field-authz
@@ -1645,13 +1563,6 @@ api:
         owasp: "M5:2024 Insecure Communication"
         severity_if_found: HIGH
 
-      - id: grpc-unbounded-message
-        title: Unbounded message size
-        pattern: "`grpc.MaxRecvMsgSize` set to very large value or not set (default 4MB is usually fine)"
-        secure_alternative: "Set reasonable max message sizes for both client and server"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: LOW
-
 # =============================================================================
 # DATABASE PATTERNS
 # =============================================================================
@@ -1672,20 +1583,6 @@ database:
         secure_alternative: "Include tenant scoping in every query; consider Row-Level Security (RLS) as defense-in-depth"
         owasp: "A01:2021 Broken Access Control"
         severity_if_found: HIGH
-
-      - id: sql-unbounded-select
-        title: Unbounded SELECT
-        pattern: "`SELECT * FROM table` without `LIMIT` clause on list/search endpoints"
-        secure_alternative: "Add `LIMIT` clause with reasonable maximum (e.g., 200); implement pagination"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: MEDIUM
-
-      - id: sql-migration-data-loss
-        title: Destructive migration without rollback
-        pattern: "`DROP TABLE`, `DROP COLUMN`, `TRUNCATE` in migrations without corresponding down/rollback migration"
-        secure_alternative: "Use reversible migrations; rename before dropping; backup data before destructive changes"
-        owasp: "A04:2021 Insecure Design"
-        severity_if_found: MEDIUM
 
       - id: sql-sensitive-plaintext
         title: Sensitive data stored in plaintext
