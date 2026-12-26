@@ -1598,7 +1598,7 @@ def test_docs_and_skill_alignment() -> None:
             # An entry is taken and printed as it is, whatever the shell would make
             # of a `~` in an unquoted value (zsh with GLOB_SUBST) or of a
             # backslash given to echo (zsh).
-            odd = ["~/bin", "~/lib", "*", "a\\nb\\c", "%s", "-n"]
+            odd = ["~", "~root", "*", "a\\nb\\c", "%s", "-n"]
             glob = "setopt GLOB_SUBST\n" if name == "zsh" else ""
             check(
                 f"the PATH check in {name} takes and prints each entry as it is",
