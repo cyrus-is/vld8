@@ -20,6 +20,7 @@
     - the CLI and skill inconsistencies that #300's command audit found (#309, for #301).
 
     Applying the repository's own review rules (#298's item 13) stays with #52, in 2.1 behind `--preview 2.1`.
+- **On `staging`, for the next release:** the review skills fetch and check out a pull request with git's hooks and automatic maintenance off, and the code review looks for a command in a submodule's update setting before it updates submodules.
 - **Built, not yet in use:** 2.1's verbs, shipped in 2.0.2:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
