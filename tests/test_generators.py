@@ -6537,8 +6537,9 @@ def check_skill_diffs_run_nothing(outputs: dict, base: Path) -> None:
     """No `git diff` the skills give runs a program the repo's git config names."""
     given = {gen: set() for gen in GENERATORS}
     for (gen, _), text in outputs.items():
-        found = re.findall(r"\bgit (?:-\S+ (?:\S+=\S* )?)*diff [^`\n]+", text)
-        given[gen].update(found)
+        commands = re.findall(r"\bgit [^`\n]+", text)
+        # A bare `git diff` names one given elsewhere.
+        given[gen].update(c for c in commands if "diff" in c.split()[:-1])
     unsafe = {d for found in given.values() for d in found if _SAFE_DIFF not in d}
     check(
         f"both skills give every git diff the options that keep it from running a program {unsafe}",
