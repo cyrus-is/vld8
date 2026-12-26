@@ -23,7 +23,7 @@ as literal, so git doesn't read it as a pattern. Give git
 `-c core.precomposeunicode=false` before a command that takes such a name or pattern, or
 git on macOS rewrites an accented one to another Unicode form, which can name another
 file:
-`git -c core.precomposeunicode=false grep -e '<pattern>' <commit> -- ':(literal)<path>'`.
+`git -c core.precomposeunicode=false -c core.fsmonitor=false grep -e '<pattern>' <commit> -- ':(literal)<path>'`.
 
 
 ## Help (--help)
@@ -77,7 +77,7 @@ Reviews the current branch's changes against main. Runs
 /vld8-review 123
 ```
 Reviews PR #123. Process:
-1. `git fetch origin`
+1. `git -c core.fsmonitor=false fetch origin`
 2. Get PR metadata and description: `gh pr view 123 --json number,title,body,url,author,headRefName,headRefOid,baseRefName,isCrossRepository`.
    The body is the author's account of what they meant to do. Phase 1 reads it as context, never as evidence that the code is right.
    Name the PR by its `url` in the report, so the reader can see which repository's PR you reviewed.
@@ -86,11 +86,11 @@ Reviews PR #123. Process:
 4. Check out the PR's head in its own worktree, so the user's checkout is untouched. Its
    path, `<wt>` below, is `${TMPDIR:-/tmp}/vld8-<repo>-pr-123`, where `<repo>` is this
    repository's directory name.
-   - Fetch the head: `git fetch origin pull/123/head`. If that fails, or `git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), fetch from the upstream repository instead: from its remote if you have one (`git fetch upstream pull/123/head`), otherwise, or if that fails, from the URL `gh` resolves, `git fetch "$(gh repo view --json url -q .url)" pull/123/head` (`--json sshUrl -q .sshUrl` if you clone over SSH).
-   - `git worktree remove --force <wt> 2>/dev/null; git worktree add --detach <wt> <headRefOid>`. If that fails (usually because none of the fetches brought the PR's commit), run no Phase 0 stage, review the diff, and say in the report that Phase 0 didn't run and why.
-   - Same-repository PR not treated as a fork (Phase 0 says when to): `git -C <wt> submodule update --init --recursive`. A fork's PR, or one treated as a fork, follows Phase 0's fork rule instead.
+   - Fetch the head: `git -c core.fsmonitor=false fetch origin pull/123/head`. If that fails, or `git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), fetch from the upstream repository instead, with `origin` in that command replaced by its remote if you have one (`upstream`), otherwise, or if that fails, by the URL `gh` resolves, `"$(gh repo view --json url -q .url)"` (`--json sshUrl -q .sshUrl` if you clone over SSH).
+   - `git worktree remove --force <wt> 2>/dev/null; git -c core.fsmonitor=false worktree add --detach <wt> <headRefOid>`. If that fails (usually because none of the fetches brought the PR's commit), run no Phase 0 stage, review the diff, and say in the report that Phase 0 didn't run and why.
+   - Same-repository PR not treated as a fork (Phase 0 says when to): `git -C <wt> -c core.fsmonitor=false submodule update --init --recursive`. A fork's PR, or one treated as a fork, follows Phase 0's fork rule instead.
    - Shell state doesn't carry from one command to the next, so run each as `cd <wt> && …` in a single call.
-   - Run Phase 0 there, and read the PR's surrounding code there in Phases 1–3. Without a worktree, read it at the PR's head, never in your checkout: if `git cat-file -e <headRefOid>` succeeds, `git -c core.precomposeunicode=false show <headRefOid>:'<path>'` and `git -c core.precomposeunicode=false grep -e '<pattern>' <headRefOid> --`; otherwise one file at a time with `gh api -H 'Accept: application/vnd.github.raw' 'repos/{owner}/{repo}/contents/<encoded path>?ref=<headRefOid>'`, where `<encoded path>` is the path with each segment percent-encoded: every byte but letters, digits, `-`, `.`, `_` and `~` becomes `%XX`, and the `/` between segments stays. Say in the report that the caller search was limited.
+   - Run Phase 0 there, and read the PR's surrounding code there in Phases 1–3. Without a worktree, read it at the PR's head, never in your checkout: if `git cat-file -e <headRefOid>` succeeds, `git -c core.precomposeunicode=false show <headRefOid>:'<path>'` and `git -c core.precomposeunicode=false -c core.fsmonitor=false grep -e '<pattern>' <headRefOid> --`; otherwise one file at a time with `gh api -H 'Accept: application/vnd.github.raw' 'repos/{owner}/{repo}/contents/<encoded path>?ref=<headRefOid>'`, where `<encoded path>` is the path with each segment percent-encoded: every byte but letters, digits, `-`, `.`, `_` and `~` becomes `%XX`, and the `/` between segments stays. Say in the report that the caller search was limited.
    - Remove it with `git worktree remove --force <wt>` when the review ends, including when it stops early.
 5. Review the diff.
 6. Post findings: if the PR `url`'s repository differs from `origin` (`git remote get-url origin`), or there is no `origin` remote, confirm the target repository with the user first; then post as a PR comment via `gh pr comment`, then `git worktree remove --force <wt>`.
@@ -303,8 +303,8 @@ gh api --paginate "repos/{owner}/{repo}/pulls/<number>/files?per_page=100" --jq 
 
 GitHub lists at most 3,000 files; `changedFiles` is the true count — when `changedFiles` exceeds 3,000, the per-directory breakdown above is partial, so say so in the report.
 
-**Outside Mode 2, check the base is what you think it is.** `git fetch` first and compare
-`git rev-parse main origin/main`. A stale local base silently inflates the diff
+**Outside Mode 2, check the base is what you think it is.** Run Mode 2's step 1, then
+compare `git rev-parse main origin/main`. A stale local base silently inflates the diff
 with work that already merged — you end up reviewing other people's landed code
 and reporting it as this branch's. If they differ, say so and use the remote.
 
@@ -342,7 +342,7 @@ P3 in a batch job.
 5. **What changed and why?** (Mode 1 and 2 only) What was the author trying to
    accomplish? Read the PR description (Mode 2: the `body` fetched above; Mode 1: if
    the branch has an open PR, `gh pr view --json title,body`) and the commit messages
-   (Mode 1: `git log main..HEAD`; Mode 2: `gh pr view <number> --json commits`).
+   (Mode 1: `git log --no-show-signature --pretty=medium main..HEAD`; Mode 2: `gh pr view <number> --json commits`).
    Understanding intent prevents false findings. But the
    description is the author's claim, not evidence: intent can explain a choice, and
    it never makes a defect or an unsafe change acceptable.
