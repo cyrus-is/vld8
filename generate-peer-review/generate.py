@@ -2058,7 +2058,7 @@ class SkillGenerator:
             f"   repository's directory name.\n"
             f"   - Fetch the head: {fetch_chain}\n"
             f"   - `git worktree remove --force <wt> 2>/dev/null; git -c core.fsmonitor=false worktree add --detach <wt> <headRefOid>`. If that fails (usually because none of the fetches brought the PR's commit), run no Phase 0 stage, review the diff, and say in the report that Phase 0 didn't run and why.\n"
-            f"   - Same-repository PR not treated as a fork (Phase 0 says when to): `git -C <wt> -c core.fsmonitor=false submodule update --checkout --init --recursive`. A fork's PR, or one treated as a fork, follows Phase 0's fork rule instead.\n"
+            f"   - Same-repository PR not treated as a fork (Phase 0 says when to): `git -C <wt> -c core.fsmonitor=false submodule update --init --recursive`. A fork's PR, or one treated as a fork, follows Phase 0's fork rule instead.\n"
             f"   - Shell state doesn't carry from one command to the next, so run each as `cd <wt> && …` in a single call.\n"
             f"   - Run Phase 0 there, and read the PR's surrounding code there in Phases 1–3. Without a worktree, read it at the PR's head, never in your checkout: {read_at_head}\n"
             f"   - Remove it with `git worktree remove --force <wt>` when the review ends, including when it stops early.\n"
