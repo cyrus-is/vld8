@@ -58,7 +58,7 @@ Every item below traces to one of these:
 
 | Release | Theme | Pipeline stage | Ships when |
 |---|---|---|---|
-| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 shipped schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers; 2.0.3 shipped the `--restricted` crawl, the map skill and crawl follow-ups, and the security review's UNVERIFIED state and audit verdicts; 2.0.4 fits the security review to its repository (#298) and settles `public` (#244) |
+| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 shipped schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers; 2.0.3 shipped the `--restricted` crawl, the map skill and crawl follow-ups, and the security review's UNVERIFIED state and audit verdicts; 2.0.4 fitted the security review to its repository (#298) and settled `public` (#244) |
 | **2.1** | The verbs (`prepare`, the lens prompt, `report`) and precision without a spec | Scan: structured, accounted findings | The held-out test passes its pre-registered rule |
 | **2.2** | Code analysis and the fast tier: facts, code findings, repo rule packs | Scan: code and model together | No regression on the 2.1 eval; fast-tier precision and wall time |
 | **2.3** | Validation and re-review | Triage and validation | A paired run on fresh seeds: precision rises, and recall stays within 2 of the unvalidated arm |
@@ -163,7 +163,7 @@ Every item below traces to one of these:
 - **Dependencies:** the standalone tools' PyYAML floor is 6.0.4, and seven CI pins moved up (#283).
 - **Release:** the 2.0.3 version bump; the crawl's and the sweep's auth hints name a locked login keychain over SSH on macOS (#295).
 
-**Done (2026-12-20 to 2026-12-25):**
+**Done (2026-12-20 to 2026-12-26):**
 - **The security review,** for #298: Mode 4's investigations, role text and architecture brief come from the detected platforms and the map; the work is split by lines of code, up to 12 areas and four sub-agents at a time; a component review reads the in-repo libraries it imports; the audit reads `./servicemap.json` when it runs, and says which map it used and whether it changed since install (#308). Modes 3 and 4 audit committed files and name the ones with uncommitted changes; 15 checklist items that the exclusions always discarded are gone; memory-safety findings count for unsafe code (#310).
 - **Detection,** for #298: test, example and archive files, a handful of files in a very large repository, and files that many tools share don't load a checklist on their own; the install output and the skill name each checklist left out, and why (#307).
 - **The map skill:** `public` means reachable from outside the host, every hostname a deploy serves is recorded, and the report names each endpoint without a login that it marked as not public (#306, for #244). Its safety checks come first, its `PATH` check is one command that stops on whatever it can't follow, and the schema reference lists every field a stub needs (#311, for part of #293).
@@ -171,7 +171,7 @@ Every item below traces to one of these:
 - **The CLI and skills:** the inconsistencies found by #300's command audit, `vld8 review report` requiring `--findings` among them (#309, for #301).
 - **Dependencies:** the PyYAML floor is 6.0.5, without its build pins, and ruff is 0.17.8 (#304, #305).
 - **Docs:** the README's command reference covers every slash command, `vld8` command and generator option, and a test fails when a `vld8` command or option, or a generator option, is undocumented, or when a documented option no longer exists (#300).
-- **Release:** the 2.0.4 version bump (#312).
+- **Release:** the 2.0.4 version bump (#312). 2.0.4 released (2026-12-26).
 
 **Open:**
 
