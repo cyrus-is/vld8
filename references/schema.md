@@ -656,6 +656,13 @@ Minimum required fields for a stub:
 }
 ```
 
+A `datastore` stub also needs `engine`, `shared` and `consumers`, and an `external` one `vendor`,
+`category` and `consumers`; the other types need nothing more. Where the repository doesn't show an
+`engine`, `vendor` or `category`, write `"unknown"`. List in `consumers` the components that refer to
+the stub, and set `shared` to whether there is more than one. Keep a stub's `confidence` at 0.3 or
+below, however certain the reference is: it rates what the entry says of the component, and the
+validator warns above 0.3.
+
 ### Stub Resolution (Multi-Repo)
 
 When running `/vld8-map` against a new repo that points to an existing servicemap:

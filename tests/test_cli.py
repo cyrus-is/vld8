@@ -4768,11 +4768,10 @@ def main() -> int:
     check(
         "/vld8-setup uses a vld8 clone only at an absolute path, from outside the "
         "target and its checkout",
-        "Use a clone only at an absolute path, which is `<toolkit>` below, and only "
-        "if its `realpath` lies outside `<target>` and its checkout, by the `PATH` "
-        "check's walk."
+        "Use a clone only if its path, which is `<toolkit>` below, and its `realpath` "
+        "are both outside the target."
         in step1
-        and "A vld8 checkout inside either came with the target" in step1
+        and "A vld8 checkout inside it came with the target" in step1
         and "A clone runs as `PYTHONPATH='<toolkit>' '<python>' -P -m vld8 …`, and "
         "`<toolkit>` is absolute so that it still names the clone after step 2 "
         "changes directory, where a relative one would name another directory or "
@@ -4802,9 +4801,8 @@ def main() -> int:
     check(
         "/vld8-setup takes the target's root from realpath, never from git, and "
         "quotes the paths it fills in",
-        "`<target>` in the steps below is that directory resolved with `realpath`, "
-        "and **its checkout** is the checkout that holds it, which the `PATH` check "
-        "found. Never take either from git"
+        "`<target>` in the steps below is that directory resolved with `realpath`. "
+        "Never take it from git"
         in step1
         and "Put each path you fill into a command in single quotes" in step1
         and "--show-toplevel` can name a repository that encloses the target" in step1,
@@ -4812,38 +4810,34 @@ def main() -> int:
     check(
         "/vld8-setup uses a vld8 CLI only at an absolute path outside the target and "
         "its checkout, with an empty PYTHONPATH",
-        "Run `command -v vld8`. If it prints an absolute path that lies outside "
-        "`<target>` and its checkout, by the `PATH` check's walk, as its `realpath` "
-        "does, use that CLI"
+        "Below, a path is **outside the target** when it holds no `:` and the same "
+        "command passes with `f=-e; rest='<path>:'` in place of `f=-d; "
+        'rest="$PATH:"`: it is absolute, and inside neither the root nor the checkout.'
+        in step1
+        and "Run `command -v vld8`. If the path it prints and its `realpath` are both "
+        "outside the target, use that CLI"
         in step1
         and "run it as `PYTHONPATH= '<vld8>' …`, with that path, wherever this skill "
         "says `vld8`"
         in step1
-        and "A relative path, or one inside `<target>` or its checkout, is a file that "
-        "came with the target, found through PATH: don't run it"
-        in step1
-        and "Use a clone only at an absolute path, which is `<toolkit>` below, and "
-        "only if its `realpath` lies outside `<target>` and its checkout, by the "
-        "`PATH` check's walk."
+        and "Any other path is a file that came with the target, found through PATH: "
+        "don't run it"
         in step1
         and "`which vld8`" not in setup_md,
     )
-    # How the Python and Go checks change to `/` before asking a shim, as the
-    # PATH check changes directory, so no chpwd hook or cd function runs.
-    cd_root = (
-        '(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else '
-        "builtin cd -- /; fi && "
-    )
+    # How the Python and Go checks change to `/` before asking a shim, with no
+    # chpwd hook or cd function run (tests/test_servicemap.py runs it).
+    cd_root = "(builtin cd -q / 2>/dev/null || builtin cd / && "
     check(
         "/vld8-setup finds Python 3.14 by an absolute path outside the target and its "
         "checkout, asks a version manager's shim from outside it, before it changes "
         "directory, and runs it by that path",
         "Take the path `command -v python3.14`, or else `command -v python3`, prints, "
-        "and check it before you run it: it must be absolute, and it and its "
-        "`realpath` must both lie outside `<target>` and its checkout, by the `PATH` "
-        "check's walk. A version manager's shim there picks its interpreter from "
-        "files in the current directory, so then ask it from `/`, changing directory "
-        f"as the `PATH` check does: `{cd_root}'<that path>' -c 'import sys; "
+        "and use it only when it and its `realpath` are both outside the target. A "
+        "version manager's shim there picks its interpreter from files in the current "
+        "directory, so then ask it from `/`, where `cd -q` keeps zsh's `chpwd` hooks "
+        "from running and bash, which has no `-q`, takes the second `cd`: "
+        f"`{cd_root}'<that path>' -c 'import sys; "
         "print(sys.executable)')`. Use the path that prints only when it passes "
         "the same two checks and `'<python>' --version` says 3.14 or later."
         in step1
@@ -4856,73 +4850,31 @@ def main() -> int:
     # The skill runs commands by name from step 1 on, `realpath` among them,
     # often in the target, so an empty or relative PATH entry, or one that is or
     # lies inside the target or the checkout that holds it, would find programs
-    # the target ships. The check comes first, whatever the flags, resolves with
-    # shell builtins, not `realpath`, a `cd` the user's profile defines or the
-    # chpwd hooks zsh's own `cd` runs, with CDPATH empty so a relative directory
-    # is the current one's, and tests an entry by file identity, so a spelling
-    # in another letter case still counts as the target. Its walk ends on a
-    # path with no `/`, and an entry cd can't resolve is walked through its
-    # nearest parent cd can, as vld8 resolves the part of a path that exists.
+    # the target ships. The check comes first, whatever the flags, as one command
+    # of shell builtins, the map skill's own but for the root's name:
+    # tests/test_servicemap.py holds the two alike and runs it.
     check(
         "/vld8-setup checks PATH for an empty or relative entry, or one that is or "
         "lies inside the target or its checkout, before it runs anything",
         step1.startswith(
-            "Locate the toolkit and confirm the target - First, before this skill "
-            "runs anything else, check `PATH`: run `printf '%s\\n' \"$PATH\"`."
+            "Locate the toolkit and confirm the target - First, check `PATH`. Every "
+            "command this skill runs by name is looked up through it"
         )
-        and "and an absolute entry inside the target, such as a project virtualenv's "
-        "`bin` or one direnv adds, is the target's own, as is one inside the checkout "
-        "that holds it, such as a monorepo the target is part of: through either, a "
-        "command could run a program the target ships."
+        and "An entry inside the target, such as a project virtualenv's `bin` or one "
+        "direnv adds, or inside the checkout that holds it, such as a monorepo it is "
+        "part of, can hold programs the target ships."
         in step1
-        and "If any `:`-separated entry is empty, doesn't start with `/`, or is, or "
-        "lies inside, the target repo or the checkout that holds it, stop, and tell "
-        "the user which entry"
+        and "So before anything else, run this exactly as written, filling in only "
+        "the root, in single quotes, with a `'` inside it as `'\\''`: ``` "
+        "r='<target repo>'; f=-d; rest=\"$PATH:\";"
         in step1
-        and "That checkout is the nearest of the target repo, as it resolves, and its "
-        "parents that holds a `.git`, whether a directory, a file or a link: test "
-        "each with `builtin test -e '<directory>/.git' || builtin test -L "
-        "'<directory>/.git'`, never with git."
+        and "It passes when it prints `checked` and nothing else. If it names an "
+        "entry, stop, and tell the user what it printed, and to take the entry out of "
+        "`PATH` and restart Claude Code, or to repair or remove a broken link."
         in step1
-        and "Resolve a directory with the shell's own `cd -P` and `pwd -P`: `-P` takes "
-        "a `..` from where a link before it leads, as the system does, where a plain "
-        "`cd` drops the link's name. Do it with `CDPATH` empty, so that `cd` finds a "
-        "relative directory in the current one and never in a `CDPATH` entry, and in "
-        "zsh with `cd -q`, which runs no `chpwd` hook, as "
-        '`(CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -P -- '
-        "'<directory>'; else builtin cd -P -- '<directory>'; fi && builtin pwd -P)`, "
-        "not with `realpath`"
+        and "If it names the root, prints nothing or can't run as written, stop and "
+        "tell the user: don't check another way."
         in step1
-        and "builtin cd -q -- '<directory>'" not in step1
-        and "builtin cd -- '<directory>'" not in step1
-        and "Then test each entry, and the directory it resolves to, by file identity, "
-        "not by how it is spelled: `pwd -P` can keep the letter case a name was typed "
-        "in. Walk it and its parents, and stop at one that is the same directory as "
-        "the target repo or that checkout, as `d='<entry>'; while builtin test -n "
-        '"$d"; do if builtin test "$d" -ef '
-        "'<target repo>' || builtin test \"$d\" -ef '<checkout>'; then builtin echo "
-        "inside; break; fi; case $d in */*) d=${d%/*};; *) d=;; esac; done`"
-        in step1
-        and "The walk takes an absolute path, and its `case` ends it at a path with no "
-        "`/` left."
-        in step1
-        and "Where `cd` can't resolve an entry, as when it doesn't exist, walk the "
-        "entry as written, then resolve the nearest of its parents that `cd` can, as "
-        "`p='<entry>'; until (CDPATH=; if builtin test -n \"${ZSH_VERSION-}\"; then "
-        'builtin cd -q -P -- "$p"; else builtin cd -P -- "$p"; fi && builtin pwd -P); '
-        "do case $p in /*/*) p=${p%/*};; /?*) p=/;; *) break;; esac; done`, whose "
-        "`case` takes each parent in turn and ends at `/`, and walk the directory that "
-        "prints in place of the one the entry would resolve to: a link on the way can "
-        "lead inside either."
-        in step1
-        and "then resolve its parents in turn, nearest first" not in step1
-        and "Every check below that a path lies outside the target repo and the "
-        "checkout that holds it runs this walk, with that path as `<entry>`: the path "
-        "lies outside them when the walk prints nothing."
-        in step1
-        and "the directory that resolves to" not in step1
-        and "Test an entry that doesn't exist as written." not in step1
-        and "fi; d=${d%/*}; done" not in step1
         and step1.index("check `PATH`")
         < step1.index("The **target repo** is the current working directory")
         and "--no-service-map` was passed, check `PATH`" not in step1,
@@ -4930,9 +4882,8 @@ def main() -> int:
     check(
         "/vld8-setup runs go list by an absolute path outside the target and its "
         "checkout, asking a version manager's shim from outside it",
-        "Take the path `command -v go` prints, if any, and check it before you run "
-        "it: it must be absolute, and it and its `realpath` must both lie outside "
-        "`<target>` and its checkout, by the `PATH` check's walk."
+        "Take the path `command -v go` prints, if any, and use it only when it and its "
+        "`realpath` are both outside the target."
         in step1
         and f"`{cd_root}GOTOOLCHAIN=local '<that path>' env GOROOT)`" in step1
         and "`<go>` is `<GOROOT>/bin/go` from what that prints, used only when it "

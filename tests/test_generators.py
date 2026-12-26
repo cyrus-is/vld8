@@ -4388,6 +4388,15 @@ def _fill(template: str, **values: str) -> str:
     return template
 
 
+# Where the skills fetch a PR's head from when `origin` isn't its repository.
+_UPSTREAM_FETCH = (
+    "fetch the same way from the upstream repository instead: from its remote if you "
+    "have one (`upstream`), otherwise, or if that fails, from the URL `gh` resolves, "
+    '`"$(gh repo view --json url -q .url)"` (`--json sshUrl -q .sshUrl` '
+    "if you clone over SSH)."
+)
+
+
 def _run_sh(line: str, cwd: Path, stubs: str = "") -> subprocess.CompletedProcess:
     """Run ``line`` with ``sh -c`` in ``cwd``, after shell functions ``stubs``."""
     return subprocess.run(
@@ -4441,7 +4450,7 @@ def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
         all(
             "In any command you run or name for the user to run, put each one in single quotes, writing a `'` inside it as `'\\''`"
             in " ".join(outputs[(gen, "auth-docs")].split())
-            and "`git -c core.precomposeunicode=false grep -e '<pattern>' <commit> -- "
+            and "`git -c core.precomposeunicode=false -c core.fsmonitor=false grep -e '<pattern>' <commit> -- "
             "':(literal)<path>'`"
             in " ".join(outputs[(gen, "auth-docs")].split())
             for gen in GENERATORS
@@ -4453,8 +4462,12 @@ def check_quoted_names_in_commands(outputs: dict, base: Path) -> None:
 
     exact = "git -c core.precomposeunicode=false"
     show = template(peer, f"{exact} show <headRefOid>")
-    grep = template(peer, f"{exact} grep -e '<pattern>' <headRefOid>")
-    grep_in = template(peer, f"{exact} grep -e '<pattern>' <commit>")
+    grep = template(
+        peer, f"{exact} -c core.fsmonitor=false grep -e '<pattern>' <headRefOid>"
+    )
+    grep_in = template(
+        peer, f"{exact} -c core.fsmonitor=false grep -e '<pattern>' <commit>"
+    )
     api = template(peer, "gh api -H")
     ruff = template(peer, "ruff check -- ")
     settings = template(peer, "ruff check --show-settings")
@@ -4740,9 +4753,9 @@ def check_security_filter_and_verdicts(text: str, label: str) -> None:
     )
     check(
         f"{label}: Mode 2 fetches the PR's head, a fork's included, for its checks",
-        "3. Fetch the PR's head, which the checks in **Check Before You Discard** read: `git fetch origin pull/123/head`."
+        "3. Fetch the PR's head, which the checks in **Check Before You Discard** read: `git -c core.fsmonitor=false fetch origin pull/123/head`."
         in flat
-        and "If that fails, or `git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), fetch from the upstream repository instead"
+        and f"If that fails, or `git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), {_UPSTREAM_FETCH}"
         in flat,
     )
     check(
@@ -6388,11 +6401,19 @@ def check_security_check_reads_git(text: str, base: Path) -> None:
 def _plant_programs(repo: Path, tag: str, ran: Path) -> None:
     """Have the repo's own config name programs, each adding its name to `ran`.
 
-    It also has git tell a changed file by its size and time alone.
+    It also has git tell a changed file by its size and time alone, and run in
+    submodules too.
     """
     attributes = ran.with_name("attributes")
-    attributes.write_text("*.py filter=planted diff=planted\n")
+    attributes.write_text("*.py filter=planted diff=planted\n*.json filter=planted\n")
     log = f">> {shlex.quote(str(ran))}"
+    # git runs gpg.program by its path, to sign as well as to verify.
+    gpg = ran.with_name(f"{tag}-gpg")
+    gpg.write_text(
+        f"#!/bin/sh\necho {tag}-gpg {log}\ncat >/dev/null\n"
+        "echo '-----BEGIN PGP SIGNATURE-----'\necho '[GNUPG:] SIG_CREATED ' >&2\n"
+    )
+    gpg.chmod(0o755)
     for key, command in {
         "core.attributesFile": str(attributes),
         "core.fsmonitor": f"echo {tag}-fsmonitor {log}; false",
@@ -6400,6 +6421,10 @@ def _plant_programs(repo: Path, tag: str, ran: Path) -> None:
         "diff.external": f"echo {tag}-external {log}; true",
         "diff.planted.textconv": f"echo {tag}-textconv {log}; cat",
         "diff.submodule": "diff",
+        "gpg.program": str(gpg),
+        "log.showSignature": "true",
+        "format.pretty": "%GG%s",
+        "submodule.recurse": "true",
         "core.checkStat": "minimal",
         "core.trustctime": "false",
     }.items():
@@ -6535,44 +6560,116 @@ _SAFE_DIFF = (
 )
 
 
-def check_skill_diffs_run_nothing(outputs: dict, base: Path) -> None:
-    """No `git diff` the skills give runs a program the repo's git config names."""
+# The options that keep a program the repo's config names from running.
+_SAFE_OPTIONS = re.compile(
+    r" (?:-c core\.fsmonitor=false|--no-(?:ext-diff|textconv|show-signature|filters)"
+    r"|--submodule=short|--pretty=medium)(?= )"
+)
+
+
+def _git_commands(text: str) -> set[str]:
+    """The git commands a skill's ``text`` gives, in a code span or on a line."""
+    lines = [line.strip() for line in text.splitlines()]
+    given = [*_code_spans(text), *(line for line in lines if line.startswith("git -"))]
+    # A bare `git diff` names a command given elsewhere.
+    return {c for c in given if re.match(r"git (?:-|\S+ \S)", c)}
+
+
+def check_skill_git_runs_nothing(outputs: dict, base: Path) -> None:
+    """No git command the skills give runs a program the repo's git config names."""
     given = {gen: set() for gen in GENERATORS}
     for (gen, _), text in outputs.items():
-        commands = re.findall(r"\bgit [^`\n]+", text)
-        # A bare `git diff` names one given elsewhere.
-        given[gen].update(c for c in commands if "diff" in c.split()[:-1])
-    unsafe = {d for found in given.values() for d in found if _SAFE_DIFF not in d}
+        given[gen] |= _git_commands(text)
+    diffs = {gen: {c for c in given[gen] if " diff " in c} for gen in given}
+    unsafe = {d for found in diffs.values() for d in found if _SAFE_DIFF not in d}
     check(
         f"both skills give every git diff the options that keep it from running a program {unsafe}",
         not unsafe
-        and [len(given[g]) for g in ("security", "peer")] == [1, 3]
-        and all(f"{_SAFE_DIFF}main...HEAD" in found for found in given.values()),
+        and [len(diffs[g]) for g in ("security", "peer")] == [1, 3]
+        and all(f"{_SAFE_DIFF}main...HEAD" in found for found in diffs.values()),
     )
-    sub = make_repo(base, "diff-sub", {"s.py": "old\n"})
-    repo = make_repo(base, "diff", {"a.py": "old\n"})
+    skill_md = (ROOT / "generate-servicemap" / "SKILL.md").read_text(encoding="utf-8")
+    given["map"] = _git_commands(skill_md)
+    # git reads a file that is as new as the index, so these are older.
+    files = {"a.py": "old\n", "servicemap.json": "{}\n"}
+    old = (10**9, 10**9)
+    sub = make_repo(base, "git-sub", {"s.py": "old\n"})
+    repo = make_repo(base, "git-repo", files)
     allow = ("-c", "protocol.file.allow=always")
     _git(repo, *allow, "submodule", "add", str(sub), "sub")
     _git(repo, "commit", "-qm", "submodule")
+    # A pull request that moves the submodule, which a fetch then looks into.
+    origin = base / "git-origin"
+    _git(base, *allow, "clone", "-q", "--recurse-submodules", str(repo), str(origin))
+    (sub / "s.py").write_text("newer\n")
+    _git(sub, "commit", "-qam", "newer")
+    _git(origin, *allow, "submodule", "update", "-q", "--remote")
+    _git(origin, "commit", "-qam", "pull request")
+    _git(origin, "update-ref", "refs/pull/123/head", "HEAD")
+    head = _run_sh("git rev-parse HEAD", origin).stdout.strip()
+    for name in ("origin", "upstream"):
+        _git(repo, "remote", "add", name, str(origin))
     _git(repo, "checkout", "-qb", "work")
     for name in ("sub/s.py", "a.py"):
-        (repo / name).write_text("new\n")
+        (repo / name).write_text("old, changed\n")
         _git((repo / name).parent, "commit", "-qam", "new")
-    ran = base / "diff-ran"
+    for name in files:
+        os.utime(repo / name, old)
+    ran = base / "git-ran"
     for where, tag in ((repo, "repo"), (repo / "sub", "sub")):
         _plant_programs(where, tag, ran)
-    bare = ["git diff main...HEAD", "git diff --no-ext-diff main...HEAD"]
-    planted, _ = _ran(ran, bare, repo)
-    commands = sorted(
-        d.replace("<base>", "main") for found in given.values() for d in found
-    )
-    started, done = _ran(ran, commands, repo)
+    _git(repo, "commit", "-qS", "--allow-empty", "-m", "signed")
+
+    values = {"wt": str(base / "git-wt"), "headRefOid": head, "base": "main"}
+    values |= {"commit": "HEAD", "rev": "HEAD", "path": "a.py", "pattern": "old"}
+    every = {c for found in given.values() for c in found}
+    # The upstream repository's remote, or its URL, takes `origin`'s place.
+    chain = next(c for c in every if c.endswith(" fetch origin pull/123/head"))
+    every |= {chain.replace(" origin ", f" {r} ") for r in ("upstream", f"'{origin}'")}
+    steps = (" fetch ", " worktree add ", " submodule ", "git worktree remove")
+
+    def step(command: str) -> tuple[int, str]:
+        # What a command needs comes first, and the worktree goes last.
+        found = [i for i, part in enumerate(steps) if part in command]
+        return (min(found) if found else 2.5), command
+
+    commands = sorted(every, key=step)
+
+    def run(command: str) -> tuple[set[str], subprocess.CompletedProcess]:
+        line = "export GIT_ALLOW_PROTOCOL=file; " + _fill(command, **values)
+        started, (done,) = _ran(ran, [line], repo)
+        return started, done
+
+    # Each option keeps some command from running a program, on its own.
+    needed: dict[str, set[str]] = {}
+    for command in commands:
+        for option in _SAFE_OPTIONS.findall(command):
+            names = run(command.replace(option, "", 1))[0]
+            needed.setdefault(option, set()).update(names)
+    planted = set().union(*needed.values())
     check(
-        f"both skills' git diff runs no such program, in the repo or a submodule {started or planted}",
-        planted >= {"repo-fsmonitor", "repo-external", "repo-textconv", "sub-external"}
-        and not started
-        and all(r.returncode == 0 and r.stdout for r in done)
-        and "+new\n" in done[commands.index(f"{_SAFE_DIFF}main...HEAD")].stdout,
+        f"without any one of the options that turn a program off, one of the skills' git commands runs it {needed}",
+        len(needed) == 7
+        and all(needed.values())
+        and planted
+        >= {f"{t}-{p}" for t in ("repo", "sub") for p in ("fsmonitor", "external")}
+        | {"repo-clean", "repo-textconv", "repo-gpg"},
+    )
+    results = {c: run(c) for c in commands}
+    started = {c: names for c, (names, _) in results.items() if names}
+    failed = [c for c, (_, done) in results.items() if done.returncode]
+    subcommands = {re.sub(r"^git (?:-[cC] \S+ )*(\S+).*", r"\1", c) for c in commands}
+    check(
+        f"no git command the review skills or the map skill give runs such a program, in the repo or a submodule {started} {failed}",
+        not started
+        and not failed
+        and subcommands
+        == {"cat-file", "diff", "diff-index", "fetch", "grep", "hash-object", "log"}
+        | {"ls-files", "ls-tree", "remote", "rev-parse", "show", "submodule"}
+        | {"worktree"}
+        and "+old, changed\n" in results[f"{_SAFE_DIFF}main...HEAD"][1].stdout
+        and "    signed\n"
+        in next(results[c][1].stdout for c in commands if " log " in c),
     )
 
 
@@ -7633,7 +7730,7 @@ def main() -> int:
         check_quoted_names_in_commands(outputs, Path(tmp))
         check_security_check_reads_git(outputs[("security", "empty")], Path(tmp))
         check_security_audit_reads_head(outputs[("security", "empty")], Path(tmp))
-        check_skill_diffs_run_nothing(outputs, Path(tmp))
+        check_skill_git_runs_nothing(outputs, Path(tmp))
         # A guidance file without `verification:` gets no Phase 0, so it must
         # get no pointer to one either.
         import yaml
@@ -7945,11 +8042,10 @@ def main() -> int:
     # #93: Phase 0 runs on the PR's head, in a worktree, and not on a fork's code unasked.
     check(
         "peer: Mode 2 checks the PR out in a worktree for Phase 0",
-        "`git fetch origin pull/123/head`" in py
-        and "`git fetch upstream pull/123/head`" in py
-        and 'git fetch "$(gh repo view --json url -q .url)" pull/123/head' in py
+        "`git -c core.fsmonitor=false fetch origin pull/123/head`" in py
+        and _UPSTREAM_FETCH in py
         and "`--json sshUrl -q .sshUrl`" in py
-        and "git worktree add --detach <wt> <headRefOid>" in py
+        and "git -c core.fsmonitor=false worktree add --detach <wt> <headRefOid>" in py
         and "5. Review the diff." in py
         and "6. Post findings" in py,
     )
@@ -7997,7 +8093,7 @@ def main() -> int:
         "peer: without a worktree, Phases 1-3 read the PR's head, not the checkout",
         "contents/<encoded path>?ref=<headRefOid>'" in flat
         and "`git cat-file -e <headRefOid>`" in flat
-        and "`git -c core.precomposeunicode=false grep -e '<pattern>' <headRefOid> --`"
+        and "`git -c core.precomposeunicode=false -c core.fsmonitor=false grep -e '<pattern>' <headRefOid> --`"
         in flat
         and "the caller search was limited" in flat,
     )
@@ -8036,18 +8132,16 @@ def main() -> int:
     )
     check(
         "peer: no worktree step when there is no Phase 0",
-        "git worktree add" not in no_phase0
-        and "worktree" not in no_phase0
+        "worktree" not in no_phase0
         and "Read surrounding code at the PR's head, never in your checkout"
         in no_phase0
-        and "`git fetch origin pull/123/head`" in no_phase0
-        and "`git fetch upstream pull/123/head`" in no_phase0
-        and "gh repo view --json url -q .url" in no_phase0
+        and "`git -c core.fsmonitor=false fetch origin pull/123/head`" in no_phase0
+        and _UPSTREAM_FETCH in no_phase0
         and "`--json sshUrl -q .sshUrl`" in no_phase0
         and "`git cat-file -e <headRefOid>`" in no_phase0
         and "`git -c core.precomposeunicode=false show <headRefOid>:'<path>'`"
         in no_phase0
-        and "`git -c core.precomposeunicode=false grep -e '<pattern>' <headRefOid> --`"
+        and "`git -c core.precomposeunicode=false -c core.fsmonitor=false grep -e '<pattern>' <headRefOid> --`"
         in no_phase0
         and "contents/<encoded path>?ref=<headRefOid>'" in no_phase0
         and "the caller search was limited" in no_phase0
@@ -8107,7 +8201,7 @@ def main() -> int:
     peer_chain = _between(py, "- Fetch the head: ", "\n")
     check(
         "security: Mode 2 fetches the PR's head with the peer skill's fetch chain",
-        "`git fetch origin pull/123/head`" in peer_chain
+        "`git -c core.fsmonitor=false fetch origin pull/123/head`" in peer_chain
         and "3. Fetch the PR's head, which the checks in **Check Before You Discard** "
         f"read: {peer_chain}\n"
         in sec,

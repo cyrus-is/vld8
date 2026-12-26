@@ -1177,7 +1177,8 @@ def _render_scope_section(
     # reports the object missing instead; a full clone never starts one here.
     no_fetch = "GIT_ALLOW_PROTOCOL= "
     git_show = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} show"
-    git_grep = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} grep"
+    # Unlike show and cat-file, grep reads the index, which runs core.fsmonitor.
+    git_grep = f"{no_fetch}{_RENDERED_GIT} grep"
     git_cat_file = f"{no_fetch}git {_RENDERED_GIT_OPTIONS} cat-file blob"
     mode = cov["mode"]
     lines: list[str] = ["", "## What to Review", ""]

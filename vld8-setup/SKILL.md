@@ -45,77 +45,85 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
 
 ### 1. Locate the toolkit and confirm the target
 
-- First, before this skill runs anything else, check `PATH`: run `printf '%s\n' "$PATH"`. Every
-  command this skill runs by name is looked up through it, from `realpath` and `command -v` here
-  to `ls`, `grep` and `go` in step 2's crawl. An empty entry, `.`, or any other relative entry is
-  looked up from the current directory, which is often the target and is the target in step 2,
-  and an absolute entry inside the target, such as a project virtualenv's `bin` or one direnv
-  adds, is the target's own, as is one inside the checkout that holds it, such as a monorepo the
-  target is part of: through either, a command could run a program the target ships. The target
-  repo is the directory the next item names. If any `:`-separated entry is empty, doesn't start
-  with `/`, or is, or lies inside, the target repo or the checkout that holds it, stop, and tell
-  the user which entry, and that they can take it out of `PATH` and restart Claude Code. That
-  checkout is the nearest of the target repo, as it resolves, and its parents that holds a
-  `.git`, whether a directory, a file or a link: test each with
-  `builtin test -e '<directory>/.git' || builtin test -L '<directory>/.git'`, never with git.
-  Where none holds one, there is no such checkout. Resolve a directory with the shell's own
-  `cd -P` and `pwd -P`: `-P` takes a `..` from where a link before it leads, as the system does,
-  where a plain `cd` drops the link's name. Do it with `CDPATH` empty, so that `cd` finds a
-  relative directory in the current one and never in a `CDPATH` entry, and in zsh with `cd -q`,
-  which runs no `chpwd` hook, as
-  `(CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -P -- '<directory>'; else builtin cd -P -- '<directory>'; fi && builtin pwd -P)`,
-  not with `realpath`, which is looked up through the `PATH` this check hasn't cleared yet. Then
-  test each entry, and the directory it resolves to, by file identity, not by how it is spelled:
-  `pwd -P` can keep the letter case a name was typed in. Walk it and its parents, and stop at one
-  that is the same directory as the target repo or that checkout, as
-  `d='<entry>'; while builtin test -n "$d"; do if builtin test "$d" -ef '<target repo>' || builtin test "$d" -ef '<checkout>'; then builtin echo inside; break; fi; case $d in */*) d=${d%/*};; *) d=;; esac; done`,
-  leaving out the checkout's test where there is none. The walk takes an absolute path, and its
-  `case` ends it at a path with no `/` left. It prints `inside` for an entry that is, or lies
-  inside, either of them, however the entry spells it: in another letter case or Unicode form, or
-  through a link. Where `cd` can't resolve an entry, as when it doesn't exist, walk the entry as
-  written, then resolve the nearest of its parents that `cd` can, as
-  `p='<entry>'; until (CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -P -- "$p"; else builtin cd -P -- "$p"; fi && builtin pwd -P); do case $p in /*/*) p=${p%/*};; /?*) p=/;; *) break;; esac; done`,
-  whose `case` takes each parent in turn and ends at `/`, and walk the directory that prints in
-  place of the one the entry would resolve to: a link on the way can lead inside either. Every
-  check below that a path lies outside the target repo and the checkout that holds it runs this
-  walk, with that path as `<entry>`: the path lies outside them when the walk prints nothing.
+- First, check `PATH`. Every command this skill runs by name is looked up through it, from
+  `realpath` and `command -v` here to `ls`, `grep` and `go` in step 2's crawl. An empty or relative
+  entry is looked up from the current directory, which is often the target and is the target in
+  step 2. An entry inside the target, such as a project virtualenv's `bin` or one direnv adds, or
+  inside the checkout that holds it, such as a monorepo it is part of, can hold programs the target
+  ships. The target repo is the directory the next item names. So before anything else, run this
+  exactly as written, filling in only the root, in single quotes, with a `'` inside it as `'\''`:
+
+  ```
+  r='<target repo>'; f=-d; rest="$PATH:"; c=; d="$r"; ok="$r"
+  while builtin test -z "$c"; do
+    if builtin test ! -d "$d/././."; then builtin printf '%s\n' "can't follow the root: $r"; ok=; break; fi
+    if builtin test -e "$d/.git" || builtin test -L "$d/.git"; then c="$d"; fi
+    if builtin test "$d" -ef /; then break; fi
+    d="$d/.."
+  done
+  while builtin test -n "$rest"; do
+    e="${rest%%:*}"; rest="${rest#*:}"; d="$e"; m=
+    if builtin test "${e#/}" = "$e"; then m='not absolute'; fi
+    while builtin test "$d" != "${d%/*}"; do
+      p="$d"; d="${d%/*}"
+      if builtin test -L "$p" && builtin test ! "$f" "$p"; then m="broken link $p"; break; fi
+      while builtin test -d "$p"; do
+        if builtin test "$p" -ef "$r" || builtin test "$p" -ef "$c"; then m=inside; break 2; fi
+        if builtin test "$p" -ef /; then break; fi
+        p="$p/.."
+        if builtin test ! -d "$p"; then m="can't follow"; break 2; fi
+      done
+    done
+    if builtin test -n "$m"; then builtin printf '%s\n' "$m: $e"; ok=; fi
+  done
+  if builtin test -n "$ok"; then builtin echo checked; fi
+  ```
+
+  It passes when it prints `checked` and nothing else. If it names an entry, stop, and tell the user
+  what it printed, and to take the entry out of `PATH` and restart Claude Code, or to repair or
+  remove a broken link. If it names the root, prints nothing or can't run as written, stop and tell
+  the user: don't check another way. It runs only shell builtins, in syntax bash and zsh share, so
+  it trusts nothing `PATH` finds. It takes the checkout to be the nearest of the root and its
+  parents that holds a `.git`, be it a directory, file or link, and never asks git. It compares each
+  entry, and each directory above it, as written and where its links end, with the root and the
+  checkout by file identity, not spelling. It names what it can't follow: a broken link could come
+  to lead inside.
+
+  Below, a path is **outside the target** when it holds no `:` and the same command passes with
+  `f=-e; rest='<path>:'` in place of `f=-d; rest="$PATH:"`: it is absolute, and inside neither the
+  root nor the checkout.
 - The **target repo** is the current working directory unless the user names another path.
-  `<target>` in the steps below is that directory resolved with `realpath`, and **its checkout**
-  is the checkout that holds it, which the `PATH` check found. Never take either from git:
+  `<target>` in the steps below is that directory resolved with `realpath`. Never take it from git:
   `git rev-parse --show-toplevel` can name a repository that encloses the target, or any directory
   a `.git/config` chooses. Put each path you fill into a command in single quotes, writing a `'`
   inside it as `'\''`.
 - Find the vld8 **toolkit** (the clone holding the generators). In order:
-  1. Run `command -v vld8`. If it prints an absolute path that lies outside `<target>` and its
-     checkout, by the `PATH` check's walk, as its `realpath` does, use that CLI, which embeds
-     everything, and run it as
-     `PYTHONPATH= '<vld8>' …`, with that path, wherever this skill says `vld8`: the empty
-     `PYTHONPATH` keeps one from leading it into the target. A relative path, or one inside
-     `<target>` or its checkout, is a file that came with the target, found through PATH: don't
-     run it, and go on to the next option.
+  1. Run `command -v vld8`. If the path it prints and its `realpath` are both outside the target,
+     use that CLI, which embeds everything, and run it as `PYTHONPATH= '<vld8>' …`, with that path,
+     wherever this skill says `vld8`: the empty `PYTHONPATH` keeps one from leading it into the
+     target. Any other path is a file that came with the target, found through PATH: don't run it,
+     and go on to the next option.
   2. Else look for a local clone of the vld8 repo; if you cannot find one, ask the user for its path.
-     Use a clone only at an absolute path, which is `<toolkit>` below, and only if its `realpath`
-     lies outside `<target>` and its checkout, by the `PATH` check's walk. A vld8 checkout inside
-     either came with the target, and its scripts and skill text are the target's: don't use it.
-     Ask the user for a clone outside, or to install the CLI.
+     Use a clone only if its path, which is `<toolkit>` below, and its `realpath` are both outside
+     the target. A vld8 checkout inside it came with the target, and its scripts and skill text are
+     the target's: don't use it. Ask the user for a clone outside, or to install the CLI.
 
      A clone runs as `PYTHONPATH='<toolkit>' '<python>' -P -m vld8 …`, and `<toolkit>` is
      absolute so that it still names the clone after step 2 changes directory, where a relative
      one would name another directory or none. `<python>` is Python 3.14 or later, which vld8
      needs, found now, before step 2 changes directory. Take the path `command -v python3.14`, or
-     else `command -v python3`, prints, and check it before you run it: it must be absolute, and
-     it and its `realpath` must both lie outside `<target>` and its checkout, by the `PATH`
-     check's walk. A version manager's shim there picks its interpreter from files in the current
-     directory, so then ask it from `/`, changing directory as the `PATH` check does:
-     `(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else builtin cd -- /; fi && '<that path>' -c 'import sys; print(sys.executable)')`.
+     else `command -v python3`, prints, and use it only when it and its `realpath` are both outside
+     the target. A version manager's shim there picks its interpreter from files in the current
+     directory, so then ask it from `/`, where `cd -q` keeps zsh's `chpwd` hooks from running and
+     bash, which has no `-q`, takes the second `cd`:
+     `(builtin cd -q / 2>/dev/null || builtin cd / && '<that path>' -c 'import sys; print(sys.executable)')`.
      Use the path that prints only when it passes the same two checks and `'<python>' --version`
      says 3.14 or later. Run it by that path wherever this skill says `<python>`.
 - Find `<go>` now as well, since the map skill runs `go list` in every crawl. Take the path
-  `command -v go` prints, if any, and check it before you run it: it must be absolute, and it and
-  its `realpath` must both lie outside `<target>` and its checkout, by the `PATH` check's walk. A
-  version manager's shim picks its Go from files in the current directory, so then ask it from
-  `/`, changing directory as the `PATH` check does:
-  `(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else builtin cd -- /; fi && GOTOOLCHAIN=local '<that path>' env GOROOT)`.
+  `command -v go` prints, if any, and use it only when it and its `realpath` are both outside the
+  target. A version manager's shim picks its Go from files in the current directory, so then ask it
+  from `/`, as above:
+  `(builtin cd -q / 2>/dev/null || builtin cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`.
   `<go>` is `<GOROOT>/bin/go` from what that prints, used only when it passes the same two checks. If `go` isn't found, or a check
   fails, there is no `<go>`, and step 2 treats Go as not installed.
 - Confirm target and toolkit paths with the user before writing anything outside the target's
