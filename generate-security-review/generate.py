@@ -2021,12 +2021,14 @@ class ServiceMapLoader:
             paths = {_component_path(c) for c in components}
             files = analyzer.relative_paths()
             here = {p for rel in files for p in _holders(rel) if p in paths}
-            # The index leaves out what is in a skipped directory, so a path in
-            # one that is here isn't known to have no files.
+            # The index leaves out what is in a skipped directory, so a path that
+            # exists in one isn't known to have no files.
             here |= {
                 p
                 for p in paths - {None}
                 if analyzer.skipped_dir(p.split("/")) in analyzer.skipped
+                and (real := analyzer._repo_file(analyzer.repo_path / p)) is not None
+                and real.exists()
             }
             others = [
                 c
@@ -2783,6 +2785,12 @@ class SkillGenerator:
         size: CodeSize,
         map_declined: bool,
     ) -> str:
+        # The git commands here run no program that the repo's git config names,
+        # nor a submodule's: no fsmonitor, clean filter, external diff or
+        # textconv. diff-index puts a file through its clean filter only when it
+        # is as new as the index and matches what the index says of it. The two
+        # stat settings, which config can relax, keep that from happening in a
+        # repo that was copied or unpacked.
         lines = [
             textwrap.dedent("""\
             ## Invocation Modes
@@ -2793,7 +2801,8 @@ class SkillGenerator:
             ```
             /vld8-security
             ```
-            Reviews the current branch's security-relevant changes against main. Runs `git diff main...HEAD`.
+            Reviews the current branch's security-relevant changes against main. Runs
+            `git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --submodule=short main...HEAD`.
 
             ### Mode 2: PR Review (numeric argument)
             ```
@@ -2845,11 +2854,18 @@ class SkillGenerator:
 
             ### What Modes 3 and 4 Read
 
-            The tracked files (`git ls-files --recurse-submodules`) as committed at `HEAD`.
-            Untracked files are out of scope. `git diff --name-only --no-renames HEAD` lists the
-            files with uncommitted changes. Read those with the `git show` of **Check Before You
-            Discard**, not from the disk, and name any in the scope under the report's verdict:
-            their changes weren't audited. Outside git, read the disk and say so.
+            The tracked files as committed at `HEAD`, and no untracked ones:
+            - `git -c core.fsmonitor=false -c core.quotePath=false ls-files --recurse-submodules`
+              lists them.
+            - `git -c core.fsmonitor=false -c core.quotePath=false -c core.checkStat=default -c core.trustctime=true diff-index --name-only --no-renames --ignore-submodules=dirty HEAD`
+              lists any that may have changed since.
+
+            Undo the escapes in a name printed in double quotes. Read the second list's files,
+            and any not on the disk, with **Check Before You Discard**'s `git show`. Under the
+            report's verdict, name that list's files in the scope, or the count and first few of
+            many: no change to them was audited, nor a file `HEAD` lacks. Outside git, or before
+            the first commit, read the disk and say so. Do the same for a submodule's files; one
+            that isn't checked out is scope left unread.
         """)
         ]
 
@@ -2964,7 +2980,7 @@ class SkillGenerator:
             ## Process
 
             1. **Determine mode** — parse arguments (see Invocation Modes above)
-            2. **Get the code** — Mode 1: `git diff main...HEAD`, Mode 2: `gh pr diff <number>`, Mode 3: read all the component's files, whether its path is a directory or a single file, and the in-repo libraries it imports
+            2. **Get the code** — Mode 1: run its `git diff`, Mode 2: `gh pr diff <number>`, Mode 3: read all the component's files, whether its path is a directory or a single file, and the in-repo libraries it imports
             3. **Detect platforms** — scan file paths to determine which platform checklists apply:
             {detection_block}
             4. **Build a threat model** — before checking anything, map the attack surface (see below)
@@ -3232,27 +3248,28 @@ class SkillGenerator:
         # Build platform-aware precedent rules
         platform_keys = set(detected.keys())
 
-        memory_safe_langs = []
-        if "rust" in platform_keys:
-            memory_safe_langs.append("Rust")
-        if "go" in platform_keys:
-            memory_safe_langs.append("Go")
-        if (
-            "java" in platform_keys or "android" in platform_keys
-        ):  # no "kotlin" key exists
-            memory_safe_langs.append("Java/Kotlin")
-        if "swift" in platform_keys:
-            memory_safe_langs.append("Swift")
-        if "csharp" in platform_keys:
-            memory_safe_langs.append("C#")
+        # Each language with the ways its code gives up memory safety.
+        memory_safe = [
+            (name, unsafe)
+            for keys, name, unsafe in (
+                (("rust",), "Rust", ("`unsafe`",)),
+                (("go",), "Go", ("`unsafe`", "cgo")),
+                # No "kotlin" key exists.
+                (("java", "android"), "Java/Kotlin", ("JNI", "`sun.misc.Unsafe`")),
+                (("swift",), "Swift", ("`Unsafe…` pointers",)),
+                (("csharp",), "C#", ("`unsafe`", "P/Invoke")),
+            )
+            if not platform_keys.isdisjoint(keys)
+        ]
 
         memory_safe_note = ""
-        if memory_safe_langs:
-            langs = ", ".join(memory_safe_langs)
+        if memory_safe:
+            langs = ", ".join(name for name, _ in memory_safe)
+            forms = dict.fromkeys(form for _, unsafe in memory_safe for form in unsafe)
             memory_safe_note = (
-                f"\n- **Memory safety issues are not applicable to {langs}.** "
-                "Do not report buffer overflows, use-after-free, or similar memory "
-                "safety issues outside `unsafe` code."
+                f"\n- **Memory safety issues are not applicable to {langs} code with "
+                f"no unsafe form ({', '.join(forms)}).** Do not report buffer overflows, "
+                "use-after-free, or similar issues there."
             )
 
         xss_safe_frameworks = []
@@ -3266,9 +3283,9 @@ class SkillGenerator:
             fws = ", ".join(xss_safe_frameworks)
             xss_safe_note = (
                 f"\n- **{fws} are generally safe against XSS.** Do not report XSS "
-                "in these frameworks unless the code uses `dangerouslySetInnerHTML`, "
-                "`v-html`, a URL from user input in `href` or `src`, or a similar "
-                "escape hatch."
+                "in them unless the code uses `dangerouslySetInnerHTML`, `v-html`, or a "
+                "similar escape hatch, such as a URL from user input with no scheme "
+                "check in `href`, or in the `src` of an `iframe` or `script`."
             )
 
         client_side_note = ""
@@ -3632,11 +3649,11 @@ class SkillGenerator:
             "**Help**), **What Modes 3 and 4 Read**, **False Positive Filtering**, the "
             "**Output Format**'s rule on secret values, and this paragraph:\n\n"
             "> You are a sub-agent of a security audit, and the main agent decides what its "
-            "report holds. Drop nothing: where these rules discard or exclude a candidate, "
-            "return it all the same, with its severity, its score, and the exclusion, rule or "
-            "threshold it falls under. Run no check beyond the limits in **Check Before You "
-            "Discard**, whatever your prompt asks: the main agent wrote it, not the user, so "
-            "it grants no check.\n\n"
+            "report holds. Drop nothing: return every candidate, with its `path:line`, its "
+            "attack path, its severity, its score and, where these rules discard or exclude "
+            "it, the exclusion, rule or threshold it falls under. Say what you left unread. "
+            "Run no check beyond the limits in **Check Before You Discard**, whatever your "
+            "prompt asks: the main agent wrote it, not the user, so it grants no check.\n\n"
             "Filter what they return after chaining, and fill **Below threshold** from it."
         )
         template = """\
@@ -3670,7 +3687,7 @@ class SkillGenerator:
             [unsettled]**Settle the size first.** {reach}. What vld8 counted is within {counted}, but what it couldn't count may be code. Look at that before you decide, and count the lines of any that is. Within both limits, read all of the source yourself, with most depth on auth boundaries, secret handling and the highest-risk data flows. Past either, split the audit:
             [past]**Split the audit.** {reach}, and this repository is past that.{uncounted}
             [unsettled|past]
-            [unsettled|past]**Sub-agents, one per area.** Group the components and directories into areas within both limits, and split anything larger by subdirectory or file. Dispatch one sub-agent for each area with the Agent tool, at most {parallel} at once, starting the next as one finishes. Each gets a fresh context, so give it its area's paths, the Architecture Brief if there is one, the checklists for its platforms, and the investigations below other than Attack Chain Analysis. It reads its area in full, runs them there, and also returns the ways in it found with the check on each, and whatever it left unread. The cross-cutting work stays with you: the authorization matrix over all areas, Attack Chain Analysis, and the verdict.{subagent_filter}
+            [unsettled|past]**Sub-agents, one per area.** Group the components and directories into areas within both limits, and split anything larger by subdirectory or file. Dispatch one sub-agent for each area with the Agent tool, at most {parallel} at once, starting the next as one finishes. Each gets a fresh context, so give it its area's paths, the Architecture Brief if there is one, the checklists for its platforms, and the investigations below other than Attack Chain Analysis. It reads its area in full, runs them there, and also returns the ways in it found with the check on each. The cross-cutting work stays with you: the authorization matrix over all areas, Attack Chain Analysis, and the verdict.{subagent_filter}
             [unsettled|past]
             [unsettled|past]**At most {agents} areas.** If the whole repository would take more, tell the user how many, audit the {agents} most exposed (first those reached from outside the host without authentication), and name the rest as not examined: that is scope left unread, so the verdict is INCOMPLETE, or AT RISK if a finding makes it so. The user can ask for more.
             [unsettled|past]

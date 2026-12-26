@@ -83,7 +83,8 @@ This skill supports four modes based on the argument:
 ```
 /vld8-security
 ```
-Reviews the current branch's security-relevant changes against main. Runs `git diff main...HEAD`.
+Reviews the current branch's security-relevant changes against main. Runs
+`git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --submodule=short main...HEAD`.
 
 ### Mode 2: PR Review (numeric argument)
 ```
@@ -135,11 +136,18 @@ miss.
 
 ### What Modes 3 and 4 Read
 
-The tracked files (`git ls-files --recurse-submodules`) as committed at `HEAD`.
-Untracked files are out of scope. `git diff --name-only --no-renames HEAD` lists the
-files with uncommitted changes. Read those with the `git show` of **Check Before You
-Discard**, not from the disk, and name any in the scope under the report's verdict:
-their changes weren't audited. Outside git, read the disk and say so.
+The tracked files as committed at `HEAD`, and no untracked ones:
+- `git -c core.fsmonitor=false -c core.quotePath=false ls-files --recurse-submodules`
+  lists them.
+- `git -c core.fsmonitor=false -c core.quotePath=false -c core.checkStat=default -c core.trustctime=true diff-index --name-only --no-renames --ignore-submodules=dirty HEAD`
+  lists any that may have changed since.
+
+Undo the escapes in a name printed in double quotes. Read the second list's files,
+and any not on the disk, with **Check Before You Discard**'s `git show`. Under the
+report's verdict, name that list's files in the scope, or the count and first few of
+many: no change to them was audited, nor a file `HEAD` lacks. Outside git, or before
+the first commit, read the disk and say so. Do the same for a submodule's files; one
+that isn't checked out is scope left unread.
 
 ### The service map in Modes 3 and 4
 
@@ -169,7 +177,7 @@ Parse `$ARGUMENTS`:
 ## Process
 
 1. **Determine mode** — parse arguments (see Invocation Modes above)
-2. **Get the code** — Mode 1: `git diff main...HEAD`, Mode 2: `gh pr diff <number>`, Mode 3: read all the component's files, whether its path is a directory or a single file, and the in-repo libraries it imports
+2. **Get the code** — Mode 1: run its `git diff`, Mode 2: `gh pr diff <number>`, Mode 3: read all the component's files, whether its path is a directory or a single file, and the in-repo libraries it imports
 3. **Detect platforms** — scan file paths to determine which platform checklists apply:
    - `api/app.py`, `pyproject.toml` → **Python**
    - `web/src` → **Node.js / JavaScript / TypeScript**

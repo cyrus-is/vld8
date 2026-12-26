@@ -56,18 +56,19 @@ When `--service-map` is provided, the generated skill gets:
 In a map of several `repositories`, only this repository's components count for the table, the
 stack and the size. This repository is known by its `origin` remote, or else by its directory's
 name. When neither is in the map, a component counts unless its path has no files here. One in a
-directory vld8 skips, such as `vendor/`, counts.
+directory vld8 skips, such as `vendor/`, counts if its path exists here.
 
 The component and `--deep` audits read the tracked files as committed at `HEAD`. They read a file
-with uncommitted changes with `git show`, not from the disk, and the report names it; untracked
-files are out of scope. (The line counts in the skill are of the files on disk at the install.)
-They also read `./servicemap.json` when they run, as data, from the disk, even when git doesn't
-track it. The report names the map and its hash, as `git hash-object --no-filters`
-prints it, and says when the map is untracked or modified. The skill holds the hash
-of the map it was generated from. If the two differ, the report says so, uses the current map and
-suggests reinstalling. A map given with `--service-map` from elsewhere is named by its hash only,
-never by its path, since the skill gets committed. With `--no-service-map` in a repository that has
-a map, the audits use none. No map is read through a symlink.
+that may have uncommitted changes with `git show`, not from the disk, and the report names it;
+untracked files are out of scope. (The line counts in the skill are of the files on disk at the
+install.) They read from the disk, and the report says so, a submodule's files, and every file
+outside git or before the first commit. They also read `./servicemap.json` when they run, as data,
+from the disk, even when git doesn't track it. The report names the map and its hash, as
+`git hash-object --no-filters` prints it, and says when the map is untracked or modified. The skill
+holds the hash of the map it was generated from. If the two differ, the report says so, uses the current
+map and suggests reinstalling. A map given with `--service-map` from elsewhere is named by its hash
+only, never by its path, since the skill gets committed. With `--no-service-map` in a repository
+that has a map, the audits use none. No map is read through a symlink.
 
 Names from the repository and the map (directories; component names, paths, languages and types of
 datastore or service; endpoints and their components; datastore ids) go into the skill as one-line inline code.

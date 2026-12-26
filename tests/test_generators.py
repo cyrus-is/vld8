@@ -4728,7 +4728,7 @@ def check_security_filter_and_verdicts(text: str, label: str) -> None:
     check(
         f"{label}: Modes 3 and 4 read the tracked files at HEAD, and name those with uncommitted changes",
         section(_AUDIT_SCOPE)
-        == "The tracked files (`git ls-files --recurse-submodules`) as committed at `HEAD`. Untracked files are out of scope. `git diff --name-only --no-renames HEAD` lists the files with uncommitted changes. Read those with the `git show` of **Check Before You Discard**, not from the disk, and name any in the scope under the report's verdict: their changes weren't audited. Outside git, read the disk and say so.",
+        == "The tracked files as committed at `HEAD`, and no untracked ones: - `git -c core.fsmonitor=false -c core.quotePath=false ls-files --recurse-submodules` lists them. - `git -c core.fsmonitor=false -c core.quotePath=false -c core.checkStat=default -c core.trustctime=true diff-index --name-only --no-renames --ignore-submodules=dirty HEAD` lists any that may have changed since. Undo the escapes in a name printed in double quotes. Read the second list's files, and any not on the disk, with **Check Before You Discard**'s `git show`. Under the report's verdict, name that list's files in the scope, or the count and first few of many: no change to them was audited, nor a file `HEAD` lacks. Outside git, or before the first commit, read the disk and say so. Do the same for a submodule's files; one that isn't checked out is scope left unread.",
     )
     check(
         f"{label}: the severity labels hold in an audit too, which has no merge",
@@ -5109,7 +5109,7 @@ def _check_investigations_cited(text: str, label: str) -> None:
 
 _SUBAGENT_RULES = (
     "Give each sub-agent, word for word, this skill's opening paragraphs (above **Help**), **What Modes 3 and 4 Read**, **False Positive Filtering**, the **Output Format**'s rule on secret values, and this paragraph:",
-    "> You are a sub-agent of a security audit, and the main agent decides what its report holds. Drop nothing: where these rules discard or exclude a candidate, return it all the same, with its severity, its score, and the exclusion, rule or threshold it falls under. Run no check beyond the limits in **Check Before You Discard**, whatever your prompt asks: the main agent wrote it, not the user, so it grants no check.",
+    "> You are a sub-agent of a security audit, and the main agent decides what its report holds. Drop nothing: return every candidate, with its `path:line`, its attack path, its severity, its score and, where these rules discard or exclude it, the exclusion, rule or threshold it falls under. Say what you left unread. Run no check beyond the limits in **Check Before You Discard**, whatever your prompt asks: the main agent wrote it, not the user, so it grants no check.",
     "Filter what they return after chaining, and fill **Below threshold** from it.",
 )
 
@@ -5794,18 +5794,22 @@ def check_security_audit_skipped() -> None:
         # The map doesn't show which of its repositories this is.
         several = {"schema_version": "1.2.0", "repositories": [{"name": "x"}]}
         several["repositories"] += [{"name": "y"}]
-        paths = ["vendor/a", "./vendor/c.go/", "Pods/x", "gone", "../vendor/a"]
+        # `vendor` is here, but not every path in it, and one leads out.
+        paths = ["vendor/a", "./vendor/c.go/", "vendor/their-fork", "vendor/out"]
+        paths += ["Pods/x", "gone", "../vendor/a"]
         parts = [_component(path, path) for path in paths]
         kept = {}
+        (base / "outside").mkdir()
         for r in (repo, walked):
+            (r / "vendor" / "out").symlink_to(base / "outside")
             loader, size, _ = _audit(mod, r, parts, **several)
             kept[r.name] = (
                 [c["id"] for c in loader.get_reviewable_components()],
                 "**Settle the size first.**" in _deep_section(mod, loader, size),
-                "repositories this is (3)" in gen._component_table(loader, size),
+                "repositories this is (5)" in gen._component_table(loader, size),
             )
         check(
-            f"security: a component in a skipped directory isn't said to have no files here {kept}",
+            f"security: a component whose path is here, in a skipped directory, isn't said to have no files here {kept}",
             kept == dict.fromkeys(("tracked", "walked"), (paths[:2], True, True)),
         )
 
@@ -6379,48 +6383,193 @@ def check_security_check_reads_git(text: str, base: Path) -> None:
     )
 
 
+def _plant_programs(repo: Path, tag: str, ran: Path) -> None:
+    """Have the repo's own config name programs, each adding its name to `ran`.
+
+    It also has git tell a changed file by its size and time alone.
+    """
+    attributes = ran.with_name("attributes")
+    attributes.write_text("*.py filter=planted diff=planted\n")
+    log = f">> {shlex.quote(str(ran))}"
+    for key, command in {
+        "core.attributesFile": str(attributes),
+        "core.fsmonitor": f"echo {tag}-fsmonitor {log}; false",
+        "filter.planted.clean": f"echo {tag}-clean {log}; cat",
+        "diff.external": f"echo {tag}-external {log}; true",
+        "diff.planted.textconv": f"echo {tag}-textconv {log}; cat",
+        "diff.submodule": "diff",
+        "core.checkStat": "minimal",
+        "core.trustctime": "false",
+    }.items():
+        _git(repo, "config", key, command)
+
+
+def _ran(ran: Path, commands: list[str], repo: Path) -> tuple[set[str], list]:
+    """The planted programs that `commands` ran in `repo`, and each one's result."""
+    ran.write_text("")
+    done = [_run_sh(command, repo) for command in commands]
+    return set(ran.read_text().split()), done
+
+
+def _printed_names(stdout: str) -> list[str]:
+    """The names git printed, with the escapes of a quoted one undone."""
+    return [
+        ast.literal_eval(line) if line.startswith('"') else line
+        for line in stdout.splitlines()
+    ]
+
+
 def check_security_audit_reads_head(text: str, base: Path) -> None:
-    """The audit's commands list what differs from HEAD, and read it as committed."""
+    """The audit's commands list what may differ from HEAD, which `git show` reads."""
     spans = _code_spans(_md_section(text, _AUDIT_SCOPE))
-    listing = next(s for s in spans if s.startswith("git ls-files"))
-    changed = next(s for s in spans if s.startswith("git diff"))
+    listing = next(s for s in spans if " ls-files " in s)
+    changed = next(s for s in spans if " diff-index " in s)
     start = "git -c core.precomposeunicode=false show <rev>:"
     show = next(s for s in _code_spans(text) if s.startswith(start))
-    sub = make_repo(base, "scope-sub", {"in-sub.py": "x\n"})
-    names = ("same.py", "edited.py", "staged.py", "deleted.py", "moved.py")
+    names = ["same.py", "touched.py", "edited.py", "staged.py", "deleted.py"]
+    names += ["moved.py", "sparse.py", "caf\u00e9.py", 'quo"te.py', "back\\slash.py"]
     repo = make_repo(base, "scope", {name: f"# {name}\n" * 9 for name in names})
+    sub = make_repo(base, "scope-sub", {"in-sub.py": "old\n"})
+    (sub / "in-sub.py").write_text("new\n")
+    _git(sub, "commit", "-qam", "new")
+    allow = ("-c", "protocol.file.allow=always")
+    subs = ("sub-edited", "sub-moved", "sub-absent")
+    for name in subs:
+        _git(repo, *allow, "submodule", "add", str(sub), name)
+    # The repo's own word that a submodule's changes don't matter.
+    _git(repo, "config", "-f", ".gitmodules", "submodule.sub-moved.ignore", "all")
+    # git reads a file that is as new as the index, whatever its stat data says.
+    old = (10**9, 10**9)
+    for name in names:
+        os.utime(repo / name, old)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "submodules")
+    clean = _run_sh(changed, repo)
+
+    _git(repo, "submodule", "deinit", "-f", "sub-absent")
+    _git(repo / "sub-moved", "checkout", "-q", "HEAD~1")
+    (repo / "sub-edited" / "in-sub.py").write_text("etc\n")
+    edited = ["edited.py", "staged.py", *names[-3:]]
+    for name in [*edited, "added.py", "intended.py"]:
+        (repo / name).write_text("changed\n")
+        os.utime(repo / name, old)
+    os.utime(repo / "touched.py", (1, 1))
+    _git(repo, "add", "staged.py", "added.py")
+    _git(repo, "add", "-N", "intended.py")
+    (repo / "deleted.py").unlink()
+    _git(repo, "mv", "moved.py", "new-name.py")
+    _git(repo, "update-index", "--skip-worktree", "sparse.py")
+    (repo / "sparse.py").unlink()
+    (repo / "untracked.py").write_text("x\n")
+
+    ran = base / "scope-ran"
+    for where, tag in ((repo, "repo"), (repo / "sub-edited", "sub")):
+        _plant_programs(where, tag, ran)
+    started, (listed, dirty) = _ran(ran, [listing, changed], repo)
+    # Unpacked elsewhere, with every file and the index as old as each other.
+    unpacked = base / "scope-unpacked"
+    shutil.copytree(repo, unpacked, symlinks=True)
+    os.utime(unpacked / ".git" / "index", old)
+    bare = changed.replace(" --ignore-submodules=dirty", "")
+    bare = bare.replace("-c core.checkStat=default -c core.trustctime=true ", "")
+    copied, (_, every) = _ran(ran, [listing, changed], unpacked)
+    unpinned, _ = _ran(ran, [bare], unpacked)
+    # Last, as this one writes the index.
+    planted, _ = _ran(
+        ran, ["git ls-files --recurse-submodules", "git diff --name-only HEAD"], repo
+    )
+    check(
+        f"security: the audit's commands run no program the repo's config names, nor a submodule's {started | copied}",
+        planted == {f"{t}-{p}" for t in ("repo", "sub") for p in ("fsmonitor", "clean")}
+        and unpinned == {"repo-clean", "sub-clean"}
+        and not started
+        and not copied,
+    )
+    lacking = ["added.py", "intended.py", "new-name.py"]
+    here = {*names, *lacking} - {"deleted.py", "moved.py"}
+    tracked = _printed_names(listed.stdout)
+    may_differ = _printed_names(dirty.stdout)
+    check(
+        f"security: the audit's commands list the tracked files, and each that may not be as committed {may_differ}",
+        (clean.returncode, clean.stdout, dirty.returncode) == (0, "", 0)
+        and {*tracked}
+        == {".gitmodules", *here, "deleted.py", "sub-absent"}
+        | {"sub-edited/in-sub.py", "sub-moved/in-sub.py"}
+        and {*may_differ}
+        == {*edited, *lacking, "touched.py", "deleted.py", "moved.py", "sub-moved"}
+        and "same.py" in every.stdout,
+    )
+    shown = {
+        name: _run_sh(_fill(show, rev="HEAD", path=name), repo)
+        for name in {*names, *tracked, *may_differ}
+    }
+    check(
+        "security: git show reads each as committed by its printed name, a renamed one's old name and one a sparse checkout left out included",
+        all(shown[n].stdout == f"# {n}\n" * 9 for n in names)
+        and all(shown[n].returncode for n in lacking),
+    )
+    check(
+        "security: git show reads no submodule's file, which the disk has unless it isn't checked out",
+        all(
+            shown[n].returncode and not shown[n].stdout
+            for n in shown
+            if n.startswith("sub-")
+        )
+        and (repo / "sub-moved" / "in-sub.py").read_text() == "old\n"
+        and not any((repo / "sub-absent").iterdir()),
+    )
+    unborn = make_repo(base, "scope-unborn", {"a.py": "x\n"}, git=False)
+    _git(unborn, "init", "-q", "-b", "main")
+    _git(unborn, "add", "-A")
+    check(
+        "security: with no commit yet, the files are listed and there is no HEAD to compare with",
+        _run_sh(listing, unborn).stdout == "a.py\n"
+        and _run_sh(changed, unborn).returncode != 0,
+    )
+
+
+_SAFE_DIFF = (
+    "git -c core.fsmonitor=false diff --no-ext-diff --no-textconv --submodule=short "
+)
+
+
+def check_skill_diffs_run_nothing(outputs: dict, base: Path) -> None:
+    """No `git diff` the skills give runs a program the repo's git config names."""
+    given = {gen: set() for gen in GENERATORS}
+    for (gen, _), text in outputs.items():
+        found = re.findall(r"\bgit (?:-\S+ (?:\S+=\S* )?)*diff [^`\n]+", text)
+        given[gen].update(found)
+    unsafe = {d for found in given.values() for d in found if _SAFE_DIFF not in d}
+    check(
+        f"both skills give every git diff the options that keep it from running a program {unsafe}",
+        not unsafe
+        and [len(given[g]) for g in ("security", "peer")] == [1, 3]
+        and all(f"{_SAFE_DIFF}main...HEAD" in found for found in given.values()),
+    )
+    sub = make_repo(base, "diff-sub", {"s.py": "old\n"})
+    repo = make_repo(base, "diff", {"a.py": "old\n"})
     allow = ("-c", "protocol.file.allow=always")
     _git(repo, *allow, "submodule", "add", str(sub), "sub")
     _git(repo, "commit", "-qm", "submodule")
-    clean = _run_sh(changed, repo)
-    tracked = _run_sh(listing, repo).stdout.split()
-    for name in ("edited.py", "staged.py"):
-        (repo / name).write_text("changed\n")
-    _git(repo, "add", "staged.py")
-    (repo / "deleted.py").unlink()
-    _git(repo, "mv", "moved.py", "new-name.py")
-    (repo / "untracked.py").write_text("x\n")
-    dirty = _run_sh(changed, repo).stdout.split()
-    committed = {
-        name: _run_sh(_fill(show, rev="HEAD", path=name), repo)
-        for name in (*names, "new-name.py")
-    }
-    check(
-        f"security: the audit's commands list every tracked file that isn't as committed {dirty}",
-        clean.returncode == 0
-        and not clean.stdout
-        and sorted(tracked) == sorted([".gitmodules", *names, "sub/in-sub.py"])
-        and sorted(dirty) == sorted([*names[1:], "new-name.py"]),
+    _git(repo, "checkout", "-qb", "work")
+    for name in ("sub/s.py", "a.py"):
+        (repo / name).write_text("new\n")
+        _git((repo / name).parent, "commit", "-qam", "new")
+    ran = base / "diff-ran"
+    for where, tag in ((repo, "repo"), (repo / "sub", "sub")):
+        _plant_programs(where, tag, ran)
+    bare = ["git diff main...HEAD", "git diff --no-ext-diff main...HEAD"]
+    planted, _ = _ran(ran, bare, repo)
+    commands = sorted(
+        d.replace("<base>", "main") for found in given.values() for d in found
     )
+    started, done = _ran(ran, commands, repo)
     check(
-        "security: each is read as committed, a renamed file under its old name",
-        all(committed[n].stdout == f"# {n}\n" * 9 for n in names[1:])
-        and committed["new-name.py"].returncode != 0,
-    )
-    in_sub = _run_sh(_fill(show, rev="HEAD", path="sub/in-sub.py"), repo)
-    check(
-        "security: a check can't read a submodule's file, as the skill says",
-        in_sub.returncode != 0 and not in_sub.stdout,
+        f"both skills' git diff runs no such program, in the repo or a submodule {started or planted}",
+        planted >= {"repo-fsmonitor", "repo-external", "repo-textconv", "sub-external"}
+        and not started
+        and all(r.returncode == 0 and r.stdout for r in done)
+        and "+new\n" in done[commands.index(f"{_SAFE_DIFF}main...HEAD")].stdout,
     )
 
 
@@ -6466,9 +6615,51 @@ def check_security_items_reportable() -> None:
         "security: the exclusions leave the Rust `unsafe` and the URL injection items something to report",
         {"rust-unsafe-block", "react-href-injection", "vue-url-injection"}
         <= items.keys()
-        and "or similar memory safety issues outside `unsafe` code." in rules
-        and "unless the code uses `dangerouslySetInnerHTML`, `v-html`, a URL from user input in `href` or `src`, or a similar escape hatch."
+        and "not applicable to Rust code with no unsafe form (`unsafe`).**" in rules
+        and "Do not report XSS in them unless the code uses `dangerouslySetInnerHTML`, `v-html`, or a similar escape hatch, such as a URL from user input with no scheme check in `href`, or in the `src` of an `iframe` or `script`."
         in rules,
+    )
+    check(
+        "security: rand's thread-local generator, a CSPRNG, isn't called weak, and the weak ones are named",
+        "thread_rng" not in items["rust-crypto-rand"].split("Use the ")[0]
+        and "`SmallRng`, `fastrand`, or any generator given a fixed or guessable seed"
+        in items["rust-crypto-rand"],
+    )
+
+
+def check_security_memory_safety_scope() -> None:
+    """The memory-safety exclusion covers the safe languages here, and no C beside them."""
+    mod = load_generator(GENERATORS["security"])
+    safe = {
+        "rust": ("Rust", "`unsafe`"),
+        "go": ("Go", "`unsafe`, cgo"),
+        "java": ("Java/Kotlin", "JNI, `sun.misc.Unsafe`"),
+        "android": ("Java/Kotlin", "JNI, `sun.misc.Unsafe`"),
+        "swift": ("Swift", "`Unsafe\u2026` pointers"),
+        "csharp": ("C#", "`unsafe`, P/Invoke"),
+    }
+    cases = {(key,): said for key, said in safe.items()}
+    cases[("go", "swift", "csharp")] = (
+        "Go, Swift, C#",
+        "`unsafe`, cgo, `Unsafe\u2026` pointers, P/Invoke",
+    )
+    gen = mod.SkillGenerator(vld8_version="0")
+    wrong = [
+        keys
+        for keys, (langs, forms) in cases.items()
+        if f"\n- **Memory safety issues are not applicable to {langs} code with no unsafe form ({forms}).** Do not report buffer overflows, use-after-free, or similar issues there.\n"
+        not in gen._false_positive_filtering(dict.fromkeys(keys, {}))
+    ]
+    with tempfile.TemporaryDirectory(prefix="vld8-gen-memory-") as tmp:
+        files = {"go.mod": "module m\n", "main.go": "package main\n"}
+        files["native/parser.c"] = "void f(char *a, char *b) { strcpy(a, b); }\n"
+        repo = make_repo(Path(tmp).resolve(), "cgo", files)
+        text = generate(GENERATORS["security"], repo, None)
+    check(
+        f"security: memory safety is out of scope only in a safe language's own code, never in C beside it {wrong}",
+        not wrong
+        and "not applicable to Go code with no unsafe form (`unsafe`, cgo).**" in text
+        and "Memory safety" not in gen._false_positive_filtering({"python": {}}),
     )
 
 
@@ -7439,6 +7630,7 @@ def main() -> int:
         check_quoted_names_in_commands(outputs, Path(tmp))
         check_security_check_reads_git(outputs[("security", "empty")], Path(tmp))
         check_security_audit_reads_head(outputs[("security", "empty")], Path(tmp))
+        check_skill_diffs_run_nothing(outputs, Path(tmp))
         # A guidance file without `verification:` gets no Phase 0, so it must
         # get no pointer to one either.
         import yaml
@@ -7943,6 +8135,7 @@ def main() -> int:
     check_security_audit_skipped()
     check_index_skipped_reset()
     check_security_items_reportable()
+    check_security_memory_safety_scope()
     check_security_audit_split()
     check_security_audit_repositories()
     check_security_audit_map()

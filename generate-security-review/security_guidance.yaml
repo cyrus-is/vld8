@@ -418,8 +418,8 @@ backend:
 
       - id: rust-crypto-rand
         title: Weak random for security
-        pattern: "`rand::thread_rng()` for tokens or secrets — not cryptographically secure by default in all contexts"
-        secure_alternative: "Use `rand::rngs::OsRng` or `getrandom` crate for cryptographic randomness"
+        pattern: "Tokens, keys, or secrets from `SmallRng`, `fastrand`, or any generator given a fixed or guessable seed, such as `StdRng::seed_from_u64(...)`"
+        secure_alternative: "Use the `getrandom` crate, or `rand::rng()` (`rand::thread_rng()` before 0.9), which is cryptographically secure and seeded by the operating system"
         owasp: "A02:2021 Cryptographic Failures"
         severity_if_found: HIGH
 
