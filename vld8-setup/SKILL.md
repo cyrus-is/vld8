@@ -54,37 +54,44 @@ does the crawl, then hands the resulting `servicemap.json` to the shared install
   exactly as written, filling in only the root, in single quotes, with a `'` inside it as `'\''`:
 
   ```
-  r='<target repo>'; rest="$PATH:"; c=; d=$r
-  while builtin test -d "$d"; do
-    if builtin test -e "$d/.git" || builtin test -L "$d/.git"; then c=$d; break; fi
+  r='<target repo>'; f=-d; rest="$PATH:"; c=; d="$r"; ok="$r"
+  while builtin test -z "$c"; do
+    if builtin test ! -d "$d/././."; then builtin printf '%s\n' "can't follow the root: $r"; ok=; break; fi
+    if builtin test -e "$d/.git" || builtin test -L "$d/.git"; then c="$d"; fi
     if builtin test "$d" -ef /; then break; fi
-    d=$d/..
+    d="$d/.."
   done
   while builtin test -n "$rest"; do
-    e=${rest%%:*}; rest=${rest#*:}; d=$e
-    if builtin test "${e#/}" = "$e"; then builtin echo "not absolute: $e"; fi
+    e="${rest%%:*}"; rest="${rest#*:}"; d="$e"; m=
+    if builtin test "${e#/}" = "$e"; then m='not absolute'; fi
     while builtin test "$d" != "${d%/*}"; do
-      p=$d; d=${d%/*}
+      p="$d"; d="${d%/*}"
+      if builtin test -L "$p" && builtin test ! "$f" "$p"; then m="broken link $p"; break; fi
       while builtin test -d "$p"; do
-        if builtin test "$p" -ef "$r" || builtin test "$p" -ef "$c"; then builtin echo "inside: $e"; break 2; fi
+        if builtin test "$p" -ef "$r" || builtin test "$p" -ef "$c"; then m=inside; break 2; fi
         if builtin test "$p" -ef /; then break; fi
-        p=$p/..
+        p="$p/.."
+        if builtin test ! -d "$p"; then m="can't follow"; break 2; fi
       done
     done
+    if builtin test -n "$m"; then builtin printf '%s\n' "$m: $e"; ok=; fi
   done
-  if builtin test -d "$r"; then builtin echo checked; fi
+  if builtin test -n "$ok"; then builtin echo checked; fi
   ```
 
   It passes when it prints `checked` and nothing else. If it names an entry, stop, and tell the user
-  which, and that they can take it out of `PATH` and restart Claude Code. If it can't run as written,
-  stop and tell the user: don't check another way. It runs only shell builtins, in syntax bash and
-  zsh share, so it trusts nothing `PATH` finds. It takes the checkout to be the nearest of the root
-  and its parents that holds a `.git`, whether a directory, a file or a link, and never asks git. It
-  compares each entry, and each directory above it, as written and as links lead, with the root and
-  the checkout by file identity, so no link or spelling hides one.
+  what it printed, and to take the entry out of `PATH` and restart Claude Code, or to repair or
+  remove a broken link. If it names the root, prints nothing or can't run as written, stop and tell
+  the user: don't check another way. It runs only shell builtins, in syntax bash and zsh share, so
+  it trusts nothing `PATH` finds. It takes the checkout to be the nearest of the root and its
+  parents that holds a `.git`, be it a directory, file or link, and never asks git. It compares each
+  entry, and each directory above it, as written and where its links end, with the root and the
+  checkout by file identity, not spelling. It names what it can't follow: a broken link could come
+  to lead inside.
 
-  Below, a path is **outside the target** when the same command passes with `rest='<path>:'` in place
-  of `rest="$PATH:"`: it is absolute, and inside neither the root nor the checkout.
+  Below, a path is **outside the target** when it holds no `:` and the same command passes with
+  `f=-e; rest='<path>:'` in place of `f=-d; rest="$PATH:"`: it is absolute, and inside neither the
+  root nor the checkout.
 - The **target repo** is the current working directory unless the user names another path.
   `<target>` in the steps below is that directory resolved with `realpath`. Never take it from git:
   `git rev-parse --show-toplevel` can name a repository that encloses the target, or any directory

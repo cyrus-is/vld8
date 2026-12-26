@@ -4810,9 +4810,9 @@ def main() -> int:
     check(
         "/vld8-setup uses a vld8 CLI only at an absolute path outside the target and "
         "its checkout, with an empty PYTHONPATH",
-        "Below, a path is **outside the target** when the same command passes with "
-        "`rest='<path>:'` in place of `rest=\"$PATH:\"`: it is absolute, and inside "
-        "neither the root nor the checkout."
+        "Below, a path is **outside the target** when it holds no `:` and the same "
+        "command passes with `f=-e; rest='<path>:'` in place of `f=-d; "
+        'rest="$PATH:"`: it is absolute, and inside neither the root nor the checkout.'
         in step1
         and "Run `command -v vld8`. If the path it prints and its `realpath` are both "
         "outside the target, use that CLI"
@@ -4866,13 +4866,14 @@ def main() -> int:
         in step1
         and "So before anything else, run this exactly as written, filling in only "
         "the root, in single quotes, with a `'` inside it as `'\\''`: ``` "
-        "r='<target repo>'; rest=\"$PATH:\";"
+        "r='<target repo>'; f=-d; rest=\"$PATH:\";"
         in step1
         and "It passes when it prints `checked` and nothing else. If it names an "
-        "entry, stop, and tell the user which"
+        "entry, stop, and tell the user what it printed, and to take the entry out of "
+        "`PATH` and restart Claude Code, or to repair or remove a broken link."
         in step1
-        and "If it can't run as written, stop and tell the user: don't check another "
-        "way."
+        and "If it names the root, prints nothing or can't run as written, stop and "
+        "tell the user: don't check another way."
         in step1
         and step1.index("check `PATH`")
         < step1.index("The **target repo** is the current working directory")

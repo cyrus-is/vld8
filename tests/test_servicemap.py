@@ -1207,6 +1207,10 @@ def test_docs_and_skill_alignment() -> None:
         in before
         and "If it also prints a `note:` that a symlink sends an outside path "
         "somewhere else, show the user where it leads and ask before going on."
+        in before
+        # Whether a map is there is a look at the repository, so it waits too.
+        and "Once `vld8 map links` has run, if a regular file is there, this is an "
+        "**incremental update**"
         in before,
     )
     # Every way to run vld8 is in one marked paragraph, which the headless
@@ -1223,9 +1227,9 @@ def test_docs_and_skill_alignment() -> None:
         # Each way to run vld8 keeps out of the root and the checkout that holds
         # it, tested by the PATH check's own command, the clone included, never
         # by comparing path strings.
-        and "Below, a path is **outside the repository** when the same command passes "
-        "with `rest='<path>:'` in place of `rest=\"$PATH:\"`: it is absolute, and "
-        "inside neither the root nor the checkout."
+        and "Below, a path is **outside the repository** when it holds no `:` and the "
+        "same command passes with `f=-e; rest='<path>:'` in place of `f=-d; "
+        'rest="$PATH:"`: it is absolute, and inside neither the root nor the checkout.'
         in flat_run
         and "Run vld8 from a path outside the repository, never by a name your PATH "
         "might find inside it,"
@@ -1270,17 +1274,22 @@ def test_docs_and_skill_alignment() -> None:
     # nowhere, so neither CDPATH nor zsh's chpwd hooks bear on it: `<dir>/..` is
     # the parent of where a link leads, as the system resolves it. It compares
     # by file identity, as vld8 finds the root (checks.repo_relative), so a
-    # spelling in another letter case doesn't hide an entry.
+    # spelling in another letter case doesn't hide an entry. It fails closed: it
+    # names what it can't follow to the end, a link that leads to no directory
+    # (for one path, which can be a program, to nothing) or a `..` that would
+    # make a path too long, and prints `checked` only when it names nothing.
     path_check = (
         "It passes when it prints `checked` and nothing else. If it names an entry, "
-        "stop, and tell the user which, and that they can take it out of `PATH` and "
-        "restart Claude Code. If it can't run as written, stop and tell the user: "
+        "stop, and tell the user what it printed, and to take the entry out of `PATH` "
+        "and restart Claude Code, or to repair or remove a broken link. If it names "
+        "the root, prints nothing or can't run as written, stop and tell the user: "
         "don't check another way. It runs only shell builtins, in syntax bash and zsh "
         "share, so it trusts nothing `PATH` finds. It takes the checkout to be the "
-        "nearest of the root and its parents that holds a `.git`, whether a directory, "
-        "a file or a link, and never asks git. It compares each entry, and each "
-        "directory above it, as written and as links lead, with the root and the "
-        "checkout by file identity, so no link or spelling hides one."
+        "nearest of the root and its parents that holds a `.git`, be it a directory, "
+        "file or link, and never asks git. It compares each entry, and each directory "
+        "above it, as written and where its links end, with the root and the checkout "
+        "by file identity, not spelling. It names what it can't follow: a broken link "
+        "could come to lead inside."
     )
     command = _path_check(skill_md)
     check(
@@ -1357,26 +1366,43 @@ def test_docs_and_skill_alignment() -> None:
         cwd: str = "/",
         env: dict[str, str] | None = None,
     ) -> list[str] | None:
-        # The entries the check names, with PATH holding `entries`, or None when
-        # its output doesn't end as the skill says a check that ran ends.
+        # The entries the check names, with PATH holding `entries`: none when it
+        # prints `checked` and nothing else, and None when it does neither.
         path = shlex.quote(os.pathsep.join(entries))
         script = f"PATH={path}\n" + fill(script, **{"repository root": root})
-        lines = run_sh(shell, script, cwd, env).stdout.split("\n")
-        if lines[-2:] != ["checked", ""] or not all(
-            line.startswith(("inside: ", "not absolute: ")) for line in lines[:-2]
-        ):
-            return None
-        return [line.split(": ", 1)[1] for line in lines[:-2]]
+        lines = run_sh(shell, script, cwd, env).stdout.split("\n")[:-1]
+        if lines == ["checked"]:
+            return []
+        said = r"(?:inside|not absolute|can't follow|broken link /[^:]*): (.*)"
+        found = [re.fullmatch(said, line) for line in lines]
+        return [m[1] for m in found if m] if lines and all(found) else None
 
     def skill_checkout(shell: str, root: str) -> str:
         script = fill(command, **{"repository root": root}) + 'builtin echo "$c"'
         return run_sh(shell, script).stdout.split("\n")[-2]
 
     # The command for one path, as each later check runs it.
-    for_path = command.replace('rest="$PATH:"', "rest='<path>:'")
+    for_path = command.replace('f=-d; rest="$PATH:"', "f=-e; rest='<path>:'")
+
+    def passes(shell: str, path: str, root: str) -> bool:
+        return named(shell, root, ["/usr/bin"], fill(for_path, path=path)) == []
 
     def outside(shell: str, path: str, root: str) -> bool:
-        return named(shell, root, ["/usr/bin"], fill(for_path, path=path)) == []
+        return ":" not in path and passes(shell, path, root)
+
+    # The longest path the system follows, without the NUL that ends it.
+    longest = os.pathconf("/", "PC_PATH_MAX") - 1
+
+    def nested(top: Path, levels: int, length: int) -> list[Path]:
+        # Directories one inside another beneath `top`, the last one's path
+        # `length` characters long. Each is made by its path, as os.makedirs
+        # and shutil.rmtree go as deep themselves.
+        made_dirs, here = [], top
+        for left in range(levels, 0, -1):
+            here /= "d" * ((length - len(str(here))) // left - 1)
+            here.mkdir()
+            made_dirs.append(here)
+        return made_dirs
 
     with tempfile.TemporaryDirectory(prefix="vld8-sm-path-") as tmp:
         base = Path(tmp)
@@ -1416,6 +1442,26 @@ def test_docs_and_skill_alignment() -> None:
         made("dangling/pkg")
         (base / "dangling" / ".git").symlink_to(base / "nowhere")
         elsewhere, absent = made("elsewhere/bin"), str(base / "absent")
+        # Links from outside to what the root or its checkout doesn't hold yet,
+        # or holds as a file, where a build could make a directory, and one that
+        # leads to itself.
+        (base / "mono/packages/api/tool").write_text("")
+        for link, to in {
+            "to-root": "mono/packages/api/later",
+            "to-checkout": "mono/later/bin",
+            "to-link": "to-root",
+            "to-file": "mono/packages/api/tool",
+            "to-itself": "to-itself",
+        }.items():
+            (base / link).symlink_to(base / to)
+        no_directory = [
+            *(str(base / link) for link in ("to-root", "to-checkout", "to-link")),
+            str(base / "to-root" / "bin"),
+            f"{base}/to-root/",
+            str(base / "to-checkout" / ".." / "bin"),
+            str(base / "to-file"),
+            str(base / "to-itself"),
+        ]
         # On a case-insensitive filesystem, such as macOS's default, an entry in
         # another case names the root, and resolving it keeps that case.
         folds_case = (base / "MONO").exists()
@@ -1444,6 +1490,11 @@ def test_docs_and_skill_alignment() -> None:
                     "bin",
                     "",
                 ],
+                [elsewhere, absent],
+            ),
+            "links from outside that lead to no directory yet": (
+                str(base / "mono" / "packages" / "api"),
+                [*no_directory, elsewhere, absent],
                 [elsewhere, absent],
             ),
             "a root with a .git file inside another checkout": (
@@ -1512,8 +1563,8 @@ def test_docs_and_skill_alignment() -> None:
                 str(base / "mono" / "packages" / "api" / "out"),
                 str(base / "api-link" / "out" / "missing"),
             ]
-            as_written = command.replace("      p=$p/..\n", "      break\n")
-            as_led = command.replace("p=$d; d=${d%/*}", "p=$d; d=")
+            as_written = command.replace('      p="$p/.."\n', "      break\n")
+            as_led = command.replace('p="$d"; d="${d%/*}"', 'p="$d"; d=')
             check(
                 f"the PATH check in {name} follows each directory above an entry, as "
                 "written and as its links lead",
@@ -1544,12 +1595,38 @@ def test_docs_and_skill_alignment() -> None:
                 named(shell, api_root, relative, cwd=str(base / "elsewhere"))
                 == relative,
             )
+            # An entry is taken and printed as it is, whatever the shell would make
+            # of a `~` in an unquoted value (zsh with GLOB_SUBST) or of a
+            # backslash given to echo (zsh).
+            odd = ["~/bin", "~/lib", "*", "a\\nb\\c", "%s", "-n"]
+            glob = "setopt GLOB_SUBST\n" if name == "zsh" else ""
+            check(
+                f"the PATH check in {name} takes and prints each entry as it is",
+                named(shell, api_root, odd, glob + command) == odd,
+            )
             # A root filled in wrongly is no directory to compare with, so nothing
             # would be found inside it: the check doesn't pass.
             check(
                 f"the PATH check in {name} doesn't pass with a root that isn't there",
-                named(shell, str(base / "nowhere"), [elsewhere]) is None
-                and named(shell, "<repository root>", [elsewhere]) is None,
+                all(
+                    named(shell, root, [elsewhere]) is None
+                    for root in (str(base / "nowhere"), "<repository root>", "")
+                ),
+            )
+            # A broken link that has nothing to do with the root is named too: the
+            # check can't tell. The line says which link, so the user can mend it.
+            (base / "stale").unlink(missing_ok=True)
+            (base / "stale").symlink_to(base / "uninstalled")
+            stale = str(base / "stale" / "bin")
+            said = run_sh(
+                shell,
+                f"PATH={shlex.quote(stale)}\n"
+                + fill(command, **{"repository root": api_root}),
+            ).stdout
+            check(
+                f"the PATH check in {name} names a broken link, wherever it leads, and "
+                "doesn't pass",
+                said == f"broken link {base}/stale: {stale}\n",
             )
             # A profile can set CDPATH, where a `cd` to a relative root would go
             # first. The check runs none, so the root is the current directory's.
@@ -1568,6 +1645,9 @@ def test_docs_and_skill_alignment() -> None:
             tool, inside_tool = base / "bin" / "vld8", base / "mono/tools" / "vld8"
             for path in (tool, inside_tool):
                 path.write_text("")
+            tool_link = base / "tool-link"
+            tool_link.unlink(missing_ok=True)
+            tool_link.symlink_to(tool)
             check(
                 f"the PATH check in {name}, given one path, passes only an absolute "
                 "one outside the root and its checkout",
@@ -1578,7 +1658,15 @@ def test_docs_and_skill_alignment() -> None:
                 and not outside(shell, str(base / "linked-bin" / "vld8"), api_root)
                 and not outside(shell, "bin/vld8", api_root)
                 and not outside(shell, "", api_root)
-                and not outside(shell, f"{base}/a:b/vld8", api_root),
+                and not outside(shell, f"{base}/a:b/vld8", api_root)
+                # A program can be a link to a file, whose own path is checked
+                # too, but not a link to nothing.
+                and outside(shell, str(tool_link), api_root)
+                and not outside(shell, str(base / "to-root"), api_root)
+                # The command splits a path at `:`, so the skill's words refuse
+                # one that holds a `:`.
+                and passes(shell, f"{made('re:/po')}/vld8", str(base / "re:" / "po"))
+                and not outside(shell, f"{base}/re:/po/vld8", str(base / "re:" / "po")),
             )
             # The Python and Go checks ask a shim from `/`: no chpwd hook of the
             # user's, nor a cd function, adds to what it prints.
@@ -1592,6 +1680,52 @@ def test_docs_and_skill_alignment() -> None:
                 ).stdout
                 == str(Path(api_root).resolve()) + "\n",
             )
+        # Each `..` makes a path longer, until the system won't follow it. An
+        # entry whose links end that deep in the root is named, and a root that
+        # deep in its checkout doesn't pass, rather than each going unseen.
+        pkg, levels = base / "plain" / "pkg", longest // 3
+        deep_in = nested(pkg, levels, len(str(pkg)) + 2 * levels)
+        (base / "far-in").symlink_to(deep_in[-1])
+        (base / "near-in").symlink_to(deep_in[9])
+        far_down = nested(base / "outer", 50, longest - 100)
+        # The checkout's own path, once this long, leaves no room for `/.git`. The
+        # next `..` still fits, so this shows only where that is `/`: here, `top`.
+        # A link on the way, as macOS's `/var` is, would count towards the length.
+        top = base.resolve() / "top"
+        (top / "co" / ".git").mkdir(parents=True)
+        levels = longest // 200
+        no_room = nested(top / "co", levels, longest - 4 - 3 * levels)
+        for shell in shells:
+            name = Path(shell).name
+            links = [str(base / "near-in"), str(base / "far-in")]
+            outer_bin = str(base / "outer" / "bin")
+            unfollowed = re.sub(r"\n *if [^\n]*can't follow\"[^\n]*", "", command)
+            check(
+                f"the PATH check in {name} names an entry that leads too deep inside "
+                "the root to follow back out",
+                unfollowed != command
+                and named(shell, str(pkg), links) == links
+                and named(shell, str(pkg), links, unfollowed) == links[:1],
+            )
+            too_deep = fill(command, **{"repository root": str(far_down[-1])})
+            check(
+                f"the PATH check in {name} doesn't pass with a root too deep to find "
+                "its checkout",
+                run_sh(shell, f"PATH=/usr/bin\n{too_deep}").stdout
+                == f"can't follow the root: {far_down[-1]}\n"
+                and named(shell, str(far_down[-1]), [outer_bin]) is None
+                and named(shell, str(far_down[9]), [outer_bin]) == [outer_bin],
+            )
+            at_top = command.replace('"$d" -ef /;', f"\"$d\" -ef '{top}';")
+            root, tools = str(no_room[-1]), [str(top / "co" / "tools")]
+            check(
+                f"the PATH check in {name} doesn't pass with a root whose checkout's "
+                "`.git` is too long a path to look for",
+                named(shell, root, tools, at_top) is None
+                and named(shell, root, tools, at_top.replace("/././.", "")) == [],
+            )
+        for directory in reversed([*deep_in, *far_down, *no_room]):
+            directory.rmdir()
         zsh = shutil.which("zsh")
         check(
             "zsh's builtin cd runs the user's chpwd hooks, which the skill's cd -q "

@@ -61,37 +61,43 @@ holds it, such as a monorepo it is part of, can hold programs the repository shi
 anything else, run this exactly as written, filling in only the root:
 
 ```
-r='<repository root>'; rest="$PATH:"; c=; d=$r
-while builtin test -d "$d"; do
-  if builtin test -e "$d/.git" || builtin test -L "$d/.git"; then c=$d; break; fi
+r='<repository root>'; f=-d; rest="$PATH:"; c=; d="$r"; ok="$r"
+while builtin test -z "$c"; do
+  if builtin test ! -d "$d/././."; then builtin printf '%s\n' "can't follow the root: $r"; ok=; break; fi
+  if builtin test -e "$d/.git" || builtin test -L "$d/.git"; then c="$d"; fi
   if builtin test "$d" -ef /; then break; fi
-  d=$d/..
+  d="$d/.."
 done
 while builtin test -n "$rest"; do
-  e=${rest%%:*}; rest=${rest#*:}; d=$e
-  if builtin test "${e#/}" = "$e"; then builtin echo "not absolute: $e"; fi
+  e="${rest%%:*}"; rest="${rest#*:}"; d="$e"; m=
+  if builtin test "${e#/}" = "$e"; then m='not absolute'; fi
   while builtin test "$d" != "${d%/*}"; do
-    p=$d; d=${d%/*}
+    p="$d"; d="${d%/*}"
+    if builtin test -L "$p" && builtin test ! "$f" "$p"; then m="broken link $p"; break; fi
     while builtin test -d "$p"; do
-      if builtin test "$p" -ef "$r" || builtin test "$p" -ef "$c"; then builtin echo "inside: $e"; break 2; fi
+      if builtin test "$p" -ef "$r" || builtin test "$p" -ef "$c"; then m=inside; break 2; fi
       if builtin test "$p" -ef /; then break; fi
-      p=$p/..
+      p="$p/.."
+      if builtin test ! -d "$p"; then m="can't follow"; break 2; fi
     done
   done
+  if builtin test -n "$m"; then builtin printf '%s\n' "$m: $e"; ok=; fi
 done
-if builtin test -d "$r"; then builtin echo checked; fi
+if builtin test -n "$ok"; then builtin echo checked; fi
 ```
 
 It passes when it prints `checked` and nothing else. If it names an entry, stop, and tell the user
-which, and that they can take it out of `PATH` and restart Claude Code. If it can't run as written,
-stop and tell the user: don't check another way. It runs only shell builtins, in syntax bash and zsh
-share, so it trusts nothing `PATH` finds. It takes the checkout to be the nearest of the root and its
-parents that holds a `.git`, whether a directory, a file or a link, and never asks git. It compares
-each entry, and each directory above it, as written and as links lead, with the root and the checkout
-by file identity, so no link or spelling hides one.
+what it printed, and to take the entry out of `PATH` and restart Claude Code, or to repair or remove
+a broken link. If it names the root, prints nothing or can't run as written, stop and tell the user:
+don't check another way. It runs only shell builtins, in syntax bash and zsh share, so it trusts
+nothing `PATH` finds. It takes the checkout to be the nearest of the root and its parents that holds
+a `.git`, be it a directory, file or link, and never asks git. It compares each entry, and each
+directory above it, as written and where its links end, with the root and the checkout by file
+identity, not spelling. It names what it can't follow: a broken link could come to lead inside.
 
-Below, a path is **outside the repository** when the same command passes with `rest='<path>:'` in
-place of `rest="$PATH:"`: it is absolute, and inside neither the root nor the checkout.
+Below, a path is **outside the repository** when it holds no `:` and the same command passes with
+`f=-e; rest='<path>:'` in place of `f=-d; rest="$PATH:"`: it is absolute, and inside neither the
+root nor the checkout.
 
 **Running vld8.** This skill's commands are written as `vld8 …`. Run vld8 from a path outside the
 repository, never by a name your PATH might find inside it, and never with a `PYTHONPATH` that could
@@ -151,8 +157,9 @@ as Phase 1a says.
    Read and write the map only at the location it printed, never at `<path>` as typed. If it
    refuses, or the command can't run, stop and tell the user what it printed; don't check the
    path another way. If it also prints a `note:` that a symlink sends an outside path somewhere
-   else, show the user where it leads and ask before going on. If a regular file is there, this is
-   an **incremental update** — read the Incremental Update Strategy section below.
+   else, show the user where it leads and ask before going on. Once `vld8 map links` has run, if a
+   regular file is there, this is an **incremental update** — read the Incremental Update Strategy
+   section below.
 
 ## Crawl Philosophy
 
