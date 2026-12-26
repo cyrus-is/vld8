@@ -6425,6 +6425,7 @@ def _plant_programs(repo: Path, tag: str, ran: Path) -> None:
         "log.showSignature": "true",
         "format.pretty": "%GG%s",
         "submodule.recurse": "true",
+        "submodule.sub.update": f"!echo {tag}-update {log}; true",
         "core.checkStat": "minimal",
         "core.trustctime": "false",
     }.items():
@@ -6563,7 +6564,7 @@ _SAFE_DIFF = (
 # The options that keep a program the repo's config names from running.
 _SAFE_OPTIONS = re.compile(
     r" (?:-c core\.fsmonitor=false|--no-(?:ext-diff|textconv|show-signature|filters)"
-    r"|--submodule=short|--pretty=medium)(?= )"
+    r"|--submodule=short|--pretty=medium|--checkout)(?= )"
 )
 
 
@@ -6637,6 +6638,9 @@ def check_skill_git_runs_nothing(outputs: dict, base: Path) -> None:
 
     def run(command: str) -> tuple[set[str], subprocess.CompletedProcess]:
         line = "export GIT_ALLOW_PROTOCOL=file; " + _fill(command, **values)
+        if " submodule " in command:
+            # It does something only where the submodule isn't checked out yet.
+            shutil.rmtree(base / "git-wt" / "sub", ignore_errors=True)
         started, (done,) = _ran(ran, [line], repo)
         return started, done
 
@@ -6649,11 +6653,11 @@ def check_skill_git_runs_nothing(outputs: dict, base: Path) -> None:
     planted = set().union(*needed.values())
     check(
         f"without any one of the options that turn a program off, one of the skills' git commands runs it {needed}",
-        len(needed) == 7
+        len(needed) == 8
         and all(needed.values())
         and planted
         >= {f"{t}-{p}" for t in ("repo", "sub") for p in ("fsmonitor", "external")}
-        | {"repo-clean", "repo-textconv", "repo-gpg"},
+        | {"repo-clean", "repo-textconv", "repo-gpg", "repo-update"},
     )
     results = {c: run(c) for c in commands}
     started = {c: names for c, (names, _) in results.items() if names}
