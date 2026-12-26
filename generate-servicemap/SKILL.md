@@ -40,6 +40,12 @@ on every discovery.
 
 ## Before You Start
 
+**Open nothing in the repository yet.** Until this section's checks have passed, in the order given,
+and `vld8 map links` has run (see Crawl Philosophy), don't open, list or print anything in it, `.git`
+included, by any tool: no `ls`, `cat`, `find`, `git` or file tool. Run only the commands this section
+gives, and then `vld8 map links`. The repository may be hostile, and these checks find the programs
+and links it could plant.
+
 **The repository root** is the `--repo` argument when one is given, and otherwise the directory this
 skill started in. Never take it from git: `git rev-parse --show-toplevel` can name a repository
 that encloses this one, or any directory a `.git/config` chooses. In every command below, put each
@@ -47,57 +53,61 @@ path you fill in, such as the repository root or `<path>`, in single quotes, wri
 it as `'\''`.
 
 <!-- vld8-command: start -->
-**Check `PATH` first.** Before this skill runs anything else, run `printf '%s\n' "$PATH"`. Every
-command this skill runs by name is looked up through it, from `command -v` and `realpath` below to
-`ls` and `grep` in the crawl. An empty entry, `.`, or any other relative entry is looked up from
-the current directory, which is often inside the repository, and an absolute entry inside the
-repository, such as a project virtualenv's `bin` or one direnv adds, is the repository's own, as
-is one inside the checkout that holds it, such as a monorepo the repository is part of: through
-either, a command could run a program the repository ships. If any `:`-separated entry is empty,
-doesn't start with `/`, or is, or lies inside, the repository root or the checkout that holds it,
-stop, and tell the user which entry, and that they can take it out of `PATH` and restart Claude
-Code. That checkout is the nearest of the repository root, as it resolves, and its parents that
-holds a `.git`, whether a directory, a file or a link: test each with
-`builtin test -e '<directory>/.git' || builtin test -L '<directory>/.git'`, never with git. Where
-none holds one, there is no such checkout. Resolve a directory with the shell's own `cd -P` and
-`pwd -P`: `-P` takes a `..` from where a link before it leads, as the system does, where a plain
-`cd` drops the link's name. Do it with `CDPATH` empty, so that `cd` finds a relative directory in
-the current one and never in a `CDPATH` entry, and in zsh with `cd -q`, which runs no `chpwd`
-hook, as
-`(CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -P -- '<directory>'; else builtin cd -P -- '<directory>'; fi && builtin pwd -P)`,
-not with `realpath`, which is looked up through the `PATH` this check hasn't cleared yet. Then
-test each entry, and the directory it resolves to, by file identity, not by how it is spelled:
-`pwd -P` can keep the letter case a name was typed in. Walk it and its parents, and stop at one
-that is the same directory as the repository root or that checkout, as
-`d='<entry>'; while builtin test -n "$d"; do if builtin test "$d" -ef '<repository root>' || builtin test "$d" -ef '<checkout>'; then builtin echo inside; break; fi; case $d in */*) d=${d%/*};; *) d=;; esac; done`,
-leaving out the checkout's test where there is none. The walk takes an absolute path, and its
-`case` ends it at a path with no `/` left. It prints `inside` for an entry that is, or lies
-inside, either of them, however the entry spells it: in another letter case or Unicode form, or
-through a link. Where `cd` can't resolve an entry, as when it doesn't exist, walk the entry as
-written, then resolve the nearest of its parents that `cd` can, as
-`p='<entry>'; until (CDPATH=; if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -P -- "$p"; else builtin cd -P -- "$p"; fi && builtin pwd -P); do case $p in /*/*) p=${p%/*};; /?*) p=/;; *) break;; esac; done`,
-whose `case` takes each parent in turn and ends at `/`, and walk the directory that prints in
-place of the one the entry would resolve to: a link on the way can lead inside either. Every
-check below that a path lies outside the repository root and the checkout that holds it runs
-this walk, with that path as `<entry>`: the path lies outside them when the walk prints nothing.
+**Check `PATH` first.** Every command this skill runs by name is looked up through it, from
+`command -v` and `realpath` below to `ls` and `grep` in the crawl. An empty or relative entry is
+looked up from the current directory, which is often inside the repository. An entry inside the
+repository, such as a project virtualenv's `bin` or one direnv adds, or inside the checkout that
+holds it, such as a monorepo it is part of, can hold programs the repository ships. So before
+anything else, run this exactly as written, filling in only the root:
 
-**Running vld8.** This skill's commands are written as `vld8 …`. Run vld8 from an absolute path
-outside the repository root and the checkout that holds it, never by a name your PATH might find
-inside them, and never with a `PYTHONPATH` that could lead it into the repository:
-- the `vld8` CLI, when `command -v vld8` prints an absolute path that lies outside the repository
-  root and the checkout that holds it, by the `PATH` check's walk, and its own `realpath` does
-  too: run it as `PYTHONPATH= '<vld8>' …`, with that path;
+```
+r='<repository root>'; rest="$PATH:"; c=; d=$r
+while builtin test -d "$d"; do
+  if builtin test -e "$d/.git" || builtin test -L "$d/.git"; then c=$d; break; fi
+  if builtin test "$d" -ef /; then break; fi
+  d=$d/..
+done
+while builtin test -n "$rest"; do
+  e=${rest%%:*}; rest=${rest#*:}; d=$e
+  if builtin test "${e#/}" = "$e"; then builtin echo "not absolute: $e"; fi
+  while builtin test "$d" != "${d%/*}"; do
+    p=$d; d=${d%/*}
+    while builtin test -d "$p"; do
+      if builtin test "$p" -ef "$r" || builtin test "$p" -ef "$c"; then builtin echo "inside: $e"; break 2; fi
+      if builtin test "$p" -ef /; then break; fi
+      p=$p/..
+    done
+  done
+done
+if builtin test -d "$r"; then builtin echo checked; fi
+```
+
+It passes when it prints `checked` and nothing else. If it names an entry, stop, and tell the user
+which, and that they can take it out of `PATH` and restart Claude Code. If it can't run as written,
+stop and tell the user: don't check another way. It runs only shell builtins, in syntax bash and zsh
+share, so it trusts nothing `PATH` finds. It takes the checkout to be the nearest of the root and its
+parents that holds a `.git`, whether a directory, a file or a link, and never asks git. It compares
+each entry, and each directory above it, as written and as links lead, with the root and the checkout
+by file identity, so no link or spelling hides one.
+
+Below, a path is **outside the repository** when the same command passes with `rest='<path>:'` in
+place of `rest="$PATH:"`: it is absolute, and inside neither the root nor the checkout.
+
+**Running vld8.** This skill's commands are written as `vld8 …`. Run vld8 from a path outside the
+repository, never by a name your PATH might find inside it, and never with a `PYTHONPATH` that could
+lead it there:
+- the `vld8` CLI, when the path `command -v vld8` prints and its `realpath` are both outside the
+  repository: run it as `PYTHONPATH= '<vld8>' …`, with that path;
 - otherwise `'<python>' -E -P -m vld8 …` when vld8 is installed for that Python, or
-  `PYTHONPATH='<clone>' '<python>' -P -m vld8 …` with a clone of the vld8 repo at an absolute
-  path that, like its `realpath`, lies outside them by that walk, run from where you are, not
-  from inside the clone.
+  `PYTHONPATH='<clone>' '<python>' -P -m vld8 …` with a clone of the vld8 repo whose path and
+  `realpath` are both outside the repository, run from where you are, not from inside the clone.
 
 `<python>` is Python 3.14 or later, which vld8 needs. Take the path `command -v python3.14`, or else
-`command -v python3`, prints, and check it before you run it: it must be absolute, and it and its
-`realpath` must both lie outside the repository root and the checkout that holds it, by the
-`PATH` check's walk. A version manager's shim there picks its interpreter from files in the
-current directory, so then ask it from `/`, changing directory as the `PATH` check does:
-`(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else builtin cd -- /; fi && '<that path>' -c 'import sys; print(sys.executable)')`.
+`command -v python3`, prints, and use it only when it and its `realpath` are both outside the
+repository. A version manager's shim there picks its interpreter from files in the current
+directory, so then ask it from `/`, where `cd -q` keeps zsh's `chpwd` hooks from running and bash,
+which has no `-q`, takes the second `cd`:
+`(builtin cd -q / 2>/dev/null || builtin cd / && '<that path>' -c 'import sys; print(sys.executable)')`.
 Use the path that prints only when it passes the same two checks and `'<python>' --version` says
 3.14 or later.
 
@@ -106,11 +116,10 @@ Use the path that prints only when it passes the same two checks and `'<python>'
 below.
 
 **Running Go.** Phase 1a runs `go` in every crawl, so find `<go>` before it starts. Take the path
-`command -v go` prints, if any, and check it before you run it: it must be absolute, and it and its
-`realpath` must both lie outside the repository root and the checkout that holds it, by the
-`PATH` check's walk. A version manager's shim picks its Go from files in the current directory,
-so then ask it from `/`, changing directory as the `PATH` check does:
-`(if builtin test -n "${ZSH_VERSION-}"; then builtin cd -q -- /; else builtin cd -- /; fi && GOTOOLCHAIN=local '<that path>' env GOROOT)`.
+`command -v go` prints, if any, and use it only when it and its `realpath` are both outside the
+repository. A version manager's shim picks its Go from files in the current directory, so then ask
+it from `/` in the same way:
+`(builtin cd -q / 2>/dev/null || builtin cd / && GOTOOLCHAIN=local '<that path>' env GOROOT)`.
 `<go>` is `<GOROOT>/bin/go` from what that prints, used only when it passes the same two checks.
 Wherever Phase 1a runs `go`, run `'<go>'` in its place, with the rest of the command exactly as
 written. If `go` isn't found, or a check fails, there is no `<go>`: treat `go` as not installed,
