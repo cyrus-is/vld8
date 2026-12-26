@@ -86,7 +86,7 @@ Reviews PR #123. Process:
 4. Check out the PR's head in its own worktree, so the user's checkout is untouched. Its
    path, `<wt>` below, is `${TMPDIR:-/tmp}/vld8-<repo>-pr-123`, where `<repo>` is this
    repository's directory name.
-   - Fetch the head: `git -c core.fsmonitor=false fetch origin pull/123/head`. If that fails, or `git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), fetch from the upstream repository instead, with `origin` in that command replaced by its remote if you have one (`upstream`), otherwise, or if that fails, by the URL `gh` resolves, `"$(gh repo view --json url -q .url)"` (`--json sshUrl -q .sshUrl` if you clone over SSH).
+   - Fetch the head: `git -c core.fsmonitor=false fetch origin pull/123/head`. If that fails, or `git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), fetch the same way from the upstream repository instead: from its remote if you have one (`upstream`), otherwise, or if that fails, from the URL `gh` resolves, `"$(gh repo view --json url -q .url)"` (`--json sshUrl -q .sshUrl` if you clone over SSH).
    - `git worktree remove --force <wt> 2>/dev/null; git -c core.fsmonitor=false worktree add --detach <wt> <headRefOid>`. If that fails (usually because none of the fetches brought the PR's commit), run no Phase 0 stage, review the diff, and say in the report that Phase 0 didn't run and why.
    - Same-repository PR not treated as a fork (Phase 0 says when to): `git -C <wt> -c core.fsmonitor=false submodule update --init --recursive`. A fork's PR, or one treated as a fork, follows Phase 0's fork rule instead.
    - Shell state doesn't carry from one command to the next, so run each as `cd <wt> && …` in a single call.

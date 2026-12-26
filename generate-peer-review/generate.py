@@ -2034,9 +2034,9 @@ class SkillGenerator:
         fetch_chain = (
             "`git -c core.fsmonitor=false fetch origin pull/123/head`. If that fails, or "
             "`git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), "
-            "fetch from the upstream repository instead, with `origin` in that command "
-            "replaced by its remote if you have one (`upstream`), otherwise, or if that "
-            'fails, by the URL `gh` resolves, `"$(gh repo view --json url -q .url)"` '
+            "fetch the same way from the upstream repository instead: from its remote if you "
+            "have one (`upstream`), otherwise, or if that fails, from the URL `gh` resolves, "
+            '`"$(gh repo view --json url -q .url)"` '
             "(`--json sshUrl -q .sshUrl` if you clone over SSH)."
         )
         # Paths and patterns from the PR go in single quotes (see _header); the
