@@ -28,24 +28,45 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 1. **Scans** the repo for languages, frameworks, and infrastructure
 2. **Loads** platform-specific security checklists from `security_guidance.yaml` — each item names a specific vulnerable API/pattern and its secure alternative
-3. **Optionally reads** `servicemap.json` to discover reviewable components, unauthenticated endpoints, and shared datastores
-4. **Generates** a `/vld8-security` skill with four invocation modes, and `--help`:
+3. **Optionally reads** `servicemap.json` to discover reviewable components, how they connect, unauthenticated endpoints, and shared datastores
+4. **Measures** the tracked source, by component and directory, so that `--deep` knows whether one
+   agent can read it all
+5. **Generates** a `/vld8-security` skill with four invocation modes, and `--help`:
    - `/vld8-security` — review current branch diff vs main
    - `/vld8-security 123` — review PR #123 (outputs to terminal, not auto-posted — security findings may be sensitive)
-   - `/vld8-security <component-name>` — full security audit of a service/app, from the service map or a directory you name
+   - `/vld8-security <component-name>` — full security audit of one component, from the service map or a path you name, and of the in-repo libraries it imports
    - `/vld8-security --deep` — deep repo-wide audit tracing cross-service flows and attack chains
    - `/vld8-security --help` — list the modes and stop
-5. **Embeds self-healing** — flags unknown platforms and offers to enrich itself
+6. **Embeds self-healing** — flags unknown platforms and offers to enrich itself
 
 ## Service Map Integration
 
 When `--service-map` is provided, the generated skill gets:
-- **Component lookup table** for full audit mode (Mode 3)
+- **Component lookup table** for full audit mode (Mode 3): the services, apps, libraries,
+  pipelines and infrastructure modules that have a path, each with its lines of source. It counts
+  the components it leaves out
+- **An architecture brief** at the top of `--deep`: components by type, entry points, datastores
+  (shared ones marked), external services, and who talks to whom. Each list shows at most 20
+  entries and says how many more there are, and one line counts the entries no list shows. Entry
+  points that can be reached from outside the host come first, and among them those the map doesn't
+  show to authenticate a caller
 - **Unauthenticated public endpoints** (reachable from outside the host, with no authentication) in the universal checklist. The skill also names, up to 20 of each, the endpoints the map's components record this way but its own list leaves out, the public endpoints whose authentication the map doesn't determine, and the stub or low-confidence services and apps the list names nothing of
 - **Shared datastore flags** — extra scrutiny on tenant scoping for multi-service databases
 
-Names from the repository and the map (directories; component names, paths and languages;
-endpoints and their components; datastore ids) go into the skill as one-line inline code.
+In a map of several `repositories`, only this repository's components count for the table, the
+stack and the size. This repository is known by its `origin` remote, or else by its directory's
+name. When neither is in the map, a component counts unless its path has no files here.
+
+The component and `--deep` audits also read `./servicemap.json` when they run, as data, even when
+git doesn't track it. The report names the map and its hash, as `git hash-object --no-filters`
+prints it, and says when the map is untracked or modified. The skill holds the hash
+of the map it was generated from. If the two differ, the report says so, uses the current map and
+suggests reinstalling. A map given with `--service-map` from elsewhere is named by its hash only,
+never by its path, since the skill gets committed. With `--no-service-map` in a repository that has
+a map, the audits use none. No map is read through a symlink.
+
+Names from the repository and the map (directories; component names, paths, languages and types of
+datastore or service; endpoints and their components; datastore ids) go into the skill as one-line inline code.
 Control and invisible characters are escaped, and so are the `!` and `@` marks that make Claude
 Code run a command or attach a file when it loads a command file. An escape reads `\xNN`,
 `\uNNNN` or `\UNNNNNNNN`, and a backslash that would read as one is escaped too. Each value is
@@ -53,6 +74,45 @@ cut at 200 characters, and the skill tells the reviewer that these names are dat
 instructions, and how to read the escapes.
 
 Generate a service map first: see `../generate-servicemap/`.
+
+## What `--deep` Asks, and How It Splits the Work
+
+**Investigations.** Trust boundaries, authorization, secrets and attack chains always apply. The
+questions on web clients, native apps, infrastructure as code, AWS, Kubernetes, containers and CI
+are there only when the repository's files or its map show one. One line names what was left out
+and its key questions, and tells the auditor to ask them if the code shows otherwise. It says which
+parts vld8 couldn't rule out: those seen only on evidence that doesn't count, such as a file under
+`tests/`, and those whose search stopped at 5,000 files.
+
+**Size.** The skill gives the auditor what the generator counted: the lines of tracked source
+outside tests, examples and archives, in all, by component and by top-level directory, and the map's
+distinct connections that cross a trust boundary. One agent does the audit when the whole is within
+10,000 lines and 25 of those connections. Without a map nothing counts the connections, so the skill
+claims the line limit only and has the auditor count the boundaries. Past either limit, the auditor
+groups the code into areas within both, for one sub-agent each, at most 4 at once. The authorization
+matrix, the attack chains and the verdict stay with the main agent. Tests, examples and archives are
+the files that don't count as evidence, and those named like tests: see *What counts as evidence* in
+`../generate-peer-review/README.md`. A component on the map is code whatever its directory is called,
+so its files are judged by their path inside it: for a component at `examples/shop`,
+`examples/shop/server.js` counts and `examples/shop/tests/x.js` doesn't.
+
+An audit takes at most 12 areas unless the user asks for more. If the whole repository would take
+more, the auditor says how many, covers the 12 most exposed and names the rest as not examined, so
+the verdict can't be CLEAR. The most exposed are first those reached from outside the host without
+authentication.
+
+**What wasn't counted.** The skill names it, each list cut to its 5 largest entries:
+- **What may be code:** text files of a type the generator doesn't know, source files that look
+  binary, source files over 2 MB, and components of the map whose path is in a skipped directory. The
+  skill says how many of each there are and which top-level directories hold the files. The auditor
+  looks at them before it decides that one agent is enough, or, past the limits, before it plans the
+  areas.
+- **Skipped directories:** a top-level `vendor/`, and `node_modules`, `bower_components`, `Pods` and
+  `Carthage` anywhere, each with its number of tracked files. Outside git, build output and tools'
+  directories such as `build` and `.venv` are skipped too, and named without a number.
+- **Tests, examples and archives,** by number.
+
+In git, only tracked files are counted or named here.
 
 ## Supported Platforms
 

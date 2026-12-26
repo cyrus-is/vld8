@@ -329,8 +329,8 @@ One argument picks the mode (see [Review](#review-vld8-review-and-vld8-security)
 
 - *(none)*: the current branch's diff against `main`.
 - `NUMBER`: pull request NUMBER. `/vld8-review` posts its findings as one PR comment; `/vld8-security` keeps them in your terminal.
-- `NAME`: a whole service or app, by its name in the service map, or a directory you name.
-- `--deep`: the whole repo, tracing flows across services.
+- `NAME`: a whole service or app, by its name in the service map, or a directory you name. `/vld8-security` also takes a library, a pipeline or an infrastructure module, and reads the in-repo libraries the component imports.
+- `--deep`: the whole repo, tracing flows across services. `/vld8-security` fits its questions to the stack it found, and splits a large repo between sub-agents, at most 12 unless you ask for more.
 - `--help`: list the modes and stop.
 
 #### `/vld8-map`
