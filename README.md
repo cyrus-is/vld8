@@ -44,7 +44,7 @@ The map is useful on its own as architecture documentation, and it feeds the rev
 
 ### Review: `/vld8-review` and `/vld8-security`
 
-`vld8 install` generates both commands from your repo. Detection decides which platform guidance each command carries, and it looks only at files git would commit, so build output and gitignored files don't count. Neither do files in test, fixture, example and archive directories, unless the repo has no code anywhere else. A programming language other than PHP, seen in only 1 file of a repo with more than 1,000 files, 2 of more than 2,000, and so on up to 5 of more than 5,000, is left out too, unless the repo has a manifest or entry point for it, such as `package.json` or `manage.py`. A platform seen only on evidence that weak gets no checklist, and the install output and the command both name it and say why. After your stack changes, or once you have a service map, regenerate with `vld8 install --force`.
+`vld8 install` generates both commands from your repo. Detection decides which platform guidance each command carries, and it looks only at files git would commit, so build output and gitignored files don't count. Neither do files in test, fixture, example and archive directories, unless the repo has no code anywhere else. A programming language other than PHP, seen in only 1 file of a repo with more than 1,000 files, 2 of more than 2,000, and so on up to 5 of more than 5,000, is left out too, unless the repo has a manifest or entry point for it, such as `package.json` or `manage.py`. A platform seen only on evidence that weak gets no checklist, and the install output and the command both name it and say why. Regenerate with `vld8 install --force` after you upgrade vld8, after your stack changes, or once you have a service map. If the map was made before 2.0.4, then run `/vld8-setup --force` too, which crawls the repo again and updates the map: older maps can use another meaning of an endpoint's `public` flag. The crawl's report names the components it left as they were.
 
 Both commands take the same four modes, and `--help`:
 
@@ -86,7 +86,7 @@ Both commands take the same four modes, and `--help`:
 3. **Platform checklists:** each item comes with a secure alternative and an OWASP reference. Mobile items use the Mobile Top 10 (2024) and MASVS.
 4. **Agentic analysis:** tracing input from entry to storage, auditing auth boundaries, and reasoning about attack chains.
 
-Findings are rated CRITICAL, HIGH, MEDIUM or LOW. The review's own checks only read the repository. A finding that rests on anything else, such as a live cloud policy, is reported as UNVERIFIED, with the check for you to run. The diff and PR modes end in PASS, BLOCK or INCOMPLETE; the component and `--deep` audits end in CLEAR, AT RISK or INCOMPLETE. INCOMPLETE means nothing CRITICAL or HIGH is confirmed, but an UNVERIFIED finding could be, or part of the scope went unread. Security findings always stay in your terminal, PR mode included, because they may be sensitive.
+Findings are rated CRITICAL, HIGH, MEDIUM or LOW. The review's own checks only read the repository. A finding that rests on anything else, such as a live cloud policy, is reported as UNVERIFIED, with the check for you to run. The diff and PR modes end in PASS, BLOCK or INCOMPLETE; the component and `--deep` audits end in CLEAR, AT RISK or INCOMPLETE. INCOMPLETE means nothing CRITICAL or HIGH is confirmed, but an UNVERIFIED finding could be, or part of the scope went unread. The component and `--deep` audits read the code as committed at `HEAD`: uncommitted changes aren't audited, and the report names the files that may have some, or counts them and names the first few. A submodule's files are read from disk. Security findings always stay in your terminal, PR mode included, because they may be sensitive.
 
 **Platform coverage.** The two reviews share most of their platform guidance. The security review carries more blocks.
 
@@ -178,7 +178,7 @@ A repo you install into may come from someone else, and `git clone` recreates th
 
 ### Preview output
 
-A change to what the reviews look for, how they rate it, or how they report it ships behind a preview flag until it has been measured (see the [roadmap](docs/ROADMAP.md)). To try a milestone's changes early:
+When a milestone, such as 2.1, changes what the reviews look for, how they rate it, or how they report it, the change ships behind a preview flag until it has been measured (see the [roadmap](docs/ROADMAP.md)). Fixes to existing checks and rules ship directly, without a flag. To try a milestone's changes early:
 
 ```bash
 vld8 install /path/to/your-repo --force --preview 2.1
@@ -188,7 +188,7 @@ The regenerated commands end with a comment naming the `vld8` version and previe
 
 ### From Claude Code
 
-`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it with `--force` whenever you want a fresh map and regenerated reviews: without it, it reuses an existing `servicemap.json` and skips command files that exist. It also takes `--no-service-map`, `--run-build-tools` and `--preview MILESTONE` (see [`/vld8-setup`](#vld8-setup) in the reference).
+`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it with `--force` whenever you want an updated map and regenerated reviews: without it, it reuses an existing `servicemap.json` and skips command files that exist. It also takes `--no-service-map`, `--run-build-tools` and `--preview MILESTONE` (see [`/vld8-setup`](#vld8-setup) in the reference).
 
 ### Commands the skills use
 
@@ -335,7 +335,7 @@ One argument picks the mode (see [Review](#review-vld8-review-and-vld8-security)
 
 #### `/vld8-map`
 
-Crawls the repo into a service map (see [Map](#map-vld8-map)).
+Crawls the repo into a service map (see [Map](#map-vld8-map)). Before it opens anything in the repo, it checks your `PATH`. It stops, and names the entry, when one is empty or relative, leads into the repo or the checkout that holds it, or can't be followed to its end, as with a broken link.
 
 - `--path PATH`: where to write the map (default: `servicemap.json` in the current directory). `vld8 map check-path` checks it first.
 - `--repo DIR`: the root of the repo to map (default: the current directory).
@@ -356,11 +356,11 @@ Reviews an MCP server before you trust it (see [MCP review](#mcp-review-vld8-mcp
 
 #### `/vld8-setup`
 
-Crawls a service map, then runs `vld8 install` (see [From Claude Code](#from-claude-code)).
+Crawls a service map, then runs `vld8 install` (see [From Claude Code](#from-claude-code)). It checks your `PATH` first, as `/vld8-map` does, even when it won't crawl.
 
 - `PATH`: the repo to set up, when you name one (default: the current directory).
 - `--no-service-map`: skip the crawl, ignore any `servicemap.json`, and generate map-less reviews. The older spelling, `--no-servicemap`, still works.
-- `--force`: crawl a fresh map and overwrite the command files (default: reuse an existing map, and skip command files that exist).
+- `--force`: crawl the repo again, which updates the map, and overwrite the command files (default: reuse an existing map, and skip command files that exist).
 - `--run-build-tools`: as for `/vld8-map`. It applies to the crawl only.
 - `--preview MILESTONE`: passed on to `vld8 install`; repeatable.
 
