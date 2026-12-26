@@ -178,7 +178,7 @@ A repo you install into may come from someone else, and `git clone` recreates th
 
 ### Preview output
 
-A change to what the reviews look for, how they rate it, or how they report it ships behind a preview flag until it has been measured (see the [roadmap](docs/ROADMAP.md)). To try a milestone's changes early:
+When a milestone, such as 2.1, changes what the reviews look for, how they rate it, or how they report it, the change ships behind a preview flag until it has been measured (see the [roadmap](docs/ROADMAP.md)). Fixes to existing checks and rules ship directly, without a flag. To try a milestone's changes early:
 
 ```bash
 vld8 install /path/to/your-repo --force --preview 2.1
@@ -188,7 +188,7 @@ The regenerated commands end with a comment naming the `vld8` version and previe
 
 ### From Claude Code
 
-`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it with `--force` whenever you want a fresh map and regenerated reviews: without it, it reuses an existing `servicemap.json` and skips command files that exist. It also takes `--no-service-map`, `--run-build-tools` and `--preview MILESTONE` (see [`/vld8-setup`](#vld8-setup) in the reference).
+`/vld8-setup`, which `vld8 install` also installs, does the same job from inside Claude Code: Claude crawls the service map itself, then runs the installer, so the review commands come out map-aware. It crawls by vld8's own map skill, the file `vld8 map skill` names, never by a `/vld8-map` the repo brings with it. Re-run it with `--force` whenever you want an updated map and regenerated reviews: without it, it reuses an existing `servicemap.json` and skips command files that exist. It also takes `--no-service-map`, `--run-build-tools` and `--preview MILESTONE` (see [`/vld8-setup`](#vld8-setup) in the reference).
 
 ### Commands the skills use
 
