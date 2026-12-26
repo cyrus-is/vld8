@@ -371,7 +371,7 @@ Most of these are in the plan's future-features list. They wait until validation
 
 **Flags:**
 - **A milestone's changes to review output** ship behind its preview flag (`vld8 install --preview 2.1`) until the milestone's gate passes. Then the flag becomes the default. Review output means what's found, how it's rated, or how it's rendered.
-- **Fixes to existing checks and rules** ship directly, without a flag, even when they change review output, as in 2.0.3 and 2.0.4 (Cyrus, 2026-12-26). The release notes say what changes.
+- **Fixes to existing checks and rules** ship directly, without a flag, even when they change review output, as in 2.0.3 and 2.0.4 (Cyrus, 2026-12-26).
 - **Changes that don't alter output** ship as is: CI, docs, JSON written alongside unchanged Markdown, and CLI helpers no skill calls yet. Switching a skill to `prepare` and `report` is an output change.
 - **A removal waits for its replacement to become the default.** For example, the security exclusion list goes only after the 2.3 validator is the default.
 
@@ -384,7 +384,7 @@ Most of these are in the plan's future-features list. They wait until validation
 6. Cyrus approves the `pypi` deployment, and the package publishes.
 
 **Version numbers:**
-- **Patch:** no milestone's flag becomes the default. It holds fixes, flagged items and infrastructure, and default output changes only through fixes to existing checks and rules.
+- **Patch:** no milestone's flag becomes the default. It holds fixes, flagged items and infrastructure. Fixes to existing checks and rules can change default output.
 - **Minor:** a milestone's flag becomes the default (2.1.0, 2.2.0 and so on), one minor version per milestone.
 - **Raising the Python floor** can ship in a patch, because `requires-python` keeps older interpreters on the last compatible release. The release notes must say so first, naming that last release.
 
