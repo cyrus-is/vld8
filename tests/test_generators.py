@@ -5797,6 +5797,8 @@ def check_security_audit_skipped() -> None:
         # `vendor` is here, but not every path in it, and one leads out.
         paths = ["vendor/a", "./vendor/c.go/", "vendor/their-fork", "vendor/out"]
         paths += ["Pods/x", "gone", "../vendor/a"]
+        # No file can have these names, and asking for one raises ValueError.
+        paths += ["vendor/a\0b", "vendor/\ud800"]
         parts = [_component(path, path) for path in paths]
         kept = {}
         (base / "outside").mkdir()
@@ -5806,7 +5808,7 @@ def check_security_audit_skipped() -> None:
             kept[r.name] = (
                 [c["id"] for c in loader.get_reviewable_components()],
                 "**Settle the size first.**" in _deep_section(mod, loader, size),
-                "repositories this is (5)" in gen._component_table(loader, size),
+                "repositories this is (7)" in gen._component_table(loader, size),
             )
         check(
             f"security: a component whose path is here, in a skipped directory, isn't said to have no files here {kept}",
@@ -6636,13 +6638,13 @@ def check_security_memory_safety_scope() -> None:
         "go": ("Go", "`unsafe`, cgo"),
         "java": ("Java/Kotlin", "JNI, `sun.misc.Unsafe`"),
         "android": ("Java/Kotlin", "JNI, `sun.misc.Unsafe`"),
-        "swift": ("Swift", "`Unsafe\u2026` pointers"),
+        "swift": ("Swift", "`Unsafe\u2026` pointers, `Unmanaged`, `unsafeBitCast`"),
         "csharp": ("C#", "`unsafe`, P/Invoke"),
     }
     cases = {(key,): said for key, said in safe.items()}
     cases[("go", "swift", "csharp")] = (
         "Go, Swift, C#",
-        "`unsafe`, cgo, `Unsafe\u2026` pointers, P/Invoke",
+        "`unsafe`, cgo, `Unsafe\u2026` pointers, `Unmanaged`, `unsafeBitCast`, P/Invoke",
     )
     gen = mod.SkillGenerator(vld8_version="0")
     wrong = [

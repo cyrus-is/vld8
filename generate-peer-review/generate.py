@@ -1015,7 +1015,7 @@ class RepoAnalyzer:
         """
         try:
             real = _resolve(f)
-        except OSError:
+        except OSError, ValueError:
             return None
         return real if _in_repo_tree(real, self.repo_path, layout=layout) else None
 

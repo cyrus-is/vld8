@@ -1013,7 +1013,7 @@ class RepoAnalyzer:
         """
         try:
             real = _resolve(f)
-        except OSError:
+        except OSError, ValueError:
             return None
         return real if _in_repo_tree(real, self.repo_path, layout=layout) else None
 
@@ -2785,9 +2785,11 @@ class SkillGenerator:
         size: CodeSize,
         map_declined: bool,
     ) -> str:
-        # The git commands here run no program that the repo's git config names,
-        # nor a submodule's: no fsmonitor, clean filter, external diff or
-        # textconv. diff-index puts a file through its clean filter only when it
+        # The git commands here keep the repo's git config, and a submodule's,
+        # from naming an fsmonitor, clean filter, external diff or textconv for
+        # git to run. They don't cover the rest of what a config can do: git still
+        # fetches a missing object from the remote it names, which a partial
+        # clone needs. diff-index puts a file through its clean filter only when it
         # is as new as the index and matches what the index says of it. The two
         # stat settings, which config can relax, keep that from happening in a
         # repo that was copied or unpacked.
@@ -3256,7 +3258,11 @@ class SkillGenerator:
                 (("go",), "Go", ("`unsafe`", "cgo")),
                 # No "kotlin" key exists.
                 (("java", "android"), "Java/Kotlin", ("JNI", "`sun.misc.Unsafe`")),
-                (("swift",), "Swift", ("`Unsafe…` pointers",)),
+                (
+                    ("swift",),
+                    "Swift",
+                    ("`Unsafe…` pointers", "`Unmanaged`", "`unsafeBitCast`"),
+                ),
                 (("csharp",), "C#", ("`unsafe`", "P/Invoke")),
             )
             if not platform_keys.isdisjoint(keys)

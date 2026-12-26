@@ -465,7 +465,7 @@ report. Where the two disagree, the exclusion wins, within the limits it states.
     not a vulnerability.
 12. **Missing audit logs** — absence of logging is an operational gap, not a
     security vulnerability.
-- **Memory safety issues are not applicable to Swift code with no unsafe form (`Unsafe…` pointers).** Do not report buffer overflows, use-after-free, or similar issues there.
+- **Memory safety issues are not applicable to Swift code with no unsafe form (`Unsafe…` pointers, `Unmanaged`, `unsafeBitCast`).** Do not report buffer overflows, use-after-free, or similar issues there.
 
 ### Precedent Rules — Calibrate Severity
 
