@@ -20,7 +20,7 @@
     - the CLI and skill inconsistencies that #300's command audit found (#309, for #301).
 
     Applying the repository's own review rules (#298's item 13) stays with #52, in 2.1 behind `--preview 2.1`.
-- **Ready to release:** 2.0.5 is on `staging`, with its version bump (#316). The review skills fetch a pull request, and the code review checks it out, with git's hooks and automatic maintenance off. Before it updates submodules, the code review looks for one whose update setting is a command (#315). It waits on Cyrus's go-ahead.
+  - 2.0.5 (2026-12-26) turned git's hooks and automatic maintenance off when the review skills fetch a pull request and the code review checks it out. Before it updates submodules, the code review looks for one whose update setting is a command (#315).
 - **Built, not yet in use:** 2.1's verbs, shipped in 2.0.2:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
@@ -59,7 +59,7 @@ Every item below traces to one of these:
 
 | Release | Theme | Pipeline stage | Ships when |
 |---|---|---|---|
-| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 shipped schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers; 2.0.3 shipped the `--restricted` crawl, the map skill and crawl follow-ups, and the security review's UNVERIFIED state and audit verdicts; 2.0.4 fitted the security review to its repository (#298) and settled `public` (#244) |
+| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 shipped schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers; 2.0.3 shipped the `--restricted` crawl, the map skill and crawl follow-ups, and the security review's UNVERIFIED state and audit verdicts; 2.0.4 fitted the security review to its repository (#298) and settled `public` (#244); 2.0.5 keeps git's hooks off when the reviews fetch and check out a pull request (#315) |
 | **2.1** | The verbs (`prepare`, the lens prompt, `report`) and precision without a spec | Scan: structured, accounted findings | The held-out test passes its pre-registered rule |
 | **2.2** | Code analysis and the fast tier: facts, code findings, repo rule packs | Scan: code and model together | No regression on the 2.1 eval; fast-tier precision and wall time |
 | **2.3** | Validation and re-review | Triage and validation | A paired run on fresh seeds: precision rises, and recall stays within 2 of the unvalidated arm |
@@ -172,7 +172,7 @@ Every item below traces to one of these:
 - **The CLI and skills:** the inconsistencies found by #300's command audit, `vld8 review report` requiring `--findings` among them (#309, for #301).
 - **Dependencies:** the PyYAML floor is 6.0.5, without its build pins, and ruff is 0.17.8 (#304, #305).
 - **Docs:** the README's command reference covers every slash command, `vld8` command and generator option, and a test fails when a `vld8` command or option, or a generator option, is undocumented, or when a documented option no longer exists (#300).
-- **Release:** the 2.0.4 version bump (#312). 2.0.4 released (2026-12-26). The 2.0.5 version bump (#316).
+- **Release:** the 2.0.4 version bump (#312). 2.0.4 released (2026-12-26). The 2.0.5 version bump (#316). 2.0.5 released (2026-12-26).
 
 **Open:**
 
@@ -180,7 +180,6 @@ Every item below traces to one of these:
 |---|---|---|
 | **A GitHub account for the agents:** a machine user with write access and its own token. Today every agent PR is authored by `cyrus-is`, and GitHub won't let Cyrus approve his own PRs. Once it exists, `staging` also requires a PR and one code-owner approval (Cyrus can bypass the review rule for PRs he writes himself) | Cyrus | Cyrus, 2026-11-23 |
 | **Branch model (in use since #44):** feature PRs squash into `staging`. `main` receives only releases: a "Release X.Y" PR from `staging` for review and CI, then a fast-forward push of `main` to `staging`, which GitHub records as merging the PR. A squash or rebase promotion would put commits on `main` that `staging` doesn't have, and the two would drift | Cyrus | Cyrus, 2026-11-23 |
-| **Release 2.0.5:** git's hooks and automatic maintenance stay off when the review skills fetch a pull request and check it out (#315). It's on `staging`, with the version bump (#316), and waits on Cyrus's go-ahead. The notes must say that each repo's skills have to be regenerated with `vld8 install --force` | Cyrus | Release train |
 | Archive `scrutineer` on PyPI | Cyrus | Rename |
 | Update the GitHub repo description, which still describes Scrutineer | Cyrus | Rename |
 | Point vld8.ai at cyrus.is/building/vld8 | Cyrus | Plan D8 |
