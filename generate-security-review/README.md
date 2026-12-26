@@ -55,10 +55,14 @@ When `--service-map` is provided, the generated skill gets:
 
 In a map of several `repositories`, only this repository's components count for the table, the
 stack and the size. This repository is known by its `origin` remote, or else by its directory's
-name. When neither is in the map, a component counts unless its path has no files here.
+name. When neither is in the map, a component counts unless its path has no files here. One in a
+directory vld8 skips, such as `vendor/`, counts.
 
-The component and `--deep` audits also read `./servicemap.json` when they run, as data, even when
-git doesn't track it. The report names the map and its hash, as `git hash-object --no-filters`
+The component and `--deep` audits read the tracked files as committed at `HEAD`. They read a file
+with uncommitted changes with `git show`, not from the disk, and the report names it; untracked
+files are out of scope. (The line counts in the skill are of the files on disk at the install.)
+They also read `./servicemap.json` when they run, as data, from the disk, even when git doesn't
+track it. The report names the map and its hash, as `git hash-object --no-filters`
 prints it, and says when the map is untracked or modified. The skill holds the hash
 of the map it was generated from. If the two differ, the report says so, uses the current map and
 suggests reinstalling. A map given with `--service-map` from elsewhere is named by its hash only,
@@ -101,7 +105,8 @@ more, the auditor says how many, covers the 12 most exposed and names the rest a
 the verdict can't be CLEAR. The most exposed are first those reached from outside the host without
 authentication.
 
-**What wasn't counted.** The skill names it, each list cut to its 5 largest entries:
+**What wasn't counted.** The skill names it. Each list is cut to 5 entries, the largest first where
+they were counted, and says how many more there are:
 - **What may be code:** text files of a type the generator doesn't know, source files that look
   binary, source files over 2 MB, and components of the map whose path is in a skipped directory. The
   skill says how many of each there are and which top-level directories hold the files. The auditor
@@ -109,7 +114,8 @@ authentication.
   areas.
 - **Skipped directories:** a top-level `vendor/`, and `node_modules`, `bower_components`, `Pods` and
   `Carthage` anywhere, each with its number of tracked files. Outside git, build output and tools'
-  directories such as `build` and `.venv` are skipped too, and named without a number.
+  directories such as `build` and `.venv` are skipped too, and named without a number, those that
+  start with `.` or `__` last.
 - **Tests, examples and archives,** by number.
 
 In git, only tracked files are counted or named here.
@@ -142,7 +148,8 @@ Edit `security_guidance.yaml` to add new platforms or checklist items. Each entr
 - `detect_weak_files`, `detect_manifests` and `detect_content_in_tests` (optional): what the
   evidence is worth. See *What counts as evidence* in `../generate-peer-review/README.md`, which
   holds for both generators
-- `checklist`: specific, actionable security items — not generic advice
+- `checklist`: specific, actionable security items — not generic advice, nor what the skill's hard
+  exclusions always discard, such as a ReDoS or a missing audit log
 
 ## Options
 

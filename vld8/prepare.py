@@ -125,7 +125,8 @@ _SECURITY_UNIVERSAL_AREAS: tuple[str, ...] = (
     "Outbound request safety (TLS verification, validated hosts and protocols)",
     "Cryptographic choices (vetted algorithms, safe randomness, key management)",
     "Access control and ownership checks (server-side authorization on every path)",
-    "Resource and rate limits (bounded requests, pagination, and input sizes)",
+    "Rate limits on checks of a secret (login, OTP, reset or invite token, API key); "
+    "a limit whose absence only costs availability is not a finding",
     "Dependency safety (pinned releases and known vulnerability advisories)",
     "Error hygiene (actionable failures without internal traces or secrets)",
 )
