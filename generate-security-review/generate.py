@@ -2799,8 +2799,8 @@ class SkillGenerator:
         map_declined: bool,
     ) -> str:
         # The git commands here keep the repo's git config, and a submodule's,
-        # from naming an fsmonitor, clean filter, external diff, textconv or hook
-        # for git to run. They don't cover the rest of what a config can do: git still
+        # from naming an fsmonitor, clean filter, external diff or textconv for
+        # git to run. They don't cover the rest of what a config can do: git still
         # fetches a missing object from the remote it names, which a partial
         # clone needs. diff-index puts a file through its clean filter only when it
         # is as new as the index and matches what the index says of it. The two

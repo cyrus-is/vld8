@@ -6771,7 +6771,8 @@ def check_skill_git_runs_nothing(outputs: dict, base: Path) -> None:
         | {"repo-clean", "repo-textconv", "repo-gpg"},
     )
     # A fetch that skips submodules doesn't read the index, and a checkout fetches
-    # only in a partial clone.
+    # only in a partial clone. These fetches update no ref, and older git runs no
+    # hook for that: 2.47 doesn't, and 2.54 does.
     unproven = {
         (option, command)
         for (option, command), names in without.items()
@@ -6780,6 +6781,11 @@ def check_skill_git_runs_nothing(outputs: dict, base: Path) -> None:
         and (command in (checkout, update) or command.startswith(_SAFE_FETCH))
         and (option, command) != (gc_off, checkout)
         and not (option == " -c core.fsmonitor=false" and " fetch " in command)
+        and not (
+            option == " -c core.hooksPath=/dev/null"
+            and " fetch " in command
+            and version < (2, 54)
+        )
     }
     check(
         f"each fetch, checkout and submodule update runs a program without any one of its options {unproven}",
