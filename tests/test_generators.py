@@ -4755,7 +4755,7 @@ def check_security_filter_and_verdicts(text: str, label: str) -> None:
         f"{label}: Mode 2 fetches the PR's head, a fork's included, for its checks",
         "3. Fetch the PR's head, which the checks in **Check Before You Discard** read: `git -c core.fsmonitor=false fetch origin pull/123/head`."
         in flat
-        and "If that fails, or `git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), fetch from the upstream repository instead"
+        and f"If that fails, or `git rev-parse FETCH_HEAD` isn't `headRefOid` (as when `origin` is your fork), {_UPSTREAM_FETCH}"
         in flat,
     )
     check(
