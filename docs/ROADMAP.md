@@ -20,7 +20,7 @@
     - the CLI and skill inconsistencies that #300's command audit found (#309, for #301).
 
     Applying the repository's own review rules (#298's item 13) stays with #52, in 2.1 behind `--preview 2.1`.
-- **On `staging`, for the next release:** the review skills fetch a pull request, and the code review checks it out, with git's hooks and automatic maintenance off. Before it updates submodules, the code review looks for one whose update setting is a command.
+- **Ready to release:** 2.0.5 is on `staging`, with its version bump (#316). The review skills fetch a pull request, and the code review checks it out, with git's hooks and automatic maintenance off. Before it updates submodules, the code review looks for one whose update setting is a command (#315). It waits on Cyrus's go-ahead.
 - **Built, not yet in use:** 2.1's verbs, shipped in 2.0.2:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
@@ -168,11 +168,11 @@ Every item below traces to one of these:
 - **The security review,** for #298: Mode 4's investigations, role text and architecture brief come from the detected platforms and the map; the work is split by lines of code, up to 12 areas and four sub-agents at a time; a component review reads the in-repo libraries it imports; the audit reads `./servicemap.json` when it runs, and says which map it used and whether it changed since install (#308). Modes 3 and 4 audit committed files and name the ones with uncommitted changes; 15 checklist items that the exclusions always discarded are gone; memory-safety findings count for unsafe code (#310).
 - **Detection,** for #298: test, example and archive files, a handful of files in a very large repository, and files that many tools share don't load a checklist on their own; the install output and the skill name each checklist left out, and why (#307).
 - **The map skill:** `public` means reachable from outside the host, every hostname a deploy serves is recorded, and the report names each endpoint without a login that it marked as not public (#306, for #244). Its safety checks come first, its `PATH` check is one command that stops on whatever it can't follow, and the schema reference lists every field a stub needs (#311, for part of #293).
-- **Git commands:** the review skills' `git log`, `git grep`, `git fetch`, `git worktree add` and `git submodule update`, and the `git grep` that `vld8 review prepare` gives, have options that keep git from starting an fsmonitor or signature program that the repository's config names (#311). The skills' `git diff` commands, and the ones the audits list files with, have options against its fsmonitor, external diff, textconv and clean filter programs (#310).
+- **Git commands:** the review skills' `git log`, `git grep`, `git fetch`, `git worktree add` and `git submodule update`, and the `git grep` that `vld8 review prepare` gives, have options that keep git from starting an fsmonitor or signature program that the repository's config names (#311). The skills' `git diff` commands, and the ones the audits list files with, have options against its fsmonitor, external diff, textconv and clean filter programs (#310). Fetching a pull request and checking it out also run with git's hooks and automatic maintenance off (#315).
 - **The CLI and skills:** the inconsistencies found by #300's command audit, `vld8 review report` requiring `--findings` among them (#309, for #301).
 - **Dependencies:** the PyYAML floor is 6.0.5, without its build pins, and ruff is 0.17.8 (#304, #305).
 - **Docs:** the README's command reference covers every slash command, `vld8` command and generator option, and a test fails when a `vld8` command or option, or a generator option, is undocumented, or when a documented option no longer exists (#300).
-- **Release:** the 2.0.4 version bump (#312). 2.0.4 released (2026-12-26).
+- **Release:** the 2.0.4 version bump (#312). 2.0.4 released (2026-12-26). The 2.0.5 version bump (#316).
 
 **Open:**
 
@@ -180,6 +180,7 @@ Every item below traces to one of these:
 |---|---|---|
 | **A GitHub account for the agents:** a machine user with write access and its own token. Today every agent PR is authored by `cyrus-is`, and GitHub won't let Cyrus approve his own PRs. Once it exists, `staging` also requires a PR and one code-owner approval (Cyrus can bypass the review rule for PRs he writes himself) | Cyrus | Cyrus, 2026-11-23 |
 | **Branch model (in use since #44):** feature PRs squash into `staging`. `main` receives only releases: a "Release X.Y" PR from `staging` for review and CI, then a fast-forward push of `main` to `staging`, which GitHub records as merging the PR. A squash or rebase promotion would put commits on `main` that `staging` doesn't have, and the two would drift | Cyrus | Cyrus, 2026-11-23 |
+| **Release 2.0.5:** git's hooks and automatic maintenance stay off when the review skills fetch a pull request and check it out (#315). It's on `staging`, with the version bump (#316), and waits on Cyrus's go-ahead. The notes must say that each repo's skills have to be regenerated with `vld8 install --force` | Cyrus | Release train |
 | Archive `scrutineer` on PyPI | Cyrus | Rename |
 | Update the GitHub repo description, which still describes Scrutineer | Cyrus | Rename |
 | Point vld8.ai at cyrus.is/building/vld8 | Cyrus | Plan D8 |
