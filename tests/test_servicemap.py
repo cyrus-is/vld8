@@ -7005,12 +7005,14 @@ def test_map_hash() -> None:
         "Run directly, `/vld8-map` first checks `PATH`, as `/vld8-setup` does: it "
         "stops, and says which entry, if one is empty, relative, or inside the repo "
         "or the checkout that holds it, since a command looked up through it could "
-        "run a program the repo ships. It runs `go` by an absolute path outside both, "
-        "asking a version manager's shim from outside the repo where its Go is, and "
-        "without one it reads the Go "
-        "modules as text. `vld8 install --crawl` makes these checks itself instead: it "
-        "takes those entries out of the crawl's `PATH` and finds Go before the crawl "
-        "starts." in flat_sm_readme,
+        "run a program the repo ships. It also stops on an entry it can't follow "
+        "to the end, such as a broken link, which could come to lead inside. It "
+        "runs `go` by an absolute path outside both, asking a version manager's "
+        "shim from outside the repo where its Go is, and without one it reads the "
+        "Go modules as text. `vld8 install --crawl` makes these checks itself "
+        "instead: it takes the entries inside the repo or its checkout, and the "
+        "empty and relative ones, out of the crawl's `PATH`, and finds Go before "
+        "the crawl starts." in flat_sm_readme,
     )
 
 
