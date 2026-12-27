@@ -144,7 +144,7 @@ Default: `findings.json` local, `triage.json` checked in, with SARIF export and 
 - **Code-review eval set:** seeded defects with expected findings, across Tier 1 stacks, kept out of anything used to tune prompts. Sets built from real PRs in private repos live in private storage; synthetic sets can be committed, as `mcp-review/tests/corpus` is.
 - **For the engine changes (stages 1, 3, 4):**
   - adopt the study proposal's held-out design, Opus first with 2 reps. The **primary set is real PRs with no spec**, and the spec setting is secondary;
-  - **the baseline is 2.0.0**, not 1.6.4. Otherwise the TypeScript detection fix, which has already shipped, is counted as part of the gain;
+  - **the baseline is the latest 2.0.x release** (2.0.0 until 2026-12-26), not 1.6.4. Otherwise fixes that have already shipped, such as TypeScript detection, are counted as part of the gain;
   - **score on evidence of need:** a finding is real if it shows a broken rule, a broken contract or a triggerable failure, even when it contradicts a spec;
   - ship rule: precision at least the calibrated threshold, and recall at least the baseline's − 2 seeded defects on the same set. The roadmap's 2.1 gate has the details.
 - **For coverage changes:** the detection snapshots, plus one live review per new Tier 1 block on a real repo, recorded in Check Performance.

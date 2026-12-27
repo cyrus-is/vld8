@@ -407,7 +407,7 @@ Releases ship behind preview flags, and today's generated skills stay the defaul
 - `--evidence`, and `--prior` with dispositions.
 - The skills switch behind `--preview 2.1`, with snapshot tests (#84).
 - The rubric (#50) and the nondeterminism check (#54) in the lens prompt; calibration (#82).
-- **Gate:** the held-out test against 2.0.0.
+- **Gate:** the held-out test against the latest 2.0.x release (changed from 2.0.0 on 2026-12-26; the roadmap's 2.1 gate has the details).
 
 **Phase 2: code analysis and the fast tier (2.2).**
 - The fact cache.
