@@ -20,7 +20,7 @@
     - the CLI and skill inconsistencies that #300's command audit found (#309, for #301).
 
     Applying the repository's own review rules (#298's item 13) stays with #52, in 2.1 behind `--preview 2.1`.
-  - 2.0.5 (2026-12-26) turned git's hooks and automatic maintenance off when the review skills fetch a pull request and the code review checks it out. Before it updates submodules, the code review looks for one whose update setting is a command (#315).
+  - 2.0.5 (2026-12-26) turned git's hooks and automatic maintenance off when the review skills fetch a pull request and the code review checks it out. Before it updates submodules, the code review looks for one whose update setting is a command (#315). On git 2.54, hooks set in git's config still run.
 - **Built, not yet in use:** 2.1's verbs, shipped in 2.0.2:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
@@ -59,7 +59,7 @@ Every item below traces to one of these:
 
 | Release | Theme | Pipeline stage | Ships when |
 |---|---|---|---|
-| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 shipped schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers; 2.0.3 shipped the `--restricted` crawl, the map skill and crawl follow-ups, and the security review's UNVERIFIED state and audit verdicts; 2.0.4 fitted the security review to its repository (#298) and settled `public` (#244); 2.0.5 keeps git's hooks off when the reviews fetch and check out a pull request (#315) |
+| **2.0.x** | Finish the rename; repo hygiene; map schema 1.2; the Python floor; the replay | — | 2.0.2 shipped schema 1.2, the Python floor, the 2.0.x fixes and hardening, the new `vld8 map` verbs, and 2.1's CLI helpers; 2.0.3 shipped the `--restricted` crawl, the map skill and crawl follow-ups, and the security review's UNVERIFIED state and audit verdicts; 2.0.4 fitted the security review to its repository (#298) and settled `public` (#244); 2.0.5 turned git's hooks off when the review skills fetch a pull request and the code review checks it out (#315) |
 | **2.1** | The verbs (`prepare`, the lens prompt, `report`) and precision without a spec | Scan: structured, accounted findings | The held-out test passes its pre-registered rule |
 | **2.2** | Code analysis and the fast tier: facts, code findings, repo rule packs | Scan: code and model together | No regression on the 2.1 eval; fast-tier precision and wall time |
 | **2.3** | Validation and re-review | Triage and validation | A paired run on fresh seeds: precision rises, and recall stays within 2 of the unvalidated arm |
@@ -234,11 +234,11 @@ Every item below traces to one of these:
 - **Metric:** precision over all findings (ISSUE and CONCERN), with ISSUE-only reported alongside. Recall is the number of seeded defects found.
 - **Sets:**
   - primary: real PRs with no spec, at least 15 fresh seeds across about 10 PRs, plus 2 clean PRs;
-  - secondary: spec-driven change sets, used only as a no-regression guard: precision and recall must not drop below 2.0.0 by more than the noise band, which is two reps differing by up to 3 defects.
+  - secondary: spec-driven change sets, used only as a no-regression guard: precision and recall must not drop below the baseline by more than the noise band, which is two reps differing by up to 3 defects.
 - **Runs:**
-  - 2.0.0 (with no preview) and the 2.1 preview, on the same sets, under the same scoring, 2 reps each;
+  - the baseline and the 2.1 preview, on the same sets, under the same scoring, 2 reps each. The baseline is the latest 2.0.x release when the test is pre-registered, with no preview (Cyrus, 2026-12-26). It was 2.0.0, but fixes since then changed the default output, and the test would have counted them as 2.1's;
   - a result is inconclusive if two reps differ by more than 3 defects.
-- **Ship if:** precision is at least the calibrated threshold, and recall is at least 2.0.0's − 2 seeded defects on the same set.
+- **Ship if:** precision is at least the calibrated threshold, and recall is at least the baseline's − 2 seeded defects on the same set.
 - **Judging:** the judge checks each finding's evidence against the code, not just whether the finding follows the rubric's form.
 - **Where the data lives:** private storage, because real PRs from private repos can't be committed to this public repo.
 - **If it fails:** the items stay behind their flag. Any re-test uses fresh seeds, because a set that informed a fix is no longer held out.
@@ -253,7 +253,7 @@ vld8's code starts finding issues itself, and listing the sites the model must r
 | Item | Source |
 |---|---|
 | **The fact cache** (#130): SQLite in the git common dir, holding only code-sourced rows, with observed and derived columns kept apart (design §6) | Design §6 |
-| **Extractors, consumer languages first** (#131): Swift through tree-sitter (an extra, under the dependency policy, D16), Python through stdlib `ast`, then TypeScript | Design §6, loop analyses |
+| **Extractors, consumer languages first** (#131): Swift through tree-sitter (an extra, under the dependency policy, D16), Python through stdlib `ast`, then TypeScript. <br>Proposed on 2026-12-26, to settle before this starts: <br>• run tree-sitter in its own process, with time and memory limits, because its C code would parse repositories that may be hostile, and send back only the facts vld8 needs; <br>• choose each language's grammar on its own merits. The official TypeScript grammar's last commit was on 2025-01-30, so it may not meet D16's "actively maintained"; <br>• after the replay (#125), compare the Swift grammar with Apple's `swift-syntax` on real code before relying on it | Design §6, loop analyses |
 | **Imports and callers,** and the **callers check** (#53, moved here from 2.1 because it needs import facts). The cross-module seeds scored 0 of 2 | SP-9, CTX |
 | **Comparing facts before and after a change** (#132), which gives each change its risk list | Design §6 |
 | **Code findings (exact proofs):** OSV matches on lockfiles (#237), and rule-pack violations. **Candidates the model rules on:** departures from a pattern the code already follows, and the change's effects on the system (a route added with no auth, a new process launch, an edge the map doesn't have) | Design §5 |
