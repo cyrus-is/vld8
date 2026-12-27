@@ -20,7 +20,7 @@
     - the CLI and skill inconsistencies that #300's command audit found (#309, for #301).
 
     Applying the repository's own review rules (#298's item 13) stays with #52, in 2.1 behind `--preview 2.1`.
-  - 2.0.5 (2026-12-26) turned git's hooks and automatic maintenance off when the review skills fetch a pull request and the code review checks it out. Before it updates submodules, the code review looks for one whose update setting is a command (#315). Git 2.54 still runs hooks set in its config; 2.55 and later don't.
+  - 2.0.5 (2026-12-26) turned git's hooks and automatic maintenance off when the review skills fetch a pull request and the code review checks it out. Before it updates submodules, the code review looks for one whose update setting is a command (#315). Hooks set in git's config are turned off too, but only on git 2.55 and later; git 2.54 still runs them.
 - **Built, not yet in use:** 2.1's verbs, shipped in 2.0.2:
   - the findings contract;
   - `vld8 review prepare` and `vld8 review report`;
@@ -230,13 +230,13 @@ Every item below traces to one of these:
 | **Storage** (#59): run outputs (`prepare.json`, `prompt.md`, findings JSON) go under `<git-common-dir>/vld8/runs/<tree id>/<run id>/`, never in the worktree, which supersedes plan §4's `.vld8/findings.json`. `triage.json`, which holds people's decisions, stays checked in | **Partly built:** `prepare` writes `prepare.json` and `prompt.md` there (#157, #166). Where the findings JSON and the rendered report go is still up to the runner, and the checked-in `triage.json` is open | Cyrus, 2026-11-23; design §6 |
 
 **Gate:** the held-out test, pre-registered before any run.
-- **Calibrate first** (#82). Re-score the study's existing findings under the evidence-of-need definition. That sets the baseline's expected precision and the precision threshold. The old +20-point bar was calibrated on the dropped Spec-questions mechanism and no longer applies.
+- **Calibrate first** (#82). Re-score the study's existing findings under the evidence-of-need definition. That sets the expected precision of the baseline (see *Runs*) and the precision threshold. The old +20-point bar was calibrated on the dropped Spec-questions mechanism and no longer applies.
 - **Metric:** precision over all findings (ISSUE and CONCERN), with ISSUE-only reported alongside. Recall is the number of seeded defects found.
 - **Sets:**
   - primary: real PRs with no spec, at least 15 fresh seeds across about 10 PRs, plus 2 clean PRs;
-  - secondary: spec-driven change sets, used only as a no-regression guard: precision and recall must not drop below the baseline (see *Runs*) by more than the noise band, which is two reps differing by up to 3 defects.
+  - secondary: spec-driven change sets, used only as a no-regression guard: precision and recall must not drop below the baseline by more than the noise band, which is two reps differing by up to 3 defects.
 - **Runs:**
-  - the baseline and the 2.1 preview, on the same sets, under the same scoring, 2 reps each. The baseline is the latest 2.0.x release (Cyrus, 2026-12-26) with no preview, fixed when the test is pre-registered. It was 2.0.0, but fixes since then changed the default output, and the test would have counted them as 2.1's;
+  - the baseline and the 2.1 preview, on the same sets, under the same scoring, 2 reps each. The baseline is the latest 2.0.x release (Cyrus, 2026-12-26), with no preview. Its version is frozen when the test is pre-registered. It was 2.0.0, but fixes since then changed the default output, and the test would have counted them as 2.1's;
   - a result is inconclusive if two reps differ by more than 3 defects.
 - **Ship if:** precision is at least the calibrated threshold, and recall is at least the baseline's − 2 seeded defects on the same set.
 - **Judging:** the judge checks each finding's evidence against the code, not just whether the finding follows the rubric's form.
@@ -253,7 +253,7 @@ vld8's code starts finding issues itself, and listing the sites the model must r
 | Item | Source |
 |---|---|
 | **The fact cache** (#130): SQLite in the git common dir, holding only code-sourced rows, with observed and derived columns kept apart (design §6) | Design §6 |
-| **Extractors, consumer languages first** (#131): Swift through tree-sitter (an extra, under the dependency policy, D16), Python through stdlib `ast`, then TypeScript. <br>Proposed on 2026-12-26, to settle before this starts: <br>• run tree-sitter in its own process, with time and memory limits, because its C code would parse repositories that may be hostile, and send back only the facts vld8 needs; <br>• choose each language's grammar on its own merits. The official TypeScript grammar's default branch has had no commit since 2025-01-30, and its last release was on 2024-11-11, so it may not meet D16's "actively maintained", the bar for the default install; <br>• after the replay (#125), compare the Swift grammar with Apple's `swift-syntax` on real code before relying on it | Design §6, loop analyses |
+| **Extractors, consumer languages first** (#131): Swift through tree-sitter (an extra, under the dependency policy, D16), Python through stdlib `ast`, then TypeScript. <br>Proposed on 2026-12-26, to settle before this starts: <br>• run tree-sitter in its own process, with time and memory limits, because its C code would parse repositories that may be hostile, and send back only the facts vld8 needs; <br>• choose each language's grammar on its own merits. The official TypeScript grammar's default branch has had no commit since 2025-01-30, and its last release was on 2024-11-11, so it may not meet D16's "actively maintained", part of the bar for the default install; <br>• after the replay (#125), compare the Swift grammar with Apple's `swift-syntax` on real code before relying on it | Design §6, loop analyses |
 | **Imports and callers,** and the **callers check** (#53, moved here from 2.1 because it needs import facts). The cross-module seeds scored 0 of 2 | SP-9, CTX |
 | **Comparing facts before and after a change** (#132), which gives each change its risk list | Design §6 |
 | **Code findings (exact proofs):** OSV matches on lockfiles (#237), and rule-pack violations. **Candidates the model rules on:** departures from a pattern the code already follows, and the change's effects on the system (a route added with no auth, a new process launch, an edge the map doesn't have) | Design §5 |
