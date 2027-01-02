@@ -1730,6 +1730,7 @@ def test_prepare_names_what_it_could_not_read() -> None:
                 "old.py": None,
                 "new.py": body + launch,
                 "Odd name.PY": launch,
+                "window.pyw": launch + "\n",
             },
         )
         got = _prepare(repo, root, "read")
@@ -1737,7 +1738,8 @@ def test_prepare_names_what_it_could_not_read() -> None:
         check(
             "prepare: a binary attribute hides no changed line; a rename, a mode "
             "change and a link list only what changed",
-            places == [("Odd name.PY", 2), ("marked.py", 2), ("new.py", 7)],
+            places
+            == [("Odd name.PY", 2), ("marked.py", 2), ("new.py", 7), ("window.pyw", 2)],
             places,
         )
         cov = got.prepare_doc["coverage"]["candidates"]
@@ -1758,13 +1760,47 @@ def test_prepare_names_what_it_could_not_read() -> None:
             and "that don't parse" in (got.prompt_markdown or ""),
             warned,
         )
-        small = prepare._ReadCap(files=3)
-        with mock.patch.object(prepare, "_ReadCap", return_value=small):
-            cov = _prepare(repo, root, "cap").prepare_doc["coverage"]["candidates"]
+        kind = "packet-candidate-file"
+        unruled = [u for u in got.prepare_doc["unruled"] if u["kind"] == kind]
+        why = "no candidates were listed from a changed file"
         check(
-            "prepare: changed files past the read cap are named",
-            cov["pastReadCap"]["paths"] == ["marked.py", "new.py"],
+            "prepare: a changed file over the size limit is unruled and the run is "
+            "partial; one that doesn't parse, or a caller, is only named",
+            unruled
+            == [
+                {"kind": kind, "reason": f"{why} over 512 KiB", "path": rel}
+                for rel in ("big.py", "huge.py")
+            ]
+            and got.prepare_doc["partial"] is True,
+            unruled,
+        )
+        small = prepare._ReadCap(files=3)
+        with (
+            mock.patch.object(prepare, "_ReadCap", return_value=small),
+            mock.patch.object(prepare, "MAX_CANDIDATE_FILES_NAMED", 1),
+        ):
+            doc = _prepare(repo, root, "cap").prepare_doc
+        cov = doc["coverage"]["candidates"]
+        check(
+            "prepare: changed files past the read cap are named, then counted",
+            cov["pastReadCap"]
+            == {"count": 3, "paths": ["marked.py"], "truncated": True},
             cov["pastReadCap"],
+        )
+        reason = f"{why} past the run's read cap"
+        unruled = [u for u in doc["unruled"] if reason in u["reason"]]
+        check(
+            "prepare: and they're unruled",
+            unruled
+            == [
+                {"kind": kind, "reason": reason, "path": "marked.py"},
+                {
+                    "kind": kind,
+                    "reason": f"{reason}: 2 more, not named here",
+                    "omittedCount": 2,
+                },
+            ],
+            unruled,
         )
         with mock.patch.object(checks, "MAX_CONTENT_READ_FILES", 1):
             cov = _prepare(repo, root, "keep").prepare_doc["coverage"]["candidates"]
@@ -1789,6 +1825,112 @@ def test_prepare_names_what_it_could_not_read() -> None:
                 check("prepare: a failure is a PrepareError", False)
             except prepare.PrepareError as exc:
                 check("prepare: a failure is a PrepareError", "no list" in str(exc))
+
+
+def test_prepare_finds_the_changed_lines() -> None:
+    launch = "import os\nos.system(x)\n"
+    with tempfile.TemporaryDirectory(prefix="vld8-cand-lines-") as tmp:
+        root = Path(tmp).resolve()
+        repo = _new_repo(root)
+        long = launch + "x = 1\n"
+        grown = launch + "#" * candidates.MAX_SOURCE_BYTES
+        first = _commit(
+            repo,
+            {
+                "was_broken.py": "def f(:\ndef g(x):\n    y = x\n    os.system(x)\n",
+                "was_big.py": grown,
+                "now_big.py": long,
+                "one.py": long,
+                "two.py": long,
+            },
+        )
+        os.symlink("one.py", repo / "was_link.py")
+        _git(repo, "add", "-A")
+        _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{first},sub.py")
+        _git(repo, "commit", "-qm", "links")
+        _git(repo, "rm", "-q", "--cached", "sub.py")
+        (repo / "was_link.py").unlink()
+        _commit(
+            repo,
+            {
+                "was_broken.py": "import os\ndef g(x):\n    os.system(x)\n",
+                "was_big.py": launch,
+                "now_big.py": grown,
+                "one.py": long + "os.system(y)\n",
+                "two.py": long.replace("(x)", "(z)"),
+                "was_link.py": launch,
+                "sub.py": launch,
+            },
+        )
+        run = checks._run_command
+        diffed: list[str] = []
+
+        def watch(argv: list[str], **kwargs: Any) -> bytes:
+            if "--unified=0" in argv:
+                diffed.extend(argv[argv.index("--") + 1 :])
+            return run(argv, **kwargs)
+
+        with mock.patch.object(checks, "_run_command", side_effect=watch):
+            got = _prepare(repo, root, "lines")
+        doc = got.prepare_doc
+        places = [(c["file"], c["lineStart"]) for c in doc["candidates"]]
+        want = [
+            ("one.py", 4),
+            ("sub.py", 2),
+            ("two.py", 2),
+            ("was_big.py", 2),
+            ("was_broken.py", 3),
+            ("was_link.py", 2),
+        ]
+        check(
+            "lines: a file that was a link, a submodule or too large is wholly new",
+            places == want,
+            places,
+        )
+        cov = doc["coverage"]["candidates"]
+        check(
+            "lines: an old version that can't be read is named, and warned of",
+            cov["oldVersionNotRead"]["paths"] == ["was_big.py", "was_broken.py"]
+            and any("old version of 2" in w for w in got.summary["warnings"]),
+            cov["oldVersionNotRead"],
+        )
+        check(
+            "lines: git compares no file over the size limit",
+            sorted(diffed)
+            == [f":(literal){rel}.py" for rel in ("one", "two", "was_broken")],
+            diffed,
+        )
+        with mock.patch.object(checks, "MAX_PATHSPEC_CHARS", 20):
+            again = _prepare(repo, root, "groups").prepare_doc
+        check(
+            "lines: the same whatever the number of commands",
+            again["candidates"] == doc["candidates"],
+        )
+        with mock.patch.object(prepare, "_changed_lines", return_value={}):
+            doc = _prepare(repo, root, "none").prepare_doc
+        named = ["one.py", "two.py", "was_broken.py"]
+        check(
+            "lines: a changed file git gives no lines for is named and unruled",
+            doc["coverage"]["candidates"]["noChangedLines"]["paths"] == named
+            and [u["path"] for u in doc["unruled"] if "git's diff" in u["reason"]]
+            == named
+            and doc["partial"] is True,
+            doc["unruled"],
+        )
+        with mock.patch.object(candidates, "MAX_FILE_STEPS", 5):
+            got = _prepare(repo, root, "work")
+        doc = got.prepare_doc
+        work = doc["coverage"]["candidates"]["pastWorkLimit"]
+        check(
+            "lines: a changed file past the work limit is named and unruled",
+            work["count"] == 6
+            and not doc["candidates"]
+            and sum("past the work" in u["reason"] for u in doc["unruled"]) == 6
+            and any(
+                "6 Python file(s) past the work" in w for w in got.summary["warnings"]
+            ),
+            work,
+        )
 
 
 def test_prepare_reads_the_saved_working_tree() -> None:
@@ -1828,13 +1970,24 @@ def test_prepare_past_the_limit_is_partial() -> None:
             and doc["partial"] is True,
             (len(doc["candidates"]), unruled[:1], unruled[-1:]),
         )
+        check(
+            "limit: and prepare warns of them",
+            any(
+                "105 candidate(s) are past the 256" in w
+                for w in got.summary["warnings"]
+            ),
+            got.summary["warnings"],
+        )
         ids = [c["candidateId"] for c in doc["candidates"]]
         ruled = [{"candidateId": i, "reason": "x is a constant."} for i in ids]
         out = _report(repo, root, got, dismissals=ruled)
         check(
             "limit: report says the run is partial, and why",
             out["partial"] is True
-            and any("packet-candidate" in w for w in out["warnings"])
+            and any(
+                "cut 105 item(s)" in w and "packet-candidate" in w
+                for w in out["warnings"]
+            )
             and out["exitCode"] == 0,
             out["warnings"],
         )
@@ -1868,6 +2021,7 @@ def main() -> int:
     test_prepare_then_report()
     test_prepare_lists_nothing_by_default()
     test_prepare_names_what_it_could_not_read()
+    test_prepare_finds_the_changed_lines()
     test_prepare_reads_the_saved_working_tree()
     test_prepare_past_the_limit_is_partial()
 

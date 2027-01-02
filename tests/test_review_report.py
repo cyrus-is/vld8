@@ -4016,7 +4016,7 @@ def test_files_left_out_withhold_approve_in_every_output() -> None:
         ]
         p_cut = prep("cut.json", cut)
         cut_warning = (
-            "partial run: prepare cut 2 item(s) of context to fit its budget and "
+            "partial run: prepare cut 3 item(s) of context to fit its budget and "
             "limits (evidence-tools-cap, packet-rules); the reviewer saw less "
             "context than the change has"
         )
