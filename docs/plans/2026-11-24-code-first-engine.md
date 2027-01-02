@@ -267,7 +267,7 @@ The guidance YAML gains these fields, each added when a check's query lands, not
 
 **Corrections from the review:**
 - `shell=True` is `hybrid`, not `code`: the finding needs user input in the command, and ruff S602 already owns the bare pattern.
-- **Secrets in failure output is `hybrid` with a proof.** Candidates are what syntax can list: functions whose frame holds a sensitive name, each `raise` inside an `except`, and launches passed such values. The proof is a canary probe that runs the failing paths and searches the output, reusing the approach of `mcp-review/capture_runtime.py`. Syntax can't see every route, so the probe is what closes the class.
+- **Secrets in failure output is `hybrid` with a proof.** Candidates are what syntax can list: functions whose frame holds a sensitive name, each `raise` inside an `except`, and each launch, `raise`, log or print call passed such a value. The proof is a canary probe that runs the failing paths and searches the output, reusing the approach of `mcp-review/capture_runtime.py`. Syntax can't see every route, so the probe is what closes the class.
 - **A class is closed when its proof passes,** not when its query stops matching. A hybrid check's candidates remain after a correct fix.
 
 **Check Performance becomes data.** The router knows which checks applied, and each records whether it ran, its candidates, its rulings, its findings and its false positives. The report lists every applicable check and candidate list, including those with nothing found, plus their blind spots.

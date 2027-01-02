@@ -104,11 +104,11 @@ CHECKS: tuple[Check, ...] = (
     ),
     Check(
         SECRET,
-        "in a function whose frame holds a sensitive name (a parameter, a local, an "
-        "attribute it reads, or a name it reads from an enclosing function): each "
-        "raise, log or print call inside an except; and, anywhere in the function, "
-        "each launch, log or print call passed such a name, and each raise of a "
-        "value built from one",
+        "each raise, log or print call inside an except, in a function whose frame "
+        "holds a sensitive name (a parameter, a local, an attribute it reads, or a "
+        "name it reads from an enclosing function); and, anywhere in such a "
+        "function, each launch, log or print call passed such a name, and each "
+        "raise of a value built from one",
         "Can the secret reach this output, through the message, a chained "
         "exception, a traceback or the command line?",
         "secrets under ordinary names, including one read by a string key or from "
@@ -120,12 +120,12 @@ CHECKS: tuple[Check, ...] = (
     ),
     Check(
         DOUBLE,
-        "in test files, functions, lambdas and the methods of classes that stand in "
-        "for a real callable, take arguments and read none of them; one stands in "
-        "when setattr, setitem or patch puts it in place, when it's passed by "
-        "keyword (but not as a sort key or a mock's spec) or assigned to another "
-        "object's attribute, or when its name or its class's starts or ends with "
-        "fake, stub, dummy or mock",
+        "functions, lambdas and methods in test files that stand in for a real "
+        "callable, take arguments and read none of them; one stands in when "
+        "setattr, setitem or patch puts it or its class in place, when it or its "
+        "class is passed by keyword (but not as a sort key or a mock's spec) or "
+        "assigned to another object's attribute, or when its name or its class's "
+        "starts or ends with fake, stub, dummy or mock",
         "Would the test still pass if the code under test passed the wrong arguments?",
         "doubles built by a library; fixtures, and doubles that come from other "
         "files; a double that reads some of its arguments and ignores the rest; one "
