@@ -1658,6 +1658,14 @@ def test_work_grows_with_the_source() -> None:
             scanned / counted < 500,
             (scanned, counted),
         )
+    taken = []
+    for folder in ("d", "d/" * 999 + "d"):
+        lister = candidates.Lister([folder])
+        lister.add_changed(f"{folder}/util.py", b"def f(): 0\n", [(1, 1)], b"")
+        before = lister._steps
+        lister.add_tracked("main.py", b"import util\nutil.f()\n")
+        taken.append(lister._steps - before)
+    check("growth: so does matching a long path", taken[1] > taken[0] + 25, taken)
 
 
 def test_changed_functions_take_little_memory() -> None:

@@ -1894,6 +1894,7 @@ class Lister:
                     continue
                 # The import starts at a folder Python can search: not one
                 # inside a package, unless the caller runs from there.
+                reader.spend(left // 32)
                 root = "/".join(module.parts[:left])
                 if root and root != folder and root in self._package_dirs:
                     continue
