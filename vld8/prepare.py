@@ -1037,7 +1037,6 @@ def _build_unruled_entries(
     unsafe_paths: int = 0,
     evidence_unsafe: int = 0,
     content_unscanned: dict[str, int] | None = None,
-    listing: candidates.Listing | None = None,
 ) -> list[dict[str, Any]]:
     unruled: list[dict[str, Any]] = []
     if unsafe_paths:
@@ -1138,28 +1137,6 @@ def _build_unruled_entries(
                 "omittedCount": dropped_other_lens,
             }
         )
-    if listing is not None:
-        # A packet- kind, so report says what the partial run left out.
-        why = f"past the {len(listing.candidates)} candidates a run lists"
-        for item in listing.over_limit:
-            unruled.append(
-                {
-                    "kind": "packet-candidate",
-                    "reason": (
-                        f"{why}: {item['checkId']} at lines "
-                        f"{item['lineStart']}-{item['lineEnd']}"
-                    ),
-                    "path": item["file"],
-                }
-            )
-        if listing.over_limit_more:
-            unruled.append(
-                {
-                    "kind": "packet-candidate",
-                    "reason": f"{why}: {listing.over_limit_more} more, not named here",
-                    "omittedCount": listing.over_limit_more,
-                }
-            )
     return unruled
 
 
@@ -1930,7 +1907,7 @@ class _PythonFiles:
         mode, kind, oid = (meta.decode("ascii", "replace").split(" ") + ["", ""])[:3]
         rel = name.decode("utf-8", "surrogateescape")
         if (
-            mode not in ("100644", "100755")
+            mode not in _FILE_MODES
             or kind != "blob"
             or not checks._GIT_OID_RE.match(oid)
             or not candidates.is_python_path(rel)
@@ -1966,54 +1943,73 @@ class _PythonFiles:
         return self._total - len(self._others)
 
 
+_FILE_MODES = ("100644", "100755")
+# Ranges of lines, as candidates._Changes takes them: those a change touches in a
+# file's new version, and those it takes from the old one.
+_Lines = tuple[list[tuple[int, int]], list[tuple[int, int]]]
+
+
+@dataclass(frozen=True)
+class _BlobChange:
+    """A changed file's blob ids, its old and new names, and if it was a file."""
+
+    old: str
+    new: str
+    names: tuple[str, ...]  # one where it kept its name
+    was_file: bool  # not new, a link or a submodule
+
+
 class _ChangedBlobs:
-    """Each changed file's old and new blob ids, from ``git diff --raw -z``.
+    """Each changed file's old and new blobs, from ``git diff --raw -z``.
 
     Two files can share a new blob when only one of them changed, so a file's
     changed lines go by both ids.
     """
 
     def __init__(self) -> None:
-        self.by_path: dict[str, tuple[str, str]] = {}
-        self._ids: tuple[str, str] | None = None
-        self._names = 0  # names still to come for this entry
+        self.by_path: dict[str, _BlobChange] = {}
+        self._fields: list[str] = []
+        self._names: list[str] = []
+        self._wanted = 0  # names this entry gives
         self._records = checks._NulRecords(self._add)
         self.feed = self._records.feed
 
     def _add(self, raw: bytes) -> None:
-        if self._names:
-            self._names -= 1
-            # The last name is the new one, where a rename gives both.
-            if not self._names and self._ids is not None:
-                rel = raw.decode("utf-8", "surrogateescape")
-                self.by_path[rel] = self._ids
+        if not self._wanted:
+            # :<old mode> <new mode> <old id> <new id> <status>
+            self._fields = raw.decode("ascii", "replace").split(" ")
+            if len(self._fields) != 5 or not self._fields[0].startswith(":"):
+                raise checks.ChecksError("malformed git diff --raw -z record")
+            # A rename gives the old name, then the new one.
+            self._wanted = 2 if self._fields[4][:1] in ("R", "C") else 1
             return
-        # :<old mode> <new mode> <old id> <new id> <status>
-        fields = raw.decode("ascii", "replace").split(" ")
-        if len(fields) != 5 or not fields[0].startswith(":"):
-            raise checks.ChecksError("malformed git diff --raw -z record")
-        self._ids = (fields[2], fields[3])
-        self._names = 2 if fields[4][:1] in ("R", "C") else 1
+        self._names.append(raw.decode("utf-8", "surrogateescape"))
+        if len(self._names) == self._wanted:
+            old_mode, _, old, new, _ = self._fields
+            self.by_path[self._names[-1]] = _BlobChange(
+                old, new, tuple(self._names), old_mode[1:] in _FILE_MODES
+            )
+            self._names, self._wanted = [], 0
 
 
 _DIFF_INDEX_RE = re.compile(rb"index ([0-9a-f]+)\.\.([0-9a-f]+)")
-_DIFF_HUNK_RE = re.compile(rb"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@")
+_DIFF_HUNK_RE = re.compile(rb"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
 
 
 class _ChangedLines:
     """The lines a diff touches, from ``git diff --unified=0 --full-index``.
 
-    ``by_blobs`` maps each pair of blob ids in ``wanted`` to its ranges, as
-    candidates._Changes takes them, so no file name is parsed. Only a line's
-    start is kept. A line of a file's own text starts with ``+``, ``-``, a
-    space or a backslash there, so it can't pass for one of git's.
+    ``by_blobs`` maps each pair of blob ids in ``wanted`` to its _Lines, so no
+    file name is parsed. Only a line's start is kept. A line of a file's own text
+    starts with ``+``, ``-``, a space or a backslash there, so it can't pass for
+    one of git's.
     """
 
     _KEPT = 256
 
     def __init__(self, wanted: set[tuple[str, str]]) -> None:
         self._wanted = wanted
-        self.by_blobs: dict[tuple[str, str], list[tuple[int, int]]] = {}
+        self.by_blobs: dict[tuple[str, str], _Lines] = {}
         self._ids: tuple[str, str] | None = None
         self._line = bytearray()
 
@@ -2035,64 +2031,83 @@ class _ChangedLines:
             old, new = (part.decode("ascii") for part in match.groups())
             self._ids = (old, new) if (old, new) in self._wanted else None
         elif self._ids is not None and (match := _DIFF_HUNK_RE.match(line)):
-            first = int(match.group(1))
-            count = 1 if match.group(2) is None else int(match.group(2))
+            # A count left out is 1.
+            was, lost, first, count = (int(n or 1) for n in match.groups())
+            ranges, removed = self.by_blobs.setdefault(self._ids, ([], []))
             # git gives a deletion the line before it.
             start = first if count else first + 1
-            span = (start, start + count - 1)
-            self.by_blobs.setdefault(self._ids, []).append(span)
+            ranges.append((start, start + count - 1))
+            if lost:
+                removed.append((was, was + lost - 1))
+
+
+def _diff_python(
+    repo_root: Path,
+    revs: list[str],
+    option: str,
+    pathspecs: Sequence[str],
+    sink: Callable[[bytes], None],
+    *,
+    env: dict[str, str],
+) -> None:
+    """Run ``git diff`` with every option a repository could change given.
+
+    Neither its config nor its attributes can then hide a changed line: --text,
+    for one, diffs a file marked binary.
+    """
+    with checks._index_for_diff(repo_root, revs, env) as index:
+        argv, git_env = checks.git_command(
+            repo_root,
+            "diff",
+            *option.split(),
+            "--inter-hunk-context=0",
+            "--text",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--find-renames",
+            "--diff-algorithm=myers",
+            "--indent-heuristic",
+            "--submodule=short",
+            *revs,
+            "--",
+            *pathspecs,
+            env=env,
+            index_file=index,
+        )
+        git_env.pop("GIT_DIFF_OPTS", None)  # It outranks --unified.
+        argv = checks.names_as_given(argv)
+        checks._run_command(argv, cwd=repo_root, env=git_env, stdout_sink=sink)
 
 
 def _changed_lines(
     repo_root: Path,
-    diff_range: str,
-    snapshot: str | None,
-    python: set[str],
+    revs: list[str],
+    changes: Sequence[_BlobChange],
     *,
     env: dict[str, str],
-) -> dict[str, list[tuple[int, int]]]:
-    """The lines a diff touches in each file in ``python`` that has any.
+) -> dict[tuple[str, str], _Lines]:
+    """The lines a diff touches in ``changes`` alone, by their blobs' ids.
 
-    A file whose mode or name alone changed has none.
+    See _ChangedLines. Only the files named are diffed, so one too large to
+    read costs nothing here either.
     """
-    revs = checks._snapshot_revs(diff_range, snapshot)
-
-    def diff(option: str, sink: Callable[[bytes], None]) -> None:
-        # Every option that a repository's config or attributes could change is
-        # given, so neither can hide a changed line: --text, for one, diffs a
-        # file marked binary.
-        with checks._index_for_diff(repo_root, revs, env) as index:
-            argv, git_env = checks.git_command(
-                repo_root,
-                "diff",
-                *option.split(),
-                "--inter-hunk-context=0",
-                "--text",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-relative",
-                "--find-renames",
-                "--diff-algorithm=myers",
-                "--indent-heuristic",
-                "--submodule=short",
-                *revs,
-                "--",
-                *(f":(icase)*{suffix}" for suffix in candidates.PYTHON_SUFFIXES),
-                env=env,
-                index_file=index,
-            )
-            git_env.pop("GIT_DIFF_OPTS", None)  # It outranks --unified.
-            checks._run_command(argv, cwd=repo_root, env=git_env, stdout_sink=sink)
-
-    blobs = _ChangedBlobs()
-    diff("--raw -z --no-abbrev", blobs.feed)
-    pairs = {rel: ids for rel, ids in blobs.by_path.items() if rel in python}
-    lines = _ChangedLines(set(pairs.values()))
-    diff("--unified=0 --full-index", lines.feed)
-    return {
-        rel: lines.by_blobs[ids] for rel, ids in pairs.items() if ids in lines.by_blobs
-    }
+    lines = _ChangedLines({(change.old, change.new) for change in changes})
+    groups: list[list[str]] = [[]]
+    size = 0
+    for change in changes:
+        specs = [f":(literal){name}" for name in change.names]
+        size += sum(map(len, specs))
+        if size > checks.MAX_PATHSPEC_CHARS and groups[-1]:
+            groups.append([])
+            size = sum(map(len, specs))
+        groups[-1] += specs
+    for specs in filter(None, groups):
+        _diff_python(
+            repo_root, revs, "--unified=0 --full-index", specs, lines.feed, env=env
+        )
+    return lines.by_blobs
 
 
 @dataclass
@@ -2113,8 +2128,8 @@ def _read_sources(
 ) -> tuple[dict[str, bytes], list[str], list[str]]:
     """The files in ``blobs`` whose contents are ``wanted``, by path.
 
-    Also returns the files over checks.MAX_CONTENT_FILE_BYTES, and those past
-    ``cap``, which are unread.
+    Also returns the files too large to list from, and those past ``cap``, which
+    are unread.
     """
     by_oid: dict[str, list[str]] = {}
     for rel in sorted(blobs):
@@ -2130,7 +2145,11 @@ def _read_sources(
         cap.files -= len(rels)
         cap.size -= len(raw) * len(rels)
         read.add(oid)
-        if wanted(raw):
+        if not wanted(raw):
+            return
+        if len(raw) > candidates.MAX_SOURCE_BYTES:
+            too_large.add(oid)
+        else:
             sources.update(dict.fromkeys(rels, raw))
 
     with contextlib.suppress(checks._ContentCapReached):
@@ -2143,11 +2162,19 @@ def _read_sources(
 
 def _named_files(rels: Sequence[str], more: int = 0) -> dict[str, Any]:
     """Files left out for one reason: how many, and the first ones' names."""
-    return {
-        "count": len(rels) + more,
-        "paths": list(rels[:MAX_CANDIDATE_FILES_NAMED]),
-        "truncated": len(rels) + more > MAX_CANDIDATE_FILES_NAMED,
-    }
+    named = list(rels[:MAX_CANDIDATE_FILES_NAMED])
+    count = len(rels) + more
+    return {"count": count, "paths": named, "truncated": count > len(named)}
+
+
+@dataclass
+class _Listed:
+    """What listing a diff's candidates gives the run."""
+
+    candidates: list[dict[str, Any]]
+    coverage: dict[str, Any]  # coverage.candidates
+    unruled: list[dict[str, Any]]  # what the run left out, which makes it partial
+    warnings: list[str]
 
 
 def _list_candidates(
@@ -2158,47 +2185,87 @@ def _list_candidates(
     snapshot: str | None,
     scoped_paths: Sequence[str],
     env: dict[str, str],
-) -> tuple[candidates.Listing, dict[str, Any], list[str]]:
+) -> _Listed:
     """List a diff's candidates, reading every source as a git object.
 
-    Returns the listing, ``coverage.candidates`` and warnings that name what
-    wasn't read. ``snapshot``: see checks._snapshot_revs.
+    ``snapshot``: see checks._snapshot_revs.
     """
     python = {rel for rel in scoped_paths if candidates.is_python_path(rel)}
     files = _PythonFiles(python, checks.MAX_CONTENT_READ_FILES)
     cap = _ReadCap()
+
+    def read(
+        blobs: dict[str, str], wanted: Callable[[bytes], bool] = lambda raw: True
+    ) -> tuple[dict[str, bytes], list[str], list[str]]:
+        return _read_sources(repo_root, blobs, cap=cap, wanted=wanted, env=env)
+
     try:
         argv, git_env = checks.git_command(
             repo_root, "ls-tree", "--full-tree", "-r", "-z", tree_ref, env=env
         )
         checks._run_command(argv, cwd=repo_root, env=git_env, stdout_sink=files.feed)
         others = files.others()
-        lines = _changed_lines(repo_root, diff_range, snapshot, python, env=env)
-        changed = {rel: oid for rel, oid in files.changed.items() if rel in lines}
-        sources, oversized, past_cap = _read_sources(
-            repo_root, changed, cap=cap, wanted=lambda raw: True, env=env
+        revs = checks._snapshot_revs(diff_range, snapshot)
+        suffixes = [f":(icase)*{suffix}" for suffix in candidates.PYTHON_SUFFIXES]
+        blobs = _ChangedBlobs()
+        _diff_python(
+            repo_root, revs, "--raw -z --no-abbrev", suffixes, blobs.feed, env=env
         )
+        # Not a file whose mode or name alone changed.
+        changed = {
+            rel: change
+            for rel, change in blobs.by_path.items()
+            if rel in files.changed and change.old != change.new
+        }
+        sources, oversized, past_cap = read({r: c.new for r, c in changed.items()})
+        was_file = {r: changed[r].old for r in sources if changed[r].was_file}
+        olds = read(was_file)[0]
+        lines = _changed_lines(repo_root, revs, [changed[r] for r in olds], env=env)
         lister = candidates.Lister(files.package_dirs)
+        no_lines = []
         for rel, raw in sources.items():
-            lister.add_changed(rel, raw, lines[rel])
+            change = changed[rel]
+            if rel not in olds:
+                # Every line is new, or has no old one to be compared with.
+                every = [(1, raw.count(b"\n") + 1)]
+                old = (None, every) if rel in was_file else None
+                lister.add_changed(rel, raw, every, old)
+            elif (found := lines.get((change.old, change.new))) is not None:
+                ranges, removed = found
+                lister.add_changed(
+                    rel, raw, ranges, (olds[rel], removed) if removed else None
+                )
+            else:
+                no_lines.append(rel)
         # git would fetch a partial clone's files one at a time.
         partial_clone = checks.is_partial_clone(repo_root)
         past_keep = 0
+        large: list[str] = []
+        past: list[str] = []
         if not partial_clone and lister.has_targets:
             past_keep = files.past_keep
             unchanged = {r: o for r, o in files.changed.items() if r not in changed}
-            others = {**others, **unchanged}
-            callers, large, past = _read_sources(
-                repo_root, others, cap=cap, wanted=lister.may_call, env=env
-            )
+            callers, large, past = read({**others, **unchanged}, lister.may_call)
             for rel in sorted(callers):
                 lister.add_tracked(rel, callers[rel])
-            oversized += large
-            past_cap += past
         listing = lister.finish()
     except checks.ChecksError as exc:
         raise PrepareError(str(exc)) from exc
 
+    oversized += large + listing.oversized
+    past_cap += past + listing.past_cap
+    # The files no candidate was listed from, by why: the coverage's key for it,
+    # and how the warnings and the unruled entries put it.
+    unread = (
+        ("notParsed", "that don't parse", listing.not_parsed),
+        ("oversized", f"over {candidates.MAX_SOURCE_BYTES // 1024} KiB", oversized),
+        ("pastReadCap", "past the run's read cap", past_cap),
+        ("pastWorkLimit", "past the work a file or a run may take", listing.past_work),
+        ("noChangedLines", "with no changed lines in git's diff", no_lines),
+    )
+    files_named = {key: _named_files(sorted(rels)) for key, _, rels in unread}
+    if past_keep:
+        files_named["pastReadCap"] = _named_files(sorted(past_cap), past_keep)
     coverage = {
         "listed": len(listing.candidates),
         "checks": [
@@ -2207,29 +2274,69 @@ def _list_candidates(
         ],
         "filesRead": listing.files_read,
         "callersSearched": not partial_clone,
-        "notParsed": _named_files(listing.not_parsed),
-        "oversized": _named_files(sorted([*oversized, *listing.oversized])),
-        "pastReadCap": _named_files(sorted([*past_cap, *listing.past_cap]), past_keep),
+        **files_named,
+        "oldVersionNotRead": _named_files(listing.base_unread),
         "vendoredFilesNotSearched": files.vendored,
         "unsafeNamesNotSearched": files.unsafe,
     }
-    warnings: list[str] = []
-    for key, what in (
-        ("notParsed", "that don't parse"),
-        ("oversized", f"over {candidates.MAX_SOURCE_BYTES // 1024} KiB"),
-        ("pastReadCap", "past the run's read cap"),
-    ):
-        if count := coverage[key]["count"]:
-            warnings.append(
-                f"no candidates were listed from {count} Python file(s) {what}; "
-                f"coverage.candidates.{key} names them"
-            )
+    warnings = [
+        f"no candidates were listed from {files_named[key]['count']} Python file(s) "
+        f"{what}; coverage.candidates.{key} names them"
+        for key, what, _ in unread
+        if files_named[key]["count"]
+    ]
+    if listing.base_unread:
+        warnings.append(
+            f"the old version of {len(listing.base_unread)} changed Python file(s) "
+            "couldn't be read, so the functions a deletion changed are judged from "
+            "the new version; coverage.candidates.oldVersionNotRead names them"
+        )
     if partial_clone:
         warnings.append(
             "this is a partial clone, so callers of the changed functions weren't "
             "searched for candidates"
         )
-    return listing, coverage, warnings
+    unruled: list[dict[str, Any]] = []
+    for key, what, rels in unread:
+        # One that doesn't parse can't run either, and repositories keep such
+        # files as fixtures, so it's only named in the coverage.
+        left = sorted(changed.keys() & rels) if key != "notParsed" else []
+        why = f"no candidates were listed from a changed file {what}"
+        unruled += _unruled_entries(
+            "packet-candidate-file", why, [(rel, why) for rel in left]
+        )
+    more = listing.over_limit_more
+    if count := len(listing.over_limit) + more:
+        why = f"past the {len(listing.candidates)} candidates a run lists"
+        places = [
+            (
+                item["file"],
+                f"{why}: {item['checkId']} at lines "
+                f"{item['lineStart']}-{item['lineEnd']}",
+            )
+            for item in listing.over_limit
+        ]
+        unruled += _unruled_entries("packet-candidate", why, places, more)
+        warnings.append(f"{count} candidate(s) are {why}, so this run is partial")
+    return _Listed(listing.candidates, coverage, unruled, warnings)
+
+
+def _unruled_entries(
+    kind: str, why: str, named: Sequence[tuple[str, str]], more: int = 0
+) -> list[dict[str, Any]]:
+    """An entry for each (path, reason) a run left out, up to a limit, and the rest.
+
+    A packet- kind, so report says what the partial run left out.
+    """
+    shown = named[:MAX_CANDIDATE_FILES_NAMED]
+    entries: list[dict[str, Any]] = [
+        {"kind": kind, "reason": reason, "path": path} for path, reason in shown
+    ]
+    more += len(named) - len(shown)
+    if more:
+        reason = f"{why}: {more} more, not named here"
+        entries.append({"kind": kind, "reason": reason, "omittedCount": more})
+    return entries
 
 
 def _compute_run_outputs(
@@ -2321,10 +2428,10 @@ def _compute_run_outputs(
             packet._append_warning(warnings, msg)
             printed_warnings.append(msg)
 
-    listing: candidates.Listing | None = None
-    candidate_coverage: dict[str, Any] = {"listed": 0, "note": CANDIDATES_NEED_A_DIFF}
-    if list_candidates and diff_range_used is not None:
-        listing, candidate_coverage, candidate_warnings = _list_candidates(
+    listed = _Listed([], {"listed": 0, "note": CANDIDATES_NEED_A_DIFF}, [], [])
+    from_diff = list_candidates and diff_range_used is not None
+    if from_diff:
+        listed = _list_candidates(
             resolved_repo,
             tree_ref=scoped_tree_ref,
             diff_range=diff_range_used,
@@ -2333,7 +2440,7 @@ def _compute_run_outputs(
             scoped_paths=scoped_paths,
             env=env,
         )
-        for msg in candidate_warnings:
+        for msg in listed.warnings:
             packet._append_warning(warnings, msg)
             printed_warnings.append(msg)
 
@@ -2462,8 +2569,8 @@ def _compute_run_outputs(
         unsafe_paths=unsafe_paths,
         evidence_unsafe=evidence_unsafe,
         content_unscanned=content_unscanned,
-        listing=listing,
     )
+    unruled += listed.unruled
 
     ev = packet_doc.get("evidence", {})
     partial = bool(
@@ -2475,7 +2582,7 @@ def _compute_run_outputs(
         or ev.get("toolsTruncated")
         or ev.get("exclusionsTruncated")
         or ev.get("sarifTruncated")
-        or (listing is not None and listing.over_limit)
+        or listed.unruled
     )
 
     coverage: dict[str, Any] = {
@@ -2502,8 +2609,8 @@ def _compute_run_outputs(
         "warnings": merged_warnings,
     }
     if list_candidates:
-        coverage["candidates"] = candidate_coverage
-        if listing is not None:
+        coverage["candidates"] = listed.coverage
+        if from_diff:
             coverage["blindSpots"] = [
                 CANDIDATES_BLIND_SPOT,
                 candidates.SCOPE_BLIND_SPOT,
@@ -2527,7 +2634,7 @@ def _compute_run_outputs(
         "lens": lens,
         "treeId": tree_id,
         "partial": partial,
-        "candidates": listing.candidates if listing is not None else [],
+        "candidates": listed.candidates,
         "codeFindings": filtered_findings,
         "unruled": unruled,
         "coverage": coverage,

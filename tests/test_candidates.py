@@ -6,12 +6,16 @@ Dependency-free (no pytest, no network, no sleeps): run from the repo root with
     python tests/test_candidates.py
 """
 
+import codecs
+import gc
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import textwrap
+import tracemalloc
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -193,6 +197,10 @@ def test_secret_lists_and_near_misses() -> None:
                 logging.getLogger().info(exc)  # LIST
                 print(exc)  # LIST
                 traceback.print_exc()  # LIST
+                logging.log(10, exc)  # LIST
+                log.opt(depth=1).bind(user=user).error(exc)  # LIST
+                [print(part) for part in exc.args]  # LIST
+                {log.info(part) for part in exc.args}  # LIST
                 if user:
                     raise RuntimeError(user) from exc  # LIST
         def by_local():
@@ -222,10 +230,57 @@ def test_secret_lists_and_near_misses() -> None:
                     self.logger.exception("failed")  # LIST
                     self.log("failed")  # LIST
                     raise  # LIST
+            @classmethod
+            def by_class(cls, token, /):
+                try:
+                    connect(token)
+                except OSError:
+                    cls.log("failed")  # LIST
+                    log("failed")  # LIST
+            def launched(self, rows):
+                subprocess.run(["login", self.token])  # LIST
+                subprocess.run(["login", rows[0].token])  # LIST
+        def by_kind(*tokens, secret=None, **credentials):
+            try:
+                connect()
+            except OSError:
+                raise  # LIST
+        def by_keyword(*, api_key):
+            try:
+                connect()
+            except OSError:
+                raise  # LIST
         def launched(dbPassword):
             subprocess.run(["login", dbPassword])  # LIST
             subprocess.run(["login"], env={"X": dbPassword})  # LIST
             subprocess.run(["login", f"-p{dbPassword}"])  # LIST
+        def outside_an_except(token, settings):
+            if not valid(token):
+                raise ValueError(f"bad token {token}")  # LIST
+            log.warning("rejected %s", token)  # LIST
+            print(settings.API_KEY)  # LIST
+            [print(cookie) for cookie in jar]  # LIST
+        """,
+    )
+    _marked(
+        "secret: a name read from an enclosing function is in the frame",
+        SECRET,
+        """\
+        import subprocess
+        def outer(token, rows):
+            def inner():
+                try:
+                    connect(token)
+                except OSError:
+                    raise  # LIST
+            def launched():
+                subprocess.run(["login", token])  # LIST
+                return [subprocess.run([token, row]) for row in rows]  # LIST
+            def deeper():
+                def deepest():
+                    print(token)  # LIST
+                return deepest
+            return lambda: subprocess.run(["login", token])  # LIST
         """,
     )
     near_misses = """\
@@ -238,7 +293,7 @@ def test_secret_lists_and_near_misses() -> None:
                 print(user)
                 raise
         def not_in_except(password):
-            print(password)
+            print("checking")
             if not password:
                 raise ValueError("empty")
             subprocess.run(["ls", path])
@@ -263,6 +318,46 @@ def test_secret_lists_and_near_misses() -> None:
                 client.get_token()
             except OSError:
                 raise
+        def holds_it_later(user):
+            try:
+                connect(user)
+            except OSError:
+                def later(token):
+                    raise ValueError
+        def names_a_class(jwt, user):
+            try:
+                connect(user)
+            except jwt.InvalidToken:
+                raise
+            except (jwt.InvalidTokenError, jwt.bad_token):
+                raise
+            return jwt.TokenStore
+        def encloses(user):
+            bad_token = ValueError
+            def inner():
+                try:
+                    connect(user)
+                except bad_token:
+                    raise
+            def get_token():
+                return 1
+            def calls():
+                try:
+                    get_token()
+                except OSError:
+                    raise
+        def counts(max_tokens, session):
+            try:
+                session.commit()
+            except OSError:
+                print(max_tokens)
+                raise
+        def ends_with_the_comprehension(rows):
+            found = [row for row in rows for token in row]
+            try:
+                connect(found)
+            except OSError:
+                raise
         try:
             connect(password)
         except OSError:
@@ -285,12 +380,16 @@ def test_sensitive_names_reuse_the_mcp_list() -> None:
     yes = (
         "password passwd pwd token tokens api_key apikey apiKey APIKey API_KEY "
         "access_key private_key client_secret credential credentials auth oauth "
-        "session cookie bearer dbpassword password2 _token user_auth_header "
-        "access_token_value"
+        "cookie bearer dbpassword password2 _token user_auth_header "
+        "access_token_value session_id session_key sessionToken session_cookie "
+        "session_secret user_session_id max_tokens_secret input_password"
     ).split()
     no = (
         "author authored authenticate tokenizer tokenize secretary sessionmaker "
-        "key name path passing compass monkey keyboard"
+        "key name path passing compass monkey keyboard "
+        "max_tokens maxTokens min_token num_tokens input_tokens output_tokens "
+        "total_tokens token_count token_type auth_error token_limit password_len "
+        "session sessions db_session dbsession session_factory start_new_session"
     ).split()
     wrong = [n for n in yes if not candidates.is_sensitive_name(n)]
     wrong += [n for n in no if candidates.is_sensitive_name(n)]
@@ -320,6 +419,13 @@ def test_double_lists_and_near_misses() -> None:
             mock.patch.object(mailer, "send", lambda message: True)  # LIST
             mock.patch("app.send", side_effect=lambda message: True)  # LIST
             Service(send=lambda message: True)  # LIST
+            Service(create=lambda message: True)  # LIST
+            Service(send=lambda message, /: True)  # LIST
+            Service(send=lambda *, message: True)  # LIST
+            monkeypatch.setattr("app.send", lambda message: True, False)  # LIST
+            monkeypatch.setattr(mailer, "send", lambda message: True, False)  # LIST
+            monkeypatch.setitem(TABLE, "send", lambda message: True)  # LIST
+            monkeypatch.setattr(mailer, "Client", Recorder)
             def reply(*args, **kwargs):  # LIST
                 return 200
             monkeypatch.setattr(mailer, "send", reply)
@@ -335,9 +441,22 @@ def test_double_lists_and_near_misses() -> None:
                 self.sent = []
             def send(self, message):  # LIST
                 return True
+            def __call__(self, message):  # LIST
+                return True
             @staticmethod  # LIST
             def check(message):
                 return True
+        class Recorder:
+            def __init__(this, host):  # LIST
+                pass
+            def close(this):
+                pass
+            def send(self, message):
+                self.sent = message
+            def stop(self, message):  # LIST
+                return True
+            def __exit__(self, *exc):
+                return False
         """
     _marked(
         "double: lists stand-ins that read nothing", DOUBLE, source, rel="test_a.py"
@@ -355,6 +474,12 @@ def test_double_lists_and_near_misses() -> None:
             monkeypatch.setattr(Mailer, "now", lambda self: 5)
             mailer.send = lambda *args, **kwargs: sent.append((args, kwargs))
             mailer.timeout = 5
+            monkeypatch.setattr(mailer, "send", real, unused)
+            mock.patch("app.send", new_callable=lambda message: True)
+            mock.patch.object(app, "send", create=lambda message: True)
+            mock.Mock(spec=lambda message: True)
+            dispatch.object(app, "send", lambda message: True)
+            monkeypatch.setattr(mailer, "error", fake_errors)
             sorted(rows, key=lambda row: 0)
             sorted(rows, key=rank)
             self.callback = lambda event: None
@@ -369,6 +494,11 @@ def test_double_lists_and_near_misses() -> None:
             return locals()
         def fake_counter(total):
             total += 1
+        def fake_errors(kind):
+            try:
+                pass
+            except kind:
+                pass
         def fake_clock():
             return 5
         @pytest.fixture
@@ -429,8 +559,45 @@ def test_departure_lists_and_near_misses() -> None:
             @api.delete("/c")  # LIST
             async def c(self):
                 '''Delete it.'''
+            @api.put("/d")  # LIST
+            async def d(self): pass
+            @api.patch("/e")  # LIST
+            async def e(self): pass
+            @api.head("/f")  # LIST
+            async def f(self): pass
+            @api.options("/g")  # LIST
+            async def g(self): pass
+            @api.route("/h")  # LIST
+            async def h(self): pass
+        if api:
+            @web.command
+            @login_required
+            def one(): pass
+        else:
+            @web.command
+            @login_required
+            def two(): pass
+        try:
+            @web.command  # LIST
+            def three(): pass
+        except OSError:
+            pass
         """,
     )
+    guards = {
+        "assigned": "user = require_user(request)",
+        "assigned with a type": "user: User = require_user(request)",
+        "awaited and assigned": "user = await require_user(request)",
+        "an if that ends in a call": "if not require_user(request): abort(403)",
+        "an if that ends in a return": "if require_user(request): return None",
+    }
+    for name, guard in guards.items():
+        source = "".join(
+            f"@app.route\nasync def {f}(request):\n    {line}\n"
+            for f, line in (("a", guard), ("b", guard), ("c", "pass"))
+        )
+        found = [c["lineStart"] for c in _listing({"app.py": source}).candidates]
+        check(f"departure: a guard {name} counts", found == [7], found)
     near_misses = """\
         import functools, logging, pytest
         from web import app, auth, login_required
@@ -470,6 +637,24 @@ def test_departure_lists_and_near_misses() -> None:
         def late_c(x):
             y = x.strip()
             guard(y)
+        @app.rule
+        def starts_a(h, kind):
+            if h.startswith(kind): return 1
+        @app.rule
+        def starts_b(h, kind):
+            if h.startswith(kind): return 2
+        @app.rule
+        def starts_c(h, kind):
+            return 3
+        @app.step
+        def sets_a():
+            if ready(): x = 1
+        @app.step
+        def sets_b():
+            if ready(): x = 1
+        @app.step
+        def sets_c():
+            pass
         @pytest.mark.slow
         @login_required
         def marked_a(): pass
@@ -499,7 +684,9 @@ def test_departure_lists_and_near_misses() -> None:
     check(
         "departure: a reason names three missing patterns and says there are more",
         only["reason"].endswith("(shared by a, b) and others.")
-        and only["reason"].count("decorator") == 3,
+        and only["reason"].count("the decorator g") == 3
+        and "has the same outermost decorator as its siblings, r, but"
+        in only["reason"],
         only["reason"],
     )
 
@@ -607,6 +794,9 @@ CALLEE = """\
 
         def make(self):
             return self.name
+
+        def __new__(cls, name):
+            return object.__new__(cls)
     """
 
 
@@ -659,6 +849,7 @@ def test_scope_includes_callers() -> None:
     core2: Ranges = {"src/app/core.py": [(2, 2)]}
     package: Ranges = {"src/app/__init__.py": [(2, 2)]}
     init: Ranges = {"pkg/make.py": [(9, 9)]}
+    new: Ranges = {"pkg/make.py": [(15, 15)]}
     method: Ranges = {"pkg/make.py": [(12, 12)]}
     build = "from pkg.make import build"
     maker = "from pkg.make import Maker"
@@ -670,6 +861,7 @@ def test_scope_includes_callers() -> None:
         ("a package's own", "from app import build", "build(x)", package, "m.py"),
         ("its own folder", "import core", "core.build(x)", core2, "src/app/b.py"),
         ("a constructor", maker, "Maker(x)", init, "m.py"),
+        ("a class's __new__", maker, "Maker(x)", new, "m.py"),
         ("a class's method", maker, "Maker.make(x)", method, "m.py"),
         ("an instance's method", maker, "Maker(x).make()", method, "m.py"),
     ]
@@ -705,10 +897,17 @@ def test_scope_includes_callers() -> None:
         def again(x):
             subprocess.run(x)
             return again(x)
+        def part(x):
+            return x
+        def whole(x):
+            def inner():
+                return part(x)
+            subprocess.run(inner())
         """
     own: dict[str, tuple[int, list[int]]] = {
         "a function's callers in its own file": (3, [5, 13]),
         "a method's callers through self": (10, [12]),
+        "a caller, from the outermost function around the call": (18, [22]),
     }
     for name, (line, want) in own.items():
         got = _callers({"a.py": same_file}, {"a.py": [(line, line)]})
@@ -723,20 +922,102 @@ def test_scope_includes_callers() -> None:
     )
 
 
-def test_function_changes_from_deletions() -> None:
+def test_deletions_without_an_old_version() -> None:
     files = {
         "lib.py": "def f(x):\n    a()\n    b()\n\n\ndef g(x):\n    c()\n",
         "main.py": "import subprocess, lib\ndef go(x):\n    lib.f(x)\n"
         "    subprocess.run(x)\ndef went(x):\n    lib.g(x)\n    subprocess.run(x)\n",
     }
+    sources = {rel: text.encode() for rel, text in files.items()}
 
-    def called(cut: int) -> list[int]:
+    def called(cut: int, old: bytes | None) -> tuple[list[int], list[str]]:
         """The sites listed when a deletion sits just after line ``cut``."""
-        return [n for _, n in _callers(files, {"lib.py": [(cut + 1, cut)]})]
+        listing = candidates.list_candidates(
+            sources, {"lib.py": [(cut + 1, cut)]}, old={"lib.py": (old, [(1, 1)])}
+        )
+        return [c["lineStart"] for c in listing.candidates], listing.base_unread
 
-    check("callers: a line deleted inside a function changes it", called(2) == [4])
-    check("callers: a function's last line deleted changes it", called(3) == [4])
-    check("callers: a deletion between functions changes neither", called(5) == [])
+    big = b"#" * (candidates.MAX_SOURCE_BYTES + 1)
+    for name, old in (("gone", None), ("unparsable", b"def f(:\n"), ("big", big)):
+        got = [called(cut, old) for cut in (2, 3, 5)]
+        check(
+            f"old version: one that's {name} is named, and the new one's lines decide",
+            got == [([4], ["lib.py"]), ([4], ["lib.py"]), ([], ["lib.py"])],
+            got,
+        )
+    got = called(2, b"# only a comment went\n" + sources["lib.py"])
+    check("old version: a line gone from inside a function changes it", got[0] == [4])
+    with mock.patch.object(candidates, "MAX_PARSED_BYTES", 250):
+        got = called(2, b"#" * 251)
+    check("old version: one past the parse cap is named", got == ([4], ["lib.py"]), got)
+
+
+DELETIONS_BASE = """\
+import subprocess
+from web import app, login_required
+
+
+@login_required
+def admin(cmd):
+    x = 1
+    subprocess.run(cmd)
+
+
+def other(cmd):
+    subprocess.run(cmd)
+
+
+def caller(cmd):
+    admin(cmd)
+    subprocess.run(cmd)
+
+
+def last(cmd):
+    other(cmd)
+    subprocess.run(cmd)
+"""
+
+
+def test_deletions_in_a_real_diff() -> None:
+    """Each case's sites are named by the function they're in."""
+    base = DELETIONS_BASE
+    guard = "@login_required\n"
+    above = base.replace(guard, guard + "@app.route\n")
+    below = base.replace(guard, "@app.route\n" + guard)
+    last = base[base.index("\n\ndef last") :]
+    other = base[base.index("def other") : base.index("def caller")]
+    moved = base.replace(other, "") + "\n\n" + other.rstrip("\n") + "\n"
+    both = ["admin", "caller"]
+    shorter = base.replace("    x = 1\n", "")
+    cases = [
+        ("the only decorator", "a.py", base, base.replace(guard, ""), both),
+        ("the outer decorator", "a.py", above, above.replace(guard, ""), both),
+        ("the inner decorator", "a.py", below, below.replace(guard, ""), both),
+        ("the last function", "a.py", base, base.replace(last, "\n"), []),
+        ("a function between two", "a.py", base, base.replace(other, ""), []),
+        ("a line, in a renamed file", "b.py", base, shorter, both),
+        ("nothing, moving a function", "a.py", base, moved, ["last", "other"]),
+    ]
+    with tempfile.TemporaryDirectory(prefix="vld8-cand-cut-") as tmp:
+        root = Path(tmp).resolve()
+        repo = _new_repo(root)
+        for number, (name, rel, before, after, want) in enumerate(cases):
+            _commit(repo, {"a.py": before, "turn": str(number)})
+            _commit(repo, {**({"a.py": None} if rel != "a.py" else {}), rel: after})
+            doc = _prepare(repo, root, f"cut{number}").prepare_doc
+            lines = after.splitlines()
+            got = [
+                next(
+                    line.split()[1].split("(")[0]
+                    for line in reversed(lines[: c["lineStart"]])
+                    if line.startswith("def ")
+                )
+                for c in doc["candidates"]
+            ]
+            check(f"deleting {name} changes {want}", sorted(got) == want, got)
+            unread = doc["coverage"]["candidates"]["oldVersionNotRead"]["count"]
+            check(f"deleting {name}: the old version is read", unread == 0, unread)
+            _commit(repo, {rel: None, "gone": str(number)})
 
 
 def test_callers_share_one_listing_with_the_change() -> None:
@@ -904,6 +1185,8 @@ def test_hostile_sources_are_named() -> None:
         "punycode.py": b"# coding: punycode\nx = 1\n",
         "unknown.py": b"# coding: no-such-codec\nx = 1\n",
         "latin1.py": b"x = '\xe9'\n",
+        "escapes.py": b"# coding: unicode_escape\nx = 1\n",
+        "raw_escapes.py": b"# coding: raw-unicode-escape\nx = 1\n",
         "utf16.py": "x = 1\n".encode("utf-16"),
     }
     good = {"good.py": b"import os\nos.system(x)\n"}
@@ -916,6 +1199,31 @@ def test_hostile_sources_are_named() -> None:
     check(
         "hostile: the rest are still read",
         (listing.files_read, len(listing.candidates)) == (1, 1),
+    )
+    # One that reads another byte as a line feed: git would number its lines
+    # another way.
+    extra = codecs.CodecInfo(
+        codecs.latin_1_encode,
+        lambda raw, errors="strict": (
+            bytes(raw).decode("latin-1").replace("\x85", "\n"),
+            len(raw),
+        ),
+        name="extra-lines",
+    )
+
+    def find(name: str) -> codecs.CodecInfo | None:
+        return extra if name.replace("-", "_") == "extra_lines" else None
+
+    codecs.register(find)
+    try:
+        head = b"# coding: extra-lines\nimport os\n"
+        got = _listing({"a.py": head + b"#\x85\n", "b.py": head + b"os.system(x)\n"})
+    finally:
+        codecs.unregister(find)
+    check(
+        "hostile: a source that decodes to more lines than git sees is named",
+        (got.not_parsed, got.files_read) == (["a.py"], 1),
+        got,
     )
     reader = mock.patch.object(candidates, "_Reader", side_effect=RecursionError)
     with reader:
@@ -943,6 +1251,21 @@ def test_odd_encodings_are_read() -> None:
         [(c["lineStart"], "quote" in c) for c in got] == [(1, False), (3, True)],
         got,
     )
+    raw = b"import os # a\rx = 1\ndef f(t):\n  t()\n  os.system(t)\ndef g(t):\n  f(t)\n"
+    raw += b"  os.system(t)\n"
+    got = _listing({"a.py": raw}, {"a.py": [(3, 3)]}).candidates
+    check(
+        "encodings: so are functions and calls",
+        [(c["lineStart"], "calls f" in c["reason"]) for c in got]
+        == [(4, False), (7, True)],
+        got,
+    )
+    raw = b"import os, a # a\r\r\nos.system(\na.f(x))\n\n\nos.system(x)\n"
+    lib = b"def f(t):\n  return t\n"
+    got = _listing({"b.py": raw, "a.py": lib}, {"a.py": [(2, 2)]}).candidates
+    check(
+        "encodings: and calls outside a function", [c["lineStart"] for c in got] == [2]
+    )
     named = "import os\ndef ｆｎ(x):\n    os.system(x)\n".encode()
     caller = "import os, a\ndef go(x):\n    a.ｆｎ(x)\n    os.system(x)\n".encode()
     got = _listing({"a.py": named, "b.py": caller}, {"a.py": [(2, 2)]}).candidates
@@ -961,6 +1284,17 @@ def test_odd_encodings_are_read() -> None:
         (b"# coding: utf-7\n", True),
     ):
         check(f"may_call: {raw!r} is {want}", lister.may_call(raw) is want)
+    # A combining vowel sign, a virama and a middle dot, which \\w leaves out.
+    for name in (
+        "\u0915\u092e\u093e\u0902\u0921",
+        "\u0ba8\u0ba9\u0bcd",
+        "a\xb7b",
+        "\xe9t\xe9",
+    ):
+        named = f"def {name}(x):\n    return x\n".encode()
+        caller = f"import os, a\ndef go(x):\n    os.system(a.{name}(x))\n".encode()
+        got = _listing({"a.py": named, "b.py": caller}, {"a.py": [(2, 2)]})
+        check(f"may_call: a caller of {ascii(name)} is found", len(got.candidates) == 1)
 
 
 def test_size_limits_are_named() -> None:
@@ -977,6 +1311,131 @@ def test_size_limits_are_named() -> None:
         "limits: sources past the run's cap are named",
         (got.past_cap, got.files_read) == (["c.py"], 2),
         got,
+    )
+
+
+def _work(source: str, callee: str = "") -> tuple[int, int]:
+    """The Python steps taken to list ``source``, and the most memory held.
+
+    Steps are lines run and jumps taken, so they don't depend on the machine.
+    """
+    files = {"tests/test_a.py": source.encode()}
+    changed: Ranges = {"tests/test_a.py": [(1, 10**6)]}
+    if callee:
+        files["lib.py"], changed = callee.encode(), {"lib.py": [(1, 10**6)]}
+    steps = 0
+
+    def step(*_: Any) -> None:
+        nonlocal steps
+        steps += 1
+
+    watch, tool = sys.monitoring, 4
+    events = watch.events.LINE | watch.events.JUMP
+    watch.use_tool_id(tool, "test_candidates")
+    try:
+        for event in (watch.events.LINE, watch.events.JUMP):
+            watch.register_callback(tool, event, step)
+        watch.set_events(tool, events)
+        candidates.list_candidates(files, changed)
+    finally:
+        watch.set_events(tool, 0)
+        watch.free_tool_id(tool)
+    gc.collect()
+    tracemalloc.start()
+    candidates.list_candidates(files, changed)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    return steps, peak
+
+
+def test_work_grows_with_the_source() -> None:
+    """Twice the source takes about twice the steps and the memory, not four times."""
+
+    def long_name(head: str, unit: str) -> Callable[[int], str]:
+        return lambda n: head.replace("NAME", "A" * (100 * n)) + unit * n
+
+    def repeat(unit: str, n: int) -> str:
+        return "".join(unit.format(i) for i in range(n))
+
+    shapes: dict[str, Callable[[int], str]] = {
+        "a long class name and its methods": long_name(
+            "class NAME:\n", " def a(s): s.b()\n"
+        ),
+        "a long function name and its lambdas": long_name(
+            "def NAME():\n 0\n", " lambda: 0\n"
+        ),
+        "a long function name and its raises": long_name(
+            "def NAME(token):\n try: 0\n except E:\n  0\n", "  raise\n"
+        ),
+        "star imports and calls": lambda n: (
+            repeat("from a{} import *\n", n) + repeat("f{}()\n", n)
+        ),
+        "one double put in place many times": lambda n: (
+            "def f(a):\n x = [" + "0," * n + "]\n a\n" + "g(k=f)\n" * n
+        ),
+        "a name bound many times": lambda n: "x = lambda: 0\n" * n + "g(k=x)\n" * n,
+        "calls in nested lambdas": lambda n: (
+            "x = " + "lambda: " * n + "[" + "f()," * n + "]\n"
+        ),
+        "nested lambdas": lambda n: "x = " + "lambda: " * n + "0\n",
+        "nested doubles around a body": lambda n: (
+            "".join(" " * i + "def fake(a):\n" for i in range(n // 10))
+            + f"{' ' * (n // 10)}x = [{'0,' * n}]\n"
+        ),
+        "locals() in a double's comprehensions": lambda n: (
+            f"def fake({repeat('a{},', n)}):\n" + " [locals() for a in b]\n" * n
+        ),
+    }
+    for name, make in shapes.items():
+        (steps, peak), (steps2, peak2) = _work(make(200)), _work(make(400))
+        growth = (round(steps2 / steps, 2), round(peak2 / peak, 2))
+        check(f"growth: {name}", max(growth) < 2.8, growth)
+    # A caller's dotted names are as long as it likes.
+    calls = [
+        _work(f"import {'m.' * n}m as c\n" + "c.zz()\n" * n, "def zz(): 0\n")[0]
+        for n in (200, 400)
+    ]
+    check("growth: long dotted names and calls", calls[1] / calls[0] < 2.8, calls)
+
+
+def test_work_limits() -> None:
+    check(
+        "names: two long ones that start alike stay different",
+        len({candidates._qualified("", "a" * 999 + end) for end in "bc"}) == 2,
+    )
+    launch = "import os\nos.system(x)\n"
+    heavy = launch + "f();" * 2_000 + "\n"
+    files = {"a.py": heavy, "b.py": launch, "c.py": launch}
+    with mock.patch.object(candidates, "MAX_FILE_STEPS", 5_000):
+        got = _listing(files)
+    check(
+        "limits: a file past its work limit is named, and lists nothing",
+        (got.past_work, [c["file"] for c in got.candidates], got.files_read)
+        == (["a.py"], ["b.py", "c.py"], 2),
+        got,
+    )
+    # Enough for the first look at each file, then for listing one.
+    lister = candidates.Lister()
+    for rel in sorted(files):
+        lister.add_changed(rel, files[rel].encode(), [(1, 9)])
+    with mock.patch.object(candidates, "MAX_RUN_STEPS", lister._steps + 10):
+        got = _listing(files)
+    check(
+        "limits: a run past its work limit names each file it couldn't list",
+        (got.past_work, got.candidates, got.files_read)
+        == (["a.py", "b.py", "c.py"], [], 0),
+        got,
+    )
+    again = [_listing(files), _listing(files)]
+    check("limits: and the same input takes the same steps", again[0] == again[1])
+    largest = max(Path(os.__file__).parent.glob("*.py"), key=lambda p: p.stat().st_size)
+    lister = candidates.Lister()
+    lister.add_changed("a.py", largest.read_bytes(), [(1, 10**6)])
+    lister.finish()
+    check(
+        "limits: a large real module takes a small share of a file's work",
+        0 < lister._steps < candidates.MAX_FILE_STEPS / 10,
+        (largest.name, lister._steps),
     )
 
 
@@ -1131,7 +1590,7 @@ def test_prepare_then_report() -> None:
             "prepare: each check's blind spots are in the coverage",
             all(f"{c.check_id} can't see: {c.cannot_see}" in spots
                 for c in candidates.CHECKS)
-            and "Callers are matched by name" in spots,
+            and "matched through its file's imports" in spots,
             spots,
         )  # fmt: skip
         prompt = got.prompt_markdown or ""
@@ -1311,7 +1770,7 @@ def test_prepare_names_what_it_could_not_read() -> None:
             cov = _prepare(repo, root, "keep").prepare_doc["coverage"]["candidates"]
         check(
             "prepare: other files past the cap on those listed are counted",
-            cov["pastReadCap"] == {"count": 2, "paths": [], "truncated": False},
+            cov["pastReadCap"] == {"count": 2, "paths": [], "truncated": True},
             cov["pastReadCap"],
         )
         with mock.patch.object(checks, "is_partial_clone", return_value=True):
@@ -1392,7 +1851,8 @@ def main() -> int:
     test_scope_is_what_the_change_touches()
     test_scope_is_the_whole_changed_function()
     test_scope_includes_callers()
-    test_function_changes_from_deletions()
+    test_deletions_without_an_old_version()
+    test_deletions_in_a_real_diff()
     test_callers_share_one_listing_with_the_change()
     test_ids_are_stable_and_unique()
     test_limit_keeps_the_changes_own_sites_first()
@@ -1401,6 +1861,8 @@ def main() -> int:
     test_hostile_sources_are_named()
     test_odd_encodings_are_read()
     test_size_limits_are_named()
+    test_work_grows_with_the_source()
+    test_work_limits()
     test_hostile_sources_finish()
     test_hidden_characters_are_escaped()
     test_prepare_then_report()
