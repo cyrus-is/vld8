@@ -74,6 +74,7 @@ jobs:
           $RUN tests/test_prepare_trust.py
           $RUN tests/test_prepare_packet.py
           $RUN tests/test_review_prepare.py
+          $RUN tests/test_candidates.py
           $RUN tests/test_workflows.py
       - name: MCP review tests
         working-directory: mcp-review

@@ -12,16 +12,17 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import checks, findings, packet, paths, report, trust
+from . import candidates, checks, findings, packet, paths, report, trust
 
 SCHEMA_VERSION = "1.0"
 VALID_LENSES = frozenset({"code", "security"})
@@ -61,6 +62,25 @@ CONTENT_UNSCANNED = (
     ("content-oversized", "oversizedPaths", CONTENT_OVERSIZED_REASON),
     ("content-cap", "contentCapPaths", CONTENT_CAP_REASON),
 )
+
+# The blind spot of a run that lists no candidates, and of one that does.
+NO_FACTS_BLIND_SPOT = (
+    "Syntax/fact-store extraction and orchestrated tool execution are not "
+    "included in prepare v0; rely on code rules and open-ended judgment."
+)
+CANDIDATES_BLIND_SPOT = (
+    "Candidates come from Python syntax alone; fact-store extraction and "
+    "orchestrated tool execution are not included in prepare v0. Rely on code "
+    "rules and open-ended judgment for the rest."
+)
+# Candidates are listed from a diff only; a component or the whole repository
+# has no change to list them from.
+CANDIDATES_NEED_A_DIFF = (
+    "Candidates are listed only for a diff or a pull request, so none were "
+    "listed for this review"
+)
+# Files named per reason in coverage.candidates; the rest are counted.
+MAX_CANDIDATE_FILES_NAMED = 100
 
 # Rubric order for the code lens; tests check it covers findings.CODE_CATEGORIES.
 RUBRIC_CATEGORIES: tuple[str, ...] = (
@@ -1017,6 +1037,7 @@ def _build_unruled_entries(
     unsafe_paths: int = 0,
     evidence_unsafe: int = 0,
     content_unscanned: dict[str, int] | None = None,
+    listing: candidates.Listing | None = None,
 ) -> list[dict[str, Any]]:
     unruled: list[dict[str, Any]] = []
     if unsafe_paths:
@@ -1117,6 +1138,28 @@ def _build_unruled_entries(
                 "omittedCount": dropped_other_lens,
             }
         )
+    if listing is not None:
+        # A packet- kind, so report says what the partial run left out.
+        why = f"past the {len(listing.candidates)} candidates a run lists"
+        for item in listing.over_limit:
+            unruled.append(
+                {
+                    "kind": "packet-candidate",
+                    "reason": (
+                        f"{why}: {item['checkId']} at lines "
+                        f"{item['lineStart']}-{item['lineEnd']}"
+                    ),
+                    "path": item["file"],
+                }
+            )
+        if listing.over_limit_more:
+            unruled.append(
+                {
+                    "kind": "packet-candidate",
+                    "reason": f"{why}: {listing.over_limit_more} more, not named here",
+                    "omittedCount": listing.over_limit_more,
+                }
+            )
     return unruled
 
 
@@ -1318,6 +1361,55 @@ def _render_scope_section(
             f"*(+{len(scoped) - listed} more in `prepare.json` at "
             "`coverage.scopedPaths`)*"
         )
+    return lines
+
+
+def _render_candidates_section(prepare_doc: dict[str, Any]) -> list[str]:
+    """List the candidates by check, and say how to rule on each one."""
+    listed = prepare_doc["candidates"]
+    if not listed:
+        note = prepare_doc["coverage"]["candidates"].get("note")
+        return [
+            (f"{note}. " if note else "vld8 listed no candidate sites. ")
+            + "Focus judgment on the change, rules, and open-ended risks below."
+        ]
+    lines = [
+        f"vld8 listed {len(listed)} candidate site(s). A candidate says where to "
+        "look, not that something is wrong. **Each one needs a ruling:**",
+        "",
+        "- it is part of a finding: give its ID in that finding's `candidateIds`, "
+        f"an array of at most {findings.MAX_CANDIDATE_IDS} IDs; or",
+        "- it is dismissed: add `{candidateId, reason}` to `dismissals`, with a "
+        "reason that says what you checked.",
+        "",
+        "`vld8 review report` rejects output that leaves a candidate without a "
+        "ruling, or gives one both. The lists are not the whole review: each check "
+        "sees only its exact pattern, so look for what they can't see too.",
+    ]
+    for check in candidates.CHECKS:
+        rows = [item for item in listed if item["checkId"] == check.check_id]
+        if not rows:
+            continue
+        lines.extend(
+            [
+                "",
+                f"### `{check.check_id}` ({len(rows)})",
+                "",
+                f"Lists {check.lists}. **To rule on:** {check.question} "
+                f"**Can't see:** {report._md_escape_inline(check.cannot_see)}.",
+                "",
+                "| Candidate | File | Lines | What vld8 saw |",
+                "|---|---|---:|---|",
+            ]
+        )
+        for item in rows:
+            # The names in a reason were escaped when it was written.
+            reason = report._md_escape_cell(item["reason"], escape_backslash=False)
+            lines.append(
+                f"| `{item['candidateId']}` | "
+                f"{report._md_code_span(item['file'], in_table=True)} | "
+                f"{item['lineStart']}-{item['lineEnd']} | {reason} |"
+            )
     return lines
 
 
@@ -1652,11 +1744,13 @@ def render_prompt_markdown(
             )
 
     lines.extend(["", "## Candidates & Open-Ended Risk List", ""])
-    # prepare v0 has no fact extraction, so candidates is always empty (§9).
-    lines.append(
-        "No candidate sites in `prepare` v0; focus judgment on the change, rules, "
-        "and open-ended risks below."
-    )
+    if "candidates" in cov:
+        lines.extend(_render_candidates_section(prepare_doc))
+    else:
+        lines.append(
+            "No candidate sites in `prepare` v0; focus judgment on the change, "
+            "rules, and open-ended risks below."
+        )
 
     risks = prepare_doc.get("riskList", [])
     if risks:
@@ -1809,6 +1903,335 @@ def render_prompt_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
+class _PythonFiles:
+    """The regular Python files in a tree, from ``git ls-tree -r -z``.
+
+    ``changed`` maps the changed ones to their blob ids, and ``others`` the
+    rest: the first ``keep`` in sorted order, so a repository of any size costs
+    bounded memory. Vendored files, names vld8 won't print and files past
+    ``keep`` are counted. ``package_dirs`` are the folders with an
+    ``__init__.py``.
+    """
+
+    def __init__(self, changed: set[str], keep: int) -> None:
+        self._wanted = changed
+        self._keep = keep
+        self.changed: dict[str, str] = {}
+        self._others: dict[str, str] = {}
+        self._total = 0
+        self.vendored = 0
+        self.unsafe = 0
+        self.package_dirs: set[str] = set()
+        self._records = checks._NulRecords(self._add)
+        self.feed = self._records.feed
+
+    def _add(self, raw: bytes) -> None:
+        meta, _, name = raw.partition(b"\t")
+        mode, kind, oid = (meta.decode("ascii", "replace").split(" ") + ["", ""])[:3]
+        rel = name.decode("utf-8", "surrogateescape")
+        if (
+            mode not in ("100644", "100755")
+            or kind != "blob"
+            or not checks._GIT_OID_RE.match(oid)
+            or not candidates.is_python_path(rel)
+        ):
+            return
+        if checks._safe_listed_name(name) is None:
+            self.unsafe += 1
+            return
+        if candidates.is_package_file(rel):
+            self.package_dirs.add(rel.rpartition("/")[0])
+        if rel in self._wanted:
+            self.changed[rel] = oid
+        elif _is_vendored(rel):
+            self.vendored += 1
+        else:
+            self._total += 1
+            self._others[rel] = oid
+            if len(self._others) >= 2 * self._keep:
+                self._trim()
+
+    def _trim(self) -> None:
+        self._others = {
+            rel: self._others[rel] for rel in sorted(self._others)[: self._keep]
+        }
+
+    def others(self) -> dict[str, str]:
+        self._records.finish()
+        self._trim()
+        return self._others
+
+    @property
+    def past_keep(self) -> int:
+        return self._total - len(self._others)
+
+
+class _ChangedBlobs:
+    """Each changed file's old and new blob ids, from ``git diff --raw -z``.
+
+    Two files can share a new blob when only one of them changed, so a file's
+    changed lines go by both ids.
+    """
+
+    def __init__(self) -> None:
+        self.by_path: dict[str, tuple[str, str]] = {}
+        self._ids: tuple[str, str] | None = None
+        self._names = 0  # names still to come for this entry
+        self._records = checks._NulRecords(self._add)
+        self.feed = self._records.feed
+
+    def _add(self, raw: bytes) -> None:
+        if self._names:
+            self._names -= 1
+            # The last name is the new one, where a rename gives both.
+            if not self._names and self._ids is not None:
+                rel = raw.decode("utf-8", "surrogateescape")
+                self.by_path[rel] = self._ids
+            return
+        # :<old mode> <new mode> <old id> <new id> <status>
+        fields = raw.decode("ascii", "replace").split(" ")
+        if len(fields) != 5 or not fields[0].startswith(":"):
+            raise checks.ChecksError("malformed git diff --raw -z record")
+        self._ids = (fields[2], fields[3])
+        self._names = 2 if fields[4][:1] in ("R", "C") else 1
+
+
+_DIFF_INDEX_RE = re.compile(rb"index ([0-9a-f]+)\.\.([0-9a-f]+)")
+_DIFF_HUNK_RE = re.compile(rb"@@ -[0-9]+(?:,[0-9]+)? \+([0-9]+)(?:,([0-9]+))? @@")
+
+
+class _ChangedLines:
+    """The lines a diff touches, from ``git diff --unified=0 --full-index``.
+
+    ``by_blobs`` maps each pair of blob ids in ``wanted`` to its ranges, as
+    candidates._Changes takes them, so no file name is parsed. Only a line's
+    start is kept. A line of a file's own text starts with ``+``, ``-``, a
+    space or a backslash there, so it can't pass for one of git's.
+    """
+
+    _KEPT = 256
+
+    def __init__(self, wanted: set[tuple[str, str]]) -> None:
+        self._wanted = wanted
+        self.by_blobs: dict[tuple[str, str], list[tuple[int, int]]] = {}
+        self._ids: tuple[str, str] | None = None
+        self._line = bytearray()
+
+    def feed(self, chunk: bytes) -> None:
+        *ended, rest = chunk.split(b"\n")
+        for part in ended:
+            if self._line:
+                self._line += part[: self._KEPT]
+                self._read(bytes(self._line))
+                self._line.clear()
+            else:
+                self._read(part[: self._KEPT])
+        self._line += rest[: max(0, self._KEPT - len(self._line))]
+
+    def _read(self, line: bytes) -> None:
+        if line.startswith(b"diff --git "):
+            self._ids = None
+        elif match := _DIFF_INDEX_RE.match(line):
+            old, new = (part.decode("ascii") for part in match.groups())
+            self._ids = (old, new) if (old, new) in self._wanted else None
+        elif self._ids is not None and (match := _DIFF_HUNK_RE.match(line)):
+            first = int(match.group(1))
+            count = 1 if match.group(2) is None else int(match.group(2))
+            # git gives a deletion the line before it.
+            start = first if count else first + 1
+            span = (start, start + count - 1)
+            self.by_blobs.setdefault(self._ids, []).append(span)
+
+
+def _changed_lines(
+    repo_root: Path,
+    diff_range: str,
+    snapshot: str | None,
+    python: set[str],
+    *,
+    env: dict[str, str],
+) -> dict[str, list[tuple[int, int]]]:
+    """The lines a diff touches in each file in ``python`` that has any.
+
+    A file whose mode or name alone changed has none.
+    """
+    revs = checks._snapshot_revs(diff_range, snapshot)
+
+    def diff(option: str, sink: Callable[[bytes], None]) -> None:
+        # Every option that a repository's config or attributes could change is
+        # given, so neither can hide a changed line: --text, for one, diffs a
+        # file marked binary.
+        with checks._index_for_diff(repo_root, revs, env) as index:
+            argv, git_env = checks.git_command(
+                repo_root,
+                "diff",
+                *option.split(),
+                "--inter-hunk-context=0",
+                "--text",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-relative",
+                "--find-renames",
+                "--diff-algorithm=myers",
+                "--indent-heuristic",
+                "--submodule=short",
+                *revs,
+                "--",
+                *(f":(icase)*{suffix}" for suffix in candidates.PYTHON_SUFFIXES),
+                env=env,
+                index_file=index,
+            )
+            git_env.pop("GIT_DIFF_OPTS", None)  # It outranks --unified.
+            checks._run_command(argv, cwd=repo_root, env=git_env, stdout_sink=sink)
+
+    blobs = _ChangedBlobs()
+    diff("--raw -z --no-abbrev", blobs.feed)
+    pairs = {rel: ids for rel, ids in blobs.by_path.items() if rel in python}
+    lines = _ChangedLines(set(pairs.values()))
+    diff("--unified=0 --full-index", lines.feed)
+    return {
+        rel: lines.by_blobs[ids] for rel, ids in pairs.items() if ids in lines.by_blobs
+    }
+
+
+@dataclass
+class _ReadCap:
+    """What is left of a run's content-read cap, in files and bytes."""
+
+    files: int = checks.MAX_CONTENT_READ_FILES
+    size: int = checks.MAX_CONTENT_READ_BYTES
+
+
+def _read_sources(
+    repo_root: Path,
+    blobs: dict[str, str],
+    *,
+    cap: _ReadCap,
+    wanted: Callable[[bytes], bool],
+    env: dict[str, str],
+) -> tuple[dict[str, bytes], list[str], list[str]]:
+    """The files in ``blobs`` whose contents are ``wanted``, by path.
+
+    Also returns the files over checks.MAX_CONTENT_FILE_BYTES, and those past
+    ``cap``, which are unread.
+    """
+    by_oid: dict[str, list[str]] = {}
+    for rel in sorted(blobs):
+        by_oid.setdefault(blobs[rel], []).append(rel)
+    read: set[str] = set()
+    too_large: set[str] = set()
+    sources: dict[str, bytes] = {}
+
+    def take(oid: str, raw: bytes) -> None:
+        if cap.files <= 0 or cap.size <= 0:
+            raise checks._ContentCapReached
+        rels = by_oid[oid]
+        cap.files -= len(rels)
+        cap.size -= len(raw) * len(rels)
+        read.add(oid)
+        if wanted(raw):
+            sources.update(dict.fromkeys(rels, raw))
+
+    with contextlib.suppress(checks._ContentCapReached):
+        checks._read_tree_blobs(repo_root, list(by_oid), take, too_large.add, env=env)
+    oversized = [rel for oid in by_oid if oid in too_large for rel in by_oid[oid]]
+    unread = by_oid.keys() - read - too_large
+    past_cap = [rel for oid in unread for rel in by_oid[oid]]
+    return sources, sorted(oversized), sorted(past_cap)
+
+
+def _named_files(rels: Sequence[str], more: int = 0) -> dict[str, Any]:
+    """Files left out for one reason: how many, and the first ones' names."""
+    return {
+        "count": len(rels) + more,
+        "paths": list(rels[:MAX_CANDIDATE_FILES_NAMED]),
+        "truncated": len(rels) + more > MAX_CANDIDATE_FILES_NAMED,
+    }
+
+
+def _list_candidates(
+    repo_root: Path,
+    *,
+    tree_ref: str,
+    diff_range: str,
+    snapshot: str | None,
+    scoped_paths: Sequence[str],
+    env: dict[str, str],
+) -> tuple[candidates.Listing, dict[str, Any], list[str]]:
+    """List a diff's candidates, reading every source as a git object.
+
+    Returns the listing, ``coverage.candidates`` and warnings that name what
+    wasn't read. ``snapshot``: see checks._snapshot_revs.
+    """
+    python = {rel for rel in scoped_paths if candidates.is_python_path(rel)}
+    files = _PythonFiles(python, checks.MAX_CONTENT_READ_FILES)
+    cap = _ReadCap()
+    try:
+        argv, git_env = checks.git_command(
+            repo_root, "ls-tree", "--full-tree", "-r", "-z", tree_ref, env=env
+        )
+        checks._run_command(argv, cwd=repo_root, env=git_env, stdout_sink=files.feed)
+        others = files.others()
+        lines = _changed_lines(repo_root, diff_range, snapshot, python, env=env)
+        changed = {rel: oid for rel, oid in files.changed.items() if rel in lines}
+        sources, oversized, past_cap = _read_sources(
+            repo_root, changed, cap=cap, wanted=lambda raw: True, env=env
+        )
+        lister = candidates.Lister(files.package_dirs)
+        for rel, raw in sources.items():
+            lister.add_changed(rel, raw, lines[rel])
+        # git would fetch a partial clone's files one at a time.
+        partial_clone = checks.is_partial_clone(repo_root)
+        past_keep = 0
+        if not partial_clone and lister.has_targets:
+            past_keep = files.past_keep
+            unchanged = {r: o for r, o in files.changed.items() if r not in changed}
+            others = {**others, **unchanged}
+            callers, large, past = _read_sources(
+                repo_root, others, cap=cap, wanted=lister.may_call, env=env
+            )
+            for rel in sorted(callers):
+                lister.add_tracked(rel, callers[rel])
+            oversized += large
+            past_cap += past
+        listing = lister.finish()
+    except checks.ChecksError as exc:
+        raise PrepareError(str(exc)) from exc
+
+    coverage = {
+        "listed": len(listing.candidates),
+        "checks": [
+            {"checkId": check.check_id, "found": listing.found[check.check_id]}
+            for check in candidates.CHECKS
+        ],
+        "filesRead": listing.files_read,
+        "callersSearched": not partial_clone,
+        "notParsed": _named_files(listing.not_parsed),
+        "oversized": _named_files(sorted([*oversized, *listing.oversized])),
+        "pastReadCap": _named_files(sorted([*past_cap, *listing.past_cap]), past_keep),
+        "vendoredFilesNotSearched": files.vendored,
+        "unsafeNamesNotSearched": files.unsafe,
+    }
+    warnings: list[str] = []
+    for key, what in (
+        ("notParsed", "that don't parse"),
+        ("oversized", f"over {candidates.MAX_SOURCE_BYTES // 1024} KiB"),
+        ("pastReadCap", "past the run's read cap"),
+    ):
+        if count := coverage[key]["count"]:
+            warnings.append(
+                f"no candidates were listed from {count} Python file(s) {what}; "
+                f"coverage.candidates.{key} names them"
+            )
+    if partial_clone:
+        warnings.append(
+            "this is a partial clone, so callers of the changed functions weren't "
+            "searched for candidates"
+        )
+    return listing, coverage, warnings
+
+
 def _compute_run_outputs(
     *,
     resolved_repo: Path,
@@ -1846,6 +2269,7 @@ def _compute_run_outputs(
     pre_warnings: list[str],
     env: dict[str, str],
     service_map_warnings: Sequence[str] = (),
+    list_candidates: bool = False,
 ) -> PrepareResult:
     warnings = list(pre_warnings)
     files_truncated = total_files > MAX_SCOPED_FILES
@@ -1894,6 +2318,22 @@ def _compute_run_outputs(
             continue
         content_unscanned[kind] = count
         for msg in (reason, f"{count} file(s) not scanned for content ({kind})"):
+            packet._append_warning(warnings, msg)
+            printed_warnings.append(msg)
+
+    listing: candidates.Listing | None = None
+    candidate_coverage: dict[str, Any] = {"listed": 0, "note": CANDIDATES_NEED_A_DIFF}
+    if list_candidates and diff_range_used is not None:
+        listing, candidate_coverage, candidate_warnings = _list_candidates(
+            resolved_repo,
+            tree_ref=scoped_tree_ref,
+            diff_range=diff_range_used,
+            # A single ref is the working tree's diff, against its saved tree.
+            snapshot=None if ".." in diff_range_used else tree_id,
+            scoped_paths=scoped_paths,
+            env=env,
+        )
+        for msg in candidate_warnings:
             packet._append_warning(warnings, msg)
             printed_warnings.append(msg)
 
@@ -2022,6 +2462,7 @@ def _compute_run_outputs(
         unsafe_paths=unsafe_paths,
         evidence_unsafe=evidence_unsafe,
         content_unscanned=content_unscanned,
+        listing=listing,
     )
 
     ev = packet_doc.get("evidence", {})
@@ -2034,6 +2475,7 @@ def _compute_run_outputs(
         or ev.get("toolsTruncated")
         or ev.get("exclusionsTruncated")
         or ev.get("sarifTruncated")
+        or (listing is not None and listing.over_limit)
     )
 
     coverage: dict[str, Any] = {
@@ -2056,12 +2498,22 @@ def _compute_run_outputs(
         "sizing": sizing,
         "checks": routing_summary,
         "packetSources": packet_doc.get("sourcesUsed", []),
-        "blindSpots": [
-            "Syntax/fact-store extraction and orchestrated tool execution are not "
-            "included in prepare v0; rely on code rules and open-ended judgment."
-        ],
+        "blindSpots": [NO_FACTS_BLIND_SPOT],
         "warnings": merged_warnings,
     }
+    if list_candidates:
+        coverage["candidates"] = candidate_coverage
+        if listing is not None:
+            coverage["blindSpots"] = [
+                CANDIDATES_BLIND_SPOT,
+                candidates.SCOPE_BLIND_SPOT,
+                *(
+                    f"{c.check_id} can't see: {c.cannot_see}."
+                    for c in candidates.CHECKS
+                ),
+            ]
+        else:
+            coverage["blindSpots"].append(f"{CANDIDATES_NEED_A_DIFF}.")
     if pr_meta is not None:
         coverage["pr"] = {
             "number": pr_meta.number,
@@ -2075,7 +2527,7 @@ def _compute_run_outputs(
         "lens": lens,
         "treeId": tree_id,
         "partial": partial,
-        "candidates": [],
+        "candidates": listing.candidates if listing is not None else [],
         "codeFindings": filtered_findings,
         "unruled": unruled,
         "coverage": coverage,
@@ -2196,6 +2648,8 @@ def _compute_run_outputs(
         "promptPath": str(prompt_path) if prompt_path is not None else None,
         "exitCode": exit_code,
     }
+    if list_candidates:
+        summary["candidates"] = len(prepare_doc["candidates"])
     return PrepareResult(
         prepare_doc=prepare_doc,
         prompt_markdown=prompt_md,
@@ -2262,8 +2716,14 @@ def prepare_review(
     fetch_linked_issues: bool = False,
     budget_chars: int | None = None,
     untrusted: bool = False,
+    list_candidates: bool = False,
 ) -> PrepareResult:
-    """Prepare bounded review context (``prepare.json`` and optional ``prompt.md``)."""
+    """Prepare bounded review context (``prepare.json`` and optional ``prompt.md``).
+
+    ``list_candidates`` fills ``candidates`` for a diff or a pull request (see
+    vld8/candidates.py). It's off by default, and no command turns it on yet:
+    #125 measures it first.
+    """
     mode_count = sum(
         [
             diff_range is not None,
@@ -2293,6 +2753,8 @@ def prepare_review(
         raise PrepareError("untrusted must be a boolean")
     if not isinstance(fetch_linked_issues, bool):
         raise PrepareError("fetch_linked_issues must be a boolean")
+    if not isinstance(list_candidates, bool):
+        raise PrepareError("list_candidates must be a boolean")
     if budget_chars is not None and (
         not findings._is_strict_int(budget_chars)
         or budget_chars < packet.MIN_PACKET_BUDGET_CHARS
@@ -2591,6 +3053,7 @@ def prepare_review(
         pre_warnings=pre_warnings,
         env=env,
         service_map_warnings=service_map_warnings,
+        list_candidates=list_candidates,
     )
 
 

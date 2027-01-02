@@ -36,6 +36,7 @@ SECURITY_GENERATOR = _ROOT / "generate-security-review" / "generate.py"
 SECURITY_GUIDANCE = _ROOT / "generate-security-review" / "security_guidance.yaml"
 SERVICEMAP_SKILL = _ROOT / "generate-servicemap" / "SKILL.md"
 MCP_SKILL = _ROOT / "mcp-review" / "SKILL.md"
+MCP_GUIDANCE = _ROOT / "mcp-review" / "mcp_risk_guidance.yaml"
 SETUP_SKILL = _ROOT / "vld8-setup" / "SKILL.md"
 
 # Scripts the installed skills run. The skills reach them through the CLI
@@ -112,6 +113,7 @@ def missing_assets() -> list[Path]:
         SECURITY_GUIDANCE,
         SERVICEMAP_SKILL,
         MCP_SKILL,
+        MCP_GUIDANCE,
         SETUP_SKILL,
         SERVICEMAP_VALIDATOR,
         SERVICEMAP_SCHEMA,
