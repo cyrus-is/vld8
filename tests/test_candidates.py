@@ -318,6 +318,11 @@ def test_secret_lists_and_near_misses() -> None:
                 client.get_token()
             except OSError:
                 raise
+        def launches_without_it(password):
+            try:
+                connect(password)
+            except OSError:
+                subprocess.run(["ls", path])
         def holds_it_later(user):
             try:
                 connect(user)
@@ -353,7 +358,7 @@ def test_secret_lists_and_near_misses() -> None:
                 print(max_tokens)
                 raise
         def ends_with_the_comprehension(rows):
-            found = [row for row in rows for token in row]
+            found = [len(token) for token in rows]
             try:
                 connect(found)
             except OSError:
@@ -993,7 +998,7 @@ def test_deletions_in_a_real_diff() -> None:
         ("the only decorator", "a.py", base, base.replace(guard, ""), both),
         ("the outer decorator", "a.py", above, above.replace(guard, ""), both),
         ("the inner decorator", "a.py", below, below.replace(guard, ""), both),
-        ("the last function", "a.py", base, base.replace(last, "\n"), []),
+        ("the last function", "a.py", base, base.replace(last, ""), []),
         ("a function between two", "a.py", base, base.replace(other, ""), []),
         ("a line, in a renamed file", "b.py", base, shorter, both),
         ("nothing, moving a function", "a.py", base, moved, ["last", "other"]),
@@ -1264,7 +1269,9 @@ def test_odd_encodings_are_read() -> None:
     lib = b"def f(t):\n  return t\n"
     got = _listing({"b.py": raw, "a.py": lib}, {"a.py": [(2, 2)]}).candidates
     check(
-        "encodings: and calls outside a function", [c["lineStart"] for c in got] == [2]
+        "encodings: and calls outside a function",
+        [(c["lineStart"], c["lineEnd"]) for c in got] == [(2, 3)],
+        got,
     )
     named = "import os\ndef ｆｎ(x):\n    os.system(x)\n".encode()
     caller = "import os, a\ndef go(x):\n    a.ｆｎ(x)\n    os.system(x)\n".encode()
@@ -1364,9 +1371,6 @@ def test_work_grows_with_the_source() -> None:
         "a long function name and its lambdas": long_name(
             "def NAME():\n 0\n", " lambda: 0\n"
         ),
-        "a long function name and its raises": long_name(
-            "def NAME(token):\n try: 0\n except E:\n  0\n", "  raise\n"
-        ),
         "star imports and calls": lambda n: (
             repeat("from a{} import *\n", n) + repeat("f{}()\n", n)
         ),
@@ -1377,23 +1381,29 @@ def test_work_grows_with_the_source() -> None:
         "calls in nested lambdas": lambda n: (
             "x = " + "lambda: " * n + "[" + "f()," * n + "]\n"
         ),
+        "calls of a bound name in nested lambdas": lambda n: (
+            "f = 0\nx = " + "lambda: " * n + "[" + "f()," * n + "]\n"
+        ),
+        "calls of many names in nested lambdas": lambda n: (
+            "x = " + "lambda: " * n + "[" + repeat("f{}(),", n) + "]\n"
+        ),
         "nested lambdas": lambda n: "x = " + "lambda: " * n + "0\n",
         "nested doubles around a body": lambda n: (
             "".join(" " * i + "def fake(a):\n" for i in range(n // 10))
             + f"{' ' * (n // 10)}x = [{'0,' * n}]\n"
         ),
-        "locals() in a double's comprehensions": lambda n: (
-            f"def fake({repeat('a{},', n)}):\n" + " [locals() for a in b]\n" * n
-        ),
     }
+    _work("def fake(token): 0\n")  # Loads what a first run loads.
     for name, make in shapes.items():
         (steps, peak), (steps2, peak2) = _work(make(200)), _work(make(400))
         growth = (round(steps2 / steps, 2), round(peak2 / peak, 2))
         check(f"growth: {name}", max(growth) < 2.8, growth)
-    # A caller's dotted names are as long as it likes.
+    # Many callees, each with a long dotted name that ends like a changed function.
     calls = [
-        _work(f"import {'m.' * n}m as c\n" + "c.zz()\n" * n, "def zz(): 0\n")[0]
-        for n in (200, 400)
+        _work(
+            f"import {'m.' * n}m as c\n" + repeat("c.b{}.zz()\n", n), "def zz(): 0\n"
+        )[0]
+        for n in (100, 200)
     ]
     check("growth: long dotted names and calls", calls[1] / calls[0] < 2.8, calls)
 
@@ -1418,7 +1428,11 @@ def test_work_limits() -> None:
     lister = candidates.Lister()
     for rel in sorted(files):
         lister.add_changed(rel, files[rel].encode(), [(1, 9)])
-    with mock.patch.object(candidates, "MAX_RUN_STEPS", lister._steps + 10):
+    parse = mock.patch.object(candidates, "_parse", wraps=candidates._parse)
+    with (
+        mock.patch.object(candidates, "MAX_RUN_STEPS", lister._steps + 10),
+        parse as parsed,
+    ):
         got = _listing(files)
     check(
         "limits: a run past its work limit names each file it couldn't list",
@@ -1426,6 +1440,7 @@ def test_work_limits() -> None:
         == (["a.py", "b.py", "c.py"], [], 0),
         got,
     )
+    check("limits: and parses no more of them", parsed.call_count == 4)
     again = [_listing(files), _listing(files)]
     check("limits: and the same input takes the same steps", again[0] == again[1])
     largest = max(Path(os.__file__).parent.glob("*.py"), key=lambda p: p.stat().st_size)

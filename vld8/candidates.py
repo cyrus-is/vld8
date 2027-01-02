@@ -107,14 +107,16 @@ CHECKS: tuple[Check, ...] = (
         "in a function whose frame holds a sensitive name (a parameter, a local, an "
         "attribute it reads, or a name it reads from an enclosing function): each "
         "raise, log or print call inside an except; and, anywhere in the function, "
-        "each launch, raise, log or print call passed such a name",
+        "each launch, log or print call passed such a name, and each raise of a "
+        "value built from one",
         "Can the secret reach this output, through the message, a chained "
         "exception, a traceback or the command line?",
         "secrets under ordinary names, including one read by a string key or from "
         "a module-level name; names taken for a count, a kind, a class or a "
         "connection, such as max_tokens, token_type, InvalidToken and a bare "
-        "session; code outside any function; output by a caller; output written "
-        "another way, such as sys.stderr.write, warnings.warn or a response",
+        "session; code outside any function; output by a caller; a logger whose "
+        "name doesn't end with log, logger or logging; output written another way, "
+        "such as sys.stderr.write, warnings.warn or a response",
     ),
     Check(
         DOUBLE,
@@ -125,10 +127,11 @@ CHECKS: tuple[Check, ...] = (
         "object's attribute, or when its name or its class's starts or ends with "
         "fake, stub, dummy or mock",
         "Would the test still pass if the code under test passed the wrong arguments?",
-        "doubles built by a library; fixtures in other files; a double that reads "
-        "some of its arguments and ignores the rest; one with an ordinary name that "
-        "is passed by position, held in a dict or wrapped in another call; an object "
-        "of a class with an ordinary name",
+        "doubles built by a library; fixtures, and doubles that come from other "
+        "files; a double that reads some of its arguments and ignores the rest; one "
+        "with an ordinary name that is passed by position, held in a dict or wrapped "
+        "in another call; an object of a class with an ordinary name; special "
+        "methods other than __init__ and __call__",
     ),
     Check(
         DEPARTURE,
@@ -1088,7 +1091,7 @@ class _Reader:
                 if passed:
                     yield site_of(node, scope, launch, passed, launch)
             elif self._is_log_or_print(node, scope):
-                text = _text_of(node.func) or "A log call"
+                text = _text_of(node.func) or ""
                 yield site_of(node, scope, _shown(text), passed, text)
 
     def _is_log_or_print(self, call: ast.Call, scope: _Scope) -> bool:
@@ -1255,9 +1258,9 @@ class _Reader:
     ) -> tuple[str, str, list[tuple[str, str]]] | None:
         """A function's outermost decorator, and the patterns it follows.
 
-        The outermost decorator tells its siblings: it's what registers a
-        function, since it gets what the others made of it. The rest, and an
-        opening guard call, are what the function can share with them.
+        Siblings are functions with the same outermost decorator: that's what
+        registers one, since it gets what the others made of the function. The
+        rest, and an opening guard call, are the patterns siblings can share.
         """
         assert function.parent is not None
         decorators: list[tuple[str, str]] = []
