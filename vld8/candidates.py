@@ -58,9 +58,9 @@ MAX_NAME_CHARS = 64
 # a file whose aliases multiply from taking exponential time.
 _MAX_ALIAS_DEPTH = 40
 _MAX_MEANINGS = 16
-# The attributes and calls followed in one dotted expression, and the longest
-# dotted name followed, and the longest name kept whole in front of another: past
-# any real one.
+# The attributes and calls followed in one dotted expression, the longest dotted
+# name followed, and the longest name kept whole where there can be many of it:
+# past any real one.
 _MAX_CHAIN = 32
 _MAX_DOTTED_CHARS = 1024
 _MAX_NAME_CHARS = 500

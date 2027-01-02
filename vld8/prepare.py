@@ -10,6 +10,7 @@ runner-neutral ``prompt.md`` outside the worktree, and exits cleanly for both
 from __future__ import annotations
 
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -17,6 +18,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from array import array
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1947,7 +1949,7 @@ _FILE_MODES = ("100644", "100755")
 # A range that holds every line of any source the lister reads.
 _EVERY_LINE = (1, candidates.MAX_SOURCE_BYTES + 1)
 # Past this many hunks in one file, every line of it counts as changed.
-MAX_HUNKS = 5_000
+MAX_HUNKS = 2_000
 
 
 @dataclass(frozen=True)
@@ -2000,9 +2002,10 @@ _DIFF_HUNK_RE = re.compile(rb"@@ -[0-9,]+ \+([0-9]+)(?:,([0-9]+))? @@")
 class _ChangedLines:
     """The lines a diff touches, from ``git diff --unified=0 --full-index``.
 
-    ``by_blobs`` maps each pair of blob ids in ``wanted`` to the ranges of lines
-    touched in the new one, as candidates._Changes takes them, so no file name is
-    parsed. Only a line's start is kept. A line of a file's own text
+    ``by_blobs`` maps each pair of blob ids in ``wanted`` to the lines touched in
+    the new one, so no file name is parsed. They're ranges as candidates._Changes
+    takes them, each one's first line and then its last, in one array: a run can
+    hold millions. Only a line's start is kept. A line of a file's own text
     starts with ``+``, ``-``, a space or a backslash there, so it can't pass for
     one of git's.
     """
@@ -2011,7 +2014,7 @@ class _ChangedLines:
 
     def __init__(self, wanted: set[tuple[str, str]]) -> None:
         self._wanted = wanted
-        self.by_blobs: dict[tuple[str, str], list[tuple[int, int]]] = {}
+        self.by_blobs: dict[tuple[str, str], array[int]] = {}
         self._ids: tuple[str, str] | None = None
         self._line = bytearray()
 
@@ -2037,14 +2040,14 @@ class _ChangedLines:
         elif self._ids is not None and (match := _DIFF_HUNK_RE.match(line)):
             # A count left out is 1.
             first, count = (int(n or 1) for n in match.groups())
-            ranges = self.by_blobs.setdefault(self._ids, [])
-            if len(ranges) == MAX_HUNKS:
-                self.by_blobs[self._ids] = [_EVERY_LINE]
+            ranges = self.by_blobs.setdefault(self._ids, array("q"))
+            if len(ranges) == 2 * MAX_HUNKS:
+                ranges[:] = array("q", _EVERY_LINE)
                 self._ids = None
                 return
             # git gives a deletion the line before it.
             start = first if count else first + 1
-            ranges.append((start, start + count - 1))
+            ranges.extend((start, start + count - 1))
 
 
 def _diff_python(
@@ -2093,7 +2096,7 @@ def _changed_lines(
     changes: Sequence[_BlobChange],
     *,
     env: dict[str, str],
-) -> dict[tuple[str, str], list[tuple[int, int]]]:
+) -> dict[tuple[str, str], array[int]]:
     """The lines a diff touches in ``changes`` alone, by their blobs' ids.
 
     See _ChangedLines. Only the files named are diffed, so one the lister won't
@@ -2244,7 +2247,8 @@ def _list_candidates(
                 old = None if rel in was_file else b""
                 lister.add_changed(rel, raw, [_EVERY_LINE], old)
             elif pair in lines:
-                lister.add_changed(rel, raw, lines[pair], olds[rel])
+                ranges = list(itertools.batched(lines[pair], 2, strict=True))
+                lister.add_changed(rel, raw, ranges, olds[rel])
             else:
                 no_lines.append(rel)
         # git would fetch a partial clone's files one at a time.
