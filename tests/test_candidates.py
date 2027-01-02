@@ -869,6 +869,7 @@ def test_scope_includes_callers() -> None:
         ("a class's __new__", maker, "Maker(x)", new, "m.py"),
         ("a class's method", maker, "Maker.make(x)", method, "m.py"),
         ("an instance's method", maker, "Maker(x).make()", method, "m.py"),
+        ("a local instance's", maker, "m = Maker(x); m.make()", method, "m.py"),
     ]
     far = [
         ("inside a package", "import core", "core.build(x)", core2, "m.py"),
@@ -878,6 +879,7 @@ def test_scope_includes_callers() -> None:
         ("too many dots", "from ...make import build", "build(x)", line2, "pkg/a.py"),
         ("a mention", build, "print(build)", line2, "m.py"),
         ("an object passed in", "", "x.build()", line2, "m.py"),
+        ("one on an attribute", maker, "x.m = Maker(x); x.m.make()", method, "m.py"),
         ("a shadowed name", build, "build = 1; build()", line2, "m.py"),
     ]
     for want, cases in ((1, near), (0, far)):

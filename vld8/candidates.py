@@ -112,7 +112,7 @@ CHECKS: tuple[Check, ...] = (
         "holds a sensitive name (a parameter, a local, an attribute it reads, or a "
         "name it reads from an enclosing function); and, anywhere in such a "
         "function, each launch, log or print call passed such a name, and each "
-        "raise of a value built from one",
+        "raise of a value built from one; traceback.print_* counts as a print call",
         "Can the secret reach this output, through the message, a chained "
         "exception, a traceback or the command line?",
         "secrets under ordinary names, including one read by a string key or from "
@@ -146,7 +146,8 @@ CHECKS: tuple[Check, ...] = (
         "assigns what it returns, or tests it in an if that ends in a raise, a "
         "return or a call",
         "Does this function need what its siblings have, or does it depart on purpose?",
-        "patterns kept across files; guards applied by a framework, given as a "
+        "patterns kept across files; decorators and guards from the standard "
+        "library or pytest; guards applied by a framework, given as a "
         "parameter's default or a decorator's argument, or opened by with; a missing "
         "decorator that is the siblings' outermost one; a guard that is a method of "
         "a parameter or a local value; functions registered by a call, a table or a "
@@ -162,7 +163,7 @@ SCOPE_BLIND_SPOT = (
     "call in it that names a changed function, matched through its file's imports; "
     "outside any function, only the lines of such a call count. Not followed: a call "
     "through a re-export, an inherited method, an object passed in, or an object "
-    "built, stored and then called; a function passed as a value, as in "
+    "kept on an attribute or opened by with; a function passed as a value, as in "
     "map(build, xs) or Depends(build); a function decorated with a changed decorator; "
     "a changed property; and a caller of a function the change removed. A site "
     "outside those functions isn't listed when the change alters only what reaches "
