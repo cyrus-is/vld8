@@ -1944,9 +1944,10 @@ class _PythonFiles:
 
 
 _FILE_MODES = ("100644", "100755")
-# Ranges of lines, as candidates._Changes takes them: those a change touches in a
-# file's new version, and those it takes from the old one.
-_Lines = tuple[list[tuple[int, int]], list[tuple[int, int]]]
+# A range that holds every line of any source the lister reads.
+_EVERY_LINE = (1, candidates.MAX_SOURCE_BYTES + 1)
+# Past this many hunks in one file, every line of it counts as changed.
+MAX_HUNKS = 5_000
 
 
 @dataclass(frozen=True)
@@ -1993,14 +1994,15 @@ class _ChangedBlobs:
 
 
 _DIFF_INDEX_RE = re.compile(rb"index ([0-9a-f]+)\.\.([0-9a-f]+)")
-_DIFF_HUNK_RE = re.compile(rb"@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@")
+_DIFF_HUNK_RE = re.compile(rb"@@ -[0-9,]+ \+([0-9]+)(?:,([0-9]+))? @@")
 
 
 class _ChangedLines:
     """The lines a diff touches, from ``git diff --unified=0 --full-index``.
 
-    ``by_blobs`` maps each pair of blob ids in ``wanted`` to its _Lines, so no
-    file name is parsed. Only a line's start is kept. A line of a file's own text
+    ``by_blobs`` maps each pair of blob ids in ``wanted`` to the ranges of lines
+    touched in the new one, as candidates._Changes takes them, so no file name is
+    parsed. Only a line's start is kept. A line of a file's own text
     starts with ``+``, ``-``, a space or a backslash there, so it can't pass for
     one of git's.
     """
@@ -2009,7 +2011,7 @@ class _ChangedLines:
 
     def __init__(self, wanted: set[tuple[str, str]]) -> None:
         self._wanted = wanted
-        self.by_blobs: dict[tuple[str, str], _Lines] = {}
+        self.by_blobs: dict[tuple[str, str], list[tuple[int, int]]] = {}
         self._ids: tuple[str, str] | None = None
         self._line = bytearray()
 
@@ -2029,16 +2031,20 @@ class _ChangedLines:
             self._ids = None
         elif match := _DIFF_INDEX_RE.match(line):
             old, new = (part.decode("ascii") for part in match.groups())
-            self._ids = (old, new) if (old, new) in self._wanted else None
+            # Two files can have the same pair; one's lines are enough.
+            needed = (old, new) in self._wanted and (old, new) not in self.by_blobs
+            self._ids = (old, new) if needed else None
         elif self._ids is not None and (match := _DIFF_HUNK_RE.match(line)):
             # A count left out is 1.
-            was, lost, first, count = (int(n or 1) for n in match.groups())
-            ranges, removed = self.by_blobs.setdefault(self._ids, ([], []))
+            first, count = (int(n or 1) for n in match.groups())
+            ranges = self.by_blobs.setdefault(self._ids, [])
+            if len(ranges) == MAX_HUNKS:
+                self.by_blobs[self._ids] = [_EVERY_LINE]
+                self._ids = None
+                return
             # git gives a deletion the line before it.
             start = first if count else first + 1
             ranges.append((start, start + count - 1))
-            if lost:
-                removed.append((was, was + lost - 1))
 
 
 def _diff_python(
@@ -2087,11 +2093,12 @@ def _changed_lines(
     changes: Sequence[_BlobChange],
     *,
     env: dict[str, str],
-) -> dict[tuple[str, str], _Lines]:
+) -> dict[tuple[str, str], list[tuple[int, int]]]:
     """The lines a diff touches in ``changes`` alone, by their blobs' ids.
 
-    See _ChangedLines. Only the files named are diffed, so one too large to
-    read costs nothing here either.
+    See _ChangedLines. Only the files named are diffed, so one the lister won't
+    read costs nothing here either. Among fewer files git can pair renames another
+    way; a pair it doesn't give is then diffed by its blobs.
     """
     lines = _ChangedLines({(change.old, change.new) for change in changes})
     groups: list[list[str]] = [[]]
@@ -2103,10 +2110,13 @@ def _changed_lines(
             groups.append([])
             size = sum(map(len, specs))
         groups[-1] += specs
+    option = "--unified=0 --full-index"
     for specs in filter(None, groups):
-        _diff_python(
-            repo_root, revs, "--unified=0 --full-index", specs, lines.feed, env=env
-        )
+        _diff_python(repo_root, revs, option, specs, lines.feed, env=env)
+    for change in changes:
+        pair = (change.old, change.new)
+        if pair not in lines.by_blobs:
+            _diff_python(repo_root, list(pair), option, (), lines.feed, env=env)
     return lines.by_blobs
 
 
@@ -2211,30 +2221,30 @@ def _list_candidates(
         _diff_python(
             repo_root, revs, "--raw -z --no-abbrev", suffixes, blobs.feed, env=env
         )
-        # Not a file whose mode or name alone changed.
+        # Not a file whose mode or name alone changed. One that was a link can have
+        # the blob it has now.
         changed = {
             rel: change
             for rel, change in blobs.by_path.items()
-            if rel in files.changed and change.old != change.new
+            if rel in files.changed
+            and (change.old != change.new or not change.was_file)
         }
         sources, oversized, past_cap = read({r: c.new for r, c in changed.items()})
-        was_file = {r: changed[r].old for r in sources if changed[r].was_file}
+        lister = candidates.Lister(files.package_dirs)
+        # No more work goes into a file the lister won't parse.
+        taken = {rel: raw for rel, raw in sources.items() if lister.takes(rel, raw)}
+        was_file = {r: changed[r].old for r in taken if changed[r].was_file}
         olds = read(was_file)[0]
         lines = _changed_lines(repo_root, revs, [changed[r] for r in olds], env=env)
-        lister = candidates.Lister(files.package_dirs)
         no_lines = []
-        for rel, raw in sources.items():
-            change = changed[rel]
+        for rel, raw in taken.items():
+            pair = (changed[rel].old, changed[rel].new)
             if rel not in olds:
                 # Every line is new, or has no old one to be compared with.
-                every = [(1, raw.count(b"\n") + 1)]
-                old = (None, every) if rel in was_file else None
-                lister.add_changed(rel, raw, every, old)
-            elif (found := lines.get((change.old, change.new))) is not None:
-                ranges, removed = found
-                lister.add_changed(
-                    rel, raw, ranges, (olds[rel], removed) if removed else None
-                )
+                old = None if rel in was_file else b""
+                lister.add_changed(rel, raw, [_EVERY_LINE], old)
+            elif pair in lines:
+                lister.add_changed(rel, raw, lines[pair], olds[rel])
             else:
                 no_lines.append(rel)
         # git would fetch a partial clone's files one at a time.
@@ -2258,6 +2268,11 @@ def _list_candidates(
     # and how the warnings and the unruled entries put it.
     unread = (
         ("notParsed", "that don't parse", listing.not_parsed),
+        (
+            "encodingRefused",
+            "in an encoding that can hide code from a reader",
+            listing.refused_encoding,
+        ),
         ("oversized", f"over {candidates.MAX_SOURCE_BYTES // 1024} KiB", oversized),
         ("pastReadCap", "past the run's read cap", past_cap),
         ("pastWorkLimit", "past the work a file or a run may take", listing.past_work),
@@ -2288,7 +2303,7 @@ def _list_candidates(
     if listing.base_unread:
         warnings.append(
             f"the old version of {len(listing.base_unread)} changed Python file(s) "
-            "couldn't be read, so the functions a deletion changed are judged from "
+            "couldn't be read, so the functions the change alters are judged from "
             "the new version; coverage.candidates.oldVersionNotRead names them"
         )
     if partial_clone:

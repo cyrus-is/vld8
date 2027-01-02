@@ -37,6 +37,8 @@ import sys
 import tokenize
 import unicodedata
 import warnings
+from array import array
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -57,7 +59,8 @@ MAX_NAME_CHARS = 64
 _MAX_ALIAS_DEPTH = 40
 _MAX_MEANINGS = 16
 # The attributes and calls followed in one dotted expression, and the longest
-# dotted name followed and the longest name kept whole: past any real one.
+# dotted name followed, and the longest name kept whole in front of another: past
+# any real one.
 _MAX_CHAIN = 32
 _MAX_DOTTED_CHARS = 1024
 _MAX_NAME_CHARS = 500
@@ -134,21 +137,24 @@ CHECKS: tuple[Check, ...] = (
         "doubles built by a library; fixtures, and doubles that come from other "
         "files; a double that reads some of its arguments and ignores the rest; one "
         "with an ordinary name that is passed by position, held in a dict or wrapped "
-        "in another call; an object of a class with an ordinary name; special "
-        "methods other than __init__ and __call__",
+        "in another call; an object of a class with an ordinary name; a stand-in "
+        "class's methods inherited from a base class; special methods other than "
+        "__init__ and __call__",
     ),
     Check(
         DEPARTURE,
         "functions in one module or class that have the same outermost decorator as "
         "two or more siblings, but lack another decorator or an opening guard call "
         "that those siblings share; any verb of one router counts as the same "
-        "decorator, and an opening guard is a first statement that calls a function, "
-        "assigns what it returns, or tests it in an if that ends in a raise, a "
-        "return or a call",
+        "decorator, and an opening guard is a first statement that calls a function or "
+        "assigns what it returns, or an if whose whole test is the call, or not the "
+        "call, and that ends in a raise, a return or a call",
         "Does this function need what its siblings have, or does it depart on purpose?",
         "patterns kept across files; decorators and guards from the standard "
         "library or pytest; guards applied by a framework, given as a "
-        "parameter's default or a decorator's argument, or opened by with; a missing "
+        "parameter's default or a decorator's argument, or opened by with; a guard "
+        "compared with something, joined to another test by and or or, or assigned "
+        "with :=; a missing "
         "decorator that is the siblings' outermost one; a guard that is a method of "
         "a parameter or a local value; in test files, a guard whose result is "
         "assigned; functions registered by a call, a table or a naming convention, or "
@@ -164,12 +170,10 @@ SCOPE_BLIND_SPOT = (
     "call in it that names a changed function, matched through its file's imports; "
     "outside any function, only the lines of such a call count. Not followed: a call "
     "through a re-export, an inherited method, an object passed in, or an object "
-    "kept on an attribute or opened by with; a function passed as a value, as in "
-    "map(build, xs) or Depends(build); a function decorated with a changed decorator; "
-    "a changed property; and a caller of a function the change removed. The old and "
-    "new versions' functions are matched by name, so two changes aren't seen: a "
-    "function cut short by a new one put inside it, and a deletion from one whose "
-    "class is renamed too. A site "
+    "kept on an attribute, held in a list or dict, or opened by with; a function "
+    "passed as a value, as in map(build, xs) or Depends(build); a function decorated "
+    "with a changed decorator; a changed property; and a caller of a function the "
+    "change removed. A site "
     "outside those functions isn't listed when the change alters only what reaches "
     "it, such as a module's constant or a class's attribute."
 )
@@ -253,6 +257,7 @@ _EVERY_NAME = "*"  # what locals() reads
 _NOT_STAND_INS = frozenset({"key", "spec", "spec_set", "autospec"})
 _PATCH_OPTIONS = _NOT_STAND_INS | {"create", "new_callable"}
 
+_MAX_WORD_CHARS = 16  # more than any word in the two sets above
 _WORD_BREAK_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 # A name as Python's tokenizer first reads one: any character past ASCII counts.
 _IDENTIFIER_TOKEN_RE = re.compile(r"[A-Za-z_\x80-\U0010ffff][\w\x80-\U0010ffff]*")
@@ -271,9 +276,18 @@ _NOT_SECRET_RE = re.compile(
 _COUNT_OR_KIND_RE = re.compile(r"_(?:count|type|error|limit|len)s?\Z")
 
 
-def _name_words(name: str) -> list[str]:
-    """``name``'s words, lower-cased: ``apiKey`` and ``api_key`` are the same."""
-    return [w for w in _WORD_BREAK_RE.sub("_", name).lower().split("_") if w]
+def _end_words(name: str) -> tuple[str, str]:
+    """``name``'s first and last words, lower-cased, as in ``fakeApi`` or ``_api_log``.
+
+    Only its two ends are looked at, so a long name costs what a short one does. A
+    word longer than any vld8 looks for comes back cut.
+    """
+    name = name.strip("_")
+    first, last = (
+        _WORD_BREAK_RE.sub("_", end).lower().split("_")
+        for end in (name[:_MAX_WORD_CHARS], name[-_MAX_WORD_CHARS:])
+    )
+    return first[0], last[-1]
 
 
 @functools.lru_cache(maxsize=1)
@@ -335,6 +349,10 @@ class UnreadableSource(ValueError):
     """A source ``ast`` can't parse, or one nested too deeply to walk."""
 
 
+class RefusedEncoding(UnreadableSource):
+    """A source in an encoding that _decode refuses, though Python may run it."""
+
+
 class OutOfWork(Exception):
     """A file that took every step it may."""
 
@@ -371,10 +389,10 @@ def _decode(raw: bytes) -> str:
     except Exception:  # noqa: BLE001 - codecs such as rot13 raise their own errors
         reads_ascii = False
     if not reads_ascii or codec.name.replace("_", "-") in _ESCAPE_CODECS:
-        raise UnreadableSource("unsupported source encoding")
+        raise RefusedEncoding("unsupported source encoding")
     text = raw.decode(encoding)
     if text.count("\n") != raw.count(b"\n"):
-        raise UnreadableSource("the encoding adds or hides line feeds")
+        raise RefusedEncoding("the encoding adds or hides line feeds")
     return text
 
 
@@ -402,6 +420,8 @@ def _parse(raw: bytes) -> tuple[ast.Module, str]:
             warnings.simplefilter("ignore")
             text = _decode(raw)
             tree = ast.parse(text)
+    except RefusedEncoding:
+        raise
     except (SyntaxError, ValueError, LookupError, RecursionError, MemoryError) as exc:
         raise UnreadableSource(type(exc).__name__) from exc
     _number_as_git_does(tree, text)
@@ -420,8 +440,10 @@ class _Scope:
         self.kind = kind  # module, class, function, lambda or comprehension
         self.node = node
         self.parent = parent
-        # The qualified name.
-        self.name = _qualified(parent.name, own) if parent is not None else ""
+        # The qualified name, and that name as it's kept wherever there can be
+        # many of it: in front of what the scope holds, and in meanings and IDs.
+        self.name = _qualified(parent.front, own) if parent is not None else ""
+        self.front = _front(self.name)
         # The scope whose frame runs this code (a comprehension has none), and
         # the innermost and the outermost ``def`` it's in, if any.
         self.frame: _Scope = self
@@ -475,25 +497,48 @@ class _Site:
 
 @dataclass(frozen=True, slots=True)
 class _Function:
-    name: str
-    start: int
+    """A function in one version of a file."""
+
+    name: str  # qualified
+    owner: str  # the name of the scope it's in
+    start: int  # its decorators included
     end: int
+    digest: bytes  # of its text, from its first line to its last
 
 
 def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
-def _qualified(parent: str, own: str) -> str:
-    """``own``'s name inside ``parent``.
+def _digest(text: str) -> bytes:
+    """A short hash, for what a run keeps for each of many functions."""
+    return bytes.fromhex(_sha256(text)[:32])
 
-    One past _MAX_NAME_CHARS is cut and ends in its hash, so that each of a long
-    name's many scopes is cheap to name, and two long names still differ.
+
+def _front(name: str) -> str:
+    """``name``, cut to end in its hash where it's past _MAX_NAME_CHARS.
+
+    So each of a long name's many scopes is cheap to name, and two long names
+    still differ.
     """
-    name = f"{parent}.{own}" if parent and own else parent or own
     if len(name) > _MAX_NAME_CHARS:
         name = f"{name[: _MAX_NAME_CHARS // 2]}~{_sha256(name)}"
     return name
+
+
+def _qualified(front: str, own: str) -> str:
+    """``own``'s name inside the scope that has ``front``; its own part is whole."""
+    return f"{front}.{own}" if front and own else front or own
+
+
+def _path_name(parts: Iterable[str]) -> str:
+    """The qualified name of what ``parts`` lead to, from a module's top level."""
+    return functools.reduce(lambda name, own: _qualified(_front(name), own), parts, "")
+
+
+def _own(name: str) -> str:
+    """The last part of a qualified name."""
+    return name.rpartition(".")[2]
 
 
 def _module_parts(rel: str) -> tuple[str, ...]:
@@ -585,7 +630,27 @@ class _Reader:
             self._bound.update(scope.bindings, scope.elsewhere)
 
     def spans(self) -> list[_Function]:
-        return [_Function(f.name, f.start, f.end) for f in self.functions]
+        """Every function, in the order of ``functions``."""
+        found = []
+        # Functions read so far, by their first line: their last, and what stands
+        # for their lines in the function around them. So each line is read once,
+        # however deep it is. No source that parses holds a NUL.
+        inner: dict[int, tuple[int, str]] = {}
+        for function in reversed(self.functions):  # An inner one comes first.
+            text = []
+            line = function.start
+            while line <= function.end:
+                end, shown = inner.get(line) or (line, self.lines[line - 1])
+                text.append(shown)
+                line = end + 1
+            self.spend(1 + len(text) // 8)
+            digest = _digest("\n".join(text))
+            inner[function.start] = function.end, f"\0{digest.hex()}"
+            owner = function.parent.name
+            start, end = function.start, function.end
+            found.append(_Function(function.name, owner, start, end, digest))
+        found.reverse()
+        return found
 
     @functools.cached_property
     def _unquoted(self) -> set[int]:
@@ -707,7 +772,7 @@ class _Reader:
     def _dotted(self, scope: _Scope) -> str:
         """An exact name, from the repository's top level: these start with ``:``."""
         if not scope.dotted:
-            scope.dotted = self._built(self._module_name + scope.name)
+            scope.dotted = self._built(self._module_name + scope.front)
         return scope.dotted
 
     def _built(self, name: str) -> str:
@@ -815,7 +880,7 @@ class _Reader:
             if up > len(folder):
                 return
             base = folder[: len(folder) - up]
-            prefix = ":" + "".join(f"{part}." for part in base)
+            prefix = self._built(":" + "".join(f"{part}." for part in base))
             prefix += f"{module}." if module else ""
         for alias in node.names:
             if alias.name != "*":
@@ -978,7 +1043,7 @@ class _Reader:
             node.col_offset,
             reason,
             scope.outer,
-            (scope.name, *key),
+            (scope.front, *key),
         )
 
     def _launch_of(self, site: _CallSite) -> str | None:
@@ -1052,7 +1117,8 @@ class _Reader:
             frame = scope.frame
             if frame.kind not in ("function", "lambda"):
                 continue
-            for name in scope.reads:
+            # A nonlocal name is in the frame even where it's only assigned.
+            for name in scope.reads | scope.elsewhere.keys():
                 holder = self._secret_holder(name, scope)
                 if holder is not None:
                     names = held.setdefault(id(frame), set())
@@ -1092,8 +1158,7 @@ class _Reader:
             node, scope = site.node, site.scope
             if id(scope.frame) not in held:
                 continue
-            given = [*node.args, *(keyword.value for keyword in node.keywords)]
-            passed = self._passed(given, scope)
+            passed = self._passed(_given(node), scope)
             if not passed and not (site.in_except and held[id(scope.frame)]):
                 continue
             launch = self._launch_of(site)
@@ -1104,24 +1169,36 @@ class _Reader:
                 text = _text_of(node.func) or ""
                 yield site_of(node, scope, _shown(text), passed, text)
 
-    def _is_log_or_print(self, call: ast.Call, scope: _Scope) -> bool:
-        meanings = self.meanings(call.func, scope)
-        for meaning in meanings:
-            if meaning == "builtins.print" or meaning.startswith("traceback.print_"):
-                return True
-        text = _text_of(call.func)
-        for dotted in (*meanings, *([text] if text else [])):
-            receiver, _, method = dotted.lstrip(":").rpartition(".")
-            while receiver and method in _LOG_METHODS:
+    def _logger_methods(self, call: ast.Call, scope: _Scope) -> set[str]:
+        """The methods ``call`` can be of a logger, or of what a logger's calls return.
+
+        Every meaning is looked at, whichever matches: they come in an order that
+        changes from run to run, and the steps taken mustn't.
+        """
+        found = set()
+        for dotted in (*self.meanings(call.func, scope), _text_of(call.func) or ""):
+            receiver, _, method = self._built(dotted).lstrip(":").rpartition(".")
+            while receiver:
                 self.spend()
                 receiver, _, name = receiver.rpartition(".")
-                words = _name_words(name.replace("()", ""))
-                if words and words[-1] in _LOG_RECEIVERS:
-                    return True
+                if _end_words(name.rstrip("()"))[1] in _LOG_RECEIVERS:
+                    found.add(method)
+                    break
                 # A logger's own calls can return one: log.bind(x=1).error(y).
                 if not name.endswith("()"):
                     break
+        return found
+
+    def _is_log_or_print(self, call: ast.Call, scope: _Scope) -> bool:
+        meanings = self.meanings(call.func, scope)
+        if "builtins.print" in meanings or any(
+            m.startswith("traceback.print_") for m in meanings
+        ):
+            return True
+        if not _LOG_METHODS.isdisjoint(self._logger_methods(call, scope)):
+            return True
         # A bare log(...), or the class's own, unless it's a logarithm.
+        text = _text_of(call.func)
         if text is None or any(m.startswith(("math.", "cmath.")) for m in meanings):
             return False
         *receiver, method = text.split(".")
@@ -1170,12 +1247,17 @@ class _Reader:
             if _is_stand_in(name) and id(double) not in seen:
                 seen.add(id(double))
                 yield double, "is named ", name, ""
+        stand_ins = {
+            id(scope)
+            for scope in self.scopes
+            if scope.kind == "class" and _is_stand_in(scope.node.name)
+        }
         for function in self.functions:
             if id(function) in seen:
                 continue
             owner = function.parent
             if owner is not None and owner.kind == "class":
-                if _is_stand_in(owner.node.name) and _is_called_method(function):
+                if id(owner) in stand_ins and _is_called_method(function):
                     yield function, "is a method of a stand-in class", "", ""
             elif _is_stand_in(function.node.name) and not any(
                 (_text_of(d) or "").removesuffix("()").split(".")[-1] == "fixture"
@@ -1330,6 +1412,7 @@ class _Reader:
             (dot and root in function.values and root != function.receiver)
             or self._is_plumbing(call.func, function)
             or self._is_log_or_print(call, function)
+            or self._logger_methods(call, function)
         ):
             return None
         return text
@@ -1351,6 +1434,24 @@ def _called(expr: ast.expr | None) -> ast.Call | None:
     if isinstance(expr, ast.Await):
         expr = expr.value
     return expr if isinstance(expr, ast.Call) else None
+
+
+def _given(call: ast.Call) -> list[ast.expr]:
+    """What a call is given, and what the calls in its receiver are.
+
+    ``log.bind(token=token).info("login")`` prints the token too.
+    """
+    given: list[ast.expr] = []
+    expr: ast.expr = call
+    for _ in range(_MAX_CHAIN):
+        if isinstance(expr, ast.Call):
+            given += [*expr.args, *(keyword.value for keyword in expr.keywords)]
+            expr = expr.func
+        elif isinstance(expr, ast.Attribute):
+            expr = expr.value
+        else:
+            break
+    return given
 
 
 def _launch_arguments(
@@ -1406,12 +1507,8 @@ def _replacements(call: ast.Call) -> Iterator[tuple[ast.expr, str, str, str]]:
 
 
 def _is_stand_in(name: str) -> bool:
-    words = _name_words(name)
-    return (
-        bool(words)
-        and (words[0] in _STAND_IN_WORDS or words[-1] in _STAND_IN_WORDS)
-        and words[0] != "test"
-    )
+    first, last = _end_words(name)
+    return not _STAND_IN_WORDS.isdisjoint((first, last)) and first != "test"
 
 
 def _is_called_method(function: _Scope) -> bool:
@@ -1444,27 +1541,66 @@ class _Changes:
     """
 
     def __init__(self, ranges: _Ranges) -> None:
-        self._spans: list[list[int]] = []
-        cuts: set[int] = set()
+        # Arrays, since a run keeps these for every changed file.
+        self._starts, self._ends, self._cuts = array("q"), array("q"), array("q")
         for first, last in sorted(ranges):
             if last < first:
-                cuts.add(last)
-            elif self._spans and first <= self._spans[-1][1] + 1:
-                self._spans[-1][1] = max(self._spans[-1][1], last)
+                self._cuts.append(last)
+            elif self._ends and first <= self._ends[-1] + 1:
+                self._ends[-1] = max(self._ends[-1], last)
             else:
-                self._spans.append([first, last])
-        self._starts = [span[0] for span in self._spans]
-        self._cuts = sorted(cuts)
+                self._starts.append(first)
+                self._ends.append(last)
 
     def reach(self, start: int, end: int) -> bool:
         """Whether a range holds any of these lines."""
         index = bisect.bisect_right(self._starts, end)
-        return index > 0 and self._spans[index - 1][1] >= start
+        return index > 0 and self._ends[index - 1] >= start
 
     def cut(self, start: int, end: int) -> bool:
         """Whether a deletion comes just after one of these lines."""
         index = bisect.bisect_left(self._cuts, start)
         return index < len(self._cuts) and self._cuts[index] <= end
+
+
+def _altered(
+    functions: Sequence[_Function], changes: _Changes, old: Sequence[_Function] | None
+) -> bytes:
+    """Which of a file's ``functions`` a change alters: 1 for each it does, or 0.
+
+    One with an added line in it is altered, and so is one whose text isn't what
+    the old version has under its name: git's diff alone can't say that, since
+    the decorator it shows as added may be the one a function lost. One whose
+    name is new to the file, as when its class was renamed, is compared with
+    those of its own name that are gone.
+
+    An old function accounts for one new one. So where a file defines a name
+    twice, and one loses the lines that told them apart, both are altered.
+
+    Without an old version, a deletion in a function or just after it alters it.
+    """
+    reached = [changes.reach(f.start, f.end) for f in functions]
+    if old is None:
+        return bytes(
+            hit or changes.cut(f.start, f.end)
+            for f, hit in zip(functions, reached, strict=True)
+        )
+    names = {f.name for f in functions}
+    old_names = {f.name for f in old}
+    gone = {(_own(f.name), f.digest) for f in old if f.name not in names}
+    left = Counter((f.name, f.digest) for f in old)
+    left.subtract(
+        (f.name, f.digest) for f, hit in zip(functions, reached, strict=True) if not hit
+    )
+    return bytes(
+        hit
+        or (
+            left[f.name, f.digest] < 0
+            if f.name in old_names
+            else (_own(f.name), f.digest) not in gone
+        )
+        for f, hit in zip(functions, reached, strict=True)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1474,32 +1610,20 @@ class _Changed:
     rel: str
     raw: bytes
     changes: _Changes
-    # The functions whose old version lost a line, by name, or None when that
-    # version can't be read.
-    lost: frozenset[str] | None
-
-    def alters(self, function: _Scope | _Function) -> bool:
-        """Whether a function gained or lost a line, its decorators' included.
-
-        The new version doesn't tell whether a line gone from just before or
-        after a function was its own, so the old one does, by the function's
-        name: where a file defines a name twice, a line lost from either changes
-        both. Without an old version, one just after counts as the function's.
-        """
-        start, end = function.start, function.end
-        if self.changes.reach(start, end) or self.changes.cut(start, end - 1):
-            return True
-        if self.lost is None:
-            return self.changes.cut(end, end)
-        return function.name in self.lost
+    altered: bytes  # by function, in the order the reader gives them
 
 
 @dataclass(frozen=True, slots=True)
-class _Target:
-    """A changed function: its module's path, and the name to show."""
+class _Module:
+    """A changed file's module, and the functions in it that the change alters.
 
-    module: tuple[str, ...]
-    shown: str
+    There can be many, so each costs a digest: that of the name that calls it, as
+    _front gives it. The value is what the function's own name adds to that one:
+    ``.__init__`` for a class's, or nothing.
+    """
+
+    parts: tuple[str, ...]
+    functions: dict[bytes, str]
 
 
 @dataclass
@@ -1512,15 +1636,17 @@ class Listing:
     over_limit_more: int
     found: dict[str, int]  # every candidate, by check
     files_read: int  # changed files, and the files searched for callers
-    # Files no candidate could be listed from: a source that doesn't parse, one
-    # over MAX_SOURCE_BYTES, those past MAX_PARSED_BYTES, and those that took
-    # MAX_FILE_STEPS or came after the run's MAX_RUN_STEPS.
+    # Files no candidate could be listed from: a source that doesn't parse, one in
+    # an encoding _decode refuses, one over MAX_SOURCE_BYTES, those past
+    # MAX_PARSED_BYTES, and those that took MAX_FILE_STEPS or came after the run's
+    # MAX_RUN_STEPS.
     not_parsed: list[str]
+    refused_encoding: list[str]
     oversized: list[str]
     past_cap: list[str]
     past_work: list[str]
-    # Changed files that lost lines from an old version that couldn't be read, so
-    # the new one alone says which functions lost them.
+    # Changed files whose old version couldn't be read, so the new one alone says
+    # which functions the change alters.
     base_unread: list[str]
 
 
@@ -1572,14 +1698,20 @@ class Lister:
         self._limit = limit
         self._found = _Found(limit + MAX_OVER_LIMIT_NAMED)
         self._changed: list[_Changed] = []
-        # Changed functions by their exact dotted names, and by their own names
-        # and their module's last one, which an absolute import must give.
-        self._exact: dict[str, _Target] = {}
-        self._loose: dict[tuple[str, str], list[_Target]] = {}
+        # The modules of the changed functions, by their last part, which an
+        # absolute import must give.
+        self._modules: dict[str, list[_Module]] = {}
         self._called_names: set[str] = set()
         self._deepest = 0  # parts in the longest changed function's name
         self._unread: dict[str, set[str]] = {
-            kind: set() for kind in ("not_parsed", "oversized", "past_cap", "past_work")
+            kind: set()
+            for kind in (
+                "not_parsed",
+                "refused_encoding",
+                "oversized",
+                "past_cap",
+                "past_work",
+            )
         }
         self._base_unread: set[str] = set()
         self._parsed: set[str] = set()
@@ -1587,11 +1719,13 @@ class Lister:
         # New and old versions are counted apart, so old ones can't crowd out
         # the files to list from.
         self._new_bytes = self._old_bytes = 0
-        self._steps = 0
+        self._steps = self._old_steps = 0
 
-    def _use(self, rel: str, raw: bytes, use: Callable[[_Reader], None]) -> str:
+    def _use(
+        self, rel: str, raw: bytes, use: Callable[[_Reader], None], *, old: bool = False
+    ) -> str:
         """Parse a source and hand it to ``use``; returns why that failed, if so."""
-        left = MAX_RUN_STEPS - self._steps
+        left = MAX_RUN_STEPS - (self._old_steps if old else self._steps)
         if left <= 0:
             return "past_work"
         work = _Work(min(MAX_FILE_STEPS, left))
@@ -1599,81 +1733,97 @@ class Lister:
             use(_Reader(rel, raw, work))
         except OutOfWork:
             return "past_work"
+        except RefusedEncoding:
+            return "refused_encoding"
         except UnreadableSource, RecursionError, MemoryError:
             return "not_parsed"
         finally:
-            self._steps += min(work.used, work.limit)
-            if work.used > _LARGE_TREE_STEPS:
+            used = min(work.used, work.limit)
+            if old:
+                self._old_steps += used
+            else:
+                self._steps += used
+            if used > _LARGE_TREE_STEPS:
                 # A tree and its scopes refer to each other. Free a large one
                 # before the next is parsed.
                 gc.collect()
         return ""
 
-    def _use_new(self, rel: str, raw: bytes, use: Callable[[_Reader], None]) -> bool:
+    def takes(self, rel: str, raw: bytes) -> bool:
+        """Whether a source is within the limits on size; one that isn't is named.
+
+        One that is counts toward the run's limit from then on. So a caller can
+        ask before it works out what the change did to the file.
+        """
+        if rel in self._parsed:
+            return True
         if len(raw) > MAX_SOURCE_BYTES:
-            failed = "oversized"
-        elif rel not in self._parsed and self._new_bytes + len(raw) > MAX_PARSED_BYTES:
-            failed = "past_cap"
+            self._unread["oversized"].add(rel)
+        elif self._new_bytes + len(raw) > MAX_PARSED_BYTES:
+            self._unread["past_cap"].add(rel)
         else:
-            if rel not in self._parsed:
-                self._parsed.add(rel)
-                self._new_bytes += len(raw)
-            failed = self._use(rel, raw, use)
+            self._parsed.add(rel)
+            self._new_bytes += len(raw)
+            return True
+        return False
+
+    def _use_new(self, rel: str, raw: bytes, use: Callable[[_Reader], None]) -> bool:
+        if not self.takes(rel, raw):
+            return False
+        failed = self._use(rel, raw, use)
         if failed:
             self._unread[failed].add(rel)
         return not failed
 
-    def _lost(
-        self, rel: str, base: bytes | None, removed: _Ranges
-    ) -> frozenset[str] | None:
-        """The functions in a file's old version that ``removed`` takes lines from."""
-        spans: list[_Function] = []
-        if base is not None and len(base) <= MAX_SOURCE_BYTES:
-            self._old_bytes += len(base)
+    def _old_functions(self, rel: str, old: bytes | None) -> list[_Function] | None:
+        """The functions in a file's old version, or None if it can't be read."""
+        found: list[_Function] = []
+        if old == b"":
+            return found
+        if old is not None and len(old) <= MAX_SOURCE_BYTES:
+            self._old_bytes += len(old)
             if self._old_bytes <= MAX_PARSED_BYTES and not self._use(
-                rel, base, lambda reader: spans.extend(reader.spans())
+                rel, old, lambda reader: found.extend(reader.spans()), old=True
             ):
-                gone = _Changes(removed)
-                return frozenset(f.name for f in spans if gone.reach(f.start, f.end))
+                return found
         self._base_unread.add(rel)
         return None
 
     def add_changed(
-        self,
-        rel: str,
-        raw: bytes,
-        ranges: _Ranges,
-        old: tuple[bytes | None, _Ranges] | None = None,
+        self, rel: str, raw: bytes, ranges: _Ranges, old: bytes | None = None
     ) -> None:
         """Add a changed file: its source, and the lines the change touches in it.
 
-        ``old`` is for a file that lost lines: its old version, or None where
-        that can't be read, and the lines gone from it. Ranges are as
-        :class:`_Changes` takes them.
+        ``ranges`` are as :class:`_Changes` takes them. ``old`` is the file's old
+        version: empty for a new file, and None for one that can't be read.
         """
-        spans: list[_Function] = []
-        if not self._use_new(rel, raw, lambda reader: spans.extend(reader.spans())):
+        functions: list[_Function] = []
+        if not self._use_new(rel, raw, lambda r: functions.extend(r.spans())):
             return
-        lost = self._lost(rel, *old) if old is not None else None
-        changed = _Changed(rel, raw, _Changes(ranges), lost)
-        self._changed.append(changed)
-        for function in filter(changed.alters, spans):
-            self._add_target(rel, function.name, function.name)
-            owner, _, last = function.name.rpartition(".")
-            if last in ("__init__", "__new__"):
-                self._add_target(rel, owner, function.name)  # Calling a class does.
+        changes = _Changes(ranges)
+        altered = _altered(functions, changes, self._old_functions(rel, old))
+        self._changed.append(_Changed(rel, raw, changes, altered))
+        module = _Module(_module_parts(rel), {})
+        # A class has one name object, so this set hashes a long one only once.
+        added: set[str] = set()
 
-    def _add_target(self, rel: str, own: str, shown: str) -> None:
-        module = _module_parts(rel)
-        name = ".".join((*module, own))
-        if not own or name in self._exact:
-            return
-        self._exact[name] = target = _Target(module, shown)
-        *_, last = parts = own.split(".")
-        self._called_names.add(last)
-        self._deepest = max(self._deepest, len(parts))
-        if module:
-            self._loose.setdefault((own, module[-1]), []).append(target)
+        def add(name: str, tail: str) -> None:
+            if name and name not in added:
+                added.add(name)
+                front = _front(name)
+                module.functions.setdefault(_digest(front), tail)
+                # What a file calls it, and what its own file's meanings do.
+                self._called_names.update((_own(name), _own(front)))
+                self._deepest = max(self._deepest, name.count(".") + 1)
+
+        for function in itertools.compress(functions, altered):
+            add(function.name, "")
+            own = _own(function.name)
+            if own in ("__init__", "__new__"):
+                add(function.owner, f".{own}")  # Calling a class does.
+        if module.functions:
+            last = module.parts[-1] if module.parts else ""
+            self._modules.setdefault(last, []).append(module)
 
     @property
     def has_targets(self) -> bool:
@@ -1704,28 +1854,35 @@ class Lister:
         if self._use_new(rel, raw, lambda r: self._keep(r, self._callers(r))):
             self._read.add(rel)
 
-    def _target_of(self, meaning: str, reader: _Reader) -> _Target | None:
-        """The changed function a dotted name means in a file."""
+    def _target_of(self, meaning: str, reader: _Reader) -> str | None:
+        """The name of the changed function a dotted name means in a file."""
         folder = reader.rel.rpartition("/")[0]
         dotted = meaning.replace("()", "")
-        if dotted.rpartition(".")[2] not in self._called_names:
+        if _own(dotted) not in self._called_names:
             return None
-        if dotted.startswith(":"):
-            return self._exact.get(dotted[1:])
-        parts = dotted.split(".")
-        for cut in range(len(parts) - 1, max(0, len(parts) - 1 - self._deepest), -1):
-            targets = self._loose.get((".".join(parts[cut:]), parts[cut - 1]), ())
-            reader.spend(1 + len(targets))
-            module = tuple(parts[:cut]) if targets else ()
-            for target in targets:
-                left = len(target.module) - cut
-                if left < 0 or target.module[left:] != module:
+        exact = dotted.startswith(":")
+        parts = dotted.lstrip(":").split(".")
+        count = len(parts)
+        # A file at the repository's top level can be the module "" itself.
+        last = -1 if exact else 0
+        for cut in range(count - 1, max(last, count - 1 - self._deepest), -1):
+            modules = self._modules.get(parts[cut - 1] if cut else "", ())
+            reader.spend(1 + len(modules))
+            path, name = tuple(parts[:cut]), b""
+            for module in modules:
+                left = len(module.parts) - cut
+                if left < 0 or module.parts[left:] != path or (exact and left):
                     continue
                 # The import starts at a folder Python can search: not one
                 # inside a package, unless the caller runs from there.
-                root = "/".join(target.module[:left])
-                if not root or root == folder or root not in self._package_dirs:
-                    return target
+                root = "/".join(module.parts[:left])
+                if root and root != folder and root in self._package_dirs:
+                    continue
+                if not name:
+                    reader.spend(count - cut)
+                    name = _digest(_front(_path_name(parts[cut:])))
+                if name in module.functions:
+                    return ".".join(parts[cut:]) + module.functions[name]
         return None
 
     def _callers(self, reader: _Reader) -> Callable[[_Site], _Why | None]:
@@ -1734,7 +1891,7 @@ class Lister:
         A site counts from the outermost function around a call, or from the
         call's own lines where there is none.
         """
-        targets: dict[str, _Target | None] = {}  # by what a callee can mean
+        targets: dict[str, str | None] = {}  # by what a callee can mean
         called: dict[int, str] = {}  # by the outermost function's scope
         lines: dict[int, str] = {}
         for call in reader.calls:
@@ -1749,11 +1906,11 @@ class Lister:
             if target is None:
                 continue
             if outer is not None:
-                called[id(outer)] = target.shown
+                called[id(outer)] = target
                 continue
             reader.spend(node.end_lineno - node.lineno)
             for line in range(node.lineno, node.end_lineno + 1):
-                lines.setdefault(line, target.shown)
+                lines.setdefault(line, target)
 
         def why(site: _Site) -> _Why | None:
             if site.outer is not None:
@@ -1775,7 +1932,8 @@ class Lister:
         what an unchanged line does, as when a new parameter is in the frame of
         an old ``raise``. Its outermost function changes with it.
         """
-        altered = {id(f.outer) for f in reader.functions if changed.alters(f)}
+        functions = itertools.compress(reader.functions, changed.altered)
+        altered = {id(function.outer) for function in functions}
         calls = self.may_call(changed.raw)
         caller = self._callers(reader) if calls else lambda site: None
 
@@ -1864,13 +2022,13 @@ def list_candidates(
     sources: Mapping[str, bytes],
     changed: Mapping[str, _Ranges],
     *,
-    old: Mapping[str, tuple[bytes | None, _Ranges]] | None = None,
+    old: Mapping[str, bytes] | None = None,
     limit: int = MAX_CANDIDATES,
 ) -> Listing:
     """The candidates in ``sources``, the tracked Python files, by their paths.
 
     ``changed`` and ``old`` map each changed file to what
-    :meth:`Lister.add_changed` takes.
+    :meth:`Lister.add_changed` takes. One that ``old`` leaves out couldn't be read.
     """
     lister = Lister(
         (rel.rpartition("/")[0] for rel in sources if is_package_file(rel)),

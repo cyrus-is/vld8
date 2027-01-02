@@ -7,6 +7,7 @@ Dependency-free (no pytest, no network, no sleeps): run from the repo root with
 """
 
 import codecs
+import functools
 import gc
 import json
 import os
@@ -259,6 +260,9 @@ def test_secret_lists_and_near_misses() -> None:
                 raise ValueError(f"bad token {token}")  # LIST
             log.warning("rejected %s", token)  # LIST
             print(settings.API_KEY)  # LIST
+            log.bind(token=token).info("login")  # LIST
+            log.bind(token).opt(depth=1).info("login")  # LIST
+            logging.getLogger(settings.api_key).info("login")  # LIST
             [print(cookie) for cookie in jar]  # LIST
         """,
     )
@@ -281,6 +285,15 @@ def test_secret_lists_and_near_misses() -> None:
                     print(token)  # LIST
                 return deepest
             return lambda: subprocess.run(["login", token])  # LIST
+        def refreshed(token):
+            def only_assigns():
+                nonlocal token
+                token = fetch()
+                try:
+                    connect()
+                except OSError:
+                    raise  # LIST
+            return only_assigns
         """,
     )
     near_misses = """\
@@ -302,6 +315,9 @@ def test_secret_lists_and_near_misses() -> None:
             except OSError:
                 cleanup(password)
                 math.log(2)
+                log.records.error(password)
+                log.bind(x=1).records.error(password)
+                store.put(password).save()
                 def later():
                     raise ValueError
             else:
@@ -361,6 +377,13 @@ def test_secret_lists_and_near_misses() -> None:
             found = [len(token) for token in rows]
             try:
                 connect(found)
+            except OSError:
+                raise
+        def assigns_a_global(user):
+            global password
+            password = user
+            try:
+                connect(user)
             except OSError:
                 raise
         try:
@@ -440,6 +463,8 @@ def test_double_lists_and_near_misses() -> None:
             return True
         async def _stub_send(message):  # LIST
             raise TimeoutError
+        def sendFake(message):  # LIST
+            return True
         send_stub = lambda message: True  # LIST
         class FakeMailer:
             def __init__(self, host):  # LIST
@@ -483,6 +508,9 @@ def test_double_lists_and_near_misses() -> None:
             mock.patch("app.send", new_callable=lambda message: True)
             mock.patch.object(app, "send", create=lambda message: True)
             mock.Mock(spec=lambda message: True)
+            mock.Mock(spec_set=lambda message: True)
+            mock.patch("app.send", autospec=lambda message: True)
+            mock.patch("app.send", spec_set=lambda message: True)
             dispatch.object(app, "send", lambda message: True)
             monkeypatch.setattr(mailer, "error", fake_errors)
             sorted(rows, key=lambda row: 0)
@@ -510,6 +538,12 @@ def test_double_lists_and_near_misses() -> None:
         def fake_client(tmp_path):
             return 5
         def helper(message):
+            return True
+        def mockup(message):
+            return True
+        def unfake(message):
+            return True
+        def _(message):
             return True
         def test_fake(tmp_path):
             pass
@@ -590,6 +624,7 @@ def test_departure_lists_and_near_misses() -> None:
         """,
     )
     guards = {
+        "called alone": "require_user(request)",
         "assigned": "user = require_user(request)",
         "assigned with a type": "user: User = require_user(request)",
         "awaited and assigned": "user = await require_user(request)",
@@ -638,6 +673,42 @@ def test_departure_lists_and_near_misses() -> None:
             log.info("b")
         @auth.task
         def logs_nothing():
+            pass
+        @auth.job
+        def binds_a():
+            lg = log.bind(x=1)
+        @auth.job
+        def binds_b():
+            lg = log.bind(x=1)
+        @auth.job
+        def binds_nothing():
+            pass
+        @auth.run
+        def compares_a(r):
+            if require(r) is None: raise ValueError
+        @auth.run
+        def compares_b(r):
+            if require(r) is None: raise ValueError
+        @auth.run
+        def compares_nothing(r):
+            pass
+        @auth.step
+        def joins_a(r):
+            if not require(r) and r: raise ValueError
+        @auth.step
+        def joins_b(r):
+            if not require(r) and r: raise ValueError
+        @auth.step
+        def joins_nothing(r):
+            pass
+        @auth.turn
+        def names_a(r):
+            if not (user := require(r)): raise ValueError
+        @auth.turn
+        def names_b(r):
+            if not (user := require(r)): raise ValueError
+        @auth.turn
+        def names_nothing(r):
             pass
         @app.command("a")
         def late_a(x):
@@ -936,6 +1007,26 @@ def test_scope_includes_callers() -> None:
     )
 
 
+def test_callers_of_long_names() -> None:
+    long = "f" * 600
+    lib = f"def {long}(x):\n    return x\nclass {long.upper()}:\n"
+    lib += "    def __init__(self, x):\n        self.x = x\n"
+    lib += "    def method(self):\n        return self.x\n"
+    lib += "    def user(self):\n        os.system(self.method())\n"
+    lib += f"def near(x):\n    os.system({long}(x))\n"
+    user = f"import os, lib\ndef far(x):\n    os.system(lib.{long}(x))\n"
+    user += f"def made(x):\n    os.system(lib.{long.upper()}(x))\n"
+    user += f"def called(x):\n    os.system(lib.{long.upper()}.method(x))\n"
+    files = {"lib.py": f"import os\n{lib}", "user.py": user}
+    for name, line, want in (
+        ("function", 3, [("lib.py", 12), ("user.py", 3)]),
+        ("class", 6, [("user.py", 5)]),
+        ("class's method", 8, [("lib.py", 10), ("user.py", 7)]),
+    ):
+        got = _callers(files, {"lib.py": [(line, line)]})
+        check(f"callers: those of a long-named {name} are found", got == want, got)
+
+
 def test_deletions_without_an_old_version() -> None:
     files = {
         "lib.py": "def f(x):\n    a()\n    b()\n\n\ndef g(x):\n    c()\n",
@@ -947,7 +1038,9 @@ def test_deletions_without_an_old_version() -> None:
     def called(cut: int, old: bytes | None) -> tuple[list[int], list[str]]:
         """The sites listed when a deletion sits just after line ``cut``."""
         listing = candidates.list_candidates(
-            sources, {"lib.py": [(cut + 1, cut)]}, old={"lib.py": (old, [(1, 1)])}
+            sources,
+            {"lib.py": [(cut + 1, cut)]},
+            old={} if old is None else {"lib.py": old},
         )
         return [c["lineStart"] for c in listing.candidates], listing.base_unread
 
@@ -960,10 +1053,26 @@ def test_deletions_without_an_old_version() -> None:
             got,
         )
     got = called(2, b"# only a comment went\n" + sources["lib.py"])
-    check("old version: a line gone from inside a function changes it", got[0] == [4])
+    check("old version: one with the same functions says none changed", got == ([], []))
     with mock.patch.object(candidates, "MAX_PARSED_BYTES", 250):
         got = called(2, b"#" * 251)
     check("old version: one past the parse cap is named", got == ([4], ["lib.py"]), got)
+    # Old versions that take every step a run may.
+    heavy = b"f();" * 2_000 + b"\n"
+    launch = b"import os\nos.system(x)\n"
+    with mock.patch.object(candidates, "MAX_RUN_STEPS", 5_000):
+        listing = candidates.list_candidates(
+            {name: launch for name in ("a.py", "b.py", "c.py", "new.py")},
+            {name: [(2, 2)] for name in ("a.py", "b.py", "c.py", "new.py")},
+            old={"a.py": heavy, "b.py": heavy, "c.py": launch, "new.py": b""},
+        )
+    check(
+        "old version: those past the work limit are named, and take none of the "
+        "steps of the files to list from",
+        (len(listing.candidates), listing.past_work, listing.base_unread)
+        == (4, [], ["a.py", "b.py", "c.py"]),
+        listing,
+    )
 
 
 DELETIONS_BASE = """\
@@ -990,6 +1099,23 @@ def last(cmd):
     other(cmd)
     subprocess.run(cmd)
 """
+# Two definitions of one name, which one line tells apart, and a method.
+TWICE = """\
+import subprocess, sys
+if sys.platform == "win32":
+    def start(cmd):
+        check(cmd)
+        subprocess.run(cmd)
+else:
+    def start(cmd):
+        subprocess.run(cmd)
+class Job:
+    @login_required
+    def method(self, cmd):
+        subprocess.run(cmd)
+    def plain(self, cmd):
+        subprocess.run(cmd)
+"""
 
 
 def test_deletions_in_a_real_diff() -> None:
@@ -1003,6 +1129,16 @@ def test_deletions_in_a_real_diff() -> None:
     moved = base.replace(other, "") + "\n\n" + other.rstrip("\n") + "\n"
     both = ["admin", "caller"]
     shorter = base.replace("    x = 1\n", "")
+    added = f"{guard}def audit(x):\n    return x\n\n\n"
+    topped = "".join(f"# {i}\n" for i in range(12)) + base
+    split = base.replace("\n\n\ndef caller", "\n    check(cmd)\n\n\ndef caller")
+    into = "\n\n\ndef inserted(cmd):\n    check(cmd)\n"
+    close = f"{guard}def first(cmd):\n    subprocess.run(cmd)\n"
+    close = f"import subprocess\n{close}{close.replace('first', 'second')}"
+    gone = f"{guard}def first(cmd):\n    subprocess.run(cmd)\n"
+    renamed = TWICE.replace("class Job", "class Task")
+    unguarded = renamed.replace(f"    {guard}", "")
+    unchecked = TWICE.replace("        check(cmd)\n", "")
     cases = [
         ("the only decorator", "a.py", base, base.replace(guard, ""), both),
         ("the outer decorator", "a.py", above, above.replace(guard, ""), both),
@@ -1011,6 +1147,39 @@ def test_deletions_in_a_real_diff() -> None:
         ("a function between two", "a.py", base, base.replace(other, ""), []),
         ("a line, in a renamed file", "b.py", base, shorter, both),
         ("nothing, moving a function", "a.py", base, moved, ["last", "other"]),
+        (
+            "a decorator that a new function takes",
+            "a.py",
+            base,
+            base.replace(guard, added + guard).replace(
+                f"{guard}def admin", "def admin"
+            ),
+            both,
+        ),
+        (
+            "the only decorator, with lines added above",
+            "a.py",
+            base,
+            topped.replace(guard, ""),
+            both,
+        ),
+        (
+            "nothing, putting a new function inside one",
+            "a.py",
+            split,
+            split.replace("\n    check(cmd)\n", into),
+            ["last", "other"],
+        ),
+        ("a function right above one", "a.py", close, close.replace(gone, ""), []),
+        ("nothing, renaming a class", "a.py", TWICE, renamed, []),
+        (
+            "a method's decorator, its class renamed",
+            "a.py",
+            TWICE,
+            unguarded,
+            ["method"],
+        ),
+        ("what told two of a name apart", "a.py", TWICE, unchecked, ["start", "start"]),
     ]
     with tempfile.TemporaryDirectory(prefix="vld8-cand-cut-") as tmp:
         root = Path(tmp).resolve()
@@ -1024,7 +1193,7 @@ def test_deletions_in_a_real_diff() -> None:
                 next(
                     line.split()[1].split("(")[0]
                     for line in reversed(lines[: c["lineStart"]])
-                    if line.startswith("def ")
+                    if line.lstrip().startswith("def ")
                 )
                 for c in doc["candidates"]
             ]
@@ -1203,12 +1372,14 @@ def test_hostile_sources_are_named() -> None:
         "raw_escapes.py": b"# coding: raw-unicode-escape\nx = 1\n",
         "utf16.py": "x = 1\n".encode("utf-16"),
     }
+    refused = {"utf7.py", "escapes.py", "raw_escapes.py"}
     good = {"good.py": b"import os\nos.system(x)\n"}
     listing = _listing({**bad, **good})
     check(
-        "hostile: each unparsable source is named",
-        listing.not_parsed == sorted(bad),
-        set(bad) ^ set(listing.not_parsed),
+        "hostile: each unparsable source is named, and each refused for its encoding",
+        listing.refused_encoding == sorted(refused)
+        and listing.not_parsed == sorted(bad.keys() - refused),
+        (listing.not_parsed, listing.refused_encoding),
     )
     check(
         "hostile: the rest are still read",
@@ -1236,7 +1407,7 @@ def test_hostile_sources_are_named() -> None:
         codecs.unregister(find)
     check(
         "hostile: a source that decodes to more lines than git sees is named",
-        (got.not_parsed, got.files_read) == (["a.py"], 1),
+        (got.refused_encoding, got.files_read) == (["a.py"], 1),
         got,
     )
     reader = mock.patch.object(candidates, "_Reader", side_effect=RecursionError)
@@ -1330,42 +1501,58 @@ def test_size_limits_are_named() -> None:
     )
 
 
-def _work(source: str, callee: str = "") -> tuple[int, int]:
-    """The Python steps taken to list ``source``, and the most memory held.
+def _work(source: str, callee: str = "") -> tuple[int, int, int, int]:
+    """What listing ``source`` takes: its steps, its work, and its memory.
 
-    Steps are lines run and jumps taken, so they don't depend on the machine.
+    In order: the Python steps, which are lines run and jumps taken; the
+    characters of the strings that calls were given first, or were methods of,
+    which is what one C call can scan; the most memory held; and the steps the
+    lister counted. None but the memory depends on the machine.
     """
-    files = {"tests/test_a.py": source.encode()}
-    changed: Ranges = {"tests/test_a.py": [(1, 10**6)]}
-    if callee:
-        files["lib.py"], changed = callee.encode(), {"lib.py": [(1, 10**6)]}
-    steps = 0
+    raw = source.encode()
+
+    def run() -> int:
+        lister = candidates.Lister()
+        if callee:
+            lister.add_changed("lib.py", callee.encode(), [(1, 10**6)], b"")
+            lister.add_tracked("tests/test_a.py", raw)
+        else:
+            lister.add_changed("tests/test_a.py", raw, [(1, 10**6)], raw + b"\n")
+        lister.finish()
+        return lister._steps + lister._old_steps
+
+    steps = scanned = 0
 
     def step(*_: Any) -> None:
         nonlocal steps
         steps += 1
 
+    def call(_code: Any, _offset: int, _callee: Any, first: Any) -> None:
+        nonlocal scanned
+        if isinstance(first, str):
+            scanned += len(first)
+
     watch, tool = sys.monitoring, 4
-    events = watch.events.LINE | watch.events.JUMP
+    events = {watch.events.LINE: step, watch.events.JUMP: step, watch.events.CALL: call}
     watch.use_tool_id(tool, "test_candidates")
     try:
-        for event in (watch.events.LINE, watch.events.JUMP):
-            watch.register_callback(tool, event, step)
-        watch.set_events(tool, events)
-        candidates.list_candidates(files, changed)
+        for event, callback in events.items():
+            watch.register_callback(tool, event, callback)
+        watch.set_events(tool, functools.reduce(int.__or__, events))
+        counted = run()
     finally:
         watch.set_events(tool, 0)
         watch.free_tool_id(tool)
     gc.collect()
     tracemalloc.start()
-    candidates.list_candidates(files, changed)
+    run()
     peak = tracemalloc.get_traced_memory()[1]
     tracemalloc.stop()
-    return steps, peak
+    return steps, scanned, peak, counted
 
 
 def test_work_grows_with_the_source() -> None:
-    """Twice the source takes about twice the steps and the memory, not four times."""
+    """Work and memory grow about as the source does, not with its square."""
 
     def long_name(head: str, unit: str) -> Callable[[int], str]:
         return lambda n: head.replace("NAME", "A" * (100 * n)) + unit * n
@@ -1404,9 +1591,11 @@ def test_work_grows_with_the_source() -> None:
     }
     _work("def fake(token): 0\n")  # Loads what a first run loads.
     for name, make in shapes.items():
-        (steps, peak), (steps2, peak2) = _work(make(200)), _work(make(400))
-        growth = (round(steps2 / steps, 2), round(peak2 / peak, 2))
-        check(f"growth: {name}", max(growth) < 2.8, growth)
+        small, large = make(200), make(400)
+        size = len(large) / len(small)
+        pairs = zip(_work(small), _work(large), strict=True)
+        growth = [round(b / a / size, 2) for a, b in pairs]
+        check(f"growth: {name}", max(growth) < 1.4, growth)
     # Many callees, each with a long dotted name that ends like a changed function.
     calls = [
         _work(
@@ -1415,12 +1604,76 @@ def test_work_grows_with_the_source() -> None:
         for n in (100, 200)
     ]
     check("growth: long dotted names and calls", calls[1] / calls[0] < 2.8, calls)
+    # One name with many meanings, each long, looked at in every call of it.
+    names = [f"{chr(98 + i)}{'aA' * 499}" for i in range(16)]
+    source = "".join(f"import {name} as q\nx = q.error\n" for name in names)
+    source += "def f(token):\n try: 0\n except E:\n" + "  x()\n" * 200
+    _, scanned, _, counted = _work(source)
+    check(
+        "growth: a scan of a long name costs steps by its length",
+        scanned / counted < 500,
+        (scanned, counted),
+    )
+
+
+def test_changed_functions_take_little_memory() -> None:
+    """Neither a file's path nor the names around a function are kept for each."""
+
+    def held(path: str, name: str) -> int:
+        methods = "".join(f" def a{i:04}(s): 0\n" for i in range(2_000))
+        raw = f"class {name}:\n{methods}".encode()
+        lister = candidates.Lister()
+        tracemalloc.start()
+        lister.add_changed(path, raw, [(1, 10**6)], b"")
+        gc.collect()
+        size = tracemalloc.get_traced_memory()[0]
+        tracemalloc.stop()
+        check("memory: every function is kept", len(lister._called_names) == 2_000)
+        return size - len(raw)
+
+    short, long = held("a.py", "A"), held("d/" * 500 + "a.py", "A" * 400)
+    check(
+        "memory: long names around functions add little",
+        long < 1.1 * short,
+        (short, long),
+    )
+
+
+_SEEDED = """\
+import sys
+sys.path.insert(0, sys.argv[1])
+from vld8 import candidates
+lister = candidates.Lister()
+lister.add_changed("a.py", sys.stdin.buffer.read(), [(1, 999)], b"")
+print(lister.finish(), lister._steps)
+"""
+
+
+def test_output_is_the_same_under_any_hash_seed() -> None:
+    """Python orders a set of strings another way in each process."""
+    chain = ".error()" * 15
+    source = "import log\nx = log.error\n"
+    for i in range(15):
+        source += f"import q{i}\ny = q{i}{chain}\nx = q{i}{chain}{chain}.error\n"
+    source += "def f(token):\n  try: 0\n  except E:\n" + "    x()\n" * 9
+    got = {
+        subprocess.run(
+            [sys.executable, "-c", _SEEDED, str(ROOT)],
+            input=source.encode(),
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            check=True,
+            capture_output=True,
+        ).stdout
+        for seed in ("0", "1", "2", "3")
+    }
+    check("seeds: four give the same output and steps", len(got) == 1, got)
+    check("seeds: and it lists the calls", b"x is called inside an except" in min(got))
 
 
 def test_work_limits() -> None:
     check(
         "names: two long ones that start alike stay different",
-        len({candidates._qualified("", "a" * 999 + end) for end in "bc"}) == 2,
+        len({candidates._front("a" * 999 + end) for end in "bc"}) == 2,
     )
     launch = "import os\nos.system(x)\n"
     heavy = launch + "f();" * 2_000 + "\n"
@@ -1749,6 +2002,7 @@ def test_prepare_names_what_it_could_not_read() -> None:
                 ".gitattributes": "*.py binary -diff\n",
                 "marked.py": f"{launch}def f(x):\n    return x\n",
                 "broken.py": "def f(:\n",
+                "written_in_escapes.py": f"# coding: unicode_escape\n{launch}",
                 "big.py": launch + "#" * candidates.MAX_SOURCE_BYTES,
                 "huge.py": "x = 1\n" * 300_000,
                 "old.py": None,
@@ -1770,6 +2024,7 @@ def test_prepare_names_what_it_could_not_read() -> None:
         check(
             "prepare: names each file it couldn't list from",
             cov["notParsed"]["paths"] == ["broken.py"]
+            and cov["encodingRefused"]["paths"] == ["written_in_escapes.py"]
             and cov["oversized"]["paths"] == ["big.py", "huge.py", "huge_caller.py"]
             and cov["oversized"]["count"] == 3
             and cov["pastReadCap"]["count"] == 0
@@ -1788,12 +2043,17 @@ def test_prepare_names_what_it_could_not_read() -> None:
         unruled = [u for u in got.prepare_doc["unruled"] if u["kind"] == kind]
         why = "no candidates were listed from a changed file"
         check(
-            "prepare: a changed file over the size limit is unruled and the run is "
-            "partial; one that doesn't parse, or a caller, is only named",
-            unruled
+            "prepare: a changed file over the size limit, or in a refused encoding, is "
+            "unruled and the run is partial; one that doesn't parse, or a caller, is "
+            "only named",
+            [(u["path"], u["reason"]) for u in unruled]
             == [
-                {"kind": kind, "reason": f"{why} over 512 KiB", "path": rel}
-                for rel in ("big.py", "huge.py")
+                (
+                    "written_in_escapes.py",
+                    f"{why} in an encoding that can hide code from a reader",
+                ),
+                ("big.py", f"{why} over 512 KiB"),
+                ("huge.py", f"{why} over 512 KiB"),
             ]
             and got.prepare_doc["partial"] is True,
             unruled,
@@ -1808,7 +2068,7 @@ def test_prepare_names_what_it_could_not_read() -> None:
         check(
             "prepare: changed files past the read cap are named, then counted",
             cov["pastReadCap"]
-            == {"count": 3, "paths": ["marked.py"], "truncated": True},
+            == {"count": 4, "paths": ["marked.py"], "truncated": True},
             cov["pastReadCap"],
         )
         reason = f"{why} past the run's read cap"
@@ -1820,8 +2080,8 @@ def test_prepare_names_what_it_could_not_read() -> None:
                 {"kind": kind, "reason": reason, "path": "marked.py"},
                 {
                     "kind": kind,
-                    "reason": f"{reason}: 2 more, not named here",
-                    "omittedCount": 2,
+                    "reason": f"{reason}: 3 more, not named here",
+                    "omittedCount": 3,
                 },
             ],
             unruled,
@@ -1869,11 +2129,13 @@ def test_prepare_finds_the_changed_lines() -> None:
             },
         )
         os.symlink("one.py", repo / "was_link.py")
+        os.symlink("import os; os.system(x)", repo / "same_blob.py")
         _git(repo, "add", "-A")
         _git(repo, "update-index", "--add", "--cacheinfo", f"160000,{first},sub.py")
         _git(repo, "commit", "-qm", "links")
         _git(repo, "rm", "-q", "--cached", "sub.py")
         (repo / "was_link.py").unlink()
+        (repo / "same_blob.py").unlink()
         _commit(
             repo,
             {
@@ -1883,6 +2145,7 @@ def test_prepare_finds_the_changed_lines() -> None:
                 "one.py": long + "os.system(y)\n",
                 "two.py": long.replace("(x)", "(z)"),
                 "was_link.py": launch,
+                "same_blob.py": "import os; os.system(x)",
                 "sub.py": launch,
             },
         )
@@ -1900,6 +2163,7 @@ def test_prepare_finds_the_changed_lines() -> None:
         places = [(c["file"], c["lineStart"]) for c in doc["candidates"]]
         want = [
             ("one.py", 4),
+            ("same_blob.py", 1),
             ("sub.py", 2),
             ("two.py", 2),
             ("was_big.py", 2),
@@ -1924,6 +2188,20 @@ def test_prepare_finds_the_changed_lines() -> None:
             == [f":(literal){rel}.py" for rel in ("one", "two", "was_broken")],
             diffed,
         )
+        # Room for one.py and the three new files after it, whichever fit.
+        diffed.clear()
+        with (
+            mock.patch.object(checks, "_run_command", side_effect=watch),
+            mock.patch.object(candidates, "MAX_PARSED_BYTES", 127),
+        ):
+            capped = _prepare(repo, root, "capped").prepare_doc["coverage"]
+        check(
+            "lines: nor one past what the lister parses, which is named",
+            diffed == [":(literal)one.py"]
+            and capped["candidates"]["pastReadCap"]["paths"]
+            == ["two.py", "was_broken.py", "was_link.py"],
+            (diffed, capped["candidates"]["pastReadCap"]),
+        )
         with mock.patch.object(checks, "MAX_PATHSPEC_CHARS", 20):
             again = _prepare(repo, root, "groups").prepare_doc
         check(
@@ -1947,14 +2225,72 @@ def test_prepare_finds_the_changed_lines() -> None:
         work = doc["coverage"]["candidates"]["pastWorkLimit"]
         check(
             "lines: a changed file past the work limit is named and unruled",
-            work["count"] == 6
+            work["count"] == 7
             and not doc["candidates"]
-            and sum("past the work" in u["reason"] for u in doc["unruled"]) == 6
+            and sum("past the work" in u["reason"] for u in doc["unruled"]) == 7
             and any(
-                "6 Python file(s) past the work" in w for w in got.summary["warnings"]
+                "7 Python file(s) past the work" in w for w in got.summary["warnings"]
             ),
             work,
         )
+
+
+def test_prepare_keeps_the_pairs_git_gives() -> None:
+    """Among fewer files, git can pair renamed ones another way."""
+
+    def names(tag: str, count: int) -> str:
+        return "".join(f"{tag}_{i} = {i}\n" for i in range(count))
+
+    first = names("common", 80) + names("first", 20)
+    second = names("common", 80) + names("second", 20)
+    launch = "import os\ndef go(x):\n    os.system(x)\n"
+    with tempfile.TemporaryDirectory(prefix="vld8-cand-pairs-") as tmp:
+        root = Path(tmp).resolve()
+        repo = _new_repo(root)
+        _commit(
+            repo,
+            {
+                "a/util.py": first,
+                "y/thing.py": second,
+                "z/util.py": names("other", 50),
+            },
+        )
+        _commit(
+            repo,
+            {
+                "a/util.py": None,
+                "y/thing.py": None,
+                "z/util.py": None,
+                "c/other.py": first + launch,
+                "d/util.py": second + launch,
+            },
+        )
+        doc = _prepare(repo, root, "pairs").prepare_doc
+        places = [(c["file"], c["lineStart"]) for c in doc["candidates"]]
+        check(
+            "pairs: each renamed file lists the lines its own change added",
+            places == [("c/other.py", 103), ("d/util.py", 103)]
+            and doc["coverage"]["candidates"]["noChangedLines"]["count"] == 0,
+            (places, doc["coverage"]["candidates"]["noChangedLines"]),
+        )
+
+
+def test_prepare_bounds_one_files_hunks() -> None:
+    old = "import os\n" + "a = 1\nos.system(x)\n" * 4
+    new = old.replace("a = 1", "b = 2", 3)
+    with tempfile.TemporaryDirectory(prefix="vld8-cand-hunks-") as tmp:
+        root = Path(tmp).resolve()
+        repo = _new_repo(root)
+        _commit(repo, {"a.py": old.replace("os.system", "f") + old})
+        _commit(repo, {"a.py": old.replace("os.system", "f") + new})
+        for limit, want in ((3, 0), (2, 4)):
+            with mock.patch.object(prepare, "MAX_HUNKS", limit):
+                doc = _prepare(repo, root, f"hunks{limit}").prepare_doc
+            check(
+                f"hunks: three, with a limit of {limit}, list {want} unchanged lines",
+                len(doc["candidates"]) == want,
+                doc["candidates"],
+            )
 
 
 def test_prepare_reads_the_saved_working_tree() -> None:
@@ -2028,6 +2364,7 @@ def main() -> int:
     test_scope_is_what_the_change_touches()
     test_scope_is_the_whole_changed_function()
     test_scope_includes_callers()
+    test_callers_of_long_names()
     test_deletions_without_an_old_version()
     test_deletions_in_a_real_diff()
     test_callers_share_one_listing_with_the_change()
@@ -2039,6 +2376,8 @@ def main() -> int:
     test_odd_encodings_are_read()
     test_size_limits_are_named()
     test_work_grows_with_the_source()
+    test_changed_functions_take_little_memory()
+    test_output_is_the_same_under_any_hash_seed()
     test_work_limits()
     test_hostile_sources_finish()
     test_hidden_characters_are_escaped()
@@ -2046,6 +2385,8 @@ def main() -> int:
     test_prepare_lists_nothing_by_default()
     test_prepare_names_what_it_could_not_read()
     test_prepare_finds_the_changed_lines()
+    test_prepare_keeps_the_pairs_git_gives()
+    test_prepare_bounds_one_files_hunks()
     test_prepare_reads_the_saved_working_tree()
     test_prepare_past_the_limit_is_partial()
 
