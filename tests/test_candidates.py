@@ -552,6 +552,11 @@ def test_double_lists_and_near_misses() -> None:
                 return False
             def close(self):
                 return None
+        class Mailer:
+            def send(self, message):
+                return True
+        class FakeInherits(Mailer):
+            pass
         class TestMock:
             def setup(self, method):
                 pass
@@ -958,6 +963,8 @@ def test_scope_includes_callers() -> None:
         ("a mention", build, "print(build)", line2, "m.py"),
         ("an object passed in", "", "x.build()", line2, "m.py"),
         ("one on an attribute", maker, "x.m = Maker(x); x.m.make()", method, "m.py"),
+        ("one in a list", maker, "m = [Maker(x)]; m[0].make()", method, "m.py"),
+        ("one in a dict", maker, "m = {1: Maker(x)}; m[1].make()", method, "m.py"),
         ("a shadowed name", build, "build = 1; build()", line2, "m.py"),
     ]
     for want, cases in ((1, near), (0, far)):
@@ -1135,6 +1142,8 @@ def test_deletions_in_a_real_diff() -> None:
     into = "\n\n\ndef inserted(cmd):\n    check(cmd)\n"
     close = f"{guard}def first(cmd):\n    subprocess.run(cmd)\n"
     close = f"import subprocess\n{close}{close.replace('first', 'second')}"
+    inner = "    def inner():\n        y = 1\n        return 2\n"
+    nested = base.replace("\n\n\ndef other", f"\n{inner}\n\ndef other")
     gone = f"{guard}def first(cmd):\n    subprocess.run(cmd)\n"
     renamed = TWICE.replace("class Job", "class Task")
     unguarded = renamed.replace(f"    {guard}", "")
@@ -1171,6 +1180,13 @@ def test_deletions_in_a_real_diff() -> None:
             ["last", "other"],
         ),
         ("a function right above one", "a.py", close, close.replace(gone, ""), []),
+        (
+            "a line of a function inside one",
+            "a.py",
+            nested,
+            nested.replace("        y = 1\n", ""),
+            both,
+        ),
         ("nothing, renaming a class", "a.py", TWICE, renamed, []),
         (
             "a method's decorator, its class renamed",
@@ -1501,7 +1517,9 @@ def test_size_limits_are_named() -> None:
     )
 
 
-def _work(source: str, callee: str = "") -> tuple[int, int, int, int]:
+def _work(
+    source: str, callee: str = "", *, rel: str = "tests/test_a.py"
+) -> tuple[int, int, int, int]:
     """What listing ``source`` takes: its steps, its work, and its memory.
 
     In order: the Python steps, which are lines run and jumps taken; the
@@ -1515,9 +1533,9 @@ def _work(source: str, callee: str = "") -> tuple[int, int, int, int]:
         lister = candidates.Lister()
         if callee:
             lister.add_changed("lib.py", callee.encode(), [(1, 10**6)], b"")
-            lister.add_tracked("tests/test_a.py", raw)
+            lister.add_tracked(rel, raw)
         else:
-            lister.add_changed("tests/test_a.py", raw, [(1, 10**6)], raw + b"\n")
+            lister.add_changed(rel, raw, [(1, 10**6)], raw + b"\n")
         lister.finish()
         return lister._steps + lister._old_steps
 
@@ -1604,16 +1622,21 @@ def test_work_grows_with_the_source() -> None:
         for n in (100, 200)
     ]
     check("growth: long dotted names and calls", calls[1] / calls[0] < 2.8, calls)
-    # One name with many meanings, each long, looked at in every call of it.
+    # One name with many meanings, each long, looked at in every call of it; and
+    # imports that each start from the file's folder.
     names = [f"{chr(98 + i)}{'aA' * 499}" for i in range(16)]
-    source = "".join(f"import {name} as q\nx = q.error\n" for name in names)
-    source += "def f(token):\n try: 0\n except E:\n" + "  x()\n" * 200
-    _, scanned, _, counted = _work(source)
-    check(
-        "growth: a scan of a long name costs steps by its length",
-        scanned / counted < 500,
-        (scanned, counted),
-    )
+    calls = "".join(f"import {name} as q\nx = q.error\n" for name in names)
+    calls += "def f(token):\n try: 0\n except E:\n" + "  x()\n" * 200
+    for name, rel, source in (
+        ("a long name", "a.py", calls),
+        ("a long path", "d/" * 2_000 + "a.py", "from . import a\n" * 200),
+    ):
+        _, scanned, _, counted = _work(source, rel=rel)
+        check(
+            f"growth: a scan of {name} costs steps by its length",
+            scanned / counted < 500,
+            (scanned, counted),
+        )
 
 
 def test_changed_functions_take_little_memory() -> None:
