@@ -150,8 +150,9 @@ CHECKS: tuple[Check, ...] = (
         "library or pytest; guards applied by a framework, given as a "
         "parameter's default or a decorator's argument, or opened by with; a missing "
         "decorator that is the siblings' outermost one; a guard that is a method of "
-        "a parameter or a local value; functions registered by a call, a table or a "
-        "naming convention, or defined inside another function",
+        "a parameter or a local value; in test files, a guard whose result is "
+        "assigned; functions registered by a call, a table or a naming convention, or "
+        "defined inside another function",
     ),
 )
 
@@ -165,7 +166,10 @@ SCOPE_BLIND_SPOT = (
     "through a re-export, an inherited method, an object passed in, or an object "
     "kept on an attribute or opened by with; a function passed as a value, as in "
     "map(build, xs) or Depends(build); a function decorated with a changed decorator; "
-    "a changed property; and a caller of a function the change removed. A site "
+    "a changed property; and a caller of a function the change removed. The old and "
+    "new versions' functions are matched by name, so two changes aren't seen: a "
+    "function cut short by a new one put inside it, and a deletion from one whose "
+    "class is renamed too. A site "
     "outside those functions isn't listed when the change alters only what reaches "
     "it, such as a module's constant or a class's attribute."
 )
@@ -552,6 +556,7 @@ class _Reader:
     def __init__(self, rel: str, raw: bytes, work: _Work) -> None:
         tree, text = _parse(raw)
         self.rel = rel
+        self.is_test = is_test_path(rel)
         self.spend = work.spend
         self.lines = [line.removesuffix("\r") for line in text.split("\n")]
         self.module = _Scope("module", tree, None)
@@ -958,7 +963,7 @@ class _Reader:
 
     def sites(self) -> list[_Site]:
         found = [*self._launch_sites(), *self._secret_sites(), *self._departures()]
-        if is_test_path(self.rel):
+        if self.is_test:
             found.extend(self._double_sites())
         return sorted(found, key=lambda s: (s.start, s.column, s.end, s.check_id))
 
@@ -1293,7 +1298,8 @@ class _Reader:
         """The guard a function opens with, after its docstring, if any.
 
         A call on its own, assigned or awaited, or ``if [not] guard(...)`` whose
-        body ends in a raise, a return or a call.
+        body ends in a raise, a return or a call. In a test file, an assigned call
+        is nearly always setup, so it isn't one there.
         """
         body = function.node.body
         first = body[0]
@@ -1302,6 +1308,8 @@ class _Reader:
                 return None
             first = body[1]
         if isinstance(first, (ast.Expr, ast.Assign, ast.AnnAssign)):
+            if self.is_test and not isinstance(first, ast.Expr):
+                return None
             call = _called(first.value)
         elif isinstance(first, ast.If) and (
             isinstance(last := first.body[-1], (ast.Raise, ast.Return))

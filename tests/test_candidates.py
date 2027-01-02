@@ -603,6 +603,13 @@ def test_departure_lists_and_near_misses() -> None:
         )
         found = [c["lineStart"] for c in _listing({"app.py": source}).candidates]
         check(f"departure: a guard {name} counts", found == [7], found)
+        in_test = _listing({"tests/test_app.py": source}).candidates
+        want = [] if "assigned" in name else [7]
+        check(
+            f"departure: a guard {name}, in a test file",
+            [c["lineStart"] for c in in_test] == want,
+            in_test,
+        )
     near_misses = """\
         import functools, logging, pytest
         from web import app, auth, login_required
