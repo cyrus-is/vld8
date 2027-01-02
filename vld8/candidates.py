@@ -64,14 +64,17 @@ _MAX_MEANINGS = 16
 _MAX_CHAIN = 32
 _MAX_DOTTED_CHARS = 1024
 _MAX_NAME_CHARS = 500
-# The largest source parsed, and the most parsed in a run. Only these bound the
-# time Python's own parser takes, which for some sources is quadratic: one long
-# f-string of this size took 5 seconds, and a run of nothing else 6 minutes.
+# The largest source parsed, and the most parsed in a run: this much of the new
+# versions, and as much again of the old ones. Only these bound the time Python's
+# own parser takes, which for some sources is quadratic: one long f-string of this
+# size took 5 seconds. A changed file is parsed twice and its old version once, so
+# a run of nothing else took 9 minutes.
 MAX_SOURCE_BYTES = 512 * 1024
 MAX_PARSED_BYTES = 16 * 1024 * 1024
-# The steps one file, and a run, may take once parsed. The largest module in the
-# standard library takes under 100,000, and as much of the library as a run
-# parses about 5 million. A run that took them all took 2.5 minutes.
+# The steps one file, and a run, may take once parsed; a run's old versions have
+# as many again. The largest module in the standard library takes under 100,000,
+# and as much of the library as a run parses about 5 million. A run that took
+# all of the new versions' took 4 minutes and about 1 GB.
 MAX_FILE_STEPS = 2_000_000
 MAX_RUN_STEPS = 32_000_000
 _LARGE_TREE_STEPS = 50_000
