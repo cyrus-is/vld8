@@ -11,11 +11,11 @@ in those lines, and those in the callers of the functions the change touches.
 tracked file.
 
 The code under review may be hostile. It's parsed with ``ast`` and never
-imported, compiled or run; every walk here is a loop, so nesting can't exhaust
-the stack; and a source that can't be parsed is named, not skipped. No text
-taken from a literal or a comment is ever put in a candidate, since either can
-hold a secret: a reason names only what vld8 saw and the code's own
-identifiers, and a quote is left out when its lines hold either.
+imported, compiled or run; every walk here is a loop or stops at a fixed depth,
+so nesting can't exhaust the stack; and a source that can't be parsed is named,
+not skipped. No text taken from a literal or a comment is ever put in a
+candidate, since either can hold a secret: a reason names only what vld8 saw and
+the code's own identifiers, and a quote is left out when its lines hold either.
 """
 
 from __future__ import annotations
@@ -97,8 +97,8 @@ CHECKS: tuple[Check, ...] = (
     ),
     Check(
         SECRET,
-        "in a function whose frame holds a sensitive name: each raise, log or "
-        "print call inside an except, and each launch passed that name",
+        "each raise, log or print call inside an except, and each launch passed "
+        "the name, in a function whose frame holds a sensitive name",
         "Can the secret reach this output, through the message, a chained "
         "exception, a traceback or the command line?",
         "secrets under ordinary names, including one read by a string key or "
@@ -107,8 +107,8 @@ CHECKS: tuple[Check, ...] = (
     ),
     Check(
         DOUBLE,
-        "in test files: fakes, stubs and lambdas put in place of a real callable "
-        "that take arguments and read none of them",
+        "fakes, stubs and lambdas in test files that are put in place of a real "
+        "callable, take arguments and read none of them",
         "Would the test still pass if the code under test passed the wrong arguments?",
         "doubles built by a library; fixtures in other files; a double that reads "
         "some of its arguments and ignores the rest; one with an ordinary name "

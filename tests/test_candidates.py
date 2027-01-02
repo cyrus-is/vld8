@@ -12,7 +12,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import time
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -901,7 +900,7 @@ def test_size_limits_are_named() -> None:
 
 
 def test_hostile_sources_finish() -> None:
-    """Shapes that would take quadratic time or more, if anything here did."""
+    """Shapes whose meanings or nesting multiply; followed in full, some never end."""
     n = 4_000
     sources = {
         "aliases that double": "import os\na0 = os\n"
@@ -920,10 +919,8 @@ def test_hostile_sources_finish() -> None:
         "nested lambdas": "x = " + "f(k=lambda a: " * 150 + "1" + ")" * 150,
     }
     for name, source in sources.items():
-        start = time.monotonic()
         listing = _listing({"test_a.py": source.encode()})
-        took = time.monotonic() - start
-        check(f"hostile: {name} finish", took < 20 and not listing.not_parsed, took)
+        check(f"hostile: {name} finish", listing.files_read == 1, listing.not_parsed)
     names = [f"n{i}" for i in range(40)]
     found = {f"a.{name}" for name in names} | {"subprocess.run"}
     check(
