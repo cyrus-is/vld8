@@ -293,7 +293,26 @@ def test_secret_lists_and_near_misses() -> None:
                     connect()
                 except OSError:
                     raise  # LIST
-            return only_assigns
+            def two_deep():
+                def assigns():
+                    nonlocal token
+                    token = fetch()
+                    try:
+                        connect()
+                    except OSError:
+                        raise  # LIST
+                return assigns
+            return only_assigns, two_deep
+        def bound_further_down():
+            def assigns():
+                nonlocal token
+                token = fetch()
+                try:
+                    connect()
+                except OSError:
+                    raise  # LIST
+            token = ""
+            return assigns
         """,
     )
     near_misses = """\
@@ -307,6 +326,8 @@ def test_secret_lists_and_near_misses() -> None:
                 raise
         def not_in_except(password):
             print("checking")
+            bound = log.bind(password=password)
+            bound.info("login")
             if not password:
                 raise ValueError("empty")
             subprocess.run(["ls", path])

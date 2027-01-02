@@ -115,15 +115,18 @@ CHECKS: tuple[Check, ...] = (
         "holds a sensitive name (a parameter, a local, an attribute it reads, or a "
         "name it reads from an enclosing function); and, anywhere in such a "
         "function, each launch, log or print call passed such a name, and each "
-        "raise of a value built from one; traceback.print_* counts as a print call",
+        "raise of a value built from one; what the calls in a logger's chain are "
+        "passed counts, as in log.bind(token=token).info(); traceback.print_* counts "
+        "as a print call",
         "Can the secret reach this output, through the message, a chained "
         "exception, a traceback or the command line?",
         "secrets under ordinary names, including one read by a string key or from "
         "a module-level name; names taken for a count, a kind, a class or a "
         "connection, such as max_tokens, token_type, InvalidToken and a bare "
-        "session; code outside any function; output by a caller; a logger whose "
-        "name doesn't end with log, logger or logging; output written another way, "
-        "such as sys.stderr.write, warnings.warn or a response",
+        "session; code outside any function; output by a caller; a secret given to a "
+        "logger that is kept under a name and used later; a logger whose name "
+        "doesn't end with log, logger or logging; output written another way, such "
+        "as sys.stderr.write, warnings.warn or a response",
     ),
     Check(
         DOUBLE,
@@ -829,12 +832,11 @@ class _Reader:
             self._record_import_from(node, scope)
         elif isinstance(node, ast.Raise):
             self.raises.append((node, scope, place == _HANDLER))
-        elif isinstance(node, (ast.Global, ast.Nonlocal)):
-            target = self.module
-            if isinstance(node, ast.Nonlocal) and scope.parent is not None:
-                target = scope.parent.function or self.module
+        elif isinstance(node, ast.Global):
+            scope.elsewhere.update(dict.fromkeys(node.names, self.module))
+        elif isinstance(node, ast.Nonlocal):
             for name in node.names:
-                scope.elsewhere[name] = target
+                scope.elsewhere[name] = self._nonlocal(name, scope)
         elif isinstance(node, (ast.MatchAs, ast.MatchStar)):
             if node.name:
                 self._store(scope, node.name)
@@ -842,6 +844,20 @@ class _Reader:
             if node.rest:
                 self._store(scope, node.rest)
         return skipped
+
+    def _nonlocal(self, name: str, scope: _Scope) -> _Scope:
+        """The function around ``scope`` that its nonlocal ``name`` belongs to.
+
+        That's the nearest to bind it. Where none has yet, it's the nearest one,
+        which can bind it further down.
+        """
+        nearest = at = scope.parent.function if scope.parent else None
+        while at is not None:
+            self.spend()
+            if name in at.elsewhere or name in at.bindings:
+                return at.elsewhere.get(name, at)
+            at = at.parent.function if at.parent else None
+        return nearest or self.module
 
     def _record_assignment(
         self,
