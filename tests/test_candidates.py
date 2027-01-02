@@ -534,6 +534,66 @@ def test_scope_is_what_the_change_touches() -> None:
     check("scope: no change lists nothing", lines() == [])
 
 
+def test_scope_is_the_whole_changed_function() -> None:
+    source = """\
+        import subprocess
+        def connect(host, api_token=None):
+            try:
+                return open(host)
+            except OSError as exc:
+                raise RuntimeError(locals()) from exc
+        def launch(name):
+            command = "ls " + name
+            return subprocess.run(command, shell=True)
+        class Job:
+            def run(self, x):
+                def inner(y):
+                    return y
+                subprocess.run(inner(x))
+            def stop(self, x):
+                subprocess.run(x)
+        subprocess.run(command)
+        """
+
+    def listed(*ranges: tuple[int, int]) -> list[tuple[str, int, str]]:
+        got = _listing({"app.py": source}, {"app.py": list(ranges)}).candidates
+        return [(c["checkId"], c["lineStart"], c["reason"]) for c in got]
+
+    def one(line: int, check_id: str, site: int, name: str) -> bool:
+        got = listed((line, line))
+        why = f"; the change is elsewhere in {name}."
+        return [g[:2] for g in got] == [(check_id, site)] and got[0][2].endswith(why)
+
+    check(
+        "scope: a new parameter lists an unchanged raise below it",
+        one(2, SECRET, 6, "connect"),
+        listed((2, 2)),
+    )
+    check(
+        "scope: a changed line lists the unchanged launch it feeds",
+        one(8, LAUNCH, 9, "launch"),
+        listed((8, 8)),
+    )
+    check(
+        "scope: a change in an inner function lists the outer one's sites, and no "
+        "other method's",
+        one(13, LAUNCH, 14, "Job.run"),
+        listed((13, 13)),
+    )
+    check(
+        "scope: a line deleted inside a function lists its sites",
+        [g[1] for g in listed((9, 8))] == [9] and [g[1] for g in listed((4, 3))] == [6],
+    )
+    check(
+        "scope: a site on a changed line says nothing about elsewhere",
+        ["elsewhere" in g[2] for g in listed((8, 9))] == [False],
+        listed((8, 9)),
+    )
+    check(
+        "scope: a change outside any function lists no function's", not listed((1, 1))
+    )
+
+
 CALLEE = """\
     def build(name):
         return ["ls", name]
@@ -649,11 +709,18 @@ def test_scope_includes_callers() -> None:
     own: dict[str, tuple[int, list[int]]] = {
         "a function's callers in its own file": (3, [5, 13]),
         "a method's callers through self": (10, [12]),
-        "a function that calls itself isn't its own caller": (16, []),
     }
     for name, (line, want) in own.items():
         got = _callers({"a.py": same_file}, {"a.py": [(line, line)]})
         check(f"callers: {name}", got == [("a.py", n) for n in want], got)
+    itself = _listing({"a.py": same_file}, {"a.py": [(16, 16)]}).candidates
+    check(
+        "callers: a function that calls itself is listed as changed, not as a caller",
+        [(c["lineStart"], "elsewhere in again" in c["reason"]) for c in itself]
+        == [(15, True)]
+        and "calls" not in itself[0]["reason"],
+        itself,
+    )
 
 
 def test_function_changes_from_deletions() -> None:
@@ -675,16 +742,29 @@ def test_function_changes_from_deletions() -> None:
 def test_callers_share_one_listing_with_the_change() -> None:
     files = {
         "a.py": "import subprocess\nimport b\ndef f(x):\n    subprocess.run(x)\n"
-        "    subprocess.run(b.g(x))\n",
+        "    subprocess.run(b.g(x))\ndef h(x):\n    subprocess.run(b.g(x))\n",
         "b.py": "import a\ndef g(x):\n    return a.f(x)\n",
     }
-    got = _listing(files, {"a.py": [(4, 4)], "b.py": [(3, 3)]})
+    changed = {"a.py": [(4, 4)], "b.py": [(3, 3)]}
+    got = _listing(files, changed).candidates
+    reasons = [
+        next((word for word in ("elsewhere", "calls") if word in c["reason"]), "")
+        for c in got
+    ]
     check(
-        "callers: a site the change touches is listed once, as the change's own",
-        [(c["lineStart"], "calls" in c["reason"]) for c in got.candidates]
-        == [(4, False), (5, True)],
-        got.candidates,
+        "callers: a site is listed once: on a changed line, then in a changed "
+        "function, then in a caller",
+        [c["lineStart"] for c in got] == [4, 5, 7]
+        and reasons == ["", "elsewhere", "calls"],
+        got,
     )
+    for limit, want in ((1, [4]), (2, [4, 5])):
+        kept = _listing(files, changed, limit=limit).candidates
+        check(
+            f"limit: {limit} keeps the sites nearest the change",
+            [c["lineStart"] for c in kept] == want,
+            kept,
+        )
 
 
 # --- Output rules -----------------------------------------------------------------
@@ -868,7 +948,8 @@ def test_odd_encodings_are_read() -> None:
     got = _listing({"a.py": named, "b.py": caller}, {"a.py": [(2, 2)]}).candidates
     check(
         "encodings: a name in another form is the name Python reads",
-        [(c["file"], "fn" in c["reason"]) for c in got] == [("b.py", True)],
+        [(c["file"], "fn" in c["reason"]) for c in got]
+        == [("a.py", True), ("b.py", True)],
         got,
     )
     lister = candidates.Lister()
@@ -1263,7 +1344,7 @@ def test_prepare_reads_the_saved_working_tree() -> None:
         places = [(c["file"], c["lineStart"]) for c in got.prepare_doc["candidates"]]
         check(
             "prepare: a single ref lists the uncommitted change's sites",
-            places == [("app/main.py", 11)],
+            places == [("app/main.py", 10), ("app/main.py", 11)],
             places,
         )
 
@@ -1309,6 +1390,7 @@ def main() -> int:
     test_double_lists_and_near_misses()
     test_departure_lists_and_near_misses()
     test_scope_is_what_the_change_touches()
+    test_scope_is_the_whole_changed_function()
     test_scope_includes_callers()
     test_function_changes_from_deletions()
     test_callers_share_one_listing_with_the_change()

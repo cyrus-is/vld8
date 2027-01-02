@@ -5,6 +5,7 @@
 - It builds on the restructure plan (`docs/plans/2026-11-23-restructure.md`) and replaces the shape of roadmap releases 2.1–2.4. §15 has the new order.
 - **Revised 2026-12-04:** Cyrus approved a `listener` fact kind (§6) and candidate listeners in the crawl (§7, §15). After a design review he chose its model: a fact observes only the source text of its arguments, every literal is a derived reading labelled by its source, local servers are listeners too, and the crawl rules on what binds. The map field that records them, `listeners[]` (§7), is recommended as D17 (§17).
 - **Revised 2026-12-04:** Cyrus decided D18 (§17): a `crypto_use` fact kind (§6) and libraries joined to components by path, both in 2.2, with the CBOM export held. Plan: `docs/plans/2026-12-04-crypto-inventory.md`.
+- **Revised 2027-01-01:** Cyrus approved listing candidates in the whole of each changed function, not only its changed hunks (§5).
 
 **What this supersedes in the restructure plan:**
 - `vld8 context` (plan §4, §7) becomes part of `vld8 review prepare`.
@@ -135,7 +136,7 @@ vld8 review prepare  ──▶  vld8's lens prompt, run by any model  ──▶ 
 - Code checks the rubric's form: an ISSUE with no `basis` (one of the six the findings contract defines) is downgraded to a CONCERN.
 - **Accounting:** every candidate must come back as part of a finding or dismissed with a reason. Output that leaves a candidate unaccounted is rejected, and the run says so. That turns "rule on every candidate" from a request into a check.
 - **Candidate scope and cap, by mode:**
-  - Modes 1 and 2 (a diff): candidates in the changed hunks plus the callers of changed symbols.
+  - Modes 1 and 2 (a diff): candidates in the changed hunks, in the rest of each function they change, and in the callers of changed symbols. The whole function counts because a changed line can alter what an unchanged one does: a new parameter that holds a secret is in the frame of an old `raise`.
   - Modes 3 and 4 (a component, the whole repo): there's no base to diff against, so each check gets a cap, ranked by risk.
   - In every mode, candidates beyond the packet's budget are listed as unruled in the coverage table, and the run is marked partial. They're never silently dropped.
 

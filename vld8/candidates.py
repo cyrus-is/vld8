@@ -6,7 +6,8 @@ without a ruling (docs/plans/2026-11-24-code-first-engine.md, sections 5 and 8).
 
 Given Python sources at the reviewed tree and the lines a change touches,
 :func:`list_candidates` runs the checks in :data:`CHECKS` and keeps the sites
-in those lines, and those in the callers of the functions the change touches.
+in those lines, those elsewhere in the functions the change touches, and those in
+the callers of those functions.
 :class:`Lister` does the same a file at a time, so a caller needn't hold every
 tracked file.
 
@@ -128,12 +129,13 @@ CHECKS: tuple[Check, ...] = (
 # What the scope itself can't see, whichever check lists the site.
 SCOPE_BLIND_SPOT = (
     "Python candidates are syntactic, and only from regular .py and .pyw files: "
-    "sites the changed lines touch, and sites in callers of the functions those "
-    "lines change. Callers are matched by name through each file's imports, so a "
-    "call through a re-export, an inherited method, an object passed in or a "
-    "stored reference isn't followed, nor is a caller of a function the change "
-    "removed. A site outside those lines isn't listed when the change alters only "
-    "what reaches it."
+    "sites the changed lines touch, sites elsewhere in the functions those lines "
+    "change, and sites in callers of those functions. Callers are matched by name "
+    "through each file's imports, so a call through a re-export, an inherited "
+    "method, an object passed in or a stored reference isn't followed, nor is a "
+    "caller of a function the change removed. A site outside those functions isn't "
+    "listed when the change alters only what reaches it, such as a module's "
+    "constant or a class's attribute."
 )
 
 # --- What the checks match ---------------------------------------------------
@@ -1263,6 +1265,43 @@ class _Changes:
         return self._spans_reach(start, end) or self._cut_in(start, end)
 
 
+def _within(spans: Mapping[tuple[int, int], str]) -> Callable[[_Site], str | None]:
+    """Says what ``spans`` gives for the outermost one a site is in, if any.
+
+    Each key is ``(start, -end)``, so sorting puts the outermost first.
+    """
+    # Those inside another are dropped, so both their starts and their ends
+    # rise, and a site needs one look.
+    outer: list[tuple[int, int, str]] = []
+    for (start, minus_end), why in sorted(spans.items()):
+        if not outer or -minus_end > outer[-1][1]:
+            outer.append((start, -minus_end, why))
+    starts = [start for start, _, _ in outer]
+
+    def why_listed(site: _Site) -> str | None:
+        index = bisect.bisect_right(starts, site.start) - 1
+        return outer[index][2] if index >= 0 and site.end <= outer[index][1] else None
+
+    return why_listed
+
+
+def _in_changed(facts: _FileFacts, changes: _Changes) -> Callable[[_Site], str | None]:
+    """Says which changed function a site is in, for one the change isn't on.
+
+    The whole function counts: a change to one line can alter what an unchanged
+    line does, as when a new parameter is in the frame of an old ``raise``.
+    """
+    spans: dict[tuple[int, int], str] = {}
+    for function in facts.functions:
+        if changes.alter(function.start, function.end):
+            shown = _shown(".".join(function.path))
+            spans.setdefault(
+                (function.start, -function.end), f"the change is elsewhere in {shown}"
+            )
+    within = _within(spans)
+    return lambda s: None if changes.touch(s.start, s.end) else within(s)
+
+
 @dataclass(frozen=True)
 class _Target:
     """A changed function: its module's path, its own, and the name to show."""
@@ -1292,7 +1331,8 @@ class Listing:
 class _Found:
     """The first ``keep`` candidates in order, and a count of them all.
 
-    The change's own sites come before those in callers, then by file and line.
+    Sites on the changed lines come first, then those elsewhere in a changed
+    function, then those in callers; each by file and line.
     Holding no more than it needs bounds what a hostile change can make a run
     hold.
     """
@@ -1368,6 +1408,7 @@ class Lister:
         changes = _Changes(ranges)
         self._changed.append((rel, raw, changes))
         self._keep(facts, lambda s: "" if changes.touch(s.start, s.end) else None, 0)
+        self._keep(facts, _in_changed(facts, changes), 1)
         module = _module_parts(rel)
         for function in facts.functions:
             if changes.alter(function.start, function.end):
@@ -1415,7 +1456,7 @@ class Lister:
     def add_tracked(self, rel: str, raw: bytes) -> None:
         facts = self._read(rel, raw)
         if facts is not None:
-            self._keep(facts, self._in_caller(facts), 1)
+            self._keep(facts, self._in_caller(facts), 2)
 
     def _target_of(self, meaning: str, folder: str) -> _Target | None:
         """The changed function a dotted name means in a file in ``folder``."""
@@ -1457,19 +1498,23 @@ class Lister:
             spans[(call.start, -call.end)] = (
                 f"{who} calls {_shown(target.shown)}, which the change touches"
             )
-        # Outermost first, and those inside another dropped, so both their
-        # starts and their ends rise, and a site needs one look.
-        outer: list[tuple[int, int, str]] = []
-        for (start, minus_end), why in sorted(spans.items()):
-            if not outer or -minus_end > outer[-1][1]:
-                outer.append((start, -minus_end, why))
-        starts = [start for start, _, _ in outer]
+        return _within(spans)
+
+    def _only_in_caller(
+        self, facts: _FileFacts, changes: _Changes
+    ) -> Callable[[_Site], str | None]:
+        """As :meth:`_in_caller`, in a changed file.
+
+        A site on a changed line or in a changed function was listed when the
+        file was added, so it isn't listed again.
+        """
+        in_changed = _in_changed(facts, changes)
+        in_caller = self._in_caller(facts)
 
         def why_listed(site: _Site) -> str | None:
-            index = bisect.bisect_right(starts, site.start) - 1
-            return (
-                outer[index][2] if index >= 0 and site.end <= outer[index][1] else None
-            )
+            if changes.touch(site.start, site.end) or in_changed(site) is not None:
+                return None
+            return in_caller(site)
 
         return why_listed
 
@@ -1510,17 +1555,7 @@ class Lister:
             facts = self._read(rel, raw)
             if facts is None:
                 continue
-            in_caller = self._in_caller(facts)
-
-            # One the change touches was listed when its file was added.
-            def scope(
-                site: _Site,
-                changes: _Changes = changes,
-                in_caller: Callable[[_Site], str | None] = in_caller,
-            ) -> str | None:
-                return None if changes.touch(site.start, site.end) else in_caller(site)
-
-            self._keep(facts, scope, 1)
+            self._keep(facts, self._only_in_caller(facts, changes), 2)
 
         ordered = self._found.ordered()
         taken: set[str] = set()
