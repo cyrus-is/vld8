@@ -652,7 +652,7 @@ def test_departure_lists_and_near_misses() -> None:
         )
     near_misses = """\
         import functools, logging, pytest
-        from web import app, auth, login_required
+        from web import app, auth, logger, login_required
         log = logging.getLogger()
         @app.route("/a")
         @login_required
@@ -681,10 +681,10 @@ def test_departure_lists_and_near_misses() -> None:
             pass
         @auth.job
         def binds_a():
-            lg = log.bind(x=1)
+            lg = logger.bind(x=1)
         @auth.job
         def binds_b():
-            lg = log.bind(x=1)
+            lg = logger.bind(x=1)
         @auth.job
         def binds_nothing():
             pass
@@ -1674,10 +1674,10 @@ print(lister.finish(), lister._steps)
 
 def test_output_is_the_same_under_any_hash_seed() -> None:
     """Python orders a set of strings another way in each process."""
-    chain = ".error()" * 15
+    chain = ".error()" * 14
     source = "import log\nx = log.error\n"
     for i in range(15):
-        source += f"import q{i}\ny = q{i}{chain}\nx = q{i}{chain}{chain}.error\n"
+        source += f"import q{i}\nx = q{i}{chain}.error\n"
     source += "def f(token):\n  try: 0\n  except E:\n" + "    x()\n" * 9
     got = {
         subprocess.run(
@@ -2304,13 +2304,14 @@ def test_prepare_bounds_one_files_hunks() -> None:
     with tempfile.TemporaryDirectory(prefix="vld8-cand-hunks-") as tmp:
         root = Path(tmp).resolve()
         repo = _new_repo(root)
-        _commit(repo, {"a.py": old.replace("os.system", "f") + old})
-        _commit(repo, {"a.py": old.replace("os.system", "f") + new})
-        for limit, want in ((3, 0), (2, 4)):
+        # Both files change the same blob to the same one.
+        _commit(repo, dict.fromkeys(("a.py", "b.py"), old))
+        _commit(repo, dict.fromkeys(("a.py", "b.py"), new))
+        for limit, want in ((3, 0), (2, 8)):
             with mock.patch.object(prepare, "MAX_HUNKS", limit):
                 doc = _prepare(repo, root, f"hunks{limit}").prepare_doc
             check(
-                f"hunks: three, with a limit of {limit}, list {want} unchanged lines",
+                f"hunks: three a file, with a limit of {limit}, list {want} sites",
                 len(doc["candidates"]) == want,
                 doc["candidates"],
             )
