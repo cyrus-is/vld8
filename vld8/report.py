@@ -2535,7 +2535,7 @@ def _context_cut_warning(unruled: list[Any]) -> str | None:
     saw less context than the change has.
     """
     cut = [
-        item["kind"]
+        item
         for item in unruled
         if isinstance(item, dict)
         and isinstance(item.get("kind"), str)
@@ -2546,9 +2546,12 @@ def _context_cut_warning(unruled: list[Any]) -> str | None:
     ]
     if not cut:
         return None
-    kinds = ", ".join(findings._safe_label(kind) for kind in sorted(set(cut)))
+    kinds = ", ".join(map(findings._safe_label, sorted({i["kind"] for i in cut})))
+    # An entry can stand for several items it doesn't name.
+    counts = [item.get("omittedCount") for item in cut]
+    total = sum(n if findings._is_strict_int(n) and n > 0 else 1 for n in counts)
     return (
-        f"partial run: prepare cut {len(cut)} item(s) of context to fit its "
+        f"partial run: prepare cut {total} item(s) of context to fit its "
         f"budget and limits ({kinds}); the reviewer saw less context than the "
         "change has"
     )
